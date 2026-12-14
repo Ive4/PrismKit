@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: MIT
+
+import AppKit
+import Foundation
+import Testing
+@testable import PrismKit
+
+@Suite("第二阶段系统增强与配置备份")
+struct Stage2EnhancementsTests {
+    // MARK: - InputSourceSwitcher.shortBadge
+
+    @Test func testInputSourceShortBadges() {
+        #expect(InputSourceSwitcher.shortBadge(for: "com.apple.keylayout.ABC", localizedName: "ABC") == "英")
+        #expect(InputSourceSwitcher.shortBadge(for: "com.apple.keylayout.US", localizedName: "U.S.") == "英")
+        #expect(InputSourceSwitcher.shortBadge(for: "com.apple.keylayout.British", localizedName: "British") == "英")
+        #expect(InputSourceSwitcher.shortBadge(for: "com.apple.keylayout.Dvorak", localizedName: "Dvorak") == "英")
+
+        #expect(InputSourceSwitcher.shortBadge(for: "com.apple.inputmethod.SCIM.ITABC", localizedName: "简体拼音") == "拼")
+        #expect(InputSourceSwitcher.shortBadge(for: "com.apple.inputmethod.SCIM.Shuangpin", localizedName: "双拼") == "双")
+        #expect(InputSourceSwitcher.shortBadge(for: "com.apple.inputmethod.SCIM.WBX", localizedName: "五笔型") == "五")
+        #expect(InputSourceSwitcher.shortBadge(for: "com.sogou.inputmethod.sogou", localizedName: "搜狗输入法") == "简")
+        #expect(InputSourceSwitcher.shortBadge(for: "im.rime.inputmethod.Squirrel.Hans", localizedName: "鼠须管") == "简")
+        #expect(InputSourceSwitcher.shortBadge(for: "com.apple.inputmethod.TCIM.Cangjie", localizedName: "倉頡") == "繁")
+
+        #expect(InputSourceSwitcher.shortBadge(for: "com.apple.keylayout.French", localizedName: "French - PC") == "Fren")
+        #expect(InputSourceSwitcher.shortBadge(for: "com.custom.layout.DV", localizedName: nil) == "DV")
+    }
+
+    // MARK: - KeepAwakeManager
+
+    @Test func testKeepAwakeAppActivationAndBatteryGuard() {
+        let running: Set<String> = ["com.apple.Safari", "us.zoom.xos", "com.apple.Terminal"]
+        let watched = ["com.obsproject.obs-studio", "us.zoom.xos", "com.apple.Terminal"]
+
+        // 插电时匹配首个运行中的监听应用
+        #expect(
+            KeepAwakeManager.shouldActivateForApps(
+                runningBundleIDs: running,
+                watchedApps: watched,
+                onBattery: false,
+                stopOnBattery: true
+            ) == "us.zoom.xos"
+        )
+
+        // 使用电池且开启电池保护时阻止激活
+        #expect(
+            KeepAwakeManager.shouldActivateForApps(
+                runningBundleIDs: running,
+                watchedApps: watched,
+                onBattery: true,
+                stopOnBattery: true
+            ) == nil
+        )
+
+        // 使用电池但关闭电池保护时仍可激活
+        #expect(
+            KeepAwakeManager.shouldActivateForApps(
+                runningBundleIDs: running,
+                watchedApps: watched,
+                onBattery: true,
+                stopOnBattery: false
+            ) == "us.zoom.xos"
+        )
+
+        // 无匹配应用或列表为空
+        #expect(
+            KeepAwakeManager.shouldActivateForApps(
+                runningBundleIDs: ["com.apple.Safari"],
+                watchedApps: watched,
+                onBattery: false,
+                stopOnBattery: true
+            ) == nil
+        )
+        #expect(
+            KeepAwakeManager.shouldActivateForApps(
+                runningBundleIDs: running,
+                watchedApps: [],
+                onBattery: false,
+                stopOnBattery: false
+            ) == nil
+        )
+
+        #expect(KeepAwakeDuration.off.seconds == nil)
+        #expect(KeepAwakeDuration.minutes15.seconds == 900)
+        #expect(KeepAwakeDuration.minutes30.seconds == 1800)
+        #expect(KeepAwakeDuration.hour1.seconds == 3600)
+        #expect(KeepAwakeDuration.hours2.seconds == 7200)
+        #expect(KeepAwakeDuration.indefinite.seconds == nil)
+    }
+
+    // MARK: - QuitGuardState & QuitGuard
+
+    @Test func testQuitGuardDoubleTap() {
+        var state = QuitGuardState()
+        let app = "com.apple.Safari"
+
+        // 首次按下吞掉并提示，随后松键与重复按下静默吞掉
+        #expect(state.evaluate(bundleID: app, isRepeat: false, isKeyDown: true, at: 10.0, mode: .doubleTap, excludedBundleIDs: [], ownBundleID: "io.self") == .swallowWithHint)
+        #expect(state.evaluate(bundleID: app, isRepeat: false, isKeyDown: false, at: 10.05, mode: .doubleTap, excludedBundleIDs: [], ownBundleID: "io.self") == .swallowSilent)
+        #expect(state.evaluate(bundleID: app, isRepeat: true, isKeyDown: true, at: 10.2, mode: .doubleTap, excludedBundleIDs: [], ownBundleID: "io.self") == .swallowSilent)
+
+        // 0.65 秒内再次非重复按下同应用放行并重置
+        #expect(state.evaluate(bundleID: app, isRepeat: false, isKeyDown: true, at: 10.5, mode: .doubleTap, excludedBundleIDs: [], ownBundleID: "io.self") == .allow)
+        #expect(state.evaluate(bundleID: app, isRepeat: false, isKeyDown: false, at: 10.55, mode: .doubleTap, excludedBundleIDs: [], ownBundleID: "io.self") == .allow)
+
+        // 重置后需要重新确认；超过 0.65 秒或切换应用也会重新要求确认
+        #expect(state.evaluate(bundleID: app, isRepeat: false, isKeyDown: true, at: 12.0, mode: .doubleTap, excludedBundleIDs: [], ownBundleID: "io.self") == .swallowWithHint)
+        #expect(state.evaluate(bundleID: "com.google.Chrome", isRepeat: false, isKeyDown: true, at: 12.2, mode: .doubleTap, excludedBundleIDs: [], ownBundleID: "io.self") == .swallowWithHint)
+        #expect(state.evaluate(bundleID: "com.google.Chrome", isRepeat: false, isKeyDown: true, at: 13.0, mode: .doubleTap, excludedBundleIDs: [], ownBundleID: "io.self") == .swallowWithHint)
+    }
+
+    @Test func testQuitGuardHold() {
+        var state = QuitGuardState()
+        let app = "com.apple.TextEdit"
+
+        #expect(state.evaluate(bundleID: app, isRepeat: false, isKeyDown: true, at: 20.0, mode: .hold, excludedBundleIDs: [], ownBundleID: "io.self") == .swallowWithHint)
+        #expect(state.evaluate(bundleID: app, isRepeat: true, isKeyDown: true, at: 20.25, mode: .hold, excludedBundleIDs: [], ownBundleID: "io.self") == .swallowSilent)
+        #expect(state.evaluate(bundleID: app, isRepeat: true, isKeyDown: true, at: 20.49, mode: .hold, excludedBundleIDs: [], ownBundleID: "io.self") == .swallowSilent)
+
+        // 达到 0.50 秒后放行，继续按住的后续重复不再重复弹窗
+        #expect(state.evaluate(bundleID: app, isRepeat: true, isKeyDown: true, at: 20.50, mode: .hold, excludedBundleIDs: [], ownBundleID: "io.self") == .allow)
+        #expect(state.evaluate(bundleID: app, isRepeat: true, isKeyDown: true, at: 20.60, mode: .hold, excludedBundleIDs: [], ownBundleID: "io.self") == .swallowSilent)
+        #expect(state.evaluate(bundleID: app, isRepeat: false, isKeyDown: false, at: 20.70, mode: .hold, excludedBundleIDs: [], ownBundleID: "io.self") == .allow)
+
+        // 提前松手会清空 holdStart，下次需重新按满 0.5 秒
+        #expect(state.evaluate(bundleID: app, isRepeat: false, isKeyDown: true, at: 30.0, mode: .hold, excludedBundleIDs: [], ownBundleID: "io.self") == .swallowWithHint)
+        #expect(state.evaluate(bundleID: app, isRepeat: false, isKeyDown: false, at: 30.2, mode: .hold, excludedBundleIDs: [], ownBundleID: "io.self") == .swallowSilent)
+        #expect(state.evaluate(bundleID: app, isRepeat: false, isKeyDown: true, at: 30.3, mode: .hold, excludedBundleIDs: [], ownBundleID: "io.self") == .swallowWithHint)
+    }
+
+    @Test func testQuitGuardExclusionsAndDisabled() {
+        var state = QuitGuardState()
+        #expect(state.evaluate(bundleID: "com.apple.finder", isRepeat: false, isKeyDown: true, at: 1.0, mode: .doubleTap, excludedBundleIDs: [], ownBundleID: "io.self") == .allow)
+        #expect(state.evaluate(bundleID: "com.apple.loginwindow", isRepeat: false, isKeyDown: true, at: 1.0, mode: .hold, excludedBundleIDs: [], ownBundleID: "io.self") == .allow)
+        #expect(state.evaluate(bundleID: "io.self", isRepeat: false, isKeyDown: true, at: 1.0, mode: .doubleTap, excludedBundleIDs: [], ownBundleID: "io.self") == .allow)
+        #expect(state.evaluate(bundleID: "com.apple.dt.Xcode", isRepeat: false, isKeyDown: true, at: 1.0, mode: .doubleTap, excludedBundleIDs: ["com.apple.dt.Xcode"], ownBundleID: "io.self") == .allow)
+        #expect(state.evaluate(bundleID: nil, isRepeat: false, isKeyDown: true, at: 1.0, mode: .doubleTap, excludedBundleIDs: [], ownBundleID: "io.self") == .allow)
+
+        let guardWrapper = QuitGuard()
+        var cfg = SystemEnhancementsConfig()
+        cfg.quitGuardEnabled = false
+        #expect(guardWrapper.evaluate(bundleID: "com.apple.Safari", isRepeat: false, isKeyDown: true, at: 1.0, config: cfg, ownBundleID: "io.self") == .allow)
+
+        cfg.quitGuardEnabled = true
+        cfg.quitGuardMode = .doubleTap
+        #expect(guardWrapper.evaluate(bundleID: "com.apple.Safari", isRepeat: false, isKeyDown: true, at: 2.0, config: cfg, ownBundleID: "io.self") == .swallowWithHint)
+    }
+
+    // MARK: - EnhancementHUD Geometry
+
+    @Test func testEnhancementHUDFrameClamping() {
+        let visible = NSRect(x: 0, y: 40, width: 1440, height: 835)
+        let size = NSSize(width: 120, height: 30)
+
+        let centered = EnhancementHUD.targetFrame(size: size, anchor: nil, visibleFrame: visible)
+        #expect(centered.midX == visible.midX)
+        #expect(centered.maxY <= visible.maxY - 8)
+
+        let clampedBottomRight = EnhancementHUD.targetFrame(
+            size: size,
+            anchor: NSPoint(x: 1500, y: 10),
+            visibleFrame: visible
+        )
+        #expect(clampedBottomRight.maxX <= visible.maxX - 8)
+        #expect(clampedBottomRight.minY >= visible.minY + 8)
+    }
+
+    // MARK: - ConfigBackup
+
+    @Test func testConfigBackupRoundTripAndApply() throws {
+        let sourceSuite = "PrismKitTests.ConfigBackup.Source.\(UUID().uuidString)"
+        let targetSuite = "PrismKitTests.ConfigBackup.Target.\(UUID().uuidString)"
+        let sourceDefaults = try #require(UserDefaults(suiteName: sourceSuite))
+        let targetDefaults = try #require(UserDefaults(suiteName: targetSuite))
+        defer {
+            sourceDefaults.removePersistentDomain(forName: sourceSuite)
+            targetDefaults.removePersistentDomain(forName: targetSuite)
+        }
+
+        var pins = PinnedSearchFolders(defaults: sourceDefaults)
+        pins.pin(PinnedSearchFolder(path: "/tmp/projects", name: "Projects"))
+
+        var saved = SavedFileSearches(defaults: sourceDefaults)
+        let added = saved.add(name: "Recent PDFs", folder: "/tmp/projects", options: FileSearchOptions(kind: .pdf, modified: .week))
+        #expect(added)
+
+        var config = AppConfig()
+        config.capture.copyAtLogical1x = true
+        config.capture.beautifierPreset = "sunset"
+        config.enhancements.quitGuardEnabled = true
+        config.enhancements.quitGuardMode = .hold
+        config.enhancements.inputSourceIndicatorEnabled = true
+        config.enhancements.keepAwakeApps = ["us.zoom.xos"]
+
+        let fixedDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let data = try ConfigBackup.exportJSON(config: config, defaults: sourceDefaults, now: fixedDate, appVersion: "1.2.3")
+        let imported = try ConfigBackup.importJSON(data)
+
+        #expect(imported.schemaVersion == PrismKitConfigBackup.currentSchemaVersion)
+        #expect(imported.appVersion == "1.2.3")
+        #expect(imported.exportedAt == fixedDate)
+        #expect(imported.config == config)
+        #expect(imported.pinnedSearchFolders == [PinnedSearchFolder(path: "/tmp/projects", name: "Projects")])
+        #expect(imported.savedFileSearches.map(\.name) == ["Recent PDFs"])
+
+        let targetStore = ConfigStore(defaults: targetDefaults)
+        ConfigBackup.apply(imported, to: targetStore, defaults: targetDefaults)
+
+        #expect(targetStore.config == config)
+        let reloadedStore = ConfigStore(defaults: targetDefaults)
+        #expect(reloadedStore.config == config)
+        #expect(PinnedSearchFolders(defaults: targetDefaults).folders == imported.pinnedSearchFolders)
+        #expect(SavedFileSearches(defaults: targetDefaults).items == imported.savedFileSearches)
+
+        let fileName = ConfigBackup.defaultFileName(date: fixedDate)
+        #expect(fileName.hasPrefix("PrismKit-config-"))
+        #expect(fileName.hasSuffix(".json"))
+    }
+
+    @Test func testConfigBackupRejectsMalformedAndUnsupportedJSON() {
+        #expect(throws: ConfigBackup.BackupError.invalidFormat) {
+            _ = try ConfigBackup.importJSON(Data("not json".utf8))
+        }
+        #expect(throws: ConfigBackup.BackupError.invalidFormat) {
+            _ = try ConfigBackup.importJSON(Data("[]".utf8))
+        }
+        #expect(throws: ConfigBackup.BackupError.invalidFormat) {
+            _ = try ConfigBackup.importJSON(Data(#"{"schemaVersion":1}"#.utf8))
+        }
+        #expect(throws: ConfigBackup.BackupError.unsupportedVersion(2)) {
+            _ = try ConfigBackup.importJSON(
+                Data(#"{"schemaVersion":2,"exportedAt":"2026-01-01T00:00:00Z","appVersion":"9.0","config":{},"pinnedSearchFolders":[],"savedFileSearches":[]}"#.utf8)
+            )
+        }
+        #expect(throws: ConfigBackup.BackupError.unsupportedVersion(0)) {
+            _ = try ConfigBackup.importJSON(
+                Data(#"{"schemaVersion":0,"exportedAt":"2026-01-01T00:00:00Z","appVersion":"0.1","config":{},"pinnedSearchFolders":[],"savedFileSearches":[]}"#.utf8)
+            )
+        }
+    }
+}

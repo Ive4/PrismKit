@@ -1,0 +1,775 @@
+// SPDX-License-Identifier: MIT
+
+import Combine
+import CoreGraphics
+import Foundation
+
+/// 键盘的布局，看紧挨空格键左边的键发出什么（K8）。
+enum KeyboardLayoutKind: String, Codable, CaseIterable, Identifiable {
+    /// 那个键发出 ⌥：普通模式的 Windows 键盘。Ctrl 键 = control，Win 键 = command，Alt 键 = option。
+    case windows
+    /// 那个键发出 ⌘：Mac 键盘，或切到 Mac 模式的 Windows 键盘。
+    /// 按位置对应：control = Ctrl，option = Win，command（紧挨空格）= Alt。
+    case mac
+
+    var id: String { rawValue }
+}
+
+struct KeyboardConfig: Codable, Equatable {
+    var layout: KeyboardLayoutKind = .windows
+    var captureShortcut: WinShortcut?
+    var captureTextShortcut: WinShortcut?
+    /// 每把键盘的布局，键是 InputDevice.key。没识别过的键盘用上面的 `layout`。
+    var layouts: [String: KeyboardLayoutKind] = [:]
+
+    init() {}
+
+    /// 某把键盘用哪种布局：学到过的按记录；苹果键盘一定是 ⌘ 紧挨空格；其他用默认值。
+    func layout(for device: InputDevice?) -> KeyboardLayoutKind {
+        guard let device else { return layout }
+        if let known = layouts[device.key] { return known }
+        return device.isApple ? .mac : layout
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = KeyboardConfig()
+        layout = c.value(.layout, default: d.layout)
+        captureShortcut = try? c.decodeIfPresent(WinShortcut.self, forKey: .captureShortcut)
+        captureTextShortcut = try? c.decodeIfPresent(WinShortcut.self, forKey: .captureTextShortcut)
+        layouts = c.value(.layouts, default: d.layouts)
+    }
+}
+
+struct ClipboardSyncConfig: Codable, Equatable {
+    /// 默认关闭，不开启时不初始化任何网络监听或局域网发现。
+    var enabled = false
+    /// 本机显示名称，留空时使用系统电脑名称。
+    var deviceName = ""
+    var syncText = true
+    var syncImages = true
+    var syncFiles = true
+    /// 收到其他设备内容后自动写入本机系统剪贴板；关闭时仅加入剪贴板历史。
+    var autoWritePasteboard = true
+    /// 收到远端文件清单时在屏幕右上角弹出不抢焦点的轻量接收提示。
+    var notifyIncomingFiles = true
+    /// 开启共享后默认允许局域网或手动地址的设备发起 6 位码配对（仍需手动核对确认，内置频控）。
+    var allowPairingRequests = true
+    /// 小于等于该体积（MB）的远端文件自动后台预取并写入剪贴板；默认 0 表示仅手动接收。
+    var autoDownloadFileLimitMB = 0
+    /// 接收文件缓存上限（MB），超限时按最久未使用自动清理。
+    var maxCacheMB = 2048
+    /// 监听的 TCP 端口（默认 37219；0 表示自动分配）。
+    var listenPort: UInt16 = SyncProtocol.defaultTCPPort
+    /// 手动添加的对端地址（`IP:端口` 或主机名），便于 Tailscale / 跨网段直连。
+    var manualPeers: [String] = []
+    /// 按设备 ID 单独覆盖是否自动写入系统剪贴板。
+    var deviceAutoWriteOverrides: [String: Bool] = [:]
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = ClipboardSyncConfig()
+        enabled = c.value(.enabled, default: d.enabled)
+        deviceName = c.value(.deviceName, default: d.deviceName)
+        syncText = c.value(.syncText, default: d.syncText)
+        syncImages = c.value(.syncImages, default: d.syncImages)
+        syncFiles = c.value(.syncFiles, default: d.syncFiles)
+        autoWritePasteboard = c.value(.autoWritePasteboard, default: d.autoWritePasteboard)
+        notifyIncomingFiles = c.value(.notifyIncomingFiles, default: d.notifyIncomingFiles)
+        allowPairingRequests = c.value(.allowPairingRequests, default: d.allowPairingRequests)
+        autoDownloadFileLimitMB = min(max(c.value(.autoDownloadFileLimitMB, default: d.autoDownloadFileLimitMB), 0), 500)
+        maxCacheMB = min(max(c.value(.maxCacheMB, default: d.maxCacheMB), 128), 20_480)
+        listenPort = c.value(.listenPort, default: d.listenPort)
+        manualPeers = c.value(.manualPeers, default: d.manualPeers)
+        deviceAutoWriteOverrides = c.value(.deviceAutoWriteOverrides, default: d.deviceAutoWriteOverrides)
+    }
+}
+
+enum ClipboardBatchSeparator: String, Codable, CaseIterable {
+    case newline, space, comma, tab, none
+
+    var value: String {
+        switch self {
+        case .newline: "\n"
+        case .space: " "
+        case .comma: ", "
+        case .tab: "\t"
+        case .none: ""
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .newline: L("换行")
+        case .space: L("空格")
+        case .comma: L("逗号")
+        case .tab: "Tab"
+        case .none: L("不分隔")
+        }
+    }
+
+    var next: Self {
+        let all = Self.allCases
+        let idx = all.firstIndex(of: self) ?? 0
+        return all[(idx + 1) % all.count]
+    }
+}
+
+struct ClipboardConfig: Codable, Equatable {
+    var enabled = true
+    /// 最多保存多少条（固定与分组内的条目不算在内）。
+    var maxItems = 200
+    /// 最多保留多少天（0 表示不限；固定与分组内的条目不过期）。
+    var maxDays = 0
+    var recordImages = true
+    /// 开启后每次复制单独成条（0.5 秒内的连续同内容写操作仍自动去抖）。
+    var keepDuplicates = false
+    /// 默认以纯文本粘贴（Shift+Enter 反过来保留格式粘贴）。
+    var pastePlainByDefault = false
+    /// 单击条目即粘贴（类似 Windows 原生剪贴板）。
+    var clickToPaste = false
+    /// 从历史粘贴后不将条目移到最前，并在条目上显示已粘贴标记。
+    var keepPlaceOnPaste = false
+    /// 打开剪贴板面板时默认钉住窗口，方便连续粘贴。
+    var openPinned = false
+    /// 再次打开剪贴板面板时恢复上次侧边预览状态。
+    var restorePreview = false
+    /// 自定义呼出剪贴板快捷键（留空时沿用默认 ⌥V / Win+V）。
+    var openShortcut: WinShortcut?
+    /// 全局纯文本粘贴快捷键（任意应用直接去除当前剪贴板格式并粘贴）。
+    var pastePlainShortcut: WinShortcut?
+    /// 不记录这些应用复制的内容（bundleID 列表）。
+    var excludedApps: [String] = []
+    /// 多选文字合并粘贴时的分隔符。
+    var batchSeparator: ClipboardBatchSeparator = .newline
+    /// 打开面板时默认显示的分类/分组标识（"all" / "text" / "links" / "images" / "files" / "pinned" / "last" / "group:<uuid>"）。
+    var defaultOpenFilter = "all"
+    /// 复制链接时自动移除常见的追踪参数（utm_*、spm、fbclid、vd_source 等）。
+    var stripTrackingParameters = false
+    /// 粘贴固定或分组内的片段时自动展开 {date} / {time} / {uuid} / {clipboard} 等变量。
+    var enableSnippetVariables = true
+    var sync = ClipboardSyncConfig()
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = ClipboardConfig()
+        enabled = c.value(.enabled, default: d.enabled)
+        maxItems = min(max(c.value(.maxItems, default: d.maxItems), 10), 1000)
+        maxDays = min(max(c.value(.maxDays, default: d.maxDays), 0), 3650)
+        recordImages = c.value(.recordImages, default: d.recordImages)
+        keepDuplicates = c.value(.keepDuplicates, default: d.keepDuplicates)
+        pastePlainByDefault = c.value(.pastePlainByDefault, default: d.pastePlainByDefault)
+        clickToPaste = c.value(.clickToPaste, default: d.clickToPaste)
+        keepPlaceOnPaste = c.value(.keepPlaceOnPaste, default: d.keepPlaceOnPaste)
+        openPinned = c.value(.openPinned, default: d.openPinned)
+        restorePreview = c.value(.restorePreview, default: d.restorePreview)
+        openShortcut = try? c.decodeIfPresent(WinShortcut.self, forKey: .openShortcut)
+        pastePlainShortcut = try? c.decodeIfPresent(WinShortcut.self, forKey: .pastePlainShortcut)
+        excludedApps = c.value(.excludedApps, default: d.excludedApps)
+        batchSeparator = c.value(.batchSeparator, default: d.batchSeparator)
+        defaultOpenFilter = c.value(.defaultOpenFilter, default: d.defaultOpenFilter)
+        stripTrackingParameters = c.value(.stripTrackingParameters, default: d.stripTrackingParameters)
+        enableSnippetVariables = c.value(.enableSnippetVariables, default: d.enableSnippetVariables)
+        sync = c.value(.sync, default: d.sync)
+    }
+}
+
+enum FileContentSearchEngine: String, Codable, CaseIterable, Identifiable {
+    /// 借用系统聚焦（Spotlight / MDQuery）轻量模式（默认）：零额外磁盘占用、零后台读取与 OCR 耗电
+    case spotlight
+    /// 本地 SQLite FTS5 全文索引与子进程 OCR（支持外接盘、GBK 文本、扫描版 PDF 及完整匹配行预览）
+    case local
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .spotlight: L("系统聚焦（轻量）")
+        case .local: L("本地索引")
+        }
+    }
+}
+
+enum FileSearchBarSize: String, Codable, CaseIterable, Identifiable {
+    case small, medium, large
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .small: L("小")
+        case .medium: L("中")
+        case .large: L("大")
+        }
+    }
+
+    var compactWidth: CGFloat {
+        switch self {
+        case .small: 540
+        case .medium: 640
+        case .large: 760
+        }
+    }
+
+    var capsuleHeight: CGFloat {
+        switch self {
+        case .small: 46
+        case .medium: 56
+        case .large: 66
+        }
+    }
+
+    var expandedSearchHeight: CGFloat {
+        switch self {
+        case .small: 46
+        case .medium: 54
+        case .large: 62
+        }
+    }
+
+    var compactFontSize: CGFloat {
+        switch self {
+        case .small: 16
+        case .medium: 19
+        case .large: 22
+        }
+    }
+
+    var expandedFontSize: CGFloat {
+        switch self {
+        case .small: 15.5
+        case .medium: 17.5
+        case .large: 19.5
+        }
+    }
+
+    var panelCornerRadius: CGFloat {
+        switch self {
+        case .small: 14
+        case .medium: 16
+        case .large: 18
+        }
+    }
+
+    var compactHorizontalPadding: CGFloat {
+        switch self {
+        case .small: 13
+        case .medium: 16
+        case .large: 18
+        }
+    }
+}
+
+struct FileSearchConfig: Codable, Equatable {
+    /// F1：连按两下 Ctrl 呼出文件搜索
+    var enabled = true
+    /// 用过一次文件搜索之后才在启动时建立索引：第一次扫描“桌面”“文稿”“下载”时系统会询问权限，
+    /// 放在用户自己打开文件搜索的时候问，而不是一启动就弹出来。
+    var activated = false
+    /// 也搜索外接硬盘
+    var includeExternalDrives = true
+    var indexedLocations: [FileSearchLocation] = []
+    /// F2：也按文件内容搜（文本、代码、Word、Excel、PowerPoint、PDF）
+    var searchContents = true
+    /// F2：全文检索引擎（系统聚焦轻量模式 vs 本地索引）
+    var contentEngine: FileContentSearchEngine = .spotlight
+    /// 也认图片（截图、照片）和扫描版 PDF 里的文字
+    var searchImageText = true
+    /// 在搜索框顶部支持内联计算器、时间戳、进制与常用单位换算
+    var quickCalculator = true
+    /// 在文件搜索中同时检索当前打开的窗口标题并一键跳转
+    var searchOpenWindows = true
+    /// 悬浮搜索栏尺寸档位（小 / 中 / 大，默认中）
+    var barSize: FileSearchBarSize = .medium
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = FileSearchConfig()
+        enabled = c.value(.enabled, default: d.enabled)
+        activated = c.value(.activated, default: d.activated)
+        includeExternalDrives = c.value(.includeExternalDrives, default: d.includeExternalDrives)
+        indexedLocations = c.value(.indexedLocations, default: d.indexedLocations)
+        searchContents = c.value(.searchContents, default: d.searchContents)
+        contentEngine = c.value(.contentEngine, default: d.contentEngine)
+        searchImageText = c.value(.searchImageText, default: d.searchImageText)
+        quickCalculator = c.value(.quickCalculator, default: d.quickCalculator)
+        searchOpenWindows = c.value(.searchOpenWindows, default: d.searchOpenWindows)
+        barSize = c.value(.barSize, default: d.barSize)
+    }
+
+    mutating func addIndexedLocation(_ location: FileSearchLocation) {
+        guard !indexedLocations.contains(where: { $0.matches(location) }) else { return }
+        indexedLocations.append(location)
+    }
+}
+
+struct UpdateConfig: Codable, Equatable {
+    /// 定期到 GitHub 看有没有新版本（见 Updater）
+    var automatic = true
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        automatic = c.value(.automatic, default: UpdateConfig().automatic)
+    }
+}
+
+enum PerformanceMenuBarStyle: String, Codable, CaseIterable {
+    case text, icons, trend
+
+    var title: String {
+        switch self {
+        case .text: L("文字读数")
+        case .icons: L("纯图标仪表")
+        case .trend: L("折线走势")
+        }
+    }
+}
+
+enum PerformanceRefreshInterval: Int, Codable, CaseIterable {
+    case twoSeconds = 2
+    case fiveSeconds = 5
+    case tenSeconds = 10
+
+    var title: String {
+        switch self {
+        case .twoSeconds: L("每 2 秒")
+        case .fiveSeconds: L("每 5 秒")
+        case .tenSeconds: L("每 10 秒")
+        }
+    }
+}
+
+enum PerformanceEffectLevel: String, Codable, CaseIterable, Identifiable {
+    case off, standard, vivid
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .off: L("无特效")
+        case .standard: L("标准")
+        case .vivid: L("灵动")
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .off: L("关闭监控浮窗动画与过渡特效，切换即时响应")
+        case .standard: L("保留平滑开关、淡入切换与柱图缓动，兼顾稳定与流畅")
+        case .vivid: L("开启完整弹性过渡、数字滚动与交互玻璃光效")
+        }
+    }
+}
+
+struct PerformanceConfig: Codable, Equatable {
+    /// 仅包含影响菜单栏渲染外观的配置项（不含刷新间隔），避免调整采样周期时触发多余重绘。
+    struct VisualSignature: Equatable {
+        let enabled: Bool
+        let cpu: Bool
+        let gpu: Bool
+        let memory: Bool
+        let temperature: Bool
+        let network: Bool
+        let order: [PerformanceMetric]
+        let menuBarStyle: PerformanceMenuBarStyle
+        let combineProcessors: Bool
+        let hideBrandIcon: Bool
+    }
+
+    var enabled = true
+    var cpu = true
+    var gpu = false
+    var memory = true
+    var temperature = false
+    var network = false
+    var order: [PerformanceMetric] = PerformanceMetric.allCases
+    var menuBarStyle: PerformanceMenuBarStyle = .text
+    var combineProcessors = true
+    var hideBrandIcon = true
+    var refreshInterval: PerformanceRefreshInterval = .fiveSeconds
+    var effectLevel: PerformanceEffectLevel = .standard
+    /// 在监控浮窗的“硬件”页显示已连接蓝牙外设的电量（仅打开浮窗时本机读取）
+    var showBluetoothBattery = true
+    /// 可选系统通知提醒（持续高 CPU、内存紧张、蓝牙外设低电量）
+    var alertsEnabled = false
+    /// CPU 持续高于该阈值百分比时提醒（50–99）
+    var cpuAlertThreshold = 85
+    /// 蓝牙外设电量低于或等于该阈值时提醒（5–40）
+    var bluetoothLowBatteryThreshold = 15
+
+    static func normalizedOrder(_ raw: [PerformanceMetric]) -> [PerformanceMetric] {
+        var result: [PerformanceMetric] = []
+        result.reserveCapacity(PerformanceMetric.allCases.count)
+        for metric in raw where !result.contains(metric) {
+            result.append(metric)
+        }
+        for metric in PerformanceMetric.allCases where !result.contains(metric) {
+            result.append(metric)
+        }
+        return result
+    }
+
+    mutating func moveMetric(_ metric: PerformanceMetric, offset: Int) {
+        var current = Self.normalizedOrder(order)
+        guard let index = current.firstIndex(of: metric) else { return }
+        let target = index + offset
+        guard current.indices.contains(target) else { return }
+        current.swapAt(index, target)
+        order = current
+    }
+
+    mutating func moveMetrics(from source: IndexSet, to destination: Int) {
+        var current = Self.normalizedOrder(order)
+        let moving = source.sorted().compactMap { current.indices.contains($0) ? current[$0] : nil }
+        guard !moving.isEmpty else { return }
+        for index in source.sorted(by: >) where current.indices.contains(index) {
+            current.remove(at: index)
+        }
+        let adjusted = destination - source.filter { $0 < destination }.count
+        let insertion = min(max(0, adjusted), current.count)
+        current.insert(contentsOf: moving, at: insertion)
+        order = current
+    }
+
+    var visualSignature: VisualSignature {
+        VisualSignature(
+            enabled: enabled,
+            cpu: cpu,
+            gpu: gpu,
+            memory: memory,
+            temperature: temperature,
+            network: network,
+            order: Self.normalizedOrder(order),
+            menuBarStyle: menuBarStyle,
+            combineProcessors: combineProcessors,
+            hideBrandIcon: hideBrandIcon
+        )
+    }
+
+    var metrics: [PerformanceMetric] {
+        Self.normalizedOrder(order).filter { metric in
+            switch metric {
+            case .cpu: cpu
+            case .gpu: gpu
+            case .memory: memory
+            case .temperature: temperature
+            case .network: network
+            }
+        }
+    }
+
+    var isActive: Bool { enabled && !metrics.isEmpty }
+    var canCombineProcessors: Bool { menuBarStyle != .text && cpu && gpu }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = PerformanceConfig()
+        enabled = c.value(.enabled, default: d.enabled)
+        cpu = c.value(.cpu, default: d.cpu)
+        gpu = c.value(.gpu, default: d.gpu)
+        memory = c.value(.memory, default: d.memory)
+        temperature = c.value(.temperature, default: d.temperature)
+        network = c.value(.network, default: d.network)
+        let rawOrder = c.value(.order, default: d.order.map(\.rawValue))
+            .compactMap(PerformanceMetric.init(rawValue:))
+        order = Self.normalizedOrder(rawOrder)
+        menuBarStyle = c.value(.menuBarStyle, default: d.menuBarStyle)
+        combineProcessors = c.value(.combineProcessors, default: d.combineProcessors)
+        hideBrandIcon = true
+        refreshInterval = c.value(.refreshInterval, default: d.refreshInterval)
+        effectLevel = c.value(.effectLevel, default: d.effectLevel)
+        showBluetoothBattery = c.value(.showBluetoothBattery, default: d.showBluetoothBattery)
+        alertsEnabled = c.value(.alertsEnabled, default: d.alertsEnabled)
+        cpuAlertThreshold = min(max(c.value(.cpuAlertThreshold, default: d.cpuAlertThreshold), 50), 99)
+        bluetoothLowBatteryThreshold = min(max(c.value(.bluetoothLowBatteryThreshold, default: d.bluetoothLowBatteryThreshold), 5), 40)
+    }
+}
+
+struct CaptureConfig: Codable, Equatable {
+    /// 截图默认保存目录（留空时 ⌘S 打开“另存为”对话框；设置后 ⌘S 静默保存，⇧⌘S 另存为）。
+    var saveDirectory = ""
+    /// 复制截图或贴图时按 1x 逻辑像素尺寸输出（避免在 HiDPI 屏上粘贴到聊天框过大）。
+    var copyAtLogical1x = false
+    /// 全局一键隐藏/显示所有桌面贴图快捷键（留空时不占用按键）。
+    var togglePinsShortcut: WinShortcut?
+    /// 截图美化预设标识（"macOS" / "sunset" / "ocean" / "graphite" / "paper" / "adaptive"）。
+    var beautifierPreset = "macOS"
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = CaptureConfig()
+        saveDirectory = c.value(.saveDirectory, default: d.saveDirectory)
+        copyAtLogical1x = c.value(.copyAtLogical1x, default: d.copyAtLogical1x)
+        togglePinsShortcut = try? c.decodeIfPresent(WinShortcut.self, forKey: .togglePinsShortcut)
+        beautifierPreset = c.value(.beautifierPreset, default: d.beautifierPreset)
+    }
+}
+
+struct GeneralConfig: Codable, Equatable {
+    /// 彻底隐藏顶部菜单栏中的 PrismKit 图标（含监控读数），仅在后台运行。
+    var hideMenuBarIcon = false
+    /// 全局打开设置窗口的快捷键（留空时不占用任何按键）。
+    var openSettingsShortcut: WinShortcut?
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = GeneralConfig()
+        hideMenuBarIcon = c.value(.hideMenuBarIcon, default: d.hideMenuBarIcon)
+        openSettingsShortcut = try? c.decodeIfPresent(WinShortcut.self, forKey: .openSettingsShortcut)
+    }
+}
+
+enum QuitGuardMode: String, Codable, CaseIterable, Identifiable {
+    case doubleTap
+    case hold
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .doubleTap: L("连续按两次 ⌘Q")
+        case .hold: L("长按 ⌘Q 0.5 秒")
+        }
+    }
+}
+
+struct SystemEnhancementsConfig: Codable, Equatable {
+    /// 锁定默认麦克风，阻止蓝牙耳机（HFP）或会议软件抢占输入导致音质变糊。
+    var lockMicrophoneEnabled = false
+    /// 锁定的麦克风 UID；留空表示“自动防蓝牙降音质（优先内置麦克风）”。
+    var lockedMicrophoneUID = ""
+    /// 全局一键静音/取消静音默认麦克风快捷键。
+    var toggleMicMuteShortcut: WinShortcut?
+    /// 切换应用时自动切换输入法。
+    var autoSwitchInputSourceEnabled = false
+    /// 开启后自动记住每个应用上次使用的输入法（未配置固定规则的应用生效）。
+    var rememberInputSourcePerApp = true
+    /// 按应用固定输入法规则：bundleID -> inputSourceID。
+    var appInputSourceRules: [String: String] = [:]
+    /// 切换应用或切换输入法时，在光标或鼠标旁显示极简中/英状态浮标。
+    var inputSourceIndicatorEnabled = false
+    /// 防休眠在使用电池供电时自动停止。
+    var keepAwakeStopOnBattery = true
+    /// 指定前台运行或启动时自动开启防休眠的应用 bundleID 列表。
+    var keepAwakeApps: [String] = []
+    /// 防误触退出（拦截单次 ⌘Q，需双击或长按确认）。
+    var quitGuardEnabled = false
+    /// 防误触退出触发方式。
+    var quitGuardMode: QuitGuardMode = .doubleTap
+    /// 不启用防误触退出的排除应用 bundleID 列表。
+    var quitGuardExcludedApps: [String] = []
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = SystemEnhancementsConfig()
+        lockMicrophoneEnabled = c.value(.lockMicrophoneEnabled, default: d.lockMicrophoneEnabled)
+        lockedMicrophoneUID = c.value(.lockedMicrophoneUID, default: d.lockedMicrophoneUID)
+        toggleMicMuteShortcut = try? c.decodeIfPresent(WinShortcut.self, forKey: .toggleMicMuteShortcut)
+        autoSwitchInputSourceEnabled = c.value(.autoSwitchInputSourceEnabled, default: d.autoSwitchInputSourceEnabled)
+        rememberInputSourcePerApp = c.value(.rememberInputSourcePerApp, default: d.rememberInputSourcePerApp)
+        appInputSourceRules = c.value(.appInputSourceRules, default: d.appInputSourceRules)
+        inputSourceIndicatorEnabled = c.value(.inputSourceIndicatorEnabled, default: d.inputSourceIndicatorEnabled)
+        keepAwakeStopOnBattery = c.value(.keepAwakeStopOnBattery, default: d.keepAwakeStopOnBattery)
+        keepAwakeApps = c.value(.keepAwakeApps, default: d.keepAwakeApps)
+        quitGuardEnabled = c.value(.quitGuardEnabled, default: d.quitGuardEnabled)
+        quitGuardMode = c.value(.quitGuardMode, default: d.quitGuardMode)
+        quitGuardExcludedApps = c.value(.quitGuardExcludedApps, default: d.quitGuardExcludedApps)
+    }
+}
+
+struct DisplayProfileEntry: Codable, Equatable, Hashable {
+    var displayName: String
+    var vendorID: UInt32
+    var modelID: UInt32
+    var width: Int
+    var height: Int
+    var isHiDPI: Bool
+    var refreshRate: Double
+}
+
+struct DisplayProfile: Codable, Equatable, Identifiable {
+    var id: UUID
+    var name: String
+    var entries: [DisplayProfileEntry]
+
+    init(id: UUID = UUID(), name: String, entries: [DisplayProfileEntry]) {
+        self.id = id
+        self.name = name
+        self.entries = entries
+    }
+}
+
+struct DisplayConfig: Codable, Equatable {
+    var profiles: [DisplayProfile] = []
+    /// 软件调光兜底亮度（displayKey -> 0.0...1.0，1.0 表示原亮度无遮罩）。
+    var softwareDimLevels: [String: Double] = [:]
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = DisplayConfig()
+        profiles = c.value(.profiles, default: d.profiles)
+        softwareDimLevels = c.value(.softwareDimLevels, default: d.softwareDimLevels)
+    }
+}
+
+enum CleanerDeletionMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case trash
+    case permanent
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .trash: L("移入废纸篓")
+        case .permanent: L("永久删除")
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .trash: L("先移入废纸篓，误删可恢复")
+        case .permanent: L("立即彻底删除，不可恢复")
+        }
+    }
+}
+
+struct CleanerHistoryEntry: Codable, Equatable, Identifiable, Sendable {
+    let id: String
+    let date: Date
+    let module: String
+    let summary: String
+    let removedItems: Int
+    let freedBytes: Int64
+    let failedCount: Int
+    let deletionMode: CleanerDeletionMode
+}
+
+struct CleanerConfig: Codable, Equatable {
+    var customMolePath = ""
+    var totalFreedBytes: Int64 = 0
+    var lastCleanedAt: Date?
+    var deletionMode: CleanerDeletionMode = .trash
+    var recentRuns: [CleanerHistoryEntry] = []
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = CleanerConfig()
+        customMolePath = c.value(.customMolePath, default: d.customMolePath)
+        totalFreedBytes = max(0, c.value(.totalFreedBytes, default: d.totalFreedBytes))
+        lastCleanedAt = try? c.decodeIfPresent(Date.self, forKey: .lastCleanedAt)
+        deletionMode = c.value(.deletionMode, default: d.deletionMode)
+        recentRuns = c.value(.recentRuns, default: d.recentRuns)
+    }
+
+    mutating func recordRun(_ entry: CleanerHistoryEntry) {
+        recentRuns.insert(entry, at: 0)
+        if recentRuns.count > 50 {
+            recentRuns = Array(recentRuns.prefix(50))
+        }
+        if entry.freedBytes > 0 {
+            totalFreedBytes += entry.freedBytes
+        }
+        lastCleanedAt = entry.date
+    }
+}
+
+struct AppConfig: Codable, Equatable {
+    var keyboard = KeyboardConfig()
+    var clipboard = ClipboardConfig()
+    var fileSearch = FileSearchConfig()
+    var translation = TranslationConfig()
+    var capture = CaptureConfig()
+    var update = UpdateConfig()
+    var performance = PerformanceConfig()
+    var enhancements = SystemEnhancementsConfig()
+    var cleaner = CleanerConfig()
+    var display = DisplayConfig()
+    var general = GeneralConfig()
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        keyboard = c.value(.keyboard, default: KeyboardConfig())
+        clipboard = c.value(.clipboard, default: ClipboardConfig())
+        fileSearch = c.value(.fileSearch, default: FileSearchConfig())
+        translation = c.value(.translation, default: TranslationConfig())
+        capture = c.value(.capture, default: CaptureConfig())
+        update = c.value(.update, default: UpdateConfig())
+        performance = c.value(.performance, default: PerformanceConfig())
+        enhancements = c.value(.enhancements, default: SystemEnhancementsConfig())
+        cleaner = c.value(.cleaner, default: CleanerConfig())
+        display = c.value(.display, default: DisplayConfig())
+        general = c.value(.general, default: GeneralConfig())
+    }
+}
+
+extension KeyedDecodingContainer {
+    /// 读不到或格式不对时使用默认值。以后增加新的设置项时，旧的配置文件仍然能读。
+    func value<T: Decodable>(_ key: Key, default fallback: T) -> T {
+        (try? decodeIfPresent(T.self, forKey: key)) ?? fallback
+    }
+}
+
+/// 配置的读写。界面在主线程上修改 `config`；事件拦截线程通过 `snapshot` 读取。
+final class ConfigStore: ObservableObject {
+    static let shared = ConfigStore()
+
+    private static let defaultsKey = "config.v1"
+
+    /// 给事件拦截线程读的副本。
+    let snapshot: Locked<AppConfig>
+
+    @Published var config: AppConfig {
+        didSet {
+            guard config != oldValue else { return }
+            snapshot.set(config)
+            save()
+        }
+    }
+
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        var loaded = AppConfig()
+        if let data = defaults.data(forKey: Self.defaultsKey) {
+            do {
+                loaded = try JSONDecoder().decode(AppConfig.self, from: data)
+            } catch {
+                Log.app.error("配置读取失败，使用默认值：\(error.localizedDescription, privacy: .public)")
+            }
+        }
+        config = loaded
+        snapshot = Locked(loaded)
+    }
+
+    private func save() {
+        do {
+            let data = try JSONEncoder().encode(config)
+            defaults.set(data, forKey: Self.defaultsKey)
+        } catch {
+            Log.app.error("配置保存失败：\(error.localizedDescription, privacy: .public)")
+        }
+    }
+}

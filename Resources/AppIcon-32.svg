@@ -1,45 +1,46 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
-  <!-- Mac顺 app icon: ⌘ drawn as one stroke, its loops squared off like Windows tiles, in the four Windows colours;
-       the top-right loop comes to a leaf tip -->
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 1024 1024">
+  <title>PrismKit · 折光 P · macOS</title>
   <defs>
-    <linearGradient id="plate" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#E9EDF4"/></linearGradient>
-    <linearGradient id="gL" gradientUnits="userSpaceOnUse" x1="11.5" y1="0" x2="20.5" y2="0"><stop offset="0" stop-color="#FFF"/><stop offset="1" stop-color="#000"/></linearGradient>
-    <mask id="mL" maskUnits="userSpaceOnUse" x="0" y="0" width="32" height="32"><rect width="32" height="32" fill="url(#gL)"/></mask>
-    <linearGradient id="gR" gradientUnits="userSpaceOnUse" x1="20.5" y1="0" x2="11.5" y2="0"><stop offset="0" stop-color="#FFF"/><stop offset="1" stop-color="#000"/></linearGradient>
-    <mask id="mR" maskUnits="userSpaceOnUse" x="0" y="0" width="32" height="32"><rect width="32" height="32" fill="url(#gR)"/></mask>
-    <linearGradient id="gT" gradientUnits="userSpaceOnUse" x1="0" y1="11.5" x2="0" y2="20.5"><stop offset="0" stop-color="#FFF"/><stop offset="1" stop-color="#000"/></linearGradient>
-    <mask id="mT" maskUnits="userSpaceOnUse" x="0" y="0" width="32" height="32"><rect width="32" height="32" fill="url(#gT)"/></mask>
-    <linearGradient id="gB" gradientUnits="userSpaceOnUse" x1="0" y1="20.5" x2="0" y2="11.5"><stop offset="0" stop-color="#FFF"/><stop offset="1" stop-color="#000"/></linearGradient>
-    <mask id="mB" maskUnits="userSpaceOnUse" x="0" y="0" width="32" height="32"><rect width="32" height="32" fill="url(#gB)"/></mask>
+    <clipPath id="fold-profile">
+      <path d="M194 914V322C194 190 283 114 409 114H584C746 114 866 232 866 389C866 451 846 511 805 563C754 627 673 666 583 666H410V784Q410 799 397 807L216 926Q194 940 194 914Z M410 258V578L695 416Z" />
+    </clipPath>
+    <linearGradient id="fold-spine" x1="310" y1="211" x2="198" y2="920" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#1016B7" />
+      <stop offset=".21" stop-color="#083EF7" />
+      <stop offset=".64" stop-color="#2121F2" />
+      <stop offset="1" stop-color="#2007CF" />
+    </linearGradient>
+    <linearGradient id="fold-return" x1="438" y1="703" x2="729" y2="434" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#3409C5" />
+      <stop offset=".38" stop-color="#7710FD" />
+      <stop offset=".75" stop-color="#4B08D3" />
+      <stop offset="1" stop-color="#230688" />
+    </linearGradient>
+    <linearGradient id="fold-ribbon" x1="317" y1="128" x2="749" y2="575" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#00F2F5" />
+      <stop offset=".26" stop-color="#00C4FF" />
+      <stop offset=".64" stop-color="#0064FF" />
+      <stop offset="1" stop-color="#1314EF" />
+    </linearGradient>
+    <linearGradient id="porcelain" x1=".45" y1="0" x2=".55" y2="1">
+      <stop stop-color="#FFFFFF" />
+      <stop offset=".44" stop-color="#F8FAFF" />
+      <stop offset="1" stop-color="#E5E9F6" />
+    </linearGradient>
+    <linearGradient id="rim" x1=".4" y1="0" x2=".6" y2="1">
+      <stop stop-color="#DEE5F3" />
+      <stop offset=".31" stop-color="#F1F4FF" />
+      <stop offset=".84" stop-color="#D4D9E7" />
+      <stop offset="1" stop-color="#B6BDD3" />
+    </linearGradient>
   </defs>
-  <rect x="2" y="2" width="28" height="28" rx="7" fill="url(#plate)"/>
-  <rect x="2.5" y="2.5" width="27" height="27" rx="6.5" fill="none" stroke="#D5DBE5" stroke-width="1"/>
-  <g mask="url(#mL)"><g mask="url(#mT)">
-    <rect x="8" y="8" width="5" height="5" rx="1.5" fill="#FF5A4A" fill-opacity="0.16"/>
-    <rect x="8" y="19" width="5" height="5" rx="1.5" fill="#FF5A4A" fill-opacity="0.16"/>
-    <rect x="19" y="19" width="5" height="5" rx="1.5" fill="#FF5A4A" fill-opacity="0.16"/>
-    <path d="M19 13 L19 13 Q23.5 12.5 24 8 L24 8 L24 8 Q19.5 8.5 19 13 Z" fill="#FF5A4A" fill-opacity="1"/>
-    <path d="M13 13 L13 9.5 Q13 8 11.5 8 L9.5 8 Q8 8 8 9.5 L8 11.5 Q8 13 9.5 13 L19 13 Q23.5 12.5 24 8 L24 8 Q24 8 24 8 L24 8 Q19.5 8.5 19 13 L19 22.5 Q19 24 20.5 24 L22.5 24 Q24 24 24 22.5 L24 20.5 Q24 19 22.5 19 L9.5 19 Q8 19 8 20.5 L8 22.5 Q8 24 9.5 24 L11.5 24 Q13 24 13 22.5 Z" fill="none" stroke="#FF5A4A" stroke-width="2" stroke-linejoin="round"/>
-  </g></g>
-  <g mask="url(#mR)"><g mask="url(#mT)">
-    <rect x="8" y="8" width="5" height="5" rx="1.5" fill="#33C463" fill-opacity="0.16"/>
-    <rect x="8" y="19" width="5" height="5" rx="1.5" fill="#33C463" fill-opacity="0.16"/>
-    <rect x="19" y="19" width="5" height="5" rx="1.5" fill="#33C463" fill-opacity="0.16"/>
-    <path d="M19 13 L19 13 Q23.5 12.5 24 8 L24 8 L24 8 Q19.5 8.5 19 13 Z" fill="#33C463" fill-opacity="1"/>
-    <path d="M13 13 L13 9.5 Q13 8 11.5 8 L9.5 8 Q8 8 8 9.5 L8 11.5 Q8 13 9.5 13 L19 13 Q23.5 12.5 24 8 L24 8 Q24 8 24 8 L24 8 Q19.5 8.5 19 13 L19 22.5 Q19 24 20.5 24 L22.5 24 Q24 24 24 22.5 L24 20.5 Q24 19 22.5 19 L9.5 19 Q8 19 8 20.5 L8 22.5 Q8 24 9.5 24 L11.5 24 Q13 24 13 22.5 Z" fill="none" stroke="#33C463" stroke-width="2" stroke-linejoin="round"/>
-  </g></g>
-  <g mask="url(#mL)"><g mask="url(#mB)">
-    <rect x="8" y="8" width="5" height="5" rx="1.5" fill="#2D86FF" fill-opacity="0.16"/>
-    <rect x="8" y="19" width="5" height="5" rx="1.5" fill="#2D86FF" fill-opacity="0.16"/>
-    <rect x="19" y="19" width="5" height="5" rx="1.5" fill="#2D86FF" fill-opacity="0.16"/>
-    <path d="M19 13 L19 13 Q23.5 12.5 24 8 L24 8 L24 8 Q19.5 8.5 19 13 Z" fill="#2D86FF" fill-opacity="1"/>
-    <path d="M13 13 L13 9.5 Q13 8 11.5 8 L9.5 8 Q8 8 8 9.5 L8 11.5 Q8 13 9.5 13 L19 13 Q23.5 12.5 24 8 L24 8 Q24 8 24 8 L24 8 Q19.5 8.5 19 13 L19 22.5 Q19 24 20.5 24 L22.5 24 Q24 24 24 22.5 L24 20.5 Q24 19 22.5 19 L9.5 19 Q8 19 8 20.5 L8 22.5 Q8 24 9.5 24 L11.5 24 Q13 24 13 22.5 Z" fill="none" stroke="#2D86FF" stroke-width="2" stroke-linejoin="round"/>
-  </g></g>
-  <g mask="url(#mR)"><g mask="url(#mB)">
-    <rect x="8" y="8" width="5" height="5" rx="1.5" fill="#FFBA26" fill-opacity="0.16"/>
-    <rect x="8" y="19" width="5" height="5" rx="1.5" fill="#FFBA26" fill-opacity="0.16"/>
-    <rect x="19" y="19" width="5" height="5" rx="1.5" fill="#FFBA26" fill-opacity="0.16"/>
-    <path d="M19 13 L19 13 Q23.5 12.5 24 8 L24 8 L24 8 Q19.5 8.5 19 13 Z" fill="#FFBA26" fill-opacity="1"/>
-    <path d="M13 13 L13 9.5 Q13 8 11.5 8 L9.5 8 Q8 8 8 9.5 L8 11.5 Q8 13 9.5 13 L19 13 Q23.5 12.5 24 8 L24 8 Q24 8 24 8 L24 8 Q19.5 8.5 19 13 L19 22.5 Q19 24 20.5 24 L22.5 24 Q24 24 24 22.5 L24 20.5 Q24 19 22.5 19 L9.5 19 Q8 19 8 20.5 L8 22.5 Q8 24 9.5 24 L11.5 24 Q13 24 13 22.5 Z" fill="none" stroke="#FFBA26" stroke-width="2" stroke-linejoin="round"/>
-  </g></g>
+  <rect id="plate-rim" x="64" y="64" width="896" height="896" rx="224" fill="url(#rim)" />
+  <rect id="plate-face" x="76.8" y="76.8" width="870.4" height="870.4" rx="211.2" fill="url(#porcelain)" />
+  <g id="mark" transform="translate(93.04 96.24) scale(0.84)">
+    <g clip-path="url(#fold-profile)">
+      <rect width="1024" height="1024" fill="url(#fold-spine)" />
+      <path fill="url(#fold-return)" d="M410 538L735 346H886V690H410Z" />
+      <path fill="url(#fold-ribbon)" d="M150 322H194C204 254 252 209 313 221Q354 227 410 258L695 416L747 445C801 475 835 525 805 563H927V60H150Z" />
+    </g>
+  </g>
 </svg>

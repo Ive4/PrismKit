@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: MIT
+
+import Testing
+@testable import PrismKit
+
+@Suite("设置搜索")
+struct SettingsSearchTests {
+    private func first(_ query: String) -> SettingsItem.ID? {
+        SettingsItem.search(query).first?.id
+    }
+
+    private func finds(_ query: String, _ id: SettingsItem.ID) -> Bool {
+        SettingsItem.search(query).contains { $0.id == id }
+    }
+
+    @Test func chineseTitle() {
+        #expect(first("显示器缩放") == .displayScale)
+        #expect(finds("刷新率", .refreshRate))
+    }
+
+    @Test func pinyinAndInitials() {
+        #expect(finds("suof", .displayScale))
+        #expect(finds("xsqsf", .displayScale))
+        #expect(finds("dlsz", .launchAtLogin))
+    }
+
+    @Test func keywords() {
+        #expect(finds("截图", .captureShortcuts))
+        #expect(finds("退出", .quitApp))
+        #expect(finds("开机", .launchAtLogin))
+        #expect(finds("Option+V", .clipboardEnabled))
+        #expect(finds("⌘V", .clipboardEnabled))
+        #expect(finds("language", .language))
+        #expect(finds("更新", .version))
+        #expect(finds("update", .autoUpdate))
+        #expect(finds("版本", .version))
+    }
+
+    @Test func titlesComeFirst() {
+        // 标题里有的排在只是关键词里有的前面
+        #expect(first("剪贴板历史") == .clipboardEnabled)
+    }
+
+    @Test func performanceReadings() {
+        #expect(first("监控") == .performanceEnabled)
+        #expect(finds("性能监控", .performanceEnabled))
+        #expect(finds("排序", .performanceEnabled))
+        #expect(first("CPU") == .cpuUsage)
+        #expect(first("GPU") == .gpuUsage)
+        #expect(first("内存") == .memoryUsage)
+        #expect(finds("温度", .chipTemperature))
+        #expect(finds("网速", .networkSpeed))
+        #expect(finds("network", .networkSpeed))
+        #expect(finds("隐藏菜单栏图标", .hideMenuBarIcon))
+        #expect(SettingsItem.search("隐藏菜单栏中的 Mac顺 图标").isEmpty)
+        #expect(finds("ram", .memoryUsage))
+        #expect(finds("菜单栏", .performanceEnabled))
+        #expect(first("刷新间隔") == .performanceRefreshInterval)
+        #expect(finds("refresh", .performanceRefreshInterval))
+    }
+
+    @Test func contentEngineSearchTerms() {
+        #expect(first("检索方式") == .contentEngine)
+        #expect(finds("聚焦", .contentEngine))
+        #expect(finds("spotlight", .contentEngine))
+        #expect(finds("轻量", .contentEngine))
+    }
+
+    @Test func noMatch() {
+        #expect(SettingsItem.search("zzzzqqq").isEmpty)
+        #expect(SettingsItem.search("  ").isEmpty)
+    }
+
+    @Test func idsAreUnique() {
+        #expect(Set(SettingsItem.all.map(\.id)).count == SettingsItem.all.count)
+    }
+
+    @Test func menuBarHidingAndRemovedGleaning() {
+        #expect(first("隐藏菜单栏图标") == .hideMenuBarIcon)
+        #expect(finds("任务栏", .hideMenuBarIcon))
+        #expect(finds("隐藏任务栏", .hideMenuBarIcon))
+        #expect(finds("打开设置快捷键", .openSettingsShortcut))
+        #expect(finds("hide menu bar", .hideMenuBarIcon))
+        #expect(SettingsItem.search("拾穗计划").isEmpty)
+        #expect(SettingsItem.search("贴靠助手").isEmpty)
+        #expect(SettingsItem.search("指针速度").isEmpty)
+        #expect(SettingsItem.search("鼠标侧键").isEmpty)
+    }
+
+    @Test func groupsCoverAllSettingsTabs() {
+        let grouped = SettingsGroup.allCases.flatMap(\.tabs)
+        #expect(SettingsGroup.allCases.count == 3)
+        #expect(SettingsTab.settings.count == 11)
+        #expect(grouped == SettingsTab.settings)
+        #expect(Set(grouped) == Set(SettingsTab.settings))
+    }
+
+    @Test func splitSystemTabsSearchTargets() {
+        #expect(finds("输入法", .autoSwitchInputSource))
+        #expect(SettingsItem.all.first { $0.id == .autoSwitchInputSource }?.tab == .inputSource)
+        #expect(finds("输入法浮标", .inputSourceIndicator))
+        #expect(SettingsItem.all.first { $0.id == .inputSourceIndicator }?.tab == .inputSource)
+
+        #expect(finds("麦克风", .lockMicrophone))
+        #expect(SettingsItem.all.first { $0.id == .lockMicrophone }?.tab == .microphone)
+        #expect(finds("闭麦", .toggleMicMute))
+        #expect(SettingsItem.all.first { $0.id == .toggleMicMute }?.tab == .microphone)
+
+        #expect(first("防休眠") == .keepAwake)
+        #expect(SettingsItem.all.first { $0.id == .keepAwake }?.tab == .keepAwake)
+
+        #expect(first("防误触") == .quitGuard)
+        #expect(SettingsItem.all.first { $0.id == .quitGuard }?.tab == .quitGuard)
+    }
+
+    @Test func otherGlobalShortcutsExcludesRequestedSlot() {
+        var config = AppConfig()
+        let capture = WinShortcut(keyCode: KeyCode.a, modifiers: [.ctrl, .alt])
+        let micMute = WinShortcut(keyCode: KeyCode.m, modifiers: [.ctrl, .alt])
+        let settings = WinShortcut(keyCode: KeyCode.comma, modifiers: [.ctrl, .alt])
+        config.keyboard.captureShortcut = capture
+        config.enhancements.toggleMicMuteShortcut = micMute
+        config.general.openSettingsShortcut = settings
+
+        let excludingOpenSettings = config.otherGlobalShortcuts(excluding: .openSettings)
+        #expect(excludingOpenSettings.contains(capture))
+        #expect(excludingOpenSettings.contains(micMute))
+        #expect(!excludingOpenSettings.contains(settings))
+
+        let excludingMicMute = config.otherGlobalShortcuts(excluding: .toggleMicMute)
+        #expect(excludingMicMute.contains(capture))
+        #expect(excludingMicMute.contains(settings))
+        #expect(!excludingMicMute.contains(micMute))
+    }
+
+    @Test func clipboardSectionMapping() {
+        #expect(SettingsItem.clipboardSection(for: .clipboardSyncEnabled) == .sync)
+        #expect(SettingsItem.clipboardSection(for: .clipboardSyncDevices) == .sync)
+        #expect(SettingsItem.clipboardSection(for: .clipboardSyncAutoWrite) == .sync)
+        #expect(SettingsItem.clipboardSection(for: .clipboardSyncFiles) == .sync)
+        #expect(SettingsItem.clipboardSection(for: .clipboardSyncManualPeers) == .sync)
+        #expect(SettingsItem.clipboardSection(for: .clipboardEnabled) == .history)
+        #expect(SettingsItem.clipboardSection(for: .clearHistory) == .history)
+        #expect(SettingsItem.clipboardSection(for: .displayScale) == nil)
+    }
+
+    @Test func selectionMoveAndOpenSwitchesSection() {
+        let selection = SettingsSelection()
+        selection.moveSearchSelection(1, count: 3)
+        #expect(selection.selectedSearchIndex == 1)
+        selection.moveSearchSelection(-1, count: 3)
+        #expect(selection.selectedSearchIndex == 0)
+        selection.moveSearchSelection(-1, count: 3)
+        #expect(selection.selectedSearchIndex == 2)
+        selection.moveSearchSelection(1, count: 3)
+        #expect(selection.selectedSearchIndex == 0)
+
+        let syncItem = SettingsItem.all.first { $0.id == .clipboardSyncDevices }
+        #expect(syncItem != nil)
+        if let syncItem {
+            selection.open(syncItem)
+            #expect(selection.tab == .clipboard)
+            #expect(selection.clipboardSection == .sync)
+            #expect(selection.opened == .clipboardSyncDevices)
+            #expect(selection.highlight == .clipboardSyncDevices)
+        }
+    }
+}

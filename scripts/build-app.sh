@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 #
-# 编译并打包成 build/Mac顺.app，用开发证书签名（先运行一次 scripts/dev-cert.sh）。
+# 编译并打包成 build/PrismKit.app，用开发证书签名（先运行一次 scripts/dev-cert.sh）。
 #
 # 用法：
 #   scripts/build-app.sh            编译打包
@@ -12,7 +12,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CONFIGURATION="${CONFIGURATION:-release}"
-APP_NAME="Mac顺"
+APP_NAME="PrismKit"
 APP="$ROOT/build/$APP_NAME.app"
 INSTALLED="/Applications/$APP_NAME.app"
 # 证书名和钥匙串沿用改名前（Win顺）的：换一张证书签名就变了，所有人都要重新授权
@@ -32,26 +32,23 @@ BIN_DIR="$(swift build -c "$CONFIGURATION" ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} -
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BIN_DIR/MacShun" "$APP/Contents/MacOS/MacShun"
+cp "$BIN_DIR/PrismKit" "$APP/Contents/MacOS/PrismKit"
 cp "$ROOT/Resources/Info.plist" "$APP/Contents/Info.plist"
 cp "$ROOT/THIRD_PARTY_NOTICES.md" "$APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
-if [[ -n "${MACSHUN_UPDATE_FEED_URL:-}" ]]; then
+FEED_URL="${PRISMKIT_UPDATE_FEED_URL:-${MACSHUN_UPDATE_FEED_URL:-}}"
+if [[ -n "$FEED_URL" ]]; then
     # 写入签名保护的构建配置；只允许 HTTPS 或本机联调 HTTP。
-    python3 - <<'PY'
+    FEED_URL="$FEED_URL" python3 - <<'PY'
 import os, urllib.parse
-raw = os.environ['MACSHUN_UPDATE_FEED_URL']
+raw = os.environ['FEED_URL']
 assert not any(c.isspace() for c in raw)
 u = urllib.parse.urlsplit(raw)
 assert not u.username and not u.password and u.hostname
 assert u.scheme == 'https' or (u.scheme == 'http' and u.hostname in ('localhost', '127.0.0.1', '::1'))
 PY
-    plutil -replace MacShunUpdateFeed -string "$MACSHUN_UPDATE_FEED_URL" "$APP/Contents/Info.plist"
+    plutil -replace PrismKitUpdateFeed -string "$FEED_URL" "$APP/Contents/Info.plist"
 fi
 cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"   # 图标由 scripts/make-icon.py 生成
-cp "$ROOT/Resources/AppGlyph.svg" "$APP/Contents/Resources/AppGlyph.svg"   # 不带底板的矢量标志，“拾穗计划”页用
-cp "$ROOT/Resources/WinShunGlyph.svg" "$APP/Contents/Resources/WinShunGlyph.svg"   # Win顺（Windows 版）的标志，同上
-cp "$ROOT/Resources/AuthorAvatar.png" "$APP/Contents/Resources/AuthorAvatar.png"   # 作者头像，“拾穗计划”页用
-cp "$ROOT/Resources/ikun.mp3" "$APP/Contents/Resources/ikun.mp3"   # 点作者头像时放的声音（彩蛋），同上
 # 界面文字：英文译文和中文（中文就是代码里的原文），见 scripts/check-l10n.py
 for lang in en zh-Hans; do
     cp -R "$ROOT/Resources/$lang.lproj" "$APP/Contents/Resources/$lang.lproj"
@@ -70,15 +67,15 @@ codesign --verify --strict "$APP"
 echo "已生成：$APP"
 
 if [[ "${1:-}" == "--install" ]]; then
-    # 改名前的进程叫 WinShun、装在 Win顺.app，一并退出、删掉
-    for process in MacShun WinShun; do
+    # 改名前的进程叫 MacShun / WinShun、装在 Mac顺.app / Win顺.app，一并退出、删掉
+    for process in PrismKit MacShun WinShun; do
         if pgrep -x "$process" >/dev/null; then
-            # 程序收到终止信号后会正常退出，把鼠标设置恢复原样
+            # 程序收到终止信号后会正常退出，把系统状态恢复原样
             pkill -TERM -x "$process" || true
             sleep 1
         fi
     done
-    rm -rf "$INSTALLED" "/Applications/Win顺.app"
+    rm -rf "$INSTALLED" "/Applications/Mac顺.app" "/Applications/Win顺.app"
     ditto "$APP" "$INSTALLED"
     open "$INSTALLED"
     echo "已安装并启动：$INSTALLED"

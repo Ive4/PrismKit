@@ -1,0 +1,586 @@
+// SPDX-License-Identifier: MIT
+
+import AppKit
+import Combine
+import Darwin
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let configStore = ConfigStore.shared
+    private let environment = FrontAppTracker.shared
+    private let state = AppState()
+    @MainActor private var _clipboard: ClipboardController?
+    @MainActor private var _fileSearch: FileSearchController?
+    @MainActor private var _translation: TranslationController?
+    @MainActor private var _screenCapture: ScreenCaptureController?
+    @MainActor private let memoryPressureResponder = MemoryPressureResponder()
+    @MainActor private var activeMenus: ActiveMenuTracker!
+    private var eventTaps: EventTapService!
+    private var statusMenu: StatusMenu!
+    private var settingsWindow: SettingsWindowController!
+
+    private var permissionTimer: Timer?
+    private var permissionTimerInterval: TimeInterval = 0
+    private var subscriptions: Set<AnyCancellable> = []
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var distributedObservers: [NSObjectProtocol] = []
+    private var appObservers: [NSObjectProtocol] = []
+    private var terminationSignal: DispatchSourceSignal?
+    private let launchedAt = ProcessInfo.processInfo.systemUptime
+    private var asleep = false
+    private var screenAsleep = false
+    private var screenLocked = false
+    private var sessionInactive = false
+    private var pollingEnabled = false
+    private var timersPaused: Bool { asleep || screenAsleep || screenLocked || sessionInactive }
+
+    @MainActor private func ensureClipboard() -> ClipboardController {
+        if let existing = _clipboard { return existing }
+        let controller: ClipboardController
+        if SelfTest.isRequested {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("PrismKit自测剪贴板-\(UUID().uuidString)")
+            controller = ClipboardController(configStore: configStore, store: ClipboardStore(directory: dir))
+        } else {
+            controller = ClipboardController(configStore: configStore)
+        }
+        controller.sync.onIncomingPairing = { [weak self] in
+            self?.settingsWindow.showClipboardSync()
+        }
+        _clipboard = controller
+        return controller
+    }
+
+    @MainActor private func ensureFileSearch() -> FileSearchController {
+        if let existing = _fileSearch { return existing }
+        let controller = FileSearchController(configStore: configStore)
+        controller.onOpenTranslation = { [weak self] text, target, prefilled in
+            self?.ensureTranslation().show(text: text, target: target, prefilledResult: prefilled)
+        }
+        controller.applyConfig()
+        _fileSearch = controller
+        return controller
+    }
+
+    @MainActor private func ensureTranslation() -> TranslationController {
+        if let existing = _translation { return existing }
+        let controller = TranslationController(configStore: configStore)
+        controller.applyConfig()
+        _translation = controller
+        return controller
+    }
+
+    @MainActor private func configureScreenPins() {
+        ScreenPins.shared.copyAtLogical1x = { [weak self] in self?.configStore.config.capture.copyAtLogical1x ?? false }
+        ScreenPins.shared.beautifierPreset = { [weak self] in self?.configStore.config.capture.beautifierPreset ?? "macOS" }
+    }
+
+    @MainActor private func ensureScreenCapture() -> ScreenCaptureController {
+        if let existing = _screenCapture { return existing }
+        let controller = ScreenCaptureController(releaseMenuInput: { [weak self] in
+            await self?.activeMenus?.releaseInputForCapture() ?? false
+        }, defaultSaveDirectory: { [weak self] in
+            let path = self?.configStore.config.capture.saveDirectory.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return path.isEmpty ? nil : URL(fileURLWithPath: path, isDirectory: true)
+        })
+        controller.copyAtLogical1x = { [weak self] in self?.configStore.config.capture.copyAtLogical1x ?? false }
+        controller.beautifierPreset = { [weak self] in self?.configStore.config.capture.beautifierPreset ?? "macOS" }
+        configureScreenPins()
+        _screenCapture = controller
+        return controller
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        handleTerminationSignal()
+        CapsLockLeftovers.restore()
+        ClipboardFileExport.cleanDragCache()
+        MainMenu.install()
+        CaptureBarcode.subprocessRecognizer = { image, isCancelled in
+            ContentExtractor.recognizeBarcodeInSubprocess(in: image, isCancelled: isCancelled)
+        }
+        environment.onApplicationWillSwitch = { [weak self] previous in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if self.configStore.config.clipboard.enabled {
+                    self._clipboard?.recordBeforeAppSwitch(from: previous)
+                }
+                CaptureClipboard.general.refreshIfNeeded()
+            }
+        }
+        environment.start()
+
+        let keyboard = KeyboardEngine(config: configStore.snapshot, environment: environment) { [weak self] command in
+            self?.run(command)
+        }
+        keyboard.onCopyOrCut = { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if self.configStore.config.clipboard.enabled {
+                    self._clipboard?.noteCopyShortcut()
+                }
+                if CaptureClipboard.general.containsScreenshot {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                        CaptureClipboard.general.refreshIfNeeded()
+                    }
+                }
+            }
+        }
+        eventTaps = EventTapService(keyboard: keyboard)
+        eventTaps.onStateChanged = { [weak self] running in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if self.state.eventTapRunning != running {
+                    self.state.eventTapRunning = running
+                    self.logPermissionsIfChanged()
+                    self.schedulePermissionTimer()
+                }
+            }
+        }
+
+        settingsWindow = SettingsWindowController(configStore: configStore, state: state) { [weak self] in
+            guard let self else { return ClipboardController(configStore: ConfigStore.shared) }
+            return self.ensureClipboard()
+        }
+        settingsWindow.onVisibilityChanged = { [weak self] _ in self?.schedulePermissionTimer() }
+        activeMenus = ActiveMenuTracker()
+        statusMenu = StatusMenu(
+            configStore: configStore,
+            state: state,
+            activeMenus: activeMenus,
+            openSettings: { [weak self] tab in
+                self?.refreshPermissionsNow()
+                self?.settingsWindow.show(tab: tab)
+            },
+            openClipboard: { [weak self] in
+                MainActor.assumeIsolated { self?.showClipboard() }
+            },
+            openFileSearch: { [weak self] in
+                MainActor.assumeIsolated {
+                    self?._clipboard?.hide()
+                    self?.ensureFileSearch().summon()
+                }
+            },
+            openTranslation: { [weak self] in
+                MainActor.assumeIsolated {
+                    self?._clipboard?.hide()
+                    self?.ensureTranslation().show()
+                }
+            },
+            capture: { [weak self] mode in
+                MainActor.assumeIsolated { self?.ensureScreenCapture().start(mode) }
+            },
+            captureDelayed: { [weak self] mode, seconds in
+                MainActor.assumeIsolated { self?.ensureScreenCapture().startDelayed(mode, seconds: seconds) }
+            }
+        )
+
+        // 发现新版本时弹出“软件更新”窗口。自动检查发现的不抢键盘
+        Updater.shared.onFound = { _, manual in UpdateWindowController.shared.showNewVersion(activate: manual) }
+        PermissionGuide.shared.onActiveChanged = { [weak self] in self?.schedulePermissionTimer() }
+
+        configStore.$config
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] config in
+                self?.applyConfig(config)
+            }
+            .store(in: &subscriptions)
+
+        installLifecycleObservers()
+        MainActor.assumeIsolated {
+            memoryPressureResponder.start { [weak self] level in
+                self?.handleMemoryPressure(level)
+            }
+        }
+        appObservers.append(NotificationCenter.default.addObserver(forName: .openFileSearch, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?._clipboard?.hide()
+                self?.ensureFileSearch().show()
+            }
+        })
+        appObservers.append(NotificationCenter.default.addObserver(forName: .openTranslation, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?._clipboard?.hide()
+                self?.ensureTranslation().show()
+            }
+        })
+
+        applyConfig(configStore.config)
+        startEventTapsIfPossible()
+
+        if GuideTest.isRequested {
+            let test = GuideTest { [weak self] in self?.settingsWindow.show(tab: .general) }
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                await test.run(state: self.state)
+                NSApp.terminate(nil)
+            }
+            return
+        }
+
+        if SelfTest.isRequested {
+            startPermissionPolling()
+            let test = SelfTest(config: configStore.config, layout: keyboard.currentLayout(), clipboard: ensureClipboard(),
+                                fileSearch: ensureFileSearch()) { [weak self] tab in
+                self?.settingsWindow.show(tab: tab)
+            }
+            Task { @MainActor in
+                // 等事件拦截和键盘设备都准备好
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                await test.run()
+                NSApp.terminate(nil)
+            }
+            return
+        }
+
+        // 匿名装机报告（自测和授权引导测试已经在上面返回了）
+        InstallReport.start()
+
+        let clipboardNeedsSetup = configStore.config.clipboard.enabled && state.pasteboardAccess != .allowed
+        if !state.allGood || clipboardNeedsSetup {
+            if !state.accessibilityGranted { Permissions.requestAccessibility() }
+            if !state.inputMonitoringGranted { Permissions.requestInputMonitoring() }
+            settingsWindow.show(tab: .general)
+        } else if CommandLine.arguments.contains(AppState.showSettingsArgument) {
+            // 授权引导重启 PrismKit 之后，回到设置窗口
+            settingsWindow.show(tab: .general)
+        }
+        startPermissionPolling()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        MainActor.assumeIsolated { memoryPressureResponder.stop() }
+        permissionTimer?.invalidate()
+        permissionTimer = nil
+        workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        workspaceObservers.removeAll()
+        distributedObservers.forEach { DistributedNotificationCenter.default().removeObserver($0) }
+        distributedObservers.removeAll()
+        appObservers.forEach { NotificationCenter.default.removeObserver($0) }
+        appObservers.removeAll()
+        eventTaps?.stop()
+        PerformanceMonitor.shared.stop()
+        if MicrophoneLocker.isInstantiated { MicrophoneLocker.shared.stop() }
+        if InputSourceSwitcher.isInstantiated { InputSourceSwitcher.shared.stop() }
+        if KeepAwakeManager.isInstantiated { KeepAwakeManager.shared.stop() }
+        if DisplaySoftwareDimmer.isInstantiated { DisplaySoftwareDimmer.shared.clearAll() }
+        AreaRecorder.shared.cancelIfRecording()
+        PhoneSharePresenter.stopAll()
+        if FileIndex.isSharedInstantiated { FileIndex.shared.prepareForQuit() }
+        if ContentIndex.isSharedInstantiated { ContentIndex.shared.prepareForQuit() }
+        SpotlightContentSearch.shared.cancelAll()
+        ContentExtractor.terminateAllHelpers()
+        if CleanerController.isInstantiated { CleanerController.shared.cancelAll() }
+        _clipboard?.stopSync()
+        ClipboardFileExport.cleanDragCache()
+        if !SelfTest.isRequested { _clipboard?.store.saveNow() }
+    }
+
+    /// 再次打开程序（例如在“应用程序”里双击）时显示设置窗口。
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        refreshPermissionsNow()
+        settingsWindow.show()
+        return true
+    }
+
+    /// 被 kill 等方式结束时也走正常退出流程，确保退出前保存状态。
+    private func handleTerminationSignal() {
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler { NSApp.terminate(nil) }
+        source.resume()
+        terminationSignal = source
+    }
+
+    // MARK: - 剪贴板
+
+    /// 打开剪贴板历史（⌥V）。文件搜索框开着时叠在它上面，选中的直接填进搜索框
+    @MainActor private func showClipboard() {
+        let clipboard = ensureClipboard()
+        if _fileSearch?.isVisible == true, let host = _fileSearch?.clipboardHost() {
+            clipboard.show(in: host)
+        } else {
+            clipboard.show()
+        }
+    }
+
+    /// 键盘引擎先切回主线程再调用这里
+    @MainActor private func run(_ command: SystemCommand) {
+        switch command {
+        case .clipboardHistory:
+            if _clipboard?.isVisible == true { _clipboard?.close() } else { showClipboard() }
+        case .pastePlainText:
+            if _clipboard != nil || configStore.config.clipboard.enabled {
+                ensureClipboard().pastePlainTextNow()
+            } else {
+                ClipboardController.pastePlainTextDirectly()
+            }
+        case .fileSearch:
+            _clipboard?.hide()
+            ensureFileSearch().summon()
+        case .openSettings:
+            refreshPermissionsNow()
+            settingsWindow.show()
+        case .finishScrollingCapture:
+            _screenCapture?.finishScrolling()
+        case .cancelScrollingCapture:
+            _screenCapture?.cancelScrolling()
+        case .capture(let mode):
+            ensureScreenCapture().start(mode)
+        case .toggleMicrophoneMute:
+            MicrophoneLocker.shared.toggleMute()
+        case .toggleAllPins:
+            configureScreenPins()
+            _ = ScreenPins.shared.toggleAllVisibility()
+        case .openTranslation:
+            _clipboard?.hide()
+            ensureTranslation().toggle()
+        case .translateSelection:
+            _clipboard?.hide()
+            ensureTranslation().translateSelection()
+        case .quitGuardHint(let appName, let mode):
+            EnhancementHUD.shared.show(symbol: "command", text: QuitGuard.hintText(appName: appName, mode: mode), duration: 1.1)
+        }
+    }
+
+    @MainActor private func applyConfig(_ config: AppConfig) {
+        if config.clipboard.enabled {
+            ensureClipboard().applyConfig()
+        } else {
+            _clipboard?.applyConfig()
+        }
+        let needsLocalFileSearch = config.fileSearch.enabled
+            && config.fileSearch.activated
+            && config.fileSearch.searchContents
+            && config.fileSearch.contentEngine == .local
+        if needsLocalFileSearch || _fileSearch != nil || FileIndex.isSharedInstantiated || ContentIndex.isSharedInstantiated {
+            ensureFileSearch().applyConfig()
+        }
+        if config.translation.enabled && config.translation.contextMenuEnabled || _translation != nil {
+            ensureTranslation().applyConfig()
+        }
+        if config.enhancements.lockMicrophoneEnabled || MicrophoneLocker.isInstantiated {
+            MicrophoneLocker.shared.apply(
+                enabled: config.enhancements.lockMicrophoneEnabled,
+                targetUID: config.enhancements.lockedMicrophoneUID
+            )
+        }
+        if config.enhancements.autoSwitchInputSourceEnabled || config.enhancements.inputSourceIndicatorEnabled || InputSourceSwitcher.isInstantiated {
+            InputSourceSwitcher.shared.apply(
+                enabled: config.enhancements.autoSwitchInputSourceEnabled,
+                indicatorEnabled: config.enhancements.inputSourceIndicatorEnabled,
+                rememberPerApp: config.enhancements.rememberInputSourcePerApp,
+                rules: config.enhancements.appInputSourceRules
+            )
+        }
+        if !config.enhancements.keepAwakeApps.isEmpty || KeepAwakeManager.isInstantiated {
+            KeepAwakeManager.shared.configure(
+                stopOnBattery: config.enhancements.keepAwakeStopOnBattery,
+                watchApps: config.enhancements.keepAwakeApps
+            )
+        }
+        if !config.display.softwareDimLevels.isEmpty || DisplaySoftwareDimmer.isInstantiated {
+            DisplaySoftwareDimmer.shared.applyLevels(config.display.softwareDimLevels)
+        }
+        Updater.shared.setAutomatic(config.update.automatic)
+        schedulePermissionTimer()
+    }
+
+    @MainActor private func handleMemoryPressure(_ level: MemoryPressureResponder.Level) {
+        let label = level == .critical ? "critical" : "warning"
+        Log.app.notice("收到系统内存压力信号：\(label, privacy: .public)，清理闲置缓存")
+        _clipboard?.releaseIdleMemory()
+        _fileSearch?.releaseIdleMemory()
+        _translation?.releaseIdleMemory()
+        if _fileSearch == nil && FileIndex.isSharedInstantiated {
+            FileIndex.shared.releaseIdleMemory()
+        }
+        if ContentIndex.isSharedInstantiated {
+            ContentIndex.shared.releaseSearchMemory()
+        }
+        _screenCapture?.releaseIdleMemory()
+        CaptureMark.clearCaches()
+        if CleanerController.isInstantiated && !CleanerWindowController.shared.isVisible {
+            CleanerController.shared.releaseUIStateIfIdle()
+        }
+        if DisplayScalingModel.isInstantiated {
+            DisplayScalingModel.shared.releaseIdleCache()
+        }
+        PerformanceMonitor.shared.releaseIdleMemory()
+        statusMenu?.releaseIdleMemory()
+        AppInfo.clearIconCache()
+        malloc_zone_pressure_relief(nil, 0)
+    }
+
+    private func installLifecycleObservers() {
+        let center = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.asleep = true
+            self?.updateBackgroundTimers()
+            MainActor.assumeIsolated {
+                self?._clipboard?.handleWillSleep()
+                self?._screenCapture?.releaseIdleMemory()
+                self?.statusMenu?.releaseIdleMemory()
+                AppInfo.clearIconCache()
+            }
+        })
+        workspaceObservers.append(center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.asleep = false
+            self.updateBackgroundTimers()
+            self.eventTaps?.verifyActive()
+            MainActor.assumeIsolated { self._clipboard?.handleDidWake() }
+        })
+        workspaceObservers.append(center.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.screenAsleep = true
+            self?.updateBackgroundTimers()
+        })
+        workspaceObservers.append(center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.screenAsleep = false
+            self.updateBackgroundTimers()
+            self.eventTaps?.verifyActive()
+        })
+        workspaceObservers.append(center.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.sessionInactive = true
+            self?.updateBackgroundTimers()
+        })
+        workspaceObservers.append(center.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.sessionInactive = false
+            self.updateBackgroundTimers()
+            self.eventTaps?.verifyActive()
+        })
+        let distributed = DistributedNotificationCenter.default()
+        distributedObservers.append(distributed.addObserver(
+            forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.screenLocked = true
+            self?.updateBackgroundTimers()
+        })
+        distributedObservers.append(distributed.addObserver(
+            forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.screenLocked = false
+            self.updateBackgroundTimers()
+            self.eventTaps?.verifyActive()
+        })
+    }
+
+    private func updateBackgroundTimers() {
+        if timersPaused {
+            permissionTimer?.invalidate()
+            permissionTimer = nil
+            permissionTimerInterval = 0
+        } else {
+            if pollingEnabled {
+                pollPermissions()
+                schedulePermissionTimer()
+            }
+        }
+    }
+
+    // MARK: - 权限
+
+    private func startEventTapsIfPossible() {
+        state.refreshPermissions()
+        logPermissionsIfChanged()
+        if state.accessibilityGranted {
+            let running = eventTaps.start()
+            if running != state.eventTapRunning { state.eventTapRunning = running }
+            logPermissionsIfChanged()
+        }
+        schedulePermissionTimer()
+    }
+
+    private var lastLoggedPermissions = ""
+
+    /// 权限状态有变化时记一笔日志，方便排查“授权了但没生效”。
+    private func logPermissionsIfChanged() {
+        let summary = "辅助功能=\(state.accessibilityGranted) 输入监控=\(state.inputMonitoringGranted) "
+            + "读取剪贴板=\(state.pasteboardAccess) 事件拦截=\(state.eventTapRunning)"
+        guard summary != lastLoggedPermissions else { return }
+        lastLoggedPermissions = summary
+        Log.app.notice("权限状态：\(summary, privacy: .public)")
+    }
+
+    private var tapRetryTicks = 0
+
+    /// 计算权限轮询间隔：授权引导中或设置窗打开且缺权限时 1 秒快速感知；
+    /// 后台长期缺剪贴板权限降到 60 秒；一切正常且无弹窗时降到 300 秒进一步减少空转。
+    static func permissionPollingInterval(
+        allGood: Bool,
+        clipboardNeedsPermission: Bool,
+        settingsVisible: Bool,
+        guideActive: Bool,
+        selfTest: Bool,
+        uptimeSinceLaunch: TimeInterval
+    ) -> TimeInterval {
+        if guideActive || selfTest { return 1 }
+        if !allGood {
+            return (settingsVisible || uptimeSinceLaunch < 120) ? 1 : 15
+        }
+        if clipboardNeedsPermission {
+            return settingsVisible ? 1 : 60
+        }
+        return settingsVisible ? 60 : 300
+    }
+
+    /// 缺少必需权限或设置窗口打开等待授权时每秒轮询；常态降频到 60 秒省电。
+    private func startPermissionPolling() {
+        pollingEnabled = true
+        schedulePermissionTimer()
+    }
+
+    private func schedulePermissionTimer() {
+        guard pollingEnabled, !timersPaused else { return }
+        let desired = Self.permissionPollingInterval(
+            allGood: state.allGood,
+            clipboardNeedsPermission: configStore.config.clipboard.enabled && state.pasteboardAccess != .allowed,
+            settingsVisible: settingsWindow?.isVisible == true,
+            guideActive: PermissionGuide.shared.isActive,
+            selfTest: SelfTest.isRequested,
+            uptimeSinceLaunch: ProcessInfo.processInfo.systemUptime - launchedAt
+        )
+        guard permissionTimer == nil || permissionTimerInterval != desired else { return }
+        permissionTimer?.invalidate()
+        permissionTimerInterval = desired
+        let timer = Timer(timeInterval: desired, repeats: true) { [weak self] _ in
+            self?.pollPermissions()
+        }
+        timer.tolerance = desired >= 300 ? 60 : (desired >= 60 ? 15 : (desired >= 10 ? 3 : 0.2))
+        RunLoop.main.add(timer, forMode: .default)
+        permissionTimer = timer
+    }
+
+    private func refreshPermissionsNow() {
+        pollPermissions()
+        schedulePermissionTimer()
+    }
+
+    private func pollPermissions() {
+        let before = (state.accessibilityGranted, state.inputMonitoringGranted)
+        state.refreshPermissions()
+
+        let after = (state.accessibilityGranted, state.inputMonitoringGranted)
+        if before != after {
+            tapRetryTicks = 0
+            startEventTapsIfPossible()
+        } else if !state.eventTapRunning, after.0 {
+            // 辅助功能已授予但事件拦截暂未拉起时退避重试，避免每秒空转刷日志
+            tapRetryTicks += 1
+            if tapRetryTicks >= 5 {
+                tapRetryTicks = 0
+                startEventTapsIfPossible()
+            }
+        } else {
+            tapRetryTicks = 0
+        }
+        // macOS 27：刚开了“设备控制和数据访问”（不管是在引导里还是在系统弹窗里开的），
+        // 输入监控要重启才生效，直接重启，不用用户再点
+        if PermissionKind.accessibilityCoversInputMonitoring, !before.0, after.0, !after.1, !GuideTest.isRequested {
+            PermissionGuide.shared.start([.inputMonitoring], state: state)
+        }
+        logPermissionsIfChanged()
+        schedulePermissionTimer()
+    }
+}

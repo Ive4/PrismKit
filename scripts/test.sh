@@ -14,7 +14,7 @@ PLUGIN="$(xcode-select -p 2>/dev/null || true)/usr/lib/swift/host/plugins/testin
 if [[ -d "$PLUGIN" ]]; then
     ARGS+=(-Xswiftc -plugin-path -Xswiftc "$PLUGIN")
 fi
-LOG="$(mktemp -t macshun-tests)"
+LOG="$(mktemp -t prismkit-tests)"
 trap 'rm -f "$LOG"' EXIT
 run_tests() {
     swift test ${ARGS[@]+"${ARGS[@]}"} "$@" 2>&1 | tee "$LOG"

@@ -4,24 +4,26 @@
 import PackageDescription
 
 let package = Package(
-    name: "MacShun",
+    name: "PrismKit",
     platforms: [.macOS(.v14)],
     targets: [
         .executableTarget(
-            name: "MacShun",
-            path: "Sources/MacShun",
+            name: "PrismKit",
+            path: "Sources/PrismKit",
             exclude: [],
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("IOKit"),
+                .linkedFramework("IOSurface"),
                 .linkedFramework("ServiceManagement"),
+                .linkedFramework("SystemConfiguration"),
             ]
         ),
         .testTarget(
-            name: "MacShunTests",
-            dependencies: ["MacShun"],
-            path: "Tests/MacShunTests"
+            name: "PrismKitTests",
+            dependencies: ["PrismKit"],
+            path: "Tests/PrismKitTests"
         ),
     ],
     // 事件拦截在独立线程上运行，和界面线程共享状态时用锁保护；

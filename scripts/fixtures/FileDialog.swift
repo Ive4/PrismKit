@@ -15,7 +15,7 @@ panel.directoryURL = origin
 if !(panel is NSOpenPanel) { panel.nameFieldStringValue = name }
 
 application.setActivationPolicy(.regular)
-window.title = "MacShun file dialog test"
+window.title = "PrismKit file dialog test"
 window.makeKeyAndOrderFront(nil)
 application.activate()
 DispatchQueue.main.async {

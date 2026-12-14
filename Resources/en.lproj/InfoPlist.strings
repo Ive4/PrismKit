@@ -1,5 +1,5 @@
 /* 应用的英文名字 */
-"CFBundleName" = "MacShun";
+"CFBundleName" = "PrismKit";
 "NSAppleEventsUsageDescription" = "Read the folder of the Finder window you selected in an Open or Save dialog.";
-"CFBundleDisplayName" = "MacShun";
-"NSLocalNetworkUsageDescription" = "Used when cross-device clipboard sharing is enabled to discover and encrypt connections with your other MacShun and WinShun computers on the local network.";
+"CFBundleDisplayName" = "PrismKit";
+"NSLocalNetworkUsageDescription" = "Used when cross-device clipboard sharing is enabled to discover and encrypt connections with your other PrismKit and WinShun computers on the local network.";

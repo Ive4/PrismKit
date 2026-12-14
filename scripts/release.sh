@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 #
-# 打包发布版：同时支持 Apple Silicon 和 Intel 的通用程序，装进 dist/MacShun-<版本>.dmg，
+# 打包发布版：同时支持 Apple Silicon 和 Intel 的通用程序，装进 dist/PrismKit-<版本>.dmg，
 # 旁边生成 .sha256 校验文件。版本号取自 Resources/Info.plist 的 CFBundleShortVersionString。
 #
 # 用法：
@@ -14,10 +14,10 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-APP_NAME="Mac顺"
+APP_NAME="PrismKit"
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$ROOT/Resources/Info.plist")"
 DIST="$ROOT/dist"
-DMG="$DIST/MacShun-$VERSION.dmg"
+DMG="$DIST/PrismKit-$VERSION.dmg"
 
 cd "$ROOT"
 if [[ "${1:-}" == "--publish" ]]; then
@@ -28,12 +28,12 @@ scripts/test.sh
 UNIVERSAL=1 scripts/build-app.sh
 
 APP="$ROOT/build/$APP_NAME.app"
-# 自动更新只装和正在运行的版本同一张证书签的程序（见 Sources/MacShun/App/Updater.swift），临时签名的发出去，旧版本更新不了
+# 自动更新只装和正在运行的版本同一张证书签的程序（见 Sources/PrismKit/App/Updater.swift），临时签名的发出去，旧版本更新不了
 # 先存下输出再查：pipefail 下 grep -q 提前退出会让整条管道算失败
 SIGNING="$(codesign -dvv "$APP" 2>&1)"
 grep -qx "Authority=WinShun Development" <<< "$SIGNING" \
     || { echo "错误：程序没有用开发证书签名（先运行 scripts/dev-cert.sh），发出去旧版本没法自动更新" >&2; exit 1; }
-ARCHS="$(lipo -archs "$APP/Contents/MacOS/MacShun")"
+ARCHS="$(lipo -archs "$APP/Contents/MacOS/PrismKit")"
 [[ "$ARCHS" == *arm64* && "$ARCHS" == *x86_64* ]] || { echo "错误：程序不是通用版（${ARCHS}）" >&2; exit 1; }
 
 # 磁盘映像里放程序和一个指向“应用程序”文件夹的替身，用户拖过去就装好了

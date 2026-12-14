@@ -3,9 +3,9 @@
 # 需要已授权辅助功能的工作版。仅在独立的临时文件面板中测试。
 set -euo pipefail
 cd "$(dirname "$0")/.."
-app="$PWD/build/Mac顺.app"
+app="$PWD/build/PrismKit.app"
 test_tmp=${TMPDIR:-/tmp}
-tmp=$(mktemp -d "${test_tmp%/}/macshun-dialog-test.XXXXXX")
+tmp=$(mktemp -d "${test_tmp%/}/prismkit-dialog-test.XXXXXX")
 fixture="$tmp/DialogFixture.app"
 mkdir -p "$fixture/Contents/MacOS"
 cat > "$fixture/Contents/Info.plist" <<'PLIST'
@@ -28,7 +28,7 @@ cleanup() {
     if [[ -n "${host_job:-}" ]]; then wait "$host_job" || true; fi
     close_finder_window
     /usr/bin/find "$tmp" -depth -delete
-    if [[ "$was_running" == 1 ]] && ! pgrep -x MacShun >/dev/null; then open -ng "$app"; fi
+    if [[ "$was_running" == 1 ]] && ! pgrep -x PrismKit >/dev/null; then open -ng "$app"; fi
 }
 trap cleanup EXIT
 swiftc scripts/fixtures/FileDialog.swift -o "$fixture/Contents/MacOS/DialogFixture"
@@ -36,15 +36,15 @@ codesign --force --sign - "$fixture"
 
 # 存在另一份常用版本时，直接呼出被测实例的面板，避免全局双击 Ctrl 抢焦点。
 summon_args=()
-for pid in $(pgrep -x MacShun || true); do
+for pid in $(pgrep -x PrismKit || true); do
     [[ "$(ps -p "$pid" -o command=)" != *--*test* ]] || { echo "其他自测正在运行"; exit 1; }
-    if [[ "$(ps -p "$pid" -o comm=)" != "$app/Contents/MacOS/MacShun" ]]; then
+    if [[ "$(ps -p "$pid" -o comm=)" != "$app/Contents/MacOS/PrismKit" ]]; then
         summon_args=(--isolated-summon)
     fi
 done
-for pid in $(pgrep -x MacShun || true); do
+for pid in $(pgrep -x PrismKit || true); do
     [[ -z "${summon_args[0]:-}" ]] || break
-    [[ "$(ps -p "$pid" -o comm=)" == "$app/Contents/MacOS/MacShun" ]] || continue
+    [[ "$(ps -p "$pid" -o comm=)" == "$app/Contents/MacOS/PrismKit" ]] || continue
     was_running=1
     kill -TERM "$pid"
     for ((i=0; i<50; i++)); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
