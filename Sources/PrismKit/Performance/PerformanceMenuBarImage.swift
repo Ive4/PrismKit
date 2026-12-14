@@ -340,7 +340,7 @@ final class PerformanceMenuBarLayerRenderer {
 
         let combined = configuration.canCombineProcessors && configuration.combineProcessors
         let columns = PerformanceMenuBarImage.chartColumns(for: metrics, style: style, combined: combined)
-        let gap: CGFloat = style == .icons ? 3 : 4
+        let gap = PerformanceMenuBarImage.chartGap(for: style)
         let width = columns.reduce(leading) { $0 + $1.width } + CGFloat(max(0, columns.count - 1)) * gap
         cachedSize = NSSize(width: width, height: 22)
 
@@ -743,9 +743,9 @@ enum PerformanceMenuBarImage {
     private struct TextTables: @unchecked Sendable {
         let readoutLabel = GlyphTable(.systemFont(ofSize: 8, weight: .semibold))
         let readoutNumber = GlyphTable(.monospacedDigitSystemFont(ofSize: 10, weight: .semibold))
-        let textLabel = GlyphTable(.systemFont(ofSize: 9, weight: .medium))
-        let textValue = GlyphTable(.monospacedDigitSystemFont(ofSize: 11, weight: .medium))
-        let textNet = GlyphTable(.monospacedDigitSystemFont(ofSize: 9, weight: .medium))
+        let textLabel = GlyphTable(.systemFont(ofSize: 8.5, weight: .medium))
+        let textValue = GlyphTable(.monospacedDigitSystemFont(ofSize: 10, weight: .medium))
+        let textNet = GlyphTable(.monospacedDigitSystemFont(ofSize: 8.5, weight: .medium))
     }
 
     static let sRGBColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
@@ -755,8 +755,12 @@ enum PerformanceMenuBarImage {
     private static let lightMenuBarColor = CGColor(colorSpace: sRGBColorSpace, components: [0, 0, 0, 0.92])
         ?? CGColor(red: 0, green: 0, blue: 0, alpha: 0.92)
     private static let textTables = TextTables()
-    fileprivate static let textGap: CGFloat = 2
-    fileprivate static let networkArrowInset: CGFloat = 8
+    fileprivate static let textGap: CGFloat = 1
+    fileprivate static let networkArrowInset: CGFloat = 7
+
+    fileprivate static func chartGap(for style: PerformanceMenuBarStyle) -> CGFloat {
+        style == .icons ? 2 : 3
+    }
 
     /// 必须先在主线程触发字体字形表与品牌遮罩图的懒加载，后续即可在后台线程安全调用 `makeCGImage` 或 `PerformanceMenuBarLayerRenderer`。
     static func prepareForBackgroundRendering() {
@@ -766,14 +770,14 @@ enum PerformanceMenuBarImage {
     }
 
     fileprivate static func leadingOffset(showBrand: Bool) -> CGFloat {
-        showBrand ? 21 : 0
+        showBrand ? 19 : 0
     }
 
     fileprivate static func textColumnWidth(for metric: PerformanceMetric) -> CGFloat {
         switch metric {
-        case .cpu, .gpu, .memory: 33
-        case .temperature: 36
-        case .network: 44
+        case .cpu, .gpu, .memory: 30
+        case .temperature: 33
+        case .network: 36
         }
     }
 
@@ -813,7 +817,7 @@ enum PerformanceMenuBarImage {
         }
         let combined = configuration.canCombineProcessors && configuration.combineProcessors
         let columns = chartColumns(for: metrics, style: style, combined: combined)
-        let gap: CGFloat = style == .icons ? 3 : 4
+        let gap = chartGap(for: style)
         return columns.reduce(leading) { $0 + $1.width } + CGFloat(max(0, columns.count - 1)) * gap
     }
 
@@ -847,7 +851,7 @@ enum PerformanceMenuBarImage {
 
         let combined = configuration.canCombineProcessors && configuration.combineProcessors
         let columns = chartColumns(for: metrics, style: style, combined: combined)
-        let gap: CGFloat = style == .icons ? 3 : 4
+        let gap = chartGap(for: style)
         var cursor = leading
         for (index, column) in columns.enumerated() {
             let start = index == 0 ? leading : cursor - gap * 0.5
@@ -1039,7 +1043,7 @@ enum PerformanceMenuBarImage {
 
         let combined = configuration.canCombineProcessors && configuration.combineProcessors
         let columns = chartColumns(for: metrics, style: style, combined: combined)
-        let gap: CGFloat = style == .icons ? 3 : 4
+        let gap = chartGap(for: style)
         let leading = leadingOffset(showBrand: showBrand)
         let width = columns.reduce(leading) { $0 + $1.width } + CGFloat(max(0, columns.count - 1)) * gap
         let size = NSSize(width: width, height: 22)

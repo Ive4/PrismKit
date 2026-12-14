@@ -16,6 +16,8 @@ struct PerformanceSettings: View {
     @Binding var config: PerformanceConfig
     let monitor: PerformanceMonitor
     @Binding var menuBarIconHidden: Bool
+    var cleanerEnabled: Bool = true
+    var onOpenCleanerSettings: () -> Void = {}
     var windowVisible = true
     @StateObject private var dragState = MetricDragState()
 
@@ -115,6 +117,15 @@ struct PerformanceSettings: View {
                     isOn: $config.showBluetoothBattery
                 )
                 .settingsAnchor(.bluetoothBattery)
+
+                SettingsCardDivider()
+
+                SettingsToggleRow(
+                    title: L("显示本机监听端口"),
+                    subtitle: L("在监控浮窗的“网络”页按需查看本机 TCP 监听端口并支持终止占用进程"),
+                    isOn: $config.showListeningPorts
+                )
+                .settingsAnchor(.listeningPorts)
             }
             .disabled(!config.enabled)
 
@@ -170,7 +181,7 @@ struct PerformanceSettings: View {
 
             SettingsCard(
                 title: L("系统工具"),
-                footer: L("想看哪个程序占用最多，可以打开活动监视器。内存占用不包含可回收的文件缓存。")
+                footer: L("想看哪个程序占用最多，可打开活动监视器；外接盘安全推出与占用进程排查可在监控浮窗的“硬件”页操作。内存占用不包含可回收的文件缓存。")
             ) {
                 SettingsRow(
                     symbol: "waveform.path.ecg",
@@ -182,6 +193,31 @@ struct PerformanceSettings: View {
                     }
                     .controlSize(.small)
                     .nativeButtonHover()
+                }
+
+                SettingsCardDivider()
+
+                SettingsRow(
+                    symbol: "bubbles.and.sparkles",
+                    symbolColor: .mint,
+                    title: L("系统清理"),
+                    subtitle: cleanerEnabled
+                        ? L("在监控浮窗右上角与“硬件”页也可快速直达系统清理工作台")
+                        : L("需先在“系统清理”页开启功能")
+                ) {
+                    if cleanerEnabled {
+                        Button(L("打开系统清理…")) {
+                            CleanerWindowController.shared.show()
+                        }
+                        .controlSize(.small)
+                        .nativeButtonHover()
+                    } else {
+                        Button(L("前往开启")) {
+                            onOpenCleanerSettings()
+                        }
+                        .controlSize(.small)
+                        .nativeButtonHover()
+                    }
                 }
             }
         }

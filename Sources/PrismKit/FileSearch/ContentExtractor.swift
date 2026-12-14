@@ -15,6 +15,11 @@ import Vision
 /// - 图片（截图、照片）：系统的文字识别，认简体、繁体中文和英文，跟聚焦一样。太小的图（图标）不认。
 ///   PDF 和图片放在子进程里读：图片多的 PDF 解析时会占几百 MB 内存，文字识别要加载模型，损坏的文件还可能让系统框架崩溃，
 ///   子进程退出后内存就还回去了，崩了也只是这个文件读不出来，不会连累键盘映射。
+struct RecognizedTextBlock: Codable, Equatable, Sendable {
+    let text: String
+    let rect: [Double]
+}
+
 enum ContentExtractor {
     enum Kind: Int, Comparable {
         // 按读取的快慢排，建索引时先读快的
@@ -376,10 +381,18 @@ enum ContentExtractor {
     }
 
     struct WorkerRequest: Codable {
-        enum Op: String, Codable { case pdf, image, redact, barcode }
+        enum Op: String, Codable { case pdf, image, redact, barcode, ocrBlocks, cutout }
         let op: Op
         let path: String
         let ocr: Bool
+        let outputPath: String?
+
+        init(op: Op, path: String, ocr: Bool, outputPath: String? = nil) {
+            self.op = op
+            self.path = path
+            self.ocr = ocr
+            self.outputPath = outputPath
+        }
     }
 
     struct EncodedBarcode: Codable {
@@ -395,12 +408,20 @@ enum ContentExtractor {
         let text: String?
         let rects: [[Double]]?
         let barcodes: [EncodedBarcode]?
+        let textBlocks: [RecognizedTextBlock]?
 
-        init(ok: Bool, text: String? = nil, rects: [[Double]]? = nil, barcodes: [EncodedBarcode]? = nil) {
+        init(
+            ok: Bool,
+            text: String? = nil,
+            rects: [[Double]]? = nil,
+            barcodes: [EncodedBarcode]? = nil,
+            textBlocks: [RecognizedTextBlock]? = nil
+        ) {
             self.ok = ok
             self.text = text
             self.rects = rects
             self.barcodes = barcodes
+            self.textBlocks = textBlocks
         }
     }
 
@@ -450,6 +471,24 @@ enum ContentExtractor {
                     )
                 }
                 return WorkerResponse(ok: true, barcodes: encoded)
+            case .ocrBlocks:
+                guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                      let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
+                else {
+                    return WorkerResponse(ok: false)
+                }
+                let blocks = recognizeTextBlocksInProcess(in: cgImage)
+                return WorkerResponse(ok: true, textBlocks: blocks)
+            case .cutout:
+                guard let outputPath = request.outputPath,
+                      let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                      let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil),
+                      let cutout = CaptureCutout.removeBackgroundInProcess(from: cgImage),
+                      writePNG(cutout, to: URL(fileURLWithPath: outputPath))
+                else {
+                    return WorkerResponse(ok: false)
+                }
+                return WorkerResponse(ok: true)
             }
         }
     }
@@ -948,6 +987,62 @@ enum ContentExtractor {
         return output
     }
 
+    /// 供截图翻译使用：识别文字同时返回 Vision 归一化位置矩形（打包版走隔离子进程）。
+    static func recognizeTextBlocksInSubprocess(
+        in image: CGImage,
+        timeout: TimeInterval = 30,
+        isCancelled: @escaping @Sendable () -> Bool = { false }
+    ) -> [RecognizedTextBlock] {
+        guard helperExecutable != nil else { return recognizeTextBlocksInProcess(in: image) }
+        var output: [RecognizedTextBlock] = []
+        withTemporaryPNG(image) { url in
+            let request = WorkerRequest(op: .ocrBlocks, path: url.path, ocr: true)
+            if case .response(let response) = runViaWorker(request, timeout: timeout, backgroundQoS: false, isCancelled: isCancelled),
+               response.ok, let blocks = response.textBlocks {
+                output = blocks
+            }
+        }
+        return output
+    }
+
+    /// 供一键抠图使用：打包版走短命隔离子进程，释放 Vision 前景分割模型内存。
+    static func removeBackgroundInSubprocess(
+        in image: CGImage,
+        timeout: TimeInterval = 30,
+        isCancelled: @escaping @Sendable () -> Bool = { false }
+    ) -> Data? {
+        guard helperExecutable != nil else {
+            guard let cutout = CaptureCutout.removeBackgroundInProcess(from: image) else { return nil }
+            return pngData(cutout)
+        }
+        var output: Data?
+        withTemporaryPNG(image) { inputURL in
+            let outURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("PrismKit-cutout-\(UUID().uuidString).png")
+            defer { try? FileManager.default.removeItem(at: outURL) }
+            let request = WorkerRequest(op: .cutout, path: inputURL.path, ocr: false, outputPath: outURL.path)
+            if case .response(let response) = runViaWorker(request, timeout: timeout, backgroundQoS: false, isCancelled: isCancelled),
+               response.ok,
+               let data = try? Data(contentsOf: outURL), !data.isEmpty {
+                output = data
+            }
+        }
+        return output
+    }
+
+    private static func writePNG(_ image: CGImage, to url: URL) -> Bool {
+        guard let data = pngData(image) else { return false }
+        return FileManager.default.createFile(atPath: url.path, contents: data, attributes: [.posixPermissions: 0o600])
+    }
+
+    private static func pngData(_ image: CGImage) -> Data? {
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, image, nil)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return data as Data
+    }
+
     static func pdfTextInProcess(_ url: URL, ocr: Bool) -> String? {
         autoreleasepool {
             // 有密码的打不开，跳过
@@ -1027,6 +1122,28 @@ enum ContentExtractor {
     /// 系统的文字识别：简体、繁体中文和英文，一行一段
     static func recognizeText(in image: CGImage) -> String {
         (try? recognizedLines(in: image)) ?? ""
+    }
+
+    static func recognizeTextBlocksInProcess(in image: CGImage) -> [RecognizedTextBlock] {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR"]
+        request.usesLanguageCorrection = true
+        do {
+            try VNImageRequestHandler(cgImage: image).perform([request])
+            return (request.results ?? []).compactMap { observation in
+                guard let candidate = observation.topCandidates(1).first else { return nil }
+                let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { return nil }
+                let box = observation.boundingBox
+                return RecognizedTextBlock(
+                    text: text,
+                    rect: [Double(box.origin.x), Double(box.origin.y), Double(box.width), Double(box.height)]
+                )
+            }
+        } catch {
+            return []
+        }
     }
 
     private static func recognizedLines(in image: CGImage) throws -> String {

@@ -74,7 +74,9 @@ enum KeyCode {
     static let f9: CGKeyCode = 0x65
     static let f11: CGKeyCode = 0x67
     static let f10: CGKeyCode = 0x6D
+    static let f14: CGKeyCode = 0x6B
     static let f12: CGKeyCode = 0x6F
+    static let f15: CGKeyCode = 0x71
     static let home: CGKeyCode = 0x73
     static let pageUp: CGKeyCode = 0x74
     /// 向前删除（Windows 键盘上的 Delete）

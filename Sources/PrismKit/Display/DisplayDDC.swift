@@ -8,7 +8,31 @@ import IOKit
 /// DDC/CI VCP 控制码。
 enum DisplayVCPCode: UInt8 {
     case brightness = 0x10
+    case inputSource = 0x60
     case volume = 0x62
+}
+
+/// DDC/CI 标准显示器输入信号源（VCP 0x60）。
+enum DisplayInputSource: UInt16, CaseIterable, Identifiable, Sendable {
+    case displayPort1 = 0x0F
+    case displayPort2 = 0x10
+    case hdmi1 = 0x11
+    case hdmi2 = 0x12
+    case hdmi3 = 0x13
+    case usbC = 0x1B
+
+    var id: UInt16 { rawValue }
+
+    var title: String {
+        switch self {
+        case .displayPort1: "DisplayPort 1"
+        case .displayPort2: "DisplayPort 2"
+        case .hdmi1: "HDMI 1"
+        case .hdmi2: "HDMI 2"
+        case .hdmi3: "HDMI 3"
+        case .usbC: "USB-C"
+        }
+    }
 }
 
 /// 从显示器读取到的 VCP 当前值与最大值。
@@ -119,7 +143,7 @@ enum DisplayDDC {
         return body + [checksum(payload: body)]
     }
 
-    static func parseReadReply(_ reply: [UInt8], expectedVCP: UInt8) -> DDCValue? {
+    static func parseReadReply(_ reply: [UInt8], expectedVCP: UInt8, allowZeroMax: Bool = false) -> DDCValue? {
         guard reply.count >= 11 else { return nil }
         guard reply[0] == 0x6E, reply[2] == 0x02, reply[3] == 0x00, reply[4] == expectedVCP else {
             return nil
@@ -130,7 +154,7 @@ enum DisplayDDC {
 
         let maxVal = (Int(reply[6]) << 8) | Int(reply[7])
         let curVal = (Int(reply[8]) << 8) | Int(reply[9])
-        guard maxVal > 0 else { return nil }
+        guard allowZeroMax || maxVal > 0 else { return nil }
         return DDCValue(current: curVal, max: maxVal)
     }
 
@@ -174,7 +198,17 @@ enum DisplayDDC {
         writeVCP(.volume, percent: percent, displayID: displayID)
     }
 
-    static func readVCP(_ code: DisplayVCPCode, displayID: CGDirectDisplayID) -> DDCValue? {
+    static func readInputSource(displayID: CGDirectDisplayID) -> UInt16? {
+        guard let value = readVCP(.inputSource, displayID: displayID, allowZeroMax: true) else { return nil }
+        return UInt16(clamping: max(0, value.current))
+    }
+
+    @discardableResult
+    static func setInputSource(_ source: DisplayInputSource, displayID: CGDirectDisplayID) -> Bool {
+        writeRawVCP(.inputSource, value: source.rawValue, displayID: displayID)
+    }
+
+    static func readVCP(_ code: DisplayVCPCode, displayID: CGDirectDisplayID, allowZeroMax: Bool = false) -> DDCValue? {
         guard CGDisplayIsBuiltin(displayID) == 0, IOAVServiceSPI.shared.isAvailable else { return nil }
         return ioQueue.sync {
             guard let box = serviceBox(for: displayID),
@@ -199,8 +233,11 @@ enum DisplayDDC {
                 let readStatus = reply.withUnsafeMutableBytes { repRaw in
                     readFn(ptr, ddcAddress, ddcDataOffset, repRaw.baseAddress!, UInt32(repRaw.count))
                 }
-                if readStatus == KERN_SUCCESS, let value = parseReadReply(reply, expectedVCP: code.rawValue) {
-                    box.cachedMaxValues[code.rawValue] = value.max
+                if readStatus == KERN_SUCCESS,
+                   let value = parseReadReply(reply, expectedVCP: code.rawValue, allowZeroMax: allowZeroMax) {
+                    if value.max > 0 {
+                        box.cachedMaxValues[code.rawValue] = value.max
+                    }
                     return value
                 }
                 usleep(25_000)
@@ -220,21 +257,41 @@ enum DisplayDDC {
 
             let maxVal = max(1, box.cachedMaxValues[code.rawValue] ?? 100)
             let rawValue = UInt16(min(maxVal, max(0, Int((Double(clamped) / 100.0 * Double(maxVal)).rounded()))))
-            var packet = makeWritePacket(vcp: code.rawValue, value: rawValue)
-            let ptr = Unmanaged.passUnretained(box.ref).toOpaque()
-
-            for _ in 0..<2 {
-                usleep(10_000)
-                let status = packet.withUnsafeMutableBytes { raw in
-                    writeFn(ptr, ddcAddress, ddcDataOffset, raw.baseAddress!, UInt32(raw.count))
-                }
-                if status == KERN_SUCCESS {
-                    return true
-                }
-                usleep(20_000)
-            }
-            return false
+            return writeRawLocked(code: code, rawValue: rawValue, box: box, writeFn: writeFn)
         }
+    }
+
+    @discardableResult
+    static func writeRawVCP(_ code: DisplayVCPCode, value: UInt16, displayID: CGDirectDisplayID) -> Bool {
+        guard CGDisplayIsBuiltin(displayID) == 0, IOAVServiceSPI.shared.isAvailable else { return false }
+        return ioQueue.sync {
+            guard let box = serviceBox(for: displayID),
+                  let writeFn = IOAVServiceSPI.shared.writeI2C
+            else { return false }
+            return writeRawLocked(code: code, rawValue: value, box: box, writeFn: writeFn)
+        }
+    }
+
+    private static func writeRawLocked(
+        code: DisplayVCPCode,
+        rawValue: UInt16,
+        box: ServiceBox,
+        writeFn: IOAVServiceSPI.WriteI2CFn
+    ) -> Bool {
+        var packet = makeWritePacket(vcp: code.rawValue, value: rawValue)
+        let ptr = Unmanaged.passUnretained(box.ref).toOpaque()
+
+        for _ in 0..<2 {
+            usleep(10_000)
+            let status = packet.withUnsafeMutableBytes { raw in
+                writeFn(ptr, ddcAddress, ddcDataOffset, raw.baseAddress!, UInt32(raw.count))
+            }
+            if status == KERN_SUCCESS {
+                return true
+            }
+            usleep(20_000)
+        }
+        return false
     }
 
     // MARK: - Service Matching

@@ -152,8 +152,12 @@ final class ScreenCaptureController: NSObject {
     private var activatedForSave = false
     private var isRecognizingText = false
     private var isScanningBarcode = false
+    private var isCuttingOut = false
+    private var isTranslatingCapture = false
     private var ocrCancelled: Locked<Bool>?
     private var barcodeCancelled: Locked<Bool>?
+    private var cutoutCancelled: Locked<Bool>?
+    private var translateCancelled: Locked<Bool>?
     private var previousApp: NSRunningApplication?
     private var notice: NSPanel?
     private var scrolling: ScrollingCapture?
@@ -170,6 +174,7 @@ final class ScreenCaptureController: NSObject {
     private var windowsOnly: Bool
     private var sizePresets: [CaptureSizePreset]
     private var hideKeyHints: Bool
+    private var keepCaptureHistory = true
     private var shiftDown = false
     private var shiftAlone = false
     private var axProbe: CaptureAXProbe?
@@ -193,8 +198,59 @@ final class ScreenCaptureController: NSObject {
     private var axAnswers = 0
     private var axFailures = 0
     private let defaultSaveDirectory: @MainActor () -> URL?
+    var captureConfig: () -> CaptureConfig = { CaptureConfig() }
+    var onColorFormatChanged: ((CaptureColorFormat) -> Void)?
+    var onWindowsOnlyChanged: ((Bool) -> Void)?
+    var onHideKeyHintsChanged: ((Bool) -> Void)?
     var copyAtLogical1x: () -> Bool = { false }
     var beautifierPreset: () -> String = { "macOS" }
+    var translationConfig: () -> TranslationConfig = { ConfigStore.shared.config.translation }
+    var onOpenTranslation: ((String, TranslationLanguage?, TranslationResult?) -> Void)?
+
+    private func currentCapabilities() -> CaptureToolCapabilities {
+        let cfg = captureConfig()
+        return CaptureToolCapabilities(
+            pin: cfg.enableScreenPins,
+            translate: translationConfig().enabled,
+            barcode: cfg.enableBarcodeScan,
+            redact: cfg.enableSmartRedaction,
+            scroll: cfg.enableScrollingCapture,
+            beautify: cfg.enableBeautifier,
+            cutout: cfg.enableCutout,
+            record: cfg.enableAreaRecording
+        )
+    }
+
+    func applyConfig(_ config: CaptureConfig) {
+        if colorFormat != config.defaultColorFormat {
+            colorFormat = config.defaultColorFormat
+            colorDefaults.set(colorFormat.rawValue, forKey: Self.colorFormatKey)
+            panels.forEach { $0.canvas.setColorFormat(colorFormat) }
+        }
+        let targetWindowsOnly = !config.detectUIElements
+        if windowsOnly != targetWindowsOnly {
+            windowsOnly = targetWindowsOnly
+            colorDefaults.set(windowsOnly, forKey: Self.windowsOnlyKey)
+            panels.forEach { $0.canvas.setWindowsOnly(windowsOnly, announce: false) }
+        }
+        let targetHideKeyHints = !config.showKeyHints
+        if hideKeyHints != targetHideKeyHints {
+            hideKeyHints = targetHideKeyHints
+            colorDefaults.set(hideKeyHints, forKey: Self.hideKeyHintsKey)
+            panels.forEach { $0.canvas.setKeyHintsPermanentlyHidden(hideKeyHints) }
+        }
+        keepCaptureHistory = config.keepCaptureHistory
+        if !keepCaptureHistory && !captureHistory.isEmpty {
+            captureHistory.removeAll()
+            browsingHistoryIndex = nil
+            panels.forEach { $0.canvas.setHasCaptureHistory(false) }
+        }
+        let capabilities = currentCapabilities()
+        panels.forEach { $0.canvas.capabilities = capabilities }
+        if !config.enabled {
+            cancel()
+        }
+    }
 
     init(clipboard: CaptureClipboard = .general,
          makeScrollSource: @escaping ScrollCaptureSource.Factory = ScrollCaptureSource.stream,
@@ -241,6 +297,9 @@ final class ScreenCaptureController: NSObject {
     }
 
     func start(_ mode: CaptureMode, fromMenu: Bool = false) {
+        let capCfg = captureConfig()
+        guard capCfg.enabled else { return }
+        if mode == .translate && !translationConfig().enabled { return }
         guard session == nil else { return }
         notice?.orderOut(nil)
         notice = nil
@@ -307,11 +366,12 @@ final class ScreenCaptureController: NSObject {
                                    keyboardCursorScale: keyboardCursorScale)
         let panel = CapturePanel(frame: screen.frame, displayID: screen.displayID, axFrame: screen.axFrame, canvas: canvas)
         liveSnapshots[screen.displayID] = (screen.photo, screen.windowTargets)
+        canvas.capabilities = currentCapabilities()
         canvas.setColorFormat(colorFormat)
         canvas.setWindowsOnly(windowsOnly, announce: false)
         canvas.setSizePresets(sizePresets)
         canvas.setKeyHintsPermanentlyHidden(hideKeyHints)
-        canvas.setHasCaptureHistory(captureHistory.contains { $0.displayID == screen.displayID && $0.screenSize == screen.photo.size })
+        canvas.setHasCaptureHistory(keepCaptureHistory && captureHistory.contains { $0.displayID == screen.displayID && $0.screenSize == screen.photo.size })
         canvas.onStepCaptureHistory = { [weak self, weak panel] older in
             guard let self, let panel else { return }
             self.stepCaptureHistory(older: older, from: panel)
@@ -327,6 +387,7 @@ final class ScreenCaptureController: NSObject {
             self.hideKeyHints = hidden
             self.colorDefaults.set(hidden, forKey: Self.hideKeyHintsKey)
             self.panels.forEach { $0.canvas.setKeyHintsPermanentlyHidden(hidden) }
+            self.onHideKeyHintsChanged?(hidden)
         }
         panel.onInputEvent = { [weak self, weak canvas] event in
             if event.type == .mouseMoved || event.type == .leftMouseDragged { self?.pointerEvents += 1 }
@@ -373,11 +434,17 @@ final class ScreenCaptureController: NSObject {
         canvas.onCopyText = { [weak self, weak canvas] in
             if let canvas { self?.copyText(canvas) }
         }
+        canvas.onTranslate = { [weak self, weak canvas] in
+            if let canvas { self?.translateSelection(canvas) }
+        }
         canvas.onBarcode = { [weak self, weak canvas] in
             if let canvas { self?.scanBarcode(canvas) }
         }
         canvas.onBeautify = { [weak self, weak canvas] in
             if let canvas { self?.beautifyAndCopy(canvas) }
+        }
+        canvas.onCutout = { [weak self, weak canvas] in
+            if let canvas { self?.cutoutAndCopy(canvas) }
         }
         canvas.onRecord = { [weak self, weak canvas] in
             if let canvas { self?.startAreaRecording(canvas) }
@@ -430,6 +497,7 @@ final class ScreenCaptureController: NSObject {
         for panel in panels {
             panel.canvas.setWindowsOnly(windowsOnly, announce: panel.canvas === activeCanvas)
         }
+        onWindowsOnlyChanged?(windowsOnly)
     }
 
     private func scheduleVisualAnalysis(for target: CaptureWindowTarget, on panel: CapturePanel) {
@@ -526,7 +594,7 @@ final class ScreenCaptureController: NSObject {
     }
 
     private func rememberCaptureHistory(_ snapshot: CaptureHistorySnapshot?) {
-        guard let snapshot else { return }
+        guard keepCaptureHistory, let snapshot else { return }
         captureHistory.insert(snapshot, at: 0)
         trimCaptureHistory()
     }
@@ -710,7 +778,7 @@ final class ScreenCaptureController: NSObject {
     /// 保存对话框、异步写盘阶段、已完成的长截图预览/标注窗口、以及后台文字识别不受影响。
     @objc private func cancelScreenBoundCapture() {
         guard session != nil else { return }
-        if savePanel != nil || isSaving || isRecognizingText || isScanningBarcode { return }
+        if savePanel != nil || isSaving || isRecognizingText || isScanningBarcode || isCuttingOut || isTranslatingCapture { return }
         if let scrolling {
             if scrolling.isSampling { cancel() }
             return
@@ -719,6 +787,9 @@ final class ScreenCaptureController: NSObject {
     }
 
     func startDelayed(_ mode: CaptureMode, seconds: Int) {
+        let capCfg = captureConfig()
+        guard capCfg.enabled else { return }
+        if mode == .translate && !translationConfig().enabled { return }
         guard session == nil else { return }
         cancelDelayedCountdown()
         guard seconds > 0 else {
@@ -841,10 +912,16 @@ final class ScreenCaptureController: NSObject {
         isSaving = false
         isRecognizingText = false
         isScanningBarcode = false
+        isCuttingOut = false
+        isTranslatingCapture = false
         ocrCancelled?.set(true)
         ocrCancelled = nil
         barcodeCancelled?.set(true)
         barcodeCancelled = nil
+        cutoutCancelled?.set(true)
+        cutoutCancelled = nil
+        translateCancelled?.set(true)
+        translateCancelled = nil
         let shouldRestoreFocus = activatedForSave
         activatedForSave = false
         scrolling?.close()
@@ -867,6 +944,10 @@ final class ScreenCaptureController: NSObject {
     private func copy(_ canvas: CaptureCanvas) {
         if canvas.mode == .text {
             copyText(canvas)
+            return
+        }
+        if canvas.mode == .translate {
+            translateSelection(canvas)
             return
         }
         guard let image = output(canvas), session != nil else { return }
@@ -966,6 +1047,110 @@ final class ScreenCaptureController: NSObject {
         AreaRecorder.shared.present(region: region, defaultSaveDirectory: defaultSaveDirectory)
     }
 
+    private func cutoutAndCopy(_ canvas: CaptureCanvas) {
+        guard let image = output(canvas), let token = session else { return }
+        let scale = max(1, CGFloat(canvas.photo.image.width) / max(1, canvas.photo.size.width))
+        let use1x = copyAtLogical1x()
+        let remembered = regionMemory(canvas)
+        let snapshot = historySnapshot(canvas)
+        let cancelled = Locked(false)
+        cutoutCancelled?.set(true)
+        cutoutCancelled = cancelled
+        tearDownPanels()
+        isCuttingOut = true
+        toast(L("正在抠图…"))
+        Task {
+            let data: Data? = await Task.detached(priority: .userInitiated) {
+                guard let pngData = CaptureCutout.removeBackgroundPNG(from: image, isCancelled: { cancelled.get() }) else {
+                    return nil
+                }
+                guard use1x, scale > 1.05,
+                      let source = CGImageSourceCreateWithData(pngData as CFData, nil),
+                      let cutoutCG = CGImageSourceCreateImageAtIndex(source, 0, nil),
+                      let scaledCG = CaptureImage.downscaledToLogical1x(cutoutCG, scale: scale),
+                      let scaledData = CaptureImage.pngData(scaledCG) else {
+                    return pngData
+                }
+                return scaledData
+            }.value
+            guard session == token, !cancelled.get() else { return }
+            cancel()
+            guard let data else {
+                toast(L("未检测到可抠出的前景主体"))
+                return
+            }
+            if captureClipboard.copy(data) {
+                rememberRegion(remembered)
+                rememberCaptureHistory(snapshot)
+                toast(L("已抠图并复制透明 PNG"))
+            } else {
+                toast(L("未能写入剪贴板"))
+            }
+        }
+    }
+
+    private func translateSelection(_ canvas: CaptureCanvas) {
+        guard let selection = canvas.selection,
+              let window = canvas.window,
+              let image = output(canvas),
+              let token = session else { return }
+        let screenFrame = window.convertToScreen(canvas.convert(selection, to: nil))
+        let remembered = regionMemory(canvas)
+        let snapshot = historySnapshot(canvas)
+        let cfg = translationConfig()
+        let cancelled = Locked(false)
+        translateCancelled?.set(true)
+        translateCancelled = cancelled
+        tearDownPanels()
+        isTranslatingCapture = true
+        toast(L("正在识别并翻译…"))
+        Task {
+            do {
+                let output = try await CaptureTranslationCoordinator.translateImage(
+                    image,
+                    config: cfg,
+                    isCancelled: { cancelled.get() }
+                )
+                guard session == token, !cancelled.get() else { return }
+                cancel()
+                rememberRegion(remembered)
+                rememberCaptureHistory(snapshot)
+                guard let overlayCG = output.overlayImage,
+                      let overlayPNG = png(overlayCG),
+                      let origPNG = png(image),
+                      let overlayPic = PinPicture(cgImage: overlayCG, png: overlayPNG),
+                      let origPic = PinPicture(cgImage: image, png: origPNG) else {
+                    onOpenTranslation?(output.sourceText, nil, nil)
+                    return
+                }
+                ScreenPins.shared.showTranslated(
+                    overlay: overlayPic,
+                    original: origPic,
+                    sourceText: output.sourceText,
+                    translatedText: output.translatedText,
+                    at: screenFrame,
+                    pasteboard: pasteboard
+                )
+                toast(L("已生成译文贴图 · 右键可切换原文或打开翻译窗口"))
+            } catch is CancellationError {
+                return
+            } catch let error as CaptureTranslationError {
+                guard session == token, !cancelled.get() else { return }
+                cancel()
+                switch error {
+                case .noTextDetected:
+                    toast(L("选区里没有识别到文字"))
+                case .translationFailed(let sourceText, _):
+                    onOpenTranslation?(sourceText, nil, nil)
+                }
+            } catch {
+                guard session == token, !cancelled.get() else { return }
+                cancel()
+                toast(error.localizedDescription)
+            }
+        }
+    }
+
     private func copyText(_ canvas: CaptureCanvas) {
         guard let image = output(canvas), let token = session else { return }
         tearDownPanels()
@@ -1005,6 +1190,7 @@ final class ScreenCaptureController: NSObject {
         colorFormat = colorFormat.next
         colorDefaults.set(colorFormat.rawValue, forKey: Self.colorFormatKey)
         panels.forEach { $0.canvas.setColorFormat(colorFormat) }
+        onColorFormatChanged?(colorFormat)
     }
 
     private func handleColorFormatGesture(_ event: NSEvent, from canvas: CaptureCanvas) {

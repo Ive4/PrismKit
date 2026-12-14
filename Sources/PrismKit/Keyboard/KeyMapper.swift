@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 import CoreGraphics
+import Foundation
 
 /// 按 Windows 习惯理解的修饰键。
 struct WinModifiers: OptionSet, Hashable {
@@ -21,8 +22,12 @@ enum SystemCommand: Equatable {
     case fileSearch
     /// 全局打开设置窗口
     case openSettings
+    /// 全局打开系统清理工作台
+    case openCleaner
     /// 全局切换默认麦克风静音
     case toggleMicrophoneMute
+    /// 全局切换演示/会议模式
+    case togglePresentationMode
     /// 全局隐藏/显示所有桌面贴图
     case toggleAllPins
     /// 全局打开独立翻译面板
@@ -31,6 +36,12 @@ enum SystemCommand: Equatable {
     case translateSelection
     /// 防误触退出提示（由主线程展示 HUD）
     case quitGuardHint(appName: String, mode: QuitGuardMode)
+    /// 外接显示器快捷键调光/调音量/静音
+    case adjustExternalBrightness(displayID: CGDirectDisplayID, delta: Int)
+    case adjustExternalVolume(displayID: CGDirectDisplayID, delta: Int)
+    case toggleExternalMute(displayID: CGDirectDisplayID)
+    /// 全局快捷短语自动展开
+    case expandSnippet(itemID: UUID, triggerLength: Int)
 }
 
 /// 对一次按键的处理结果。
@@ -49,10 +60,17 @@ struct KeyContext {
     var clipboardPastePlainShortcut: WinShortcut? = nil
     var openSettingsShortcut: WinShortcut? = nil
     var toggleMicMuteShortcut: WinShortcut? = nil
+    var togglePresentationModeShortcut: WinShortcut? = nil
     var togglePinsShortcut: WinShortcut? = nil
     var translationEnabled: Bool = true
     var translationOpenShortcut: WinShortcut? = nil
     var translationSelectionShortcut: WinShortcut? = nil
+    var translationCaptureShortcut: WinShortcut? = nil
+    var captureEnabled: Bool = true
+    var screenPinsEnabled: Bool = true
+    var presentationModeEnabled: Bool = true
+    var cleanerEnabled: Bool = true
+    var openCleanerShortcut: WinShortcut? = nil
     var searchPanelActive = false
 }
 
@@ -78,7 +96,8 @@ struct KeyMapper {
         guard context.appKind != .excluded else { return .pass }
         let mods = modifiers(of: flags)
         let shortcut = WinShortcut(keyCode: keyCode, modifiers: mods)
-        if config.captureShortcut == shortcut || config.captureTextShortcut == shortcut,
+        if context.captureEnabled,
+           config.captureShortcut == shortcut || config.captureTextShortcut == shortcut,
            shortcut.canStartCapture(layout: config.layout) {
             return .command(.capture(config.captureShortcut == shortcut ? .image : .text))
         }
@@ -99,11 +118,19 @@ struct KeyMapper {
            openSettings == shortcut, openSettings.canBeGlobalHotkey(layout: config.layout) {
             return .command(.openSettings)
         }
+        if context.cleanerEnabled, let openCleaner = context.openCleanerShortcut,
+           openCleaner == shortcut, openCleaner.canBeGlobalHotkey(layout: config.layout) {
+            return .command(.openCleaner)
+        }
         if let micMute = context.toggleMicMuteShortcut,
            micMute == shortcut, micMute.canBeGlobalHotkey(layout: config.layout) {
             return .command(.toggleMicrophoneMute)
         }
-        if let togglePins = context.togglePinsShortcut,
+        if context.presentationModeEnabled, let presentation = context.togglePresentationModeShortcut,
+           presentation == shortcut, presentation.canBeGlobalHotkey(layout: config.layout) {
+            return .command(.togglePresentationMode)
+        }
+        if context.captureEnabled && context.screenPinsEnabled, let togglePins = context.togglePinsShortcut,
            togglePins == shortcut, togglePins.canBeGlobalHotkey(layout: config.layout) {
             return .command(.toggleAllPins)
         }
@@ -115,6 +142,10 @@ struct KeyMapper {
             if let selTrans = context.translationSelectionShortcut,
                selTrans == shortcut, selTrans.canBeGlobalHotkey(layout: config.layout) {
                 return .command(.translateSelection)
+            }
+            if context.captureEnabled, let capTrans = context.translationCaptureShortcut,
+               capTrans == shortcut, capTrans.canBeGlobalHotkey(layout: config.layout) {
+                return .command(.capture(.translate))
             }
         }
         return .pass

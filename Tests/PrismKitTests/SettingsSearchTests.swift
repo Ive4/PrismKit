@@ -90,7 +90,7 @@ struct SettingsSearchTests {
     @Test func groupsCoverAllSettingsTabs() {
         let grouped = SettingsGroup.allCases.flatMap(\.tabs)
         #expect(SettingsGroup.allCases.count == 3)
-        #expect(SettingsTab.settings.count == 11)
+        #expect(SettingsTab.settings.count == 13)
         #expect(grouped == SettingsTab.settings)
         #expect(Set(grouped) == Set(SettingsTab.settings))
     }
@@ -109,6 +109,16 @@ struct SettingsSearchTests {
         #expect(first("防休眠") == .keepAwake)
         #expect(SettingsItem.all.first { $0.id == .keepAwake }?.tab == .keepAwake)
 
+        #expect(finds("演示模式", .presentationMode))
+        #expect(SettingsItem.all.first { $0.id == .presentationMode }?.tab == .presentationMode)
+        #expect(SettingsItem.all.first { $0.id == .presentationModeShortcut }?.tab == .presentationMode)
+
+        #expect(finds("系统清理", .cleanerEnabled))
+        #expect(SettingsItem.all.first { $0.id == .cleanerEnabled }?.tab == .cleaner)
+        #expect(SettingsItem.all.first { $0.id == .cleanerShortcut }?.tab == .cleaner)
+        #expect(SettingsItem.all.first { $0.id == .cleanerDeletionMode }?.tab == .cleaner)
+        #expect(SettingsItem.all.first { $0.id == .cleanerEngine }?.tab == .cleaner)
+
         #expect(first("防误触") == .quitGuard)
         #expect(SettingsItem.all.first { $0.id == .quitGuard }?.tab == .quitGuard)
     }
@@ -118,19 +128,29 @@ struct SettingsSearchTests {
         let capture = WinShortcut(keyCode: KeyCode.a, modifiers: [.ctrl, .alt])
         let micMute = WinShortcut(keyCode: KeyCode.m, modifiers: [.ctrl, .alt])
         let settings = WinShortcut(keyCode: KeyCode.comma, modifiers: [.ctrl, .alt])
+        let cleaner = WinShortcut(keyCode: KeyCode.f, modifiers: [.ctrl, .alt])
         config.keyboard.captureShortcut = capture
         config.enhancements.toggleMicMuteShortcut = micMute
         config.general.openSettingsShortcut = settings
+        config.cleaner.openShortcut = cleaner
 
         let excludingOpenSettings = config.otherGlobalShortcuts(excluding: .openSettings)
         #expect(excludingOpenSettings.contains(capture))
         #expect(excludingOpenSettings.contains(micMute))
+        #expect(excludingOpenSettings.contains(cleaner))
         #expect(!excludingOpenSettings.contains(settings))
 
         let excludingMicMute = config.otherGlobalShortcuts(excluding: .toggleMicMute)
         #expect(excludingMicMute.contains(capture))
         #expect(excludingMicMute.contains(settings))
+        #expect(excludingMicMute.contains(cleaner))
         #expect(!excludingMicMute.contains(micMute))
+
+        let excludingOpenCleaner = config.otherGlobalShortcuts(excluding: .openCleaner)
+        #expect(excludingOpenCleaner.contains(capture))
+        #expect(excludingOpenCleaner.contains(micMute))
+        #expect(excludingOpenCleaner.contains(settings))
+        #expect(!excludingOpenCleaner.contains(cleaner))
     }
 
     @Test func clipboardSectionMapping() {
@@ -141,7 +161,25 @@ struct SettingsSearchTests {
         #expect(SettingsItem.clipboardSection(for: .clipboardSyncManualPeers) == .sync)
         #expect(SettingsItem.clipboardSection(for: .clipboardEnabled) == .history)
         #expect(SettingsItem.clipboardSection(for: .clearHistory) == .history)
+        #expect(SettingsItem.clipboardSection(for: .clipboardPhoneShare) == .history)
+        #expect(SettingsItem.clipboardSection(for: .clipboardHoverPreview) == .history)
+        #expect(SettingsItem.clipboardSection(for: .clipboardDefaultFilter) == .history)
+        #expect(SettingsItem.clipboardSection(for: .clipboardBatchSeparator) == .history)
         #expect(SettingsItem.clipboardSection(for: .displayScale) == nil)
+    }
+
+    @Test func newFeatureDiscoverySearchTargets() {
+        #expect(SettingsItem.search("系统清理").contains { $0.tab == .cleaner })
+        #expect(SettingsItem.search("演示模式").contains { $0.tab == .presentationMode })
+        #expect(SettingsItem.search("手机互传").contains { $0.id == .clipboardPhoneShare && $0.tab == .clipboard })
+        #expect(SettingsItem.search("悬停预览").contains { $0.id == .clipboardHoverPreview && $0.tab == .clipboard })
+        #expect(SettingsItem.search("一键抠图").contains { $0.tab == .capture })
+        #expect(SettingsItem.search("长截图").contains { $0.tab == .capture })
+        #expect(SettingsItem.search("选区录屏").contains { $0.tab == .capture })
+        #expect(SettingsItem.search("辅助打码").contains { $0.tab == .capture })
+        #expect(SettingsItem.search("对话框").contains { $0.tab == .fileSearch })
+        #expect(SettingsItem.search("快捷动作").contains { $0.tab == .fileSearch })
+        #expect(SettingsItem.search("监听端口").contains { $0.tab == .performance })
     }
 
     @Test func selectionMoveAndOpenSwitchesSection() {

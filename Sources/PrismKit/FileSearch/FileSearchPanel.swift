@@ -27,6 +27,7 @@ struct CompactSearchPresentation: Equatable {
 final class FileSearchController {
     private let configStore: ConfigStore
     var onOpenTranslation: ((String, TranslationLanguage?, TranslationResult?) -> Void)?
+    var onSystemAction: ((SystemQuickAction) -> Void)?
     private let history = OpenHistory(defaults: SelfTest.isRequested ? nil : .standard)
     private let index = FileIndex.shared
     private let contentIndex = ContentIndex.shared
@@ -111,6 +112,10 @@ final class FileSearchController {
             model.quickCalculatorEnabled = cfg.quickCalculator
             model.quickTranslationEnabled = configStore.config.translation.enabled && configStore.config.translation.searchPrefixEnabled
             model.searchOpenWindowsEnabled = cfg.searchOpenWindows
+            model.searchSystemFeaturesEnabled = cfg.searchSystemFeatures
+            model.systemQuickActionsEnabled = cfg.enableSystemQuickActions
+            model.allowedQuickAction = Self.actionFilter(for: configStore.config)
+            model.refreshAvailableFeatureScopes()
             model.barSize = cfg.barSize
             if sizeChanged && isVisible {
                 resize()
@@ -235,10 +240,14 @@ final class FileSearchController {
             index.setContentIndex(contentIndex)
         }
         dialogNavigation?.cancel()
-        dialog = FileDialogTarget.focused()
+        dialog = configStore.config.fileSearch.fileDialogJump ? FileDialogTarget.focused() : nil
         model.finderFolder = dialog == nil ? FinderSearchFolder.current() : nil
         let dialogFolder = dialog == nil ? nil : FinderSearchFolder.forFileDialog()
         model.searchOpenWindowsEnabled = configStore.config.fileSearch.searchOpenWindows
+        model.searchSystemFeaturesEnabled = configStore.config.fileSearch.searchSystemFeatures
+        model.systemQuickActionsEnabled = configStore.config.fileSearch.enableSystemQuickActions
+        model.allowedQuickAction = Self.actionFilter(for: configStore.config)
+        model.refreshAvailableFeatureScopes()
         model.prepareForShow(inFileDialog: dialog != nil, dialogFinderFolder: dialogFolder)
         model.openWindowSnapshot = (configStore.config.fileSearch.searchOpenWindows && dialog == nil)
             ? OpenWindowSearch.snapshot()
@@ -458,6 +467,10 @@ final class FileSearchController {
         model.quickTranslationEnabled = configStore.config.translation.enabled && configStore.config.translation.searchPrefixEnabled
         model.translationConfigProvider = { [weak configStore] in configStore?.config.translation ?? TranslationConfig() }
         model.searchOpenWindowsEnabled = cfg.searchOpenWindows
+        model.searchSystemFeaturesEnabled = cfg.searchSystemFeatures
+        model.systemQuickActionsEnabled = cfg.enableSystemQuickActions
+        model.allowedQuickAction = Self.actionFilter(for: configStore.config)
+        model.refreshAvailableFeatureScopes()
         model.barSize = cfg.barSize
         model.history = history
         model.onAction = { [weak self] result, action in self?.perform(action, on: result) }
@@ -496,8 +509,16 @@ final class FileSearchController {
             self.onOpenTranslation?(state.sourceText, state.targetOverride, prefilled)
         }
         model.onFeature = { [weak self] feature in
-            if NSWorkspace.shared.open(feature.destination.url) { self?.hide() }
-            else { NSSound.beep() }
+            if case .action(let action) = feature.destination {
+                self?.hide()
+                self?.onSystemAction?(action)
+                return
+            }
+            if let url = feature.destination.url, NSWorkspace.shared.open(url) {
+                self?.hide()
+            } else {
+                NSSound.beep()
+            }
         }
         model.onClose = { [weak self] in self?.hide() }
         model.onShowResultMenu = { [weak self] in self?.showResultMenu() }
@@ -528,6 +549,28 @@ final class FileSearchController {
             }
             .store(in: &subscriptions)
         return model
+    }
+
+    private static func actionFilter(for appConfig: AppConfig) -> (SystemQuickAction) -> Bool {
+        { action in
+            switch action {
+            case .startScreenshot:
+                appConfig.capture.enabled
+            case .startCaptureTranslate:
+                appConfig.capture.enabled && appConfig.translation.enabled
+            case .togglePins:
+                appConfig.capture.enabled && appConfig.capture.enableScreenPins
+            case .togglePresentationMode:
+                appConfig.enhancements.presentationModeEnabled
+            case .openPhoneShare:
+                appConfig.clipboard.phoneShareEnabled
+            case .openCleaner:
+                appConfig.cleaner.enabled
+            case .lockScreen, .toggleDarkMode, .toggleDesktopIcons, .emptyTrash,
+                 .restartFinder, .ejectExternalDrives, .toggleKeepAwake, .toggleMicMute:
+                true
+            }
+        }
     }
 
     private func ensurePanel() -> FileSearchPanel {
@@ -1070,6 +1113,9 @@ final class FileSearchModel: ObservableObject {
     private var translationTask: Task<Void, Never>?
     var quickTranslationEnabled = true
     var translationConfigProvider: () -> TranslationConfig = { ConfigStore.shared.config.translation }
+    var searchSystemFeaturesEnabled = true
+    var systemQuickActionsEnabled = true
+    var allowedQuickAction: (SystemQuickAction) -> Bool = { _ in true }
     var searchOpenWindowsEnabled = true {
         didSet {
             guard searchOpenWindowsEnabled != oldValue else { return }
@@ -1183,11 +1229,28 @@ final class FileSearchModel: ObservableObject {
     @Published var finderAccessDenied = false
     private var dialogFolderRows: [LauncherRow] = []
     private var primaryAction: FileAction { inFileDialog ? .goToFolder : .open }
-    var includesSystemFeatures: Bool { folder == nil && !inFileDialog }
+    func refreshAvailableFeatureScopes() {
+        if !availableScopes.contains(scope) {
+            scope = defaultScope
+        } else if isShown {
+            updateFeatures()
+            merge(resetSelection: false)
+        }
+    }
+
+    var includesSystemFeatures: Bool {
+        folder == nil && !inFileDialog && (searchSystemFeaturesEnabled || systemQuickActionsEnabled)
+    }
 
     var availableScopes: [FileSearchScope] {
         if inFileDialog && folder == nil { return searchesContent ? [.all, .files, .contents] : [.files] }
-        guard let folder else { return searchesContent ? FileSearchScope.allCases : [.files, .system] }
+        guard let folder else {
+            let hasSystemScope = searchSystemFeaturesEnabled || systemQuickActionsEnabled
+            if searchesContent {
+                return hasSystemScope ? FileSearchScope.allCases : [.all, .files, .contents]
+            }
+            return hasSystemScope ? [.files, .system] : [.files]
+        }
         return searchesContent && FileIndex.indexesContents(in: folder.path) ? [.all, .files, .contents] : [.files]
     }
     var defaultScope: FileSearchScope { availableScopes.contains(.all) ? .all : .files }
@@ -1210,7 +1273,14 @@ final class FileSearchModel: ObservableObject {
     private func updateFeatures() {
         featureResults = includesSystemFeatures && effectiveScope != .contents && parsedQuery.isPlainName && parsedQuery.filters.isEmpty
             && (!hasPanelFilters || effectiveScope == .system)
-            ? SystemFeature.search(query, browse: effectiveScope == .system) : []
+            ? SystemFeature.search(
+                query,
+                browse: effectiveScope == .system,
+                includeSettingsAndUtilities: searchSystemFeaturesEnabled,
+                includeActions: systemQuickActionsEnabled,
+                allowedAction: allowedQuickAction
+            )
+            : []
         calcResult = quickCalculatorEnabled && !inFileDialog && effectiveScope != .contents && effectiveScope != .system
             && !hasPanelFilters
             ? QuickCalculator.evaluate(query) : nil

@@ -3,7 +3,7 @@
 import AppKit
 import SwiftUI
 
-/// 侧栏功能分组，按使用场景归纳 11 个设置页。
+/// 侧栏功能分组，按使用场景归纳 13 个设置页。
 enum SettingsGroup: String, CaseIterable, Identifiable {
     case efficiency
     case devices
@@ -23,7 +23,7 @@ enum SettingsGroup: String, CaseIterable, Identifiable {
         switch self {
         case .efficiency: [.capture, .clipboard, .fileSearch, .translation, .inputSource]
         case .devices: [.display, .microphone, .performance]
-        case .system: [.keepAwake, .quitGuard, .general]
+        case .system: [.cleaner, .keepAwake, .presentationMode, .quitGuard, .general]
         }
     }
 }
@@ -46,7 +46,7 @@ enum ClipboardSettingsSection: String, CaseIterable, Identifiable {
 enum SettingsTab: Hashable, CaseIterable, Identifiable {
     case capture, clipboard, fileSearch, translation, inputSource
     case display, microphone, performance
-    case keepAwake, quitGuard, general
+    case cleaner, keepAwake, presentationMode, quitGuard, general
 
     var id: Self { self }
 
@@ -54,14 +54,14 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
     static let settings: [SettingsTab] = [
         .capture, .clipboard, .fileSearch, .translation, .inputSource,
         .display, .microphone, .performance,
-        .keepAwake, .quitGuard, .general,
+        .cleaner, .keepAwake, .presentationMode, .quitGuard, .general,
     ]
 
     var group: SettingsGroup {
         switch self {
         case .capture, .clipboard, .fileSearch, .translation, .inputSource: .efficiency
         case .display, .microphone, .performance: .devices
-        case .keepAwake, .quitGuard, .general: .system
+        case .cleaner, .keepAwake, .presentationMode, .quitGuard, .general: .system
         }
     }
 
@@ -76,7 +76,9 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
         case .display: L("显示器")
         case .microphone: L("麦克风")
         case .performance: L("监控")
+        case .cleaner: L("系统清理")
         case .keepAwake: L("防休眠")
+        case .presentationMode: L("演示模式")
         case .quitGuard: L("防误触")
         case .general: L("通用")
         }
@@ -93,7 +95,9 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
         case .display: L("显示器")
         case .microphone: L("麦克风")
         case .performance: L("监控")
+        case .cleaner: L("系统清理")
         case .keepAwake: L("防休眠")
+        case .presentationMode: L("演示/会议模式")
         case .quitGuard: L("防误触退出")
         case .general: L("通用")
         }
@@ -109,7 +113,9 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
         case .display: "display"
         case .microphone: "mic.fill"
         case .performance: "gauge.with.dots.needle.50percent"
+        case .cleaner: "bubbles.and.sparkles"
         case .keepAwake: "cup.and.saucer.fill"
+        case .presentationMode: "person.wave.2.fill"
         case .quitGuard: "hand.raised.fill"
         case .general: "gearshape.fill"
         }
@@ -125,7 +131,9 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
         case .display: .teal
         case .microphone: .red
         case .performance: .cyan
+        case .cleaner: .mint
         case .keepAwake: .brown
+        case .presentationMode: .indigo
         case .quitGuard: .purple
         case .general: .gray
         }
@@ -141,7 +149,10 @@ enum GlobalShortcutSlot: Hashable {
     case clipboardPastePlain
     case translationOpen
     case translationSelection
+    case translationCapture
     case toggleMicMute
+    case togglePresentationMode
+    case openCleaner
     case openSettings
 }
 
@@ -156,7 +167,10 @@ extension AppConfig {
             (.clipboardPastePlain, clipboard.pastePlainShortcut),
             (.translationOpen, translation.openShortcut),
             (.translationSelection, translation.selectionShortcut),
+            (.translationCapture, translation.captureShortcut),
             (.toggleMicMute, enhancements.toggleMicMuteShortcut),
+            (.togglePresentationMode, enhancements.togglePresentationModeShortcut),
+            (.openCleaner, cleaner.openShortcut),
             (.openSettings, general.openSettingsShortcut),
         ]
         return entries.compactMap { $0.0 == slot ? nil : $0.1 }
@@ -232,4 +246,8 @@ extension Notification.Name {
     static let openFileSearch = Notification.Name("PrismKit.openFileSearch")
     /// 设置里点“现在试试”，打开翻译窗口
     static let openTranslation = Notification.Name("PrismKit.openTranslation")
+    /// 设置里点击立即截图 / 屏幕取字 / 延时截图
+    static let startCapture = Notification.Name("PrismKit.startCapture")
+    /// 设置里点击打开手机互传
+    static let openPhoneShare = Notification.Name("PrismKit.openPhoneShare")
 }

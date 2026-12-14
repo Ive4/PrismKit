@@ -24,7 +24,7 @@ struct SystemFeatureRow: View {
                     }
                     .lineLimit(1)
                     Spacer(minLength: 0)
-                    Image(systemName: "arrow.up.forward")
+                    Image(systemName: feature.isAction ? "play.fill" : "arrow.up.forward")
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(.secondary)
                         .opacity(selected || hovering ? 1 : 0)

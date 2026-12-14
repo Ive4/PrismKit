@@ -68,6 +68,9 @@ final class ClipboardController {
         watcher.onLocalCapture = { [weak self] capture in
             self?.sync.broadcastLocalCapture(capture)
         }
+        self.store.onSnippetTriggersChanged = { [weak self] entries in
+            self?.publishSnippetRegistry(entries: entries)
+        }
         self.sync.onRemoteClipboard = { [weak self] event in
             self?.handleRemoteEvent(event)
         }
@@ -96,6 +99,13 @@ final class ClipboardController {
     func applyConfig() {
         let cfg = configStore.config.clipboard
         store.setImageRecognition(enabled: cfg.enabled && cfg.recordImages)
+        publishSnippetRegistry(entries: store.snippetTriggerEntries)
+        if !cfg.hoverPreviewEnabled {
+            hoverPreview.cancel()
+        }
+        if !cfg.phoneShareEnabled {
+            PhoneSharePresenter.stopAll()
+        }
         if modelLoaded {
             syncModelPreferences(from: cfg)
         }
@@ -120,6 +130,11 @@ final class ClipboardController {
         m.enableSnippetVariables = cfg.enableSnippetVariables
         m.batchSeparator = cfg.batchSeparator
         m.defaultOpenFilter = cfg.defaultOpenFilter
+        let cap = configStore.config.capture
+        m.phoneShareEnabled = cfg.phoneShareEnabled
+        m.enableCutout = cap.enabled && cap.enableCutout
+        m.enableBarcodeScan = cap.enabled && cap.enableBarcodeScan
+        m.enableScreenPins = cap.enabled && cap.enableScreenPins
     }
 
     func toggleSyncPause() {
@@ -444,6 +459,8 @@ final class ClipboardController {
 
     /// 把文字条目渲染成清晰的悬浮便签图片并贴到屏幕。
     private func floatText(_ item: ClipboardItem) {
+        let cap = configStore.config.capture
+        guard cap.enabled, cap.enableScreenPins else { return }
         guard item.kind == .text, !item.isMasked, let text = item.text, !text.isEmpty else {
             NSSound.beep()
             return
@@ -506,6 +523,8 @@ final class ClipboardController {
     }
 
     private func floatImage(_ item: ClipboardItem) {
+        let cap = configStore.config.capture
+        guard cap.enabled, cap.enableScreenPins else { return }
         if item.kind == .image {
             guard let url = store.imageURL(for: item),
                   let data = try? Data(contentsOf: url, options: .mappedIfSafe) else {
@@ -641,8 +660,14 @@ final class ClipboardController {
 
     func toggleRecordingPause() {
         guard configStore.config.clipboard.enabled else { return }
-        isRecordingPaused.toggle()
-        if modelLoaded { model.recordingPaused = isRecordingPaused }
+        setRecordingPaused(!isRecordingPaused)
+    }
+
+    func setRecordingPaused(_ paused: Bool) {
+        guard configStore.config.clipboard.enabled else { return }
+        guard isRecordingPaused != paused else { return }
+        isRecordingPaused = paused
+        if modelLoaded { model.recordingPaused = paused }
         updateRecording()
     }
 
@@ -856,6 +881,109 @@ final class ClipboardController {
             targetItem.extraFiles = [:]
         }
         paste(targetItem, usedIDs: [item.id], expandSnippets: false)
+    }
+
+    private func publishSnippetRegistry(entries: [SnippetTriggerEntry]) {
+        let cfg = configStore.config.clipboard
+        SnippetTriggerRegistry.shared.set(SnippetTriggerSnapshot(
+            enabled: cfg.enabled && cfg.enableGlobalSnippetExpansion,
+            entries: entries
+        ))
+    }
+
+    func expandSnippet(itemID: UUID, triggerLength: Int) {
+        let cfg = configStore.config.clipboard
+        guard cfg.enabled,
+              cfg.enableGlobalSnippetExpansion,
+              pasteboard.name == .general,
+              Permissions.accessibility,
+              triggerLength > 0 else { return }
+        guard !FocusInspector().isSecureTextFieldFocused() else { return }
+        guard let item = store.items.first(where: { $0.id == itemID }),
+              item.kind == .text,
+              !item.isMasked,
+              item.isProtected,
+              let trigger = item.snippetTrigger,
+              !trigger.isEmpty,
+              let rawText = item.text else { return }
+
+        let expanded: String
+        if cfg.enableSnippetVariables && ClipboardSnippetExpander.containsPlaceholders(rawText) {
+            let currentClipboard = pasteboard.string(forType: .string)
+            let safeClipboard = (currentClipboard == rawText) ? nil : currentClipboard
+            expanded = ClipboardSnippetExpander.expand(rawText, clipboard: safeClipboard)
+        } else {
+            expanded = rawText
+        }
+
+        let previousSnapshot = Self.snapshotPasteboard(pasteboard)
+        let pbItem = NSPasteboardItem()
+        guard pbItem.setString(expanded, forType: .string) else { return }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak self] in
+            guard let self else { return }
+            Synthetic.afterModifiersReleased(timeout: 0.25) { [weak self] in
+                guard let self else { return }
+                for _ in 0..<triggerLength {
+                    Synthetic.tap(KeyStroke(KeyCode.backspace))
+                }
+                guard self.replacePasteboard(with: [pbItem]) else { return }
+                let writtenChangeCount = self.pasteboard.changeCount
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) { [weak self] in
+                    guard let self, self.pasteboard.changeCount == writtenChangeCount else { return }
+                    Synthetic.tap(KeyStroke(KeyCode.v, .maskCommand))
+                    self.store.markUsed([itemID], keepPlace: true)
+                    EnhancementHUD.shared.show(
+                        symbol: "text.badge.checkmark",
+                        text: L("已展开 %@", trigger),
+                        duration: 0.9
+                    )
+                    if !previousSnapshot.isEmpty {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) { [weak self] in
+                            guard let self, self.pasteboard.changeCount == writtenChangeCount else { return }
+                            Self.restorePasteboard(self.pasteboard, from: previousSnapshot)
+                            self.watcher.noteOwnWrite()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static func snapshotPasteboard(_ pasteboard: NSPasteboard) -> [[(NSPasteboard.PasteboardType, Data)]] {
+        guard let items = pasteboard.pasteboardItems, !items.isEmpty else { return [] }
+        let maxSnapshotBytes = 8 * 1024 * 1024
+        var totalBytes = 0
+        var result: [[(NSPasteboard.PasteboardType, Data)]] = []
+        for item in items {
+            var pairs: [(NSPasteboard.PasteboardType, Data)] = []
+            for type in item.types {
+                if let data = item.data(forType: type) {
+                    totalBytes += data.count
+                    if totalBytes > maxSnapshotBytes {
+                        return []
+                    }
+                    pairs.append((type, data))
+                }
+            }
+            if !pairs.isEmpty {
+                result.append(pairs)
+            }
+        }
+        return result
+    }
+
+    private static func restorePasteboard(_ pasteboard: NSPasteboard, from snapshot: [[(NSPasteboard.PasteboardType, Data)]]) {
+        guard !snapshot.isEmpty else { return }
+        let items: [NSPasteboardItem] = snapshot.map { pairs in
+            let item = NSPasteboardItem()
+            for (type, data) in pairs {
+                item.setData(data, forType: type)
+            }
+            return item
+        }
+        pasteboard.clearContents()
+        pasteboard.writeObjects(items)
     }
 
     private func paste(_ item: ClipboardItem, usedIDs: [UUID], expandSnippets: Bool = true) {
@@ -1133,6 +1261,7 @@ final class ClipboardController {
         }
         model.onPhoneShare = { [weak self] item in self?.shareToPhone(item) }
         model.onRecognizeBarcode = { [weak self] item in self?.recognizeBarcode(item) }
+        model.onCutoutImage = { [weak self] item in self?.cutoutImage(item) }
         model.onCopyCompressedJPEG = { [weak self] item in self?.copyCompressedJPEG(item) }
         model.onCopyLogical1x = { [weak self] item in self?.copyLogical1xImage(item) }
         model.onSaveToDownloads = { [weak self] item in self?.saveToDownloads(item) }
@@ -1236,6 +1365,7 @@ final class ClipboardController {
     }
 
     private func shareToPhone(_ item: ClipboardItem) {
+        guard configStore.config.clipboard.phoneShareEnabled else { return }
         guard !item.isMasked else {
             NSSound.beep()
             return
@@ -1378,6 +1508,39 @@ final class ClipboardController {
             pbItem.setDataProvider(provider, forTypes: [.tiff])
             if self.replacePasteboard(with: [pbItem], tiffProvider: provider) {
                 self.model.showFeedback(L("已按 1x 尺寸复制图片"))
+            } else {
+                self.model.showFeedback(L("未能写入剪贴板"))
+            }
+        }
+    }
+
+    private func cutoutImage(_ item: ClipboardItem) {
+        guard let url = resolveImageURL(for: item) else {
+            NSSound.beep()
+            return
+        }
+        imageUtilityTask?.cancel()
+        model.showFeedback(L("正在抠图…"), autoDismiss: false)
+        imageUtilityTask = Task { [weak self] in
+            let cutoutPNG = await Task.detached(priority: .userInitiated) { () -> Data? in
+                guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                      let cg = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                    return nil
+                }
+                return CaptureCutout.removeBackgroundPNG(from: cg, isCancelled: { Task.isCancelled })
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            self.imageUtilityTask = nil
+            guard let cutoutPNG else {
+                self.model.showFeedback(L("未检测到可抠出的前景主体"))
+                return
+            }
+            let pbItem = NSPasteboardItem()
+            pbItem.setData(cutoutPNG, forType: .png)
+            let provider = LazyTIFFProvider(png: cutoutPNG)
+            pbItem.setDataProvider(provider, forTypes: [.tiff])
+            if self.replacePasteboard(with: [pbItem], tiffProvider: provider) {
+                self.model.showFeedback(L("已抠图并复制透明 PNG"))
             } else {
                 self.model.showFeedback(L("未能写入剪贴板"))
             }
@@ -1561,6 +1724,13 @@ final class ClipboardController {
                 }
                 return event
             }
+            if self.model.isEditingTrigger {
+                if key == KeyCode.escape, mods.isEmpty {
+                    self.model.cancelTrigger()
+                    return nil
+                }
+                return event
+            }
             if self.model.isEditingGroup {
                 if key == KeyCode.escape, mods.isEmpty {
                     self.model.cancelGroupEditor()
@@ -1652,7 +1822,8 @@ final class ClipboardController {
                 if !event.isARepeat { self.model.pasteAlternate(item) }
                 return nil
             }
-            if key == KeyCode.f3, mods.isEmpty, let item = self.model.selectedItem {
+            if key == KeyCode.f3, mods.isEmpty, let item = self.model.selectedItem,
+               self.model.enableScreenPins {
                 if !event.isARepeat {
                     if item.kind == .image || item.isImageFilesOnly {
                         self.floatImage(item)
@@ -1674,6 +1845,10 @@ final class ClipboardController {
     }
 
     private func updateHoverPreview(_ id: UUID?) {
+        guard configStore.config.clipboard.hoverPreviewEnabled else {
+            hoverPreview.cancel()
+            return
+        }
         guard let panel = _panel, panel.isVisible, !model.isPreviewOpen, !model.isModalInputActive else {
             hoverPreview.cancel()
             return

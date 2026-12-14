@@ -2,8 +2,18 @@
 
 import AppKit
 
-enum CaptureColorFormat: String {
+enum CaptureColorFormat: String, Codable, CaseIterable, Identifiable, Sendable {
     case hex, rgb, hsl
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .hex: "HEX"
+        case .rgb: "RGB"
+        case .hsl: "HSL"
+        }
+    }
 
     var next: Self {
         switch self {

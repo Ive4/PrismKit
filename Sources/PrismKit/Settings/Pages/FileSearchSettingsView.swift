@@ -107,6 +107,36 @@ struct FileSearchSettingsView: View {
                         .nativeButtonHover()
                     }
                 }
+
+                SettingsCardDivider()
+
+                SettingsToggleRow(
+                    symbol: "gearshape.2",
+                    title: L("系统功能口语搜索"),
+                    subtitle: L("支持用日常口语、拼音或 Windows 叫法直接搜 macOS 系统设置与实用工具（如“耳机连不上”“任务管理器”）"),
+                    isOn: $config.searchSystemFeatures
+                )
+                .settingsAnchor(.searchSystemFeatures)
+
+                SettingsCardDivider()
+
+                SettingsToggleRow(
+                    symbol: "bolt.circle",
+                    title: L("可执行系统快捷动作"),
+                    subtitle: L("在搜索框直接触发锁屏、切换深色模式、隐显桌面图标、清空废纸篓、重启访达、推出外接盘等系统动作"),
+                    isOn: $config.enableSystemQuickActions
+                )
+                .settingsAnchor(.systemQuickActions)
+
+                SettingsCardDivider()
+
+                SettingsToggleRow(
+                    symbol: "folder.badge.gearshape",
+                    title: L("打开/存储对话框快速跳转"),
+                    subtitle: L("原生文件“打开”或“存储”面板在前台时，连按 Ctrl 选中目录即可直接让对话框跳转过去"),
+                    isOn: $config.fileDialogJump
+                )
+                .settingsAnchor(.fileDialogJump)
             }
             .disabled(!config.enabled)
 
@@ -260,6 +290,14 @@ struct FileSearchSettingsView: View {
                     symbol: "line.3.horizontal.decrease",
                     title: L("按文件类型和名称筛选"),
                     detail: L("输入“报价 *.pdf !草稿”可筛出 PDF 并排除名称含“草稿”的项目。按 ⌘Y 快速查看选中项。")
+                )
+
+                SettingsCardDivider()
+
+                SettingsInfoRow(
+                    symbol: "terminal",
+                    title: L("终端/编辑器打开与项目夹固定"),
+                    detail: L("右键搜索结果可在已安装终端或编辑器中打开并复制 Shell 安全路径，也可把常用文件夹固定在首页。")
                 )
             }
         }

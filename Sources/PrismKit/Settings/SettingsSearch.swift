@@ -7,14 +7,20 @@ import SwiftUI
 /// 首字母和额外的关键词都能匹配，不管界面是哪种语言。
 struct SettingsItem: Identifiable {
     enum ID: String {
-        case captureShortcuts, captureSaveDirectory, captureLogical1x, captureTogglePins, captureBeautifier
-        case fileSearchEnabled, fileSearchBarSize, fileIndex, quickCalculator, searchOpenWindows, externalDrives, indexedLocations, fileContents, contentEngine, imageText
+        case captureEnabled, captureShortcuts, captureSaveDirectory, captureLogical1x, captureTogglePins
+        case captureDetectElements, captureKeyHints, captureHistory, captureColorFormat
+        case captureScreenPins, captureScrolling, captureRecording, captureRedaction, captureCutout, captureBarcode, captureBeautifier
+        case fileSearchEnabled, fileSearchBarSize, fileIndex, quickCalculator, searchOpenWindows
+        case searchSystemFeatures, systemQuickActions, fileDialogJump
+        case externalDrives, indexedLocations, fileContents, contentEngine, imageText
         case translationEnabled, translationSearchPrefix, translationContextMenu, translationShortcuts, translationProvider, translationLanguages
-        case displayScale, refreshRate, displayBrightness, displayProfiles
-        case performanceEnabled, cpuUsage, gpuUsage, memoryUsage, chipTemperature, networkSpeed, bluetoothBattery, performanceAlerts
+        case displayScale, refreshRate, displayBrightness, displayKeyboardControl, displayInputSource, displayProfiles
+        case performanceEnabled, cpuUsage, gpuUsage, memoryUsage, chipTemperature, networkSpeed, bluetoothBattery, listeningPorts, performanceAlerts
         case performanceMenuBarStyle, combinePerformanceProcessors, performanceRefreshInterval, performanceEffects
-        case lockMicrophone, toggleMicMute, autoSwitchInputSource, inputSourceIndicator, keepAwake, quitGuard
-        case clipboardEnabled, clipboardShortcuts, maxItems, clipboardMaxDays, recordImages, clipboardKeepDuplicates, clipboardStripTracking, clipboardSnippetVariables
+        case cleanerEnabled, cleanerDeletionMode, cleanerShortcut, cleanerEngine
+        case lockMicrophone, toggleMicMute, autoSwitchInputSource, inputSourceIndicator, keepAwake, presentationMode, presentationModeShortcut, quitGuard
+        case clipboardEnabled, clipboardPhoneShare, clipboardShortcuts, maxItems, clipboardMaxDays, recordImages, clipboardKeepDuplicates, clipboardStripTracking, clipboardSnippetVariables, clipboardSnippetExpansion
+        case clipboardHoverPreview, clipboardDefaultFilter, clipboardBatchSeparator
         case clipboardPastePlain, clipboardClickToPaste, clipboardKeepPlace, clipboardOpenPinned, clipboardRestorePreview
         case clipboardSyncEnabled, clipboardSyncDevices, clipboardSyncAutoWrite, clipboardSyncFiles, clipboardSyncManualPeers
         case clipboardPrivacy, clipboardExcludedApps, clipboardBackup, showInFinder, clearHistory
@@ -71,10 +77,11 @@ struct SettingsItem: Identifiable {
         case .clipboardSyncEnabled, .clipboardSyncDevices, .clipboardSyncAutoWrite,
              .clipboardSyncFiles, .clipboardSyncManualPeers:
             return .sync
-        case .clipboardEnabled, .clipboardShortcuts, .maxItems, .clipboardMaxDays,
+        case .clipboardEnabled, .clipboardPhoneShare, .clipboardShortcuts, .maxItems, .clipboardMaxDays,
              .recordImages, .clipboardKeepDuplicates, .clipboardStripTracking, .clipboardSnippetVariables,
-             .clipboardPastePlain, .clipboardClickToPaste, .clipboardKeepPlace, .clipboardOpenPinned,
-             .clipboardRestorePreview, .clipboardPrivacy, .clipboardExcludedApps,
+             .clipboardSnippetExpansion, .clipboardHoverPreview, .clipboardDefaultFilter, .clipboardBatchSeparator,
+             .clipboardPastePlain, .clipboardClickToPaste, .clipboardKeepPlace,
+             .clipboardOpenPinned, .clipboardRestorePreview, .clipboardPrivacy, .clipboardExcludedApps,
              .clipboardBackup, .showInFinder, .clearHistory:
             return .history
         default:
@@ -86,16 +93,38 @@ struct SettingsItem: Identifiable {
 extension SettingsItem {
     // keywords: 后面是搜索用的词，不是界面文字
     static let all: [SettingsItem] = [
+        .init(id: .captureEnabled, tab: .capture, title: "启用截图与贴图",
+              keywords: "截图 截屏 启用 开关 贴图 screenshot capture enable toggle"),
         .init(id: .captureShortcuts, tab: .capture, title: "截图快捷键",
               keywords: "截图 截屏 识别屏幕文字 取字 screenshot capture screen text ocr"),
+        .init(id: .captureDetectElements, tab: .capture, title: "智能识别界面元素",
+              keywords: "选区 元素 窗口 只框窗口 tab 自动识别 ui element window capture"),
+        .init(id: .captureKeyHints, tab: .capture, title: "显示快捷键提示浮卡",
+              keywords: "快捷键 提示 浮卡 key hints overlay f1 ?"),
+        .init(id: .captureHistory, tab: .capture, title: "保留最近截图历史",
+              keywords: "截图历史 回看 翻看 逗号 句号 capture history recent"),
+        .init(id: .captureColorFormat, tab: .capture, title: "取色默认格式",
+              keywords: "取色 放大镜 颜色 hex rgb hsl color picker format"),
+        .init(id: .captureScreenPins, tab: .capture, title: "桌面贴图（F3）",
+              keywords: "贴图 置顶 悬浮 桌面 f3 pin floating image text"),
+        .init(id: .captureScrolling, tab: .capture, title: "长截图（滚动拼接）",
+              keywords: "长截图 滚动 拼接 scrolling capture long screenshot"),
+        .init(id: .captureRecording, tab: .capture, title: "选区录屏 / GIF",
+              keywords: "录屏 录制 视频 mp4 gif 动图 screen record recording"),
+        .init(id: .captureRedaction, tab: .capture, title: "辅助打码（敏感信息识别）",
+              keywords: "打码 脱敏 隐私 手机号 邮箱 身份证 银行卡 密钥 ip redact privacy mask"),
+        .init(id: .captureCutout, tab: .capture, title: "一键抠图（去背景）",
+              keywords: "抠图 去背景 透明 png 主体 cutout remove background vision"),
+        .init(id: .captureBarcode, tab: .capture, title: "二维码 / 条码识别",
+              keywords: "二维码 条形码 扫码 识别 qr barcode scan"),
         .init(id: .captureSaveDirectory, tab: .capture, title: "默认保存目录",
               keywords: "截图 保存 文件夹 路径 快速保存 自动保存 screenshot save folder directory"),
         .init(id: .captureLogical1x, tab: .capture, title: "按 1x 逻辑尺寸复制",
               keywords: "retina hidpi 1x 缩放 缩小 复制 图片 太大 微信 飞书 logical size copy scale"),
         .init(id: .captureTogglePins, tab: .capture, title: "显隐全部贴图",
               keywords: "贴图 隐藏 显示 一键 快捷键 热键 pin toggle show hide shortcut"),
-        .init(id: .captureBeautifier, tab: .capture, title: "美化背景预设",
-              keywords: "美化 套壳 圆角 阴影 渐变 背景 beautify mockup frame shadow gradient preset"),
+        .init(id: .captureBeautifier, tab: .capture, title: "渐变背景美化",
+              keywords: "美化 套壳 圆角 阴影 渐变 背景 预设 beautify mockup frame shadow gradient preset"),
 
         .init(id: .fileSearchEnabled, tab: .fileSearch, title: "文件搜索",
               keywords: "everything 系统功能 系统搜索 口语搜索 system features system search 搜索文件 查找 找文件 ctrl 连按 双击 file search find spotlight"),
@@ -107,6 +136,12 @@ extension SettingsItem {
               keywords: "计算器 算术 时间戳 timestamp 进制 hex bin 单位换算 px rem gb 日期 时区 大写金额 uuid 密码 ip calculator unit convert"),
         .init(id: .searchOpenWindows, tab: .fileSearch, title: "搜索已打开窗口",
               keywords: "窗口 切换 跳转 标题 找窗口 open windows switch jump focus"),
+        .init(id: .searchSystemFeatures, tab: .fileSearch, title: "系统功能口语搜索",
+              keywords: "系统设置 口语 拼音 蓝牙 网络 任务管理器 system settings natural language search"),
+        .init(id: .systemQuickActions, tab: .fileSearch, title: "可执行系统快捷动作",
+              keywords: "快捷动作 锁屏 深色模式 桌面图标 清空废纸篓 重启访达 推出磁盘 quick actions lock screen dark mode eject"),
+        .init(id: .fileDialogJump, tab: .fileSearch, title: "打开/存储对话框快速跳转",
+              keywords: "文件对话框 打开 保存 另存为 跳转 open save panel dialog jump"),
 
         .init(id: .fileContents, tab: .fileSearch, title: "搜索文件内容",
               keywords: "内容 全文 正文 文字 word excel ppt pdf csv json txt markdown 文档 表格 content full text"),
@@ -138,6 +173,10 @@ extension SettingsItem {
               keywords: "赫兹 hz 高刷 144 120 60 流畅 帧率 refresh rate fps monitor screen"),
         .init(id: .displayBrightness, tab: .display, title: "外接屏亮度与音量",
               keywords: "亮度 音量 调光 外接显示器 ddc ci 硬件 调暗 brightness volume external monitor dimming"),
+        .init(id: .displayKeyboardControl, tab: .display, title: "外接屏键盘快捷键",
+              keywords: "外接显示器 快捷键 亮度 音量 f14 f15 媒体键 brightness volume media keys keyboard external display"),
+        .init(id: .displayInputSource, tab: .display, title: "外接屏输入源切换 (DDC/CI)",
+              keywords: "输入源 切换 ddc ci hdmi displayport dp usbc type-c input source switch monitor"),
         .init(id: .displayProfiles, tab: .display, title: "显示方案",
               keywords: "显示方案 预设 多屏 办公 投屏 切换 display profile preset layout"),
 
@@ -163,8 +202,18 @@ extension SettingsItem {
               keywords: "网络 速度 上传 下载 流量 宽带 network speed bandwidth upload download traffic"),
         .init(id: .bluetoothBattery, tab: .performance, title: "显示蓝牙外设电量",
               keywords: "蓝牙 耳机 airpods 鼠标 键盘 电量 电池 bluetooth battery peripheral"),
+        .init(id: .listeningPorts, tab: .performance, title: "显示本机监听端口",
+              keywords: "端口 监听 tcp 进程 占用 port listening network process"),
         .init(id: .performanceAlerts, tab: .performance, title: "资源与低电提醒",
               keywords: "通知 告警 警告 cpu 占用过高 内存紧张 低电量 alert notification warning threshold"),
+        .init(id: .cleanerEnabled, tab: .cleaner, title: "启用系统清理",
+              keywords: "系统清理 垃圾清理 卸载 应用瘦身 磁盘分析 构建产物 mole cleaner uninstall slim purge analyze"),
+        .init(id: .cleanerShortcut, tab: .cleaner, title: "打开系统清理快捷键",
+              keywords: "系统清理 快捷键 热键 cleaner shortcut hotkey"),
+        .init(id: .cleanerDeletionMode, tab: .cleaner, title: "默认清理方式",
+              keywords: "废纸篓 永久删除 清理 安全策略 deletion mode trash permanent"),
+        .init(id: .cleanerEngine, tab: .cleaner, title: "Mole CLI",
+              keywords: "mole 白名单 扫描目录 引擎 清理工具 whitelist purge paths engine"),
         .init(id: .autoSwitchInputSource, tab: .inputSource, title: "按应用自动切换输入法",
               keywords: "输入法 自动切换 中英文 记忆 规则 input source method keyboard switch app"),
         .init(id: .inputSourceIndicator, tab: .inputSource, title: "光标旁显示输入法浮标",
@@ -175,11 +224,17 @@ extension SettingsItem {
               keywords: "麦克风 静音 闭麦 开会 快捷键 mute mic microphone shortcut"),
         .init(id: .keepAwake, tab: .keepAwake, title: "防休眠与亮屏保持",
               keywords: "防休眠 保持亮屏 咖啡 熬夜 息屏 锁屏 电池 应用 自动亮屏 keep awake caffeinate sleep display"),
+        .init(id: .presentationMode, tab: .presentationMode, title: "演示/会议模式",
+              keywords: "演示模式 演示 会议 投屏 亮屏 贴图 隐藏桌面 静音 麦克风 暂停剪贴板 presentation meeting mode"),
+        .init(id: .presentationModeShortcut, tab: .presentationMode, title: "演示模式快捷键",
+              keywords: "演示 会议 快捷键 热键 presentation meeting shortcut hotkey"),
         .init(id: .quitGuard, tab: .quitGuard, title: "防误触退出",
               keywords: "防误触 退出 command q cmd+q 双按 双击 长按 排除 确认 quit guard slow quit confirm"),
 
         .init(id: .clipboardEnabled, tab: .clipboard, title: "剪贴板历史",
               keywords: "win+v option+v ⌥v command+v cmd+v ⌘v clipboard history 历史 粘贴 复制记录"),
+        .init(id: .clipboardPhoneShare, tab: .clipboard, title: "启用手机互传（扫码收发）",
+              keywords: "手机互传 二维码 扫码 局域网 传图 传文件 qr code phone share lan"),
         .init(id: .clipboardShortcuts, tab: .clipboard, title: "全局纯文本粘贴",
               keywords: "快捷键 呼出 剪贴板 纯文本 去格式 无格式 shortcut hotkey plain text puretext"),
         .init(id: .maxItems, tab: .clipboard, title: "最多保存",
@@ -194,6 +249,14 @@ extension SettingsItem {
               keywords: "链接 网址 净化 清理 追踪 utm spm fbclid url clean tracking strip"),
         .init(id: .clipboardSnippetVariables, tab: .clipboard, title: "片段动态变量展开",
               keywords: "片段 模板 动态变量 日期 时间 uuid clipboard snippet variable template date time"),
+        .init(id: .clipboardSnippetExpansion, tab: .clipboard, title: "全局快捷短语自动展开",
+              keywords: "短语 触发词 缩写 自动展开 文本扩展 模板 snippet trigger expansion prefix"),
+        .init(id: .clipboardHoverPreview, tab: .clipboard, title: "悬停预览浮窗",
+              keywords: "悬停 预览 浮窗 鼠标 滚选 hover preview popup"),
+        .init(id: .clipboardDefaultFilter, tab: .clipboard, title: "打开时默认显示栏",
+              keywords: "默认 分类 分组 记住上次 栏位 default open filter tab group"),
+        .init(id: .clipboardBatchSeparator, tab: .clipboard, title: "多选合并粘贴分隔符",
+              keywords: "合并 批量 多选 分隔符 换行 逗号 batch paste separator"),
         .init(id: .clipboardPastePlain, tab: .clipboard, title: "默认粘贴为纯文本",
               keywords: "纯文本 去格式 格式 plain text formatting shift enter"),
         .init(id: .clipboardClickToPaste, tab: .clipboard, title: "单击直接粘贴",

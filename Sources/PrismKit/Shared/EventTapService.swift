@@ -167,7 +167,7 @@ final class EventTapService {
     /// 在拦截线程上调用。
     private func createTap() -> Bool {
         let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .scrollWheel, .otherMouseDown]
-        let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
+        let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) } | (CGEventMask(1) << 14)
 
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
@@ -216,6 +216,9 @@ final class EventTapService {
             keyboard.cancelDoubleControl()
             return Unmanaged.passUnretained(event)
         default:
+            if type.rawValue == 14 {
+                return keyboard.handleSystemDefined(event: event)
+            }
             return Unmanaged.passUnretained(event)
         }
     }

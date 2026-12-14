@@ -7,12 +7,13 @@ import ImageIO
 import UniformTypeIdentifiers
 
 enum CaptureMode: Equatable {
-    case image, text
+    case image, text, translate
 
     var title: String {
         switch self {
         case .image: L("开始截图")
         case .text: L("识别屏幕文字")
+        case .translate: L("截图翻译")
         }
     }
 }

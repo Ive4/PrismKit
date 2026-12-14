@@ -182,6 +182,8 @@ struct SettingsView: View {
             CaptureSettingsView(
                 keyboard: $configStore.config.keyboard,
                 capture: $configStore.config.capture,
+                translationEnabled: configStore.config.translation.enabled,
+                translationCaptureShortcut: $configStore.config.translation.captureShortcut,
                 otherShortcuts: { configStore.config.otherGlobalShortcuts(excluding: $0) }
             )
         case .clipboard:
@@ -226,12 +228,26 @@ struct SettingsView: View {
                 config: $configStore.config.performance,
                 monitor: PerformanceMonitor.shared,
                 menuBarIconHidden: $configStore.config.general.hideMenuBarIcon,
+                cleanerEnabled: configStore.config.cleaner.enabled,
+                onOpenCleanerSettings: { selection.reveal(.cleanerEnabled, in: .cleaner) },
                 windowVisible: selection.windowVisible
+            )
+        case .cleaner:
+            CleanerSettingsPageView(
+                config: $configStore.config.cleaner,
+                controller: CleanerController.shared,
+                otherShortcuts: configStore.config.otherGlobalShortcuts(excluding: .openCleaner)
             )
         case .keepAwake:
             KeepAwakeSettingsView(
                 config: $configStore.config.enhancements,
                 keepAwake: KeepAwakeManager.shared
+            )
+        case .presentationMode:
+            PresentationModeSettingsView(
+                config: $configStore.config.enhancements,
+                presentation: PresentationModeManager.shared,
+                otherShortcuts: configStore.config.otherGlobalShortcuts(excluding: .togglePresentationMode)
             )
         case .quitGuard:
             QuitGuardSettingsView(

@@ -66,6 +66,12 @@ final class FocusInspector {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    /// 检测当前焦点是否位于密码框，用于阻止在安全输入控件触发自动文本展开。
+    func isSecureTextFieldFocused() -> Bool {
+        guard let element = focusedElement() else { return false }
+        return Self.string(element, kAXSubroleAttribute) == "AXSecureTextField"
+    }
+
     static func focusKind(of element: AXUIElement) -> FocusKind {
         guard let role = string(element, kAXRoleAttribute) else { return .unknown }
         if textRoles.contains(role) { return .text }

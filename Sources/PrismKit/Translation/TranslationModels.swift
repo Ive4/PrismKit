@@ -231,6 +231,8 @@ struct TranslationConfig: Codable, Equatable {
     var openShortcut: WinShortcut?
     /// 全局划词翻译快捷键（自动复制当前选中文本并翻译）
     var selectionShortcut: WinShortcut?
+    /// 全局截图翻译快捷键（框选区域识别文字并生成译文贴图）
+    var captureShortcut: WinShortcut?
     /// OpenAI 兼容接口地址
     var openAIBaseURL = "https://api.openai.com/v1"
     /// OpenAI 兼容模型名称
@@ -257,6 +259,7 @@ struct TranslationConfig: Codable, Equatable {
         secondaryTargetLanguage = secondary == .auto ? .en : secondary
         openShortcut = try? c.decodeIfPresent(WinShortcut.self, forKey: .openShortcut)
         selectionShortcut = try? c.decodeIfPresent(WinShortcut.self, forKey: .selectionShortcut)
+        captureShortcut = try? c.decodeIfPresent(WinShortcut.self, forKey: .captureShortcut)
         openAIBaseURL = c.value(.openAIBaseURL, default: d.openAIBaseURL)
         openAIModel = c.value(.openAIModel, default: d.openAIModel)
         openAIAPIKey = c.value(.openAIAPIKey, default: d.openAIAPIKey)

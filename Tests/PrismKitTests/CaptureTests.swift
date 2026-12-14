@@ -159,7 +159,7 @@ struct CaptureTests {
             let toolbar = try #require(canvas.subviews.compactMap { $0 as? CaptureToolbar }.first)
             toolbar.layoutSubtreeIfNeeded()
             let buttons = toolbar.subviews.compactMap { $0 as? NSButton }.filter { !$0.isHidden }
-            #expect(buttons.count == CaptureMark.Kind.allCases.count + 15 && canvas.bounds.contains(toolbar.frame))
+            #expect(buttons.count == CaptureMark.Kind.allCases.count + 17 && canvas.bounds.contains(toolbar.frame))
             #expect(buttons.contains { $0.accessibilityLabel() == CaptureMark.Kind.ellipse.title })
             for button in buttons { #expect(button.frame.width >= 26 && button.accessibilityLabel() != nil) }
             let redact = try #require(buttons.first { $0.accessibilityLabel() == CaptureMark.Kind.cover.title })
@@ -214,8 +214,8 @@ struct CaptureTests {
         let line = try #require(buttons.first { $0.accessibilityLabel() == CaptureMark.Kind.line.title })
         let copy = try #require(buttons.first { $0.accessibilityLabel() == L("复制图片（Enter）") })
         #expect(copy.frame.maxY < line.frame.minY)
-        let besideSecondRow = toolbar.convert(CGPoint(x: copy.frame.midX, y: line.frame.midY), to: toolbar.superview)
-        #expect(toolbar.hitTest(besideSecondRow) == nil)
+        let betweenRows = toolbar.convert(CGPoint(x: copy.frame.midX, y: (copy.frame.maxY + line.frame.minY) / 2), to: toolbar.superview)
+        #expect(toolbar.hitTest(betweenRows) == nil)
         toolbar.setPrimaryRowOnTop(false)
         #expect(line.frame.maxY < copy.frame.minY)
         toolbar.setPrimaryRowOnTop(true)

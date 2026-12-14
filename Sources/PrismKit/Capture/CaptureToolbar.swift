@@ -32,12 +32,24 @@ private final class CaptureToolbarCard: NSView {
     }
 }
 
+/// 控制截图工具栏上可选扩展功能按钮的可见性。
+struct CaptureToolCapabilities: Equatable {
+    var pin = true
+    var translate = true
+    var barcode = true
+    var redact = true
+    var scroll = true
+    var beautify = true
+    var cutout = true
+    var record = true
+}
+
 /// 截图的两组工具各有一张卡片，宽度不足时在各自卡片内换行。
 @MainActor
 final class CaptureToolbar: NSView {
     enum Action {
         case select, anchors, tool(CaptureMark.Kind), ruler, style, lineEnds, arrowHead
-        case ocr, barcode, redact, redactAll, scroll, beautify, record, undo, redo, pin, save, cancel, copy
+        case ocr, translate, barcode, redact, redactAll, scroll, beautify, cutout, record, undo, redo, pin, save, cancel, copy
     }
 
     private let document: Bool
@@ -66,6 +78,13 @@ final class CaptureToolbar: NSView {
     var changeLineMode: ((AnnotationLineMode) -> Void)?
     var changeRedactionStyle: ((CaptureRedaction.RedactionStyle) -> Void)?
     var onLayoutChanged: (() -> Void)?
+    var capabilities = CaptureToolCapabilities() {
+        didSet {
+            guard capabilities != oldValue else { return }
+            refit()
+            onLayoutChanged?()
+        }
+    }
 
     init(document: Bool = false) {
         self.document = document
@@ -122,11 +141,13 @@ final class CaptureToolbar: NSView {
             groups.append(secondaryTools.map(toolButton) + styleButtons)
             groups.append([button(.ruler, L("像素测量 (M)"), "ruler", keys: "M"),
                            button(.ocr, L("识别选区文字"), "doc.text.viewfinder", keys: "⇧C"),
+                           button(.translate, L("截图翻译"), "character.book.closed", keys: "⇧T"),
                            button(.barcode, L("识别二维码"), "qrcode.viewfinder"),
                            button(.redact, L("辅助打码"), "text.viewfinder"),
                            button(.redactAll, L("一键全部打码"), "checkmark.shield"),
                            button(.scroll, L("长截图（⌘L）"), "arrow.up.and.down.text.horizontal"),
                            button(.beautify, L("美化并复制"), "sparkles"),
+                           button(.cutout, L("一键抠图（去背景）"), "scissors"),
                            button(.record, L("录屏 / GIF"), "record.circle")])
         }
         for _ in groups.dropFirst() {
@@ -164,8 +185,19 @@ final class CaptureToolbar: NSView {
     private func shows(_ button: CaptureToolButton) -> Bool {
         if button === styleButton { return style != nil || (redactionActive && !styleOnly) }
         if button === endsButton || button === headButton { return lineStyle != nil && !styleOnly }
-        if case .redactAll = button.command { return !styleOnly && redactionActive }
-        return !styleOnly
+        guard !styleOnly else { return false }
+        switch button.command {
+        case .pin: return capabilities.pin
+        case .translate: return capabilities.translate
+        case .barcode: return capabilities.barcode
+        case .redact: return capabilities.redact
+        case .redactAll: return capabilities.redact && redactionActive
+        case .scroll: return capabilities.scroll
+        case .beautify: return capabilities.beautify
+        case .cutout: return capabilities.cutout
+        case .record: return capabilities.record
+        default: return true
+        }
     }
 
     func fit(within width: CGFloat) {
@@ -361,7 +393,7 @@ final class CaptureToolbar: NSView {
                 else if hasMarks { tip = L("先撤销标注，再开始长截图") }
                 else { tip = canScroll ? L("长截图（⌘L）") : L("请调整选区大小后再开始长截图") }
                 if button.toolTip != tip { button.toolTip = tip }
-            case .copy, .save, .pin, .ocr, .barcode, .beautify, .record:
+            case .copy, .save, .pin, .ocr, .translate, .barcode, .beautify, .cutout, .record:
                 let enabled = anchorStatus == nil
                 if button.isEnabled != enabled { button.isEnabled = enabled }
             case .style, .lineEnds, .arrowHead, .cancel: break

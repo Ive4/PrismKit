@@ -55,9 +55,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.onOpenTranslation = { [weak self] text, target, prefilled in
             self?.ensureTranslation().show(text: text, target: target, prefilledResult: prefilled)
         }
+        controller.onSystemAction = { [weak self] action in
+            MainActor.assumeIsolated { self?.runSystemQuickAction(action) }
+        }
         controller.applyConfig()
         _fileSearch = controller
         return controller
+    }
+
+    @MainActor private func runSystemQuickAction(_ action: SystemQuickAction) {
+        let deps = SystemActionDependencies(
+            toggleKeepAwake: {
+                if KeepAwakeManager.shared.manualMode == .off {
+                    KeepAwakeManager.shared.start(.indefinite)
+                } else {
+                    KeepAwakeManager.shared.stop()
+                }
+            },
+            togglePresentationMode: { [weak self] in
+                guard self?.configStore.config.enhancements.presentationModeEnabled == true else { return }
+                PresentationModeManager.shared.toggle()
+            },
+            toggleMicMute: {
+                _ = MicrophoneLocker.shared.toggleMute()
+            },
+            togglePins: { [weak self] in
+                guard let self,
+                      self.configStore.config.capture.enabled,
+                      self.configStore.config.capture.enableScreenPins else { return }
+                self.configureScreenPins()
+                _ = ScreenPins.shared.toggleAllVisibility()
+            },
+            startScreenshot: { [weak self] in
+                guard let self, self.configStore.config.capture.enabled else { return }
+                self.ensureScreenCapture().start(.image)
+            },
+            startCaptureTranslate: { [weak self] in
+                guard let self,
+                      self.configStore.config.capture.enabled,
+                      self.configStore.config.translation.enabled else { return }
+                self.ensureScreenCapture().start(.translate)
+            },
+            openPhoneShare: { [weak self] in
+                guard self?.configStore.config.clipboard.phoneShareEnabled == true else { return }
+                PhoneSharePresenter.showReceiveFromPhone()
+            },
+            openCleaner: { [weak self] in
+                guard self?.configStore.config.cleaner.enabled == true else { return }
+                CleanerWindowController.shared.show()
+            }
+        )
+        SystemActionExecutor.execute(action, dependencies: deps)
     }
 
     @MainActor private func ensureTranslation() -> TranslationController {
@@ -69,8 +117,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor private func configureScreenPins() {
+        ScreenPins.shared.captureConfig = { [weak self] in self?.configStore.config.capture ?? CaptureConfig() }
         ScreenPins.shared.copyAtLogical1x = { [weak self] in self?.configStore.config.capture.copyAtLogical1x ?? false }
         ScreenPins.shared.beautifierPreset = { [weak self] in self?.configStore.config.capture.beautifierPreset ?? "macOS" }
+        ScreenPins.shared.translationConfig = { [weak self] in self?.configStore.config.translation ?? TranslationConfig() }
+        ScreenPins.shared.onOpenTranslation = { [weak self] text, target in
+            self?.ensureTranslation().show(text: text, target: target)
+        }
     }
 
     @MainActor private func ensureScreenCapture() -> ScreenCaptureController {
@@ -81,8 +134,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let path = self?.configStore.config.capture.saveDirectory.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return path.isEmpty ? nil : URL(fileURLWithPath: path, isDirectory: true)
         })
+        controller.captureConfig = { [weak self] in self?.configStore.config.capture ?? CaptureConfig() }
+        controller.onColorFormatChanged = { [weak self] format in
+            guard let self, self.configStore.config.capture.defaultColorFormat != format else { return }
+            self.configStore.config.capture.defaultColorFormat = format
+        }
+        controller.onWindowsOnlyChanged = { [weak self] windowsOnly in
+            let detect = !windowsOnly
+            guard let self, self.configStore.config.capture.detectUIElements != detect else { return }
+            self.configStore.config.capture.detectUIElements = detect
+        }
+        controller.onHideKeyHintsChanged = { [weak self] hidden in
+            let show = !hidden
+            guard let self, self.configStore.config.capture.showKeyHints != show else { return }
+            self.configStore.config.capture.showKeyHints = show
+        }
         controller.copyAtLogical1x = { [weak self] in self?.configStore.config.capture.copyAtLogical1x ?? false }
         controller.beautifierPreset = { [weak self] in self?.configStore.config.capture.beautifierPreset ?? "macOS" }
+        controller.translationConfig = { [weak self] in self?.configStore.config.translation ?? TranslationConfig() }
+        controller.onOpenTranslation = { [weak self] text, target, prefilled in
+            self?.ensureTranslation().show(text: text, target: target, prefilledResult: prefilled)
+        }
+        controller.applyConfig(configStore.config.capture)
         configureScreenPins()
         _screenCapture = controller
         return controller
@@ -106,6 +179,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         environment.start()
+        PresentationModeManager.shared.configure(
+            configProvider: { [weak self] in
+                self?.configStore.config.enhancements ?? SystemEnhancementsConfig()
+            },
+            clipboardIsPaused: { [weak self] in
+                self?._clipboard?.isRecordingPaused ?? false
+            },
+            setClipboardPaused: { [weak self] paused in
+                guard let self, self.configStore.config.clipboard.enabled else { return }
+                self.ensureClipboard().setRecordingPaused(paused)
+            }
+        )
 
         let keyboard = KeyboardEngine(config: configStore.snapshot, environment: environment) { [weak self] command in
             self?.run(command)
@@ -202,6 +287,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.ensureTranslation().show()
             }
         })
+        appObservers.append(NotificationCenter.default.addObserver(forName: .startCapture, object: nil, queue: .main) { [weak self] note in
+            MainActor.assumeIsolated {
+                guard let self, self.configStore.config.capture.enabled,
+                      let mode = note.userInfo?["mode"] as? CaptureMode else { return }
+                if mode == .translate && !self.configStore.config.translation.enabled { return }
+                if let delay = note.userInfo?["delay"] as? Int, delay > 0 {
+                    self.ensureScreenCapture().startDelayed(mode, seconds: delay)
+                } else {
+                    self.ensureScreenCapture().start(mode)
+                }
+            }
+        })
+        appObservers.append(NotificationCenter.default.addObserver(forName: .openPhoneShare, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.configStore.config.clipboard.phoneShareEnabled else { return }
+                PhoneSharePresenter.showReceiveFromPhone()
+            }
+        })
+        appObservers.append(NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if self.configStore.config.display.keyboardBrightnessControlEnabled
+                    || self.configStore.config.display.keyboardVolumeControlEnabled {
+                    DisplayExternalController.shared.refreshKnownExternalDisplays()
+                }
+            }
+        })
 
         applyConfig(configStore.config)
         startEventTapsIfPossible()
@@ -258,6 +370,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appObservers.removeAll()
         eventTaps?.stop()
         PerformanceMonitor.shared.stop()
+        if PresentationModeManager.isInstantiated {
+            PresentationModeManager.shared.deactivateIfNeeded(synchronous: true)
+        }
         if MicrophoneLocker.isInstantiated { MicrophoneLocker.shared.stop() }
         if InputSourceSwitcher.isInstantiated { InputSourceSwitcher.shared.stop() }
         if KeepAwakeManager.isInstantiated { KeepAwakeManager.shared.stop() }
@@ -319,15 +434,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .openSettings:
             refreshPermissionsNow()
             settingsWindow.show()
+        case .openCleaner:
+            guard configStore.config.cleaner.enabled else { return }
+            CleanerWindowController.shared.show()
         case .finishScrollingCapture:
             _screenCapture?.finishScrolling()
         case .cancelScrollingCapture:
             _screenCapture?.cancelScrolling()
         case .capture(let mode):
+            guard configStore.config.capture.enabled else { return }
+            if mode == .translate && !configStore.config.translation.enabled { return }
             ensureScreenCapture().start(mode)
         case .toggleMicrophoneMute:
             MicrophoneLocker.shared.toggleMute()
+        case .togglePresentationMode:
+            guard configStore.config.enhancements.presentationModeEnabled else { return }
+            PresentationModeManager.shared.toggle()
         case .toggleAllPins:
+            guard configStore.config.capture.enabled, configStore.config.capture.enableScreenPins else { return }
             configureScreenPins()
             _ = ScreenPins.shared.toggleAllVisibility()
         case .openTranslation:
@@ -338,6 +462,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ensureTranslation().translateSelection()
         case .quitGuardHint(let appName, let mode):
             EnhancementHUD.shared.show(symbol: "command", text: QuitGuard.hintText(appName: appName, mode: mode), duration: 1.1)
+        case .adjustExternalBrightness(let displayID, let delta):
+            DisplayExternalController.shared.adjustBrightness(displayID: displayID, delta: delta, configStore: configStore)
+        case .adjustExternalVolume(let displayID, let delta):
+            DisplayExternalController.shared.adjustVolume(displayID: displayID, delta: delta)
+        case .toggleExternalMute(let displayID):
+            DisplayExternalController.shared.toggleMute(displayID: displayID)
+        case .expandSnippet(let itemID, let triggerLength):
+            ensureClipboard().expandSnippet(itemID: itemID, triggerLength: triggerLength)
         }
     }
 
@@ -346,6 +478,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ensureClipboard().applyConfig()
         } else {
             _clipboard?.applyConfig()
+        }
+        if !config.clipboard.phoneShareEnabled {
+            PhoneSharePresenter.stopAll()
+        }
+        _screenCapture?.applyConfig(config.capture)
+        if !config.enhancements.presentationModeEnabled,
+           PresentationModeManager.isInstantiated,
+           PresentationModeManager.shared.isActive {
+            PresentationModeManager.shared.deactivate()
+        }
+        if !config.cleaner.enabled {
+            CleanerWindowController.shared.closeIfVisible()
         }
         let needsLocalFileSearch = config.fileSearch.enabled
             && config.fileSearch.activated
@@ -357,9 +501,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if config.translation.enabled && config.translation.contextMenuEnabled || _translation != nil {
             ensureTranslation().applyConfig()
         }
-        if config.enhancements.lockMicrophoneEnabled || MicrophoneLocker.isInstantiated {
+        let presentationLockMic = PresentationModeManager.isInstantiated
+            && PresentationModeManager.shared.isActive
+            && config.enhancements.presentationMicBehavior == .forceLock
+        if config.enhancements.lockMicrophoneEnabled || presentationLockMic || MicrophoneLocker.isInstantiated {
             MicrophoneLocker.shared.apply(
-                enabled: config.enhancements.lockMicrophoneEnabled,
+                enabled: config.enhancements.lockMicrophoneEnabled || presentationLockMic,
                 targetUID: config.enhancements.lockedMicrophoneUID
             )
         }
@@ -379,6 +526,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if !config.display.softwareDimLevels.isEmpty || DisplaySoftwareDimmer.isInstantiated {
             DisplaySoftwareDimmer.shared.applyLevels(config.display.softwareDimLevels)
+        }
+        if config.display.keyboardBrightnessControlEnabled || config.display.keyboardVolumeControlEnabled {
+            DisplayExternalController.shared.refreshKnownExternalDisplays()
         }
         Updater.shared.setAutomatic(config.update.automatic)
         schedulePermissionTimer()

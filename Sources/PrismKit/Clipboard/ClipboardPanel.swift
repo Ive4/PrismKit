@@ -90,6 +90,10 @@ final class ClipboardPanelModel: ObservableObject {
     @Published var keepPlaceOnPaste = false
     var keepDuplicates = false
     var enableSnippetVariables = true
+    @Published var phoneShareEnabled = true
+    @Published var enableCutout = true
+    @Published var enableBarcodeScan = true
+    @Published var enableScreenPins = true
     @Published var batchSeparator: ClipboardBatchSeparator = .newline
     @Published var defaultOpenFilter = "all"
     @Published private(set) var syncRunning = false
@@ -132,6 +136,15 @@ final class ClipboardPanelModel: ObservableObject {
     @Published private var noteItem: ClipboardItem?
     @Published var noteDraft = ""
     @Published var noteColorDraft: ClipboardNoteColor?
+    @Published private var triggerItem: ClipboardItem?
+    @Published var triggerDraft = "" {
+        didSet {
+            if triggerDraft != oldValue && triggerError != nil {
+                triggerError = nil
+            }
+        }
+    }
+    @Published var triggerError: String?
     @Published private(set) var editingTextItemID: UUID?
     @Published var textDraft = ""
     @Published private(set) var groupEditorMode: GroupEditorMode?
@@ -161,6 +174,7 @@ final class ClipboardPanelModel: ObservableObject {
     var onReplaceWithTransform: (ClipboardItem, ClipboardTransformKind) -> Void = { _, _ in }
     var onPhoneShare: (ClipboardItem) -> Void = { _ in }
     var onRecognizeBarcode: (ClipboardItem) -> Void = { _ in }
+    var onCutoutImage: (ClipboardItem) -> Void = { _ in }
     var onCopyCompressedJPEG: (ClipboardItem) -> Void = { _ in }
     var onCopyLogical1x: (ClipboardItem) -> Void = { _ in }
     var onSaveToDownloads: (ClipboardItem) -> Void = { _ in }
@@ -277,6 +291,9 @@ final class ClipboardPanelModel: ObservableObject {
         noteItem = nil
         noteDraft = ""
         noteColorDraft = nil
+        triggerItem = nil
+        triggerDraft = ""
+        triggerError = nil
         groupEditorMode = nil
         groupDraft = ""
         clearBatch()
@@ -503,6 +520,8 @@ final class ClipboardPanelModel: ObservableObject {
             cancelEditText()
         } else if isEditingNote {
             cancelNote()
+        } else if isEditingTrigger {
+            cancelTrigger()
         } else if isEditingGroup {
             cancelGroupEditor()
         } else if isPreviewOpen {
@@ -598,12 +617,14 @@ final class ClipboardPanelModel: ObservableObject {
     // MARK: - 备注与文字编辑
 
     var isEditingNote: Bool { noteItem != nil }
+    var isEditingTrigger: Bool { triggerItem != nil }
     var isEditingText: Bool { editingTextItemID != nil }
     var isEditingGroup: Bool { groupEditorMode != nil }
-    var isModalInputActive: Bool { isEditingNote || isEditingGroup || isEditingText }
+    var isModalInputActive: Bool { isEditingNote || isEditingTrigger || isEditingGroup || isEditingText }
 
     func beginNote(_ item: ClipboardItem) {
         guard !isEditingNote else { return }
+        cancelTrigger()
         cancelEditText()
         cancelGroupEditor()
         setPreviewOpen(false)
@@ -631,9 +652,48 @@ final class ClipboardPanelModel: ObservableObject {
         focusToken += 1
     }
 
+    func beginTrigger(_ item: ClipboardItem) {
+        guard item.kind == .text, !item.isMasked else { return }
+        cancelNote()
+        cancelEditText()
+        cancelGroupEditor()
+        setPreviewOpen(false)
+        select(item)
+        hoveredID = nil
+        triggerDraft = item.snippetTrigger ?? ""
+        triggerError = nil
+        triggerItem = item
+        focusToken += 1
+    }
+
+    func saveTrigger() {
+        guard let item = triggerItem else { return }
+        let current = store.items.first(where: { $0.id == item.id }) ?? item
+        switch store.setSnippetTrigger(triggerDraft, for: current.id) {
+        case .success(let saved):
+            cancelTrigger()
+            if let saved {
+                showFeedback(L("已绑定触发词 %@", saved))
+            } else {
+                showFeedback(L("已清除触发词"))
+            }
+        case .failure(let error):
+            triggerError = error.localizedDescription
+        }
+    }
+
+    func cancelTrigger() {
+        guard triggerItem != nil else { return }
+        triggerItem = nil
+        triggerDraft = ""
+        triggerError = nil
+        focusToken += 1
+    }
+
     func beginEditText(_ item: ClipboardItem) {
         guard item.kind == .text, !item.isMasked, let text = item.text else { return }
         cancelNote()
+        cancelTrigger()
         cancelGroupEditor()
         select(item)
         textDraft = text
@@ -682,6 +742,7 @@ final class ClipboardPanelModel: ObservableObject {
 
     func beginCreateGroup(for ids: [UUID]) {
         cancelNote()
+        cancelTrigger()
         cancelEditText()
         groupDraft = ""
         groupEditorMode = .create(assignItemIDs: ids)
@@ -690,6 +751,7 @@ final class ClipboardPanelModel: ObservableObject {
 
     func beginRenameGroup(_ group: ClipboardGroup) {
         cancelNote()
+        cancelTrigger()
         cancelEditText()
         groupDraft = group.name
         groupEditorMode = .rename(group.id)
@@ -702,6 +764,7 @@ final class ClipboardPanelModel: ObservableObject {
             return
         }
         cancelNote()
+        cancelTrigger()
         cancelEditText()
         groupDraft = ""
         groupEditorMode = .find
@@ -913,18 +976,18 @@ struct ClipboardPanelView: View {
                 footer
             } else {
                 searchBar
-                filters.disabled(model.isEditingNote || model.isEditingGroup)
+                filters.disabled(model.isEditingNote || model.isEditingTrigger || model.isEditingGroup)
             }
             ClipboardDivider()
             if model.results.isEmpty {
                 emptyState
             } else {
-                ClipboardHistoryList(model: model, isDisabled: model.isEditingNote || model.isEditingGroup)
+                ClipboardHistoryList(model: model, isDisabled: model.isEditingNote || model.isEditingTrigger || model.isEditingGroup)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             ClipboardDivider()
             if model.opensAbove {
-                filters.disabled(model.isEditingNote || model.isEditingGroup)
+                filters.disabled(model.isEditingNote || model.isEditingTrigger || model.isEditingGroup)
                 searchBar
             } else {
                 footer
@@ -937,6 +1000,8 @@ struct ClipboardPanelView: View {
             Group {
                 if model.isEditingNote {
                     noteEditor
+                } else if model.isEditingTrigger {
+                    triggerEditor
                 } else if model.isEditingGroup {
                     groupEditor
                 } else {
@@ -1035,6 +1100,31 @@ struct ClipboardPanelView: View {
             }
             RowButton(symbol: "checkmark", help: L("保存备注")) { model.saveNote() }
             RowButton(symbol: "xmark", help: L("取消")) { model.cancelNote() }
+        }
+    }
+
+    private var triggerEditor: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "bolt.fill")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(model.triggerError != nil ? Color.red : Color.accentColor)
+            SearchField(
+                text: $model.triggerDraft,
+                placeholder: L("触发词（如 ;mail，留空清除）"),
+                focusToken: model.focusToken,
+                onMove: { _ in },
+                onSubmit: { model.saveTrigger() },
+                onCancel: { model.cancelTrigger() }
+            )
+            .accessibilityLabel(L("设置快捷触发词"))
+            if let err = model.triggerError {
+                Text(err)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.red)
+                    .lineLimit(1)
+            }
+            RowButton(symbol: "checkmark", help: L("保存触发词")) { model.saveTrigger() }
+            RowButton(symbol: "xmark", help: L("取消")) { model.cancelTrigger() }
         }
     }
 
@@ -1701,6 +1791,9 @@ struct ClipboardRow: View {
             if !inGroupView, let group = model.store.group(for: item.groupID) {
                 ClipboardBadgePill(text: group.name, tint: .accentColor)
             }
+            if !item.isMasked, let trigger = item.snippetTrigger, !trigger.isEmpty {
+                ClipboardBadgePill(text: trigger, tint: .purple)
+            }
             if keepPlaceOnPaste, item.lastPasted != nil {
                 Image(systemName: "checkmark.circle.fill")
                     .font(.system(size: 10))
@@ -1811,21 +1904,39 @@ struct ClipboardRow: View {
             }
             if item.kind == .image {
                 Button(L("复制图中文字")) { model.copyImageText(item) }
-                Button(L("识别图中二维码")) { model.onRecognizeBarcode(item) }
+                if model.enableBarcodeScan {
+                    Button(L("识别图中二维码")) { model.onRecognizeBarcode(item) }
+                }
+                if model.enableCutout {
+                    Button(L("一键抠图（去背景）")) { model.onCutoutImage(item) }
+                }
                 Button(L("压缩为轻量 JPG 复制")) { model.onCopyCompressedJPEG(item) }
                 Button(L("按 1x 尺寸复制")) { model.onCopyLogical1x(item) }
                 Button(L("编辑标注…")) { model.onEditImage(item) }
-                Button(L("贴到屏幕")) { model.onFloat(item) }
-                Button(L("扫码传手机")) { model.onPhoneShare(item) }
+                if model.enableScreenPins {
+                    Button(L("贴到屏幕")) { model.onFloat(item) }
+                }
+                if model.phoneShareEnabled {
+                    Button(L("扫码传手机")) { model.onPhoneShare(item) }
+                }
             } else if item.isImageFilesOnly {
                 if item.fileCount == 1 {
-                    Button(L("识别图中二维码")) { model.onRecognizeBarcode(item) }
+                    if model.enableBarcodeScan {
+                        Button(L("识别图中二维码")) { model.onRecognizeBarcode(item) }
+                    }
+                    if model.enableCutout {
+                        Button(L("一键抠图（去背景）")) { model.onCutoutImage(item) }
+                    }
                     Button(L("压缩为轻量 JPG 复制")) { model.onCopyCompressedJPEG(item) }
                     Button(L("按 1x 尺寸复制")) { model.onCopyLogical1x(item) }
                     Button(L("编辑标注…")) { model.onEditImage(item) }
-                    Button(L("扫码传手机")) { model.onPhoneShare(item) }
+                    if model.phoneShareEnabled {
+                        Button(L("扫码传手机")) { model.onPhoneShare(item) }
+                    }
                 }
-                Button(L("贴到屏幕")) { model.onFloat(item) }
+                if model.enableScreenPins {
+                    Button(L("贴到屏幕")) { model.onFloat(item) }
+                }
             } else if item.kind == .text {
                 if !item.isMasked {
                     let transformActions = ClipboardTransforms.availableActions(for: item.text ?? "")
@@ -1841,12 +1952,18 @@ struct ClipboardRow: View {
                         }
                     }
                     Button(L("修改文字…")) { model.beginEditText(item) }
-                    Button(L("贴到屏幕")) { model.onFloatText(item) }
-                    Button(L("扫码传手机")) { model.onPhoneShare(item) }
+                    Button(item.snippetTrigger == nil ? L("设置快捷触发词…") : L("编辑快捷触发词…")) { model.beginTrigger(item) }
+                    if model.enableScreenPins {
+                        Button(L("贴到屏幕")) { model.onFloatText(item) }
+                    }
+                    if model.phoneShareEnabled {
+                        Button(L("扫码传手机")) { model.onPhoneShare(item) }
+                    }
                 }
                 Button(!isBatchSelected ? L("加入合并粘贴") : L("从合并粘贴移除")) { model.toggleBatch(item) }
             } else if item.kind == .files && !item.isPendingRemoteFiles && item.fileCount == 1,
-                      let singleURL = item.fileURLs?.first, !singleURL.hasDirectoryPath {
+                      let singleURL = item.fileURLs?.first, !singleURL.hasDirectoryPath,
+                      model.phoneShareEnabled {
                 Button(L("扫码传手机")) { model.onPhoneShare(item) }
             }
         }

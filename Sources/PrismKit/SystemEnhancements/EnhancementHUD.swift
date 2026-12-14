@@ -19,9 +19,10 @@ final class EnhancementHUD {
     /// - Parameters:
     ///   - symbol: SF Symbol 名称。
     ///   - text: 简短提示文字。
+    ///   - progress: 可选进度条（0...1），传 nil 时不显示进度条。
     ///   - point: 可选屏幕坐标锚点（AppKit 全局坐标，左上角对齐）；传 nil 时默认居中偏上显示在指针所在屏幕。
     ///   - duration: 自动淡出前的停留时长（秒）。
-    func show(symbol: String, text: String, at point: NSPoint? = nil, duration: TimeInterval = 1.0) {
+    func show(symbol: String, text: String, progress: Double? = nil, at point: NSPoint? = nil, duration: TimeInterval = 1.0) {
         guard !text.isEmpty || !symbol.isEmpty else { return }
 
         showToken &+= 1
@@ -30,7 +31,7 @@ final class EnhancementHUD {
         dismissWork = nil
 
         let (panel, content) = ensurePanel()
-        content.configure(symbol: symbol, text: text)
+        content.configure(symbol: symbol, text: text, progress: progress)
         let size = content.preferredSize
 
         let refPoint = point ?? NSEvent.mouseLocation
@@ -140,12 +141,18 @@ private final class HUDPanel: NSPanel {
 private final class HUDContentView: NSVisualEffectView {
     private let iconView = NSImageView()
     private let label = NSTextField(labelWithString: "")
+    private let progressTrack = NSView()
+    private let progressFill = NSView()
+    private var progressValue: Double?
 
     private static let horizontalPadding: CGFloat = 12
     private static let verticalPadding: CGFloat = 6
     private static let iconTextSpacing: CGFloat = 6
     private static let iconSize: CGFloat = 15
     private static let maxLabelWidth: CGFloat = 340
+    private static let progressSpacing: CGFloat = 8
+    private static let progressWidth: CGFloat = 68
+    private static let progressHeight: CGFloat = 5
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -162,8 +169,16 @@ private final class HUDContentView: NSVisualEffectView {
         label.maximumNumberOfLines = 1
         label.lineBreakMode = .byTruncatingTail
 
+        progressTrack.wantsLayer = true
+        progressTrack.layer?.cornerRadius = Self.progressHeight / 2
+        progressTrack.isHidden = true
+        progressFill.wantsLayer = true
+        progressFill.layer?.cornerRadius = Self.progressHeight / 2
+        progressTrack.addSubview(progressFill)
+
         addSubview(iconView)
         addSubview(label)
+        addSubview(progressTrack)
         updateLayerStyle()
     }
 
@@ -172,7 +187,7 @@ private final class HUDContentView: NSVisualEffectView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configure(symbol: String, text: String) {
+    func configure(symbol: String, text: String, progress: Double? = nil) {
         if !symbol.isEmpty,
            let base = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
             let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
@@ -184,12 +199,20 @@ private final class HUDContentView: NSVisualEffectView {
         }
         label.stringValue = text
         label.isHidden = text.isEmpty
+        if let progress, progress.isFinite {
+            progressValue = min(1, max(0, progress))
+            progressTrack.isHidden = false
+        } else {
+            progressValue = nil
+            progressTrack.isHidden = true
+        }
         needsLayout = true
     }
 
     var preferredSize: NSSize {
         let hasIcon = !iconView.isHidden && iconView.image != nil
         let hasText = !label.isHidden && !label.stringValue.isEmpty
+        let hasProgress = progressValue != nil
         let textSize = hasText ? label.intrinsicContentSize : .zero
         let clampedTextWidth = min(ceil(textSize.width), Self.maxLabelWidth)
         let textHeight = hasText ? ceil(textSize.height) : Self.iconSize
@@ -199,6 +222,10 @@ private final class HUDContentView: NSVisualEffectView {
         if hasIcon { contentWidth += Self.iconSize }
         if hasIcon && hasText { contentWidth += Self.iconTextSpacing }
         if hasText { contentWidth += clampedTextWidth }
+        if hasProgress {
+            if hasIcon || hasText { contentWidth += Self.progressSpacing }
+            contentWidth += Self.progressWidth
+        }
 
         return NSSize(width: max(height, contentWidth), height: height)
     }
@@ -209,6 +236,7 @@ private final class HUDContentView: NSVisualEffectView {
 
         let hasIcon = !iconView.isHidden && iconView.image != nil
         let hasText = !label.isHidden && !label.stringValue.isEmpty
+        let hasProgress = progressValue != nil
         var cursorX = Self.horizontalPadding
 
         if hasIcon {
@@ -218,10 +246,21 @@ private final class HUDContentView: NSVisualEffectView {
         }
         if hasText {
             let textSize = label.intrinsicContentSize
-            let textWidth = min(ceil(textSize.width), max(0, bounds.width - cursorX - Self.horizontalPadding))
+            let reservedProgress = hasProgress ? (Self.progressSpacing + Self.progressWidth) : 0
+            let textWidth = min(ceil(textSize.width), max(0, bounds.width - cursorX - Self.horizontalPadding - reservedProgress))
             let textHeight = ceil(textSize.height)
             let y = ((bounds.height - textHeight) * 0.5).rounded()
             label.frame = NSRect(x: cursorX, y: y, width: textWidth, height: textHeight)
+            cursorX += textWidth
+        }
+        if let value = progressValue {
+            if hasIcon || hasText {
+                cursorX += Self.progressSpacing
+            }
+            let y = ((bounds.height - Self.progressHeight) * 0.5).rounded()
+            progressTrack.frame = NSRect(x: cursorX, y: y, width: Self.progressWidth, height: Self.progressHeight)
+            let fillWidth = max(value > 0.001 ? Self.progressHeight : 0, (Self.progressWidth * CGFloat(value)).rounded())
+            progressFill.frame = NSRect(x: 0, y: 0, width: min(Self.progressWidth, fillWidth), height: Self.progressHeight)
         }
     }
 
@@ -236,6 +275,8 @@ private final class HUDContentView: NSVisualEffectView {
         layer?.borderWidth = 0.75
         effectiveAppearance.performAsCurrentDrawingAppearance {
             self.layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.14).cgColor
+            self.progressTrack.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.15).cgColor
+            self.progressFill.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
         }
     }
 }

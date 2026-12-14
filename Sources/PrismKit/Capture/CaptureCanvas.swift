@@ -91,6 +91,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         bar.changeLineStyle = { [weak self] style in self?.changeLineStyle(style) }
         bar.changeLineMode = { [weak self] mode in self?.changeLineMode(mode) }
         bar.changeRedactionStyle = { [weak self] style in self?.changeRedactionStyle(style) }
+        bar.capabilities = capabilities
         if !isDocument {
             bar.isHidden = true
             addSubview(bar, positioned: .above, relativeTo: dimensions)
@@ -163,6 +164,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     var onPointerEntered: (() -> Void)?
     var onCopy: (() -> Void)?
     var onCopyText: (() -> Void)?
+    var onTranslate: (() -> Void)?
     var onCopyColor: (() -> Void)?
     var canSampleDisplay: (() -> Bool)?
     var onNudgePointer: ((_ dx: Int, _ dy: Int) -> Void)?
@@ -171,6 +173,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     var onScrollCapture: (() -> Void)?
     var onBarcode: (() -> Void)?
     var onBeautify: (() -> Void)?
+    var onCutout: (() -> Void)?
     var onRecord: (() -> Void)?
     var onCancel: (() -> Void)?
     var onRestoreRegion: ((_ backward: Bool) -> Void)?
@@ -182,6 +185,13 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     var onSizePresetsChanged: (([CaptureSizePreset]) -> Void)?
     var onKeyHintsHiddenChanged: ((Bool) -> Void)?
     var onStepCaptureHistory: ((_ older: Bool) -> Void)?
+    var capabilities = CaptureToolCapabilities() {
+        didSet {
+            guard capabilities != oldValue else { return }
+            loadedToolbar?.capabilities = capabilities
+            if selection != nil { refresh() }
+        }
+    }
 
     init(photo: CaptureImage, mode: CaptureMode, windowRects: [CGRect], windowTargets: [CaptureWindowTarget] = [],
          document: CaptureAnnotations? = nil, canRestore: Bool = false, keyboardCursorScale: CGFloat? = nil) {
@@ -198,9 +208,14 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             ? windowRects.enumerated().map { CaptureWindowTarget.synthetic($0.element, id: CGWindowID($0.offset + 1)) }
             : windowTargets
         self.windowRects = self.windowTargets.map(\.localRect)
-        var text = mode == .text
-            ? L("拖选文字或点选区域，松开即复制 · 滚轮切层级 · Tab 仅框窗口 · Esc 取消")
-            : L("拖选或点选区域 · 滚轮切层级 · Tab 仅框窗口 · WASD 微调 · P 锚点 · Esc 取消")
+        var text: String = switch mode {
+        case .text:
+            L("拖选文字或点选区域，松开即复制 · 滚轮切层级 · Tab 仅框窗口 · Esc 取消")
+        case .translate:
+            L("拖选或点选区域，松开即翻译并贴图 · 滚轮切层级 · Tab 仅框窗口 · Esc 取消")
+        case .image:
+            L("拖选或点选区域 · 滚轮切层级 · Tab 仅框窗口 · WASD 微调 · P 锚点 · Esc 取消")
+        }
         if canRestore, mode == .image { text += L(" · R 恢复上次选区") }
         selectionHint = text
         super.init(frame: photo.bounds)
@@ -605,7 +620,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
                 dimensionsFit = true
             }
         }
-        dimensions.isHidden = !dimensionsFit || mode == .text || isEditingText || redaction != nil || anchorPoints != nil || isEditingSize
+        dimensions.isHidden = !dimensionsFit || mode != .image || isEditingText || redaction != nil || anchorPoints != nil || isEditingSize
         if !isDocument, let pop = loadedSizePopover, !pop.isHidden {
             let popSize = pop.frame.size
             let anchorRect = selection ?? pointer.map { CGRect(x: $0.x, y: $0.y, width: 1, height: 1) } ?? CGRect(x: bounds.midX, y: bounds.midY, width: 1, height: 1)
@@ -692,17 +707,20 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             rows.append(.init(keys: ["Esc"], label: L("退出当前工具")))
             return rows
         }
-        return [
+        var rows: [CaptureKeyHintsView.Row] = [
             .init(keys: ["1–9"], label: L("标注工具")),
             .init(keys: ["M"], label: L("像素测量")),
             .init(keys: ["F"], label: L("尺寸 / 锁比例")),
             .init(keys: ["⇧C"], label: L("识别选区文字")),
             .init(keys: ["Enter"], label: L("复制图片")),
             .init(keys: ["⌘S"], label: L("保存（⇧⌘S 另存为）")),
-            .init(keys: ["F3"], label: L("贴到屏幕")),
-            .init(keys: ["H"], label: toolbarHidden ? L("显示工具栏") : L("隐藏工具栏")),
-            .init(keys: ["Esc"], label: L("重新选区")),
         ]
+        if capabilities.pin {
+            rows.append(.init(keys: ["F3"], label: L("贴到屏幕")))
+        }
+        rows.append(.init(keys: ["H"], label: toolbarHidden ? L("显示工具栏") : L("隐藏工具栏")))
+        rows.append(.init(keys: ["Esc"], label: L("重新选区")))
+        return rows
     }
 
     private func updateKeyHints(activelyDragging: Bool) {
@@ -2022,7 +2040,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         if selection == nil { updateHoverChain(at: p, preserveLevel: false) }
         refresh()
         cursor(at: p).set()
-        if mode == .text, selection != nil { onCopy?() }
+        if (mode == .text || mode == .translate), selection != nil { onCopy?() }
     }
     override func rightMouseDown(with event: NSEvent) {
         stepBack(fromRightClick: true)
@@ -2484,24 +2502,40 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             }
         case .style, .lineEnds, .arrowHead: return
         case .ocr: onCopyText?(); return
-        case .barcode: onBarcode?(); return
+        case .translate:
+            guard capabilities.translate else { return }
+            onTranslate?(); return
+        case .barcode:
+            guard capabilities.barcode else { return }
+            onBarcode?(); return
         case .redact:
+            guard capabilities.redact else { return }
             isMeasuring = false
             liveMeasurement = nil
             toggleRedaction()
         case .redactAll:
+            guard capabilities.redact else { return }
             isMeasuring = false
             liveMeasurement = nil
             applyAllRedactions()
-        case .beautify: onBeautify?(); return
-        case .record: onRecord?(); return
+        case .beautify:
+            guard capabilities.beautify else { return }
+            onBeautify?(); return
+        case .cutout:
+            guard capabilities.cutout else { return }
+            onCutout?(); return
+        case .record:
+            guard capabilities.record else { return }
+            onRecord?(); return
         case .undo: restoreEdit(annotations.undo())
         case .redo: restoreEdit(annotations.redo())
         case .copy: onCopy?(); return
         case .scroll:
-            if canScroll { onScrollCapture?() }
+            if canScroll && capabilities.scroll { onScrollCapture?() }
             return
-        case .pin: onPin?(); return
+        case .pin:
+            guard capabilities.pin else { return }
+            onPin?(); return
         case .save: onSave?(false); return
         case .cancel: onCancel?(); return
         }
@@ -2533,7 +2567,8 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
                 if !isDocument { perform(.copy) }
             case (KeyCode.s, .command), (KeyCode.s, .control):
                 if !isDocument { perform(.save) }
-            case (KeyCode.f3, []) where !isDocument: perform(.pin)
+            case (KeyCode.f3, []) where !isDocument:
+                if capabilities.pin { perform(.pin) }
             default: break
             }
             return true
@@ -2578,6 +2613,9 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         case (KeyCode.c, .shift) where !isDocument && mode == .image && selection != nil && drag == nil:
             guard !event.isARepeat else { break }
             onCopyText?()
+        case (KeyCode.t, .shift) where !isDocument && mode == .image && selection != nil && drag == nil:
+            guard !event.isARepeat, capabilities.translate else { break }
+            onTranslate?()
         case (KeyCode.leftBracket, []) where selection != nil && drag == nil:
             stepActiveStyle(-1)
         case (KeyCode.rightBracket, []) where selection != nil && drag == nil:
@@ -2626,10 +2664,10 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             if mode == .image, selection != nil, drag == nil { onSave?(true) }
         case (KeyCode.l, .command), (KeyCode.l, .control):
             guard !isDocument else { return false }
-            if canScroll { onScrollCapture?() }
+            if canScroll && capabilities.scroll { onScrollCapture?() }
         case (KeyCode.f3, []):
             guard !isDocument else { return false }
-            if mode == .image, selection != nil, drag == nil { onPin?() }
+            if mode == .image, selection != nil, drag == nil, capabilities.pin { onPin?() }
         case (KeyCode.r, []) where !isDocument && mode == .image && marks.isEmpty && drag == nil,
              (KeyCode.r, .shift) where !isDocument && mode == .image && marks.isEmpty && drag == nil:
             if !event.isARepeat { onRestoreRegion?(mods == .shift) }
@@ -2716,7 +2754,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             if !fromRightClick { onCancel?() }
             return
         }
-        if mode == .text {
+        if mode == .text || mode == .translate {
             onCancel?()
             return
         }

@@ -56,6 +56,7 @@ final class PerformancePopoverModel: ObservableObject {
     @Published var processSort: ProcessSortMode = .cpu
     @Published var expandedSensors = false
     @Published var expandedListeningPorts = false
+    @Published var cleanerEnabled = true
     @Published var copiedTextID: String?
     @Published var pendingForceQuitID: String?
     @Published var pendingTerminatePortID: String?
@@ -507,6 +508,11 @@ struct PerformancePopoverView: View {
         .onChange(of: model.expandedListeningPorts) { _, expanded in
             monitor.setListeningPortsExpanded(expanded)
         }
+        .onChange(of: monitor.showListeningPorts) { _, shown in
+            if !shown {
+                model.expandedListeningPorts = false
+            }
+        }
     }
 
     private var headerBar: some View {
@@ -531,15 +537,17 @@ struct PerformancePopoverView: View {
 
             LiquidGlassGroup(spacing: 6) {
                 HStack(spacing: 6) {
-                    PopoverHeaderCircleButton(
-                        symbol: "bubbles.and.sparkles",
-                        symbolColor: .mint,
-                        tint: palette.controlGlassTint,
-                        helpText: L("打开系统清理"),
-                        effectLevel: effectiveEffectLevel
-                    ) {
-                        onDismiss()
-                        onOpenCleaner()
+                    if model.cleanerEnabled {
+                        PopoverHeaderCircleButton(
+                            symbol: "bubbles.and.sparkles",
+                            symbolColor: .mint,
+                            tint: palette.controlGlassTint,
+                            helpText: L("打开系统清理"),
+                            effectLevel: effectiveEffectLevel
+                        ) {
+                            onDismiss()
+                            onOpenCleaner()
+                        }
                     }
 
                     PopoverHeaderCircleButton(
@@ -1632,7 +1640,9 @@ private struct NetworkTabView: View {
             .padding(10)
             .modifier(PopoverCardModifier())
 
-            listeningPortsCard(ports: detail.listeningPorts)
+            if monitor.showListeningPorts {
+                listeningPortsCard(ports: detail.listeningPorts)
+            }
         }
     }
 
@@ -2259,22 +2269,24 @@ private struct HardwareTabView: View {
                         .foregroundStyle(palette.secondaryText)
                         .monospacedDigit()
                 }
-                Button {
-                    onOpenCleaner()
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "bubbles.and.sparkles")
-                            .font(.system(size: 9.5, weight: .semibold))
-                        Text(L("去清理"))
-                            .font(.system(size: 10.5, weight: .medium))
+                if model.cleanerEnabled {
+                    Button {
+                        onOpenCleaner()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "bubbles.and.sparkles")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text(L("去清理"))
+                                .font(.system(size: 10.5, weight: .medium))
+                        }
+                        .foregroundStyle(.mint)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.mint.opacity(palette.isDark ? 0.16 : 0.12)))
                     }
-                    .foregroundStyle(.mint)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(Color.mint.opacity(palette.isDark ? 0.16 : 0.12)))
+                    .buttonStyle(.plain)
+                    .help(L("打开系统清理"))
                 }
-                .buttonStyle(.plain)
-                .help(L("打开系统清理"))
             }
 
             if detail.volumes.isEmpty {

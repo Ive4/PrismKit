@@ -291,8 +291,8 @@ private final class StatusBarContentView: NSView {
 
 /// 菜单栏状态项：左键展开系统监控浮窗（关闭监控时直达设置），右键弹出极简快捷菜单。
 final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
-    /// 状态栏按钮左右仅留 1pt 最小边距，避免 `variableLength` 胶囊样式带来约 16pt 的多余空白。
-    static let compactHorizontalPadding: CGFloat = 2
+    /// 状态栏按钮贴合内容宽度本身，不再叠加额外水平留白，尽可能节省顶部菜单栏空间。
+    static let compactHorizontalPadding: CGFloat = 0
 
     static func statusItemLength(for imageWidth: CGFloat, active: Bool) -> CGFloat {
         active ? ceil(imageWidth) + compactHorizontalPadding : NSStatusItem.squareLength
@@ -319,6 +319,7 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
     private struct ObservedConfig: Equatable {
         let performance: PerformanceConfig
         let hideMenuBarIcon: Bool
+        let cleanerEnabled: Bool
     }
 
     private struct LayoutKey: Equatable {
@@ -390,7 +391,13 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         updateIcon()
 
         configStore.$config
-            .map { ObservedConfig(performance: $0.performance, hideMenuBarIcon: $0.general.hideMenuBarIcon) }
+            .map {
+                ObservedConfig(
+                    performance: $0.performance,
+                    hideMenuBarIcon: $0.general.hideMenuBarIcon,
+                    cleanerEnabled: $0.cleaner.enabled
+                )
+            }
             .removeDuplicates()
             .dropFirst()
             .receive(on: DispatchQueue.main)
@@ -398,6 +405,9 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
                 guard let self else { return }
                 self.performanceConfig = observed.performance
                 self.hideMenuBarIcon = observed.hideMenuBarIcon
+                MainActor.assumeIsolated {
+                    self.popover?.model.cleanerEnabled = observed.cleanerEnabled
+                }
                 if !observed.performance.enabled || observed.hideMenuBarIcon {
                     MainActor.assumeIsolated { self.popover?.close() }
                 }
@@ -715,6 +725,7 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
             state: state,
             onOpenSettings: openSettings
         )
+        created.model.cleanerEnabled = configStore.config.cleaner.enabled
         self.popover = created
         return created
     }
@@ -752,19 +763,34 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         menu.addItem(menuAction(L("监控设置…"), #selector(menuOpenMonitorSettings), symbol: "gauge.with.dots.needle.50percent"))
         menu.addItem(.separator())
 
-        menu.addItem(menuAction(CaptureMode.image.title, #selector(menuCaptureImage), symbol: "viewfinder"))
-        menu.addItem(menuAction(CaptureMode.text.title, #selector(menuCaptureText), symbol: "text.viewfinder"))
+        let captureEnabled = configStore.config.capture.enabled
+        let captureImageItem = menuAction(CaptureMode.image.title, #selector(menuCaptureImage), symbol: "viewfinder")
+        captureImageItem.isEnabled = captureEnabled
+        menu.addItem(captureImageItem)
+        let captureTextItem = menuAction(CaptureMode.text.title, #selector(menuCaptureText), symbol: "text.viewfinder")
+        captureTextItem.isEnabled = captureEnabled
+        menu.addItem(captureTextItem)
+        let captureTranslateItem = menuAction(CaptureMode.translate.title, #selector(menuCaptureTranslate), symbol: "character.book.closed")
+        captureTranslateItem.isEnabled = captureEnabled && configStore.config.translation.enabled
+        menu.addItem(captureTranslateItem)
 
         let delayedItem = NSMenuItem(title: L("延时截图"), action: nil, keyEquivalent: "")
         delayedItem.image = NSImage(systemSymbolName: "timer", accessibilityDescription: nil)
+        delayedItem.isEnabled = captureEnabled
         let delayedMenu = NSMenu()
-        delayedMenu.addItem(menuAction(L("3 秒后截图"), #selector(menuCaptureDelayed3s), symbol: "3.circle"))
-        delayedMenu.addItem(menuAction(L("5 秒后截图"), #selector(menuCaptureDelayed5s), symbol: "5.circle"))
-        delayedMenu.addItem(menuAction(L("3 秒后识别文字"), #selector(menuCaptureTextDelayed3s), symbol: "text.viewfinder"))
+        let delayed3 = menuAction(L("3 秒后截图"), #selector(menuCaptureDelayed3s), symbol: "3.circle")
+        delayed3.isEnabled = captureEnabled
+        delayedMenu.addItem(delayed3)
+        let delayed5 = menuAction(L("5 秒后截图"), #selector(menuCaptureDelayed5s), symbol: "5.circle")
+        delayed5.isEnabled = captureEnabled
+        delayedMenu.addItem(delayed5)
+        let delayedText3 = menuAction(L("3 秒后识别文字"), #selector(menuCaptureTextDelayed3s), symbol: "text.viewfinder")
+        delayedText3.isEnabled = captureEnabled
+        delayedMenu.addItem(delayedText3)
         delayedItem.submenu = delayedMenu
         menu.addItem(delayedItem)
 
-        if !ScreenPins.shared.windows.isEmpty {
+        if captureEnabled && configStore.config.capture.enableScreenPins && !ScreenPins.shared.windows.isEmpty {
             let title = ScreenPins.shared.arePinsHidden ? L("显示全部贴图") : L("隐藏全部贴图")
             let symbol = ScreenPins.shared.arePinsHidden ? "pin" : "pin.slash"
             menu.addItem(menuAction(title, #selector(menuToggleAllPins), symbol: symbol))
@@ -773,13 +799,18 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         let clipboardItem = menuAction(L("剪贴板历史"), #selector(menuOpenClipboard), symbol: "doc.on.clipboard")
         clipboardItem.isEnabled = configStore.config.clipboard.enabled
         menu.addItem(clipboardItem)
+        let phoneShareItem = menuAction(L("手机互传（扫码收发）"), #selector(menuOpenPhoneShare), symbol: "iphone.and.arrow.forward")
+        phoneShareItem.isEnabled = configStore.config.clipboard.phoneShareEnabled
+        menu.addItem(phoneShareItem)
         let searchItem = menuAction(L("文件搜索"), #selector(menuOpenFileSearch), symbol: "doc.text.magnifyingglass")
         searchItem.isEnabled = configStore.config.fileSearch.enabled
         menu.addItem(searchItem)
         let translationItem = menuAction(L("翻译"), #selector(menuOpenTranslation), symbol: "character.book.closed")
         translationItem.isEnabled = configStore.config.translation.enabled
         menu.addItem(translationItem)
-        menu.addItem(menuAction(L("系统清理…"), #selector(menuOpenCleaner), symbol: "bubbles.and.sparkles"))
+        let cleanerItem = menuAction(L("系统清理…"), #selector(menuOpenCleaner), symbol: "bubbles.and.sparkles")
+        cleanerItem.isEnabled = configStore.config.cleaner.enabled
+        menu.addItem(cleanerItem)
         menu.addItem(.separator())
 
         let keepAwake = KeepAwakeManager.shared
@@ -803,6 +834,12 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         awakeItem.submenu = awakeMenu
         menu.addItem(awakeItem)
 
+        let presentation = PresentationModeManager.shared
+        let presentationItem = menuAction(L("演示/会议模式"), #selector(menuTogglePresentationMode), symbol: "person.wave.2")
+        presentationItem.state = presentation.isActive ? .on : .off
+        presentationItem.isEnabled = configStore.config.enhancements.presentationModeEnabled
+        menu.addItem(presentationItem)
+
         let micLocker = MicrophoneLocker.shared
         micLocker.refreshMuteState()
         let micItem = menuAction(L("麦克风静音"), #selector(menuToggleMicMute), symbol: micLocker.isMuted ? "mic.slash.fill" : "mic.fill")
@@ -822,6 +859,36 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
             }
             profileRoot.submenu = profileMenu
             menu.addItem(profileRoot)
+        }
+
+        let externalDisplays = Self.onlineExternalScreens()
+        if !externalDisplays.isEmpty {
+            let sourceRoot = NSMenuItem(title: L("切换信号源"), action: nil, keyEquivalent: "")
+            sourceRoot.image = NSImage(systemSymbolName: "rectangle.connected.to.line.below", accessibilityDescription: nil)
+            let sourceMenu = NSMenu()
+            if externalDisplays.count == 1, let only = externalDisplays.first {
+                for src in DisplayInputSource.allCases {
+                    let entry = NSMenuItem(title: src.title, action: #selector(menuSwitchInputSource(_:)), keyEquivalent: "")
+                    entry.target = self
+                    entry.representedObject = InputSourceMenuPayload(displayID: only.id, source: src)
+                    sourceMenu.addItem(entry)
+                }
+            } else {
+                for display in externalDisplays {
+                    let displayItem = NSMenuItem(title: display.name, action: nil, keyEquivalent: "")
+                    let sub = NSMenu()
+                    for src in DisplayInputSource.allCases {
+                        let entry = NSMenuItem(title: src.title, action: #selector(menuSwitchInputSource(_:)), keyEquivalent: "")
+                        entry.target = self
+                        entry.representedObject = InputSourceMenuPayload(displayID: display.id, source: src)
+                        sub.addItem(entry)
+                    }
+                    displayItem.submenu = sub
+                    sourceMenu.addItem(displayItem)
+                }
+            }
+            sourceRoot.submenu = sourceMenu
+            menu.addItem(sourceRoot)
         }
         menu.addItem(.separator())
 
@@ -855,10 +922,14 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
     @objc private func menuOpenMonitorSettings() { openSettings(.performance) }
     @objc private func menuCaptureImage() { capture(.image) }
     @objc private func menuCaptureText() { capture(.text) }
+    @objc private func menuCaptureTranslate() { capture(.translate) }
     @objc private func menuCaptureDelayed3s() { captureDelayed(.image, 3) }
     @objc private func menuCaptureDelayed5s() { captureDelayed(.image, 5) }
     @objc private func menuCaptureTextDelayed3s() { captureDelayed(.text, 3) }
-    @MainActor @objc private func menuToggleAllPins() { _ = ScreenPins.shared.toggleAllVisibility() }
+    @MainActor @objc private func menuToggleAllPins() {
+        guard configStore.config.capture.enabled, configStore.config.capture.enableScreenPins else { return }
+        _ = ScreenPins.shared.toggleAllVisibility()
+    }
     @MainActor @objc private func menuSelectKeepAwake(_ sender: NSMenuItem) {
         let all = KeepAwakeDuration.allCases
         guard all.indices.contains(sender.tag) else { return }
@@ -869,6 +940,10 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
             KeepAwakeManager.shared.start(selected)
         }
     }
+    @MainActor @objc private func menuTogglePresentationMode() {
+        guard configStore.config.enhancements.presentationModeEnabled else { return }
+        PresentationModeManager.shared.toggle()
+    }
     @MainActor @objc private func menuToggleMicMute() { MicrophoneLocker.shared.toggleMute() }
     @MainActor @objc private func menuApplyDisplayProfile(_ sender: NSMenuItem) {
         let profiles = configStore.config.display.profiles
@@ -876,10 +951,41 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         _ = DisplayProfileManager.apply(profiles[sender.tag], using: DisplayScalingModel.shared)
         DisplayScalingModel.shared.releaseIdleCache()
     }
+    @MainActor @objc private func menuSwitchInputSource(_ sender: NSMenuItem) {
+        guard let payload = sender.representedObject as? InputSourceMenuPayload else { return }
+        DisplayExternalController.shared.switchInputSource(payload.source, displayID: payload.displayID)
+    }
+
+    private final class InputSourceMenuPayload {
+        let displayID: CGDirectDisplayID
+        let source: DisplayInputSource
+
+        init(displayID: CGDirectDisplayID, source: DisplayInputSource) {
+            self.displayID = displayID
+            self.source = source
+        }
+    }
+
+    private static func onlineExternalScreens() -> [(id: CGDirectDisplayID, name: String)] {
+        let key = NSDeviceDescriptionKey("NSScreenNumber")
+        return NSScreen.screens.compactMap { screen in
+            guard let id = (screen.deviceDescription[key] as? NSNumber)?.uint32Value,
+                  CGDisplayIsActive(id) != 0,
+                  CGDisplayMirrorsDisplay(id) == kCGNullDirectDisplay,
+                  CGDisplayIsBuiltin(id) == 0 else { return nil }
+            let name = screen.localizedName.isEmpty ? L("外接显示器") : screen.localizedName
+            return (id, name)
+        }
+    }
     @objc private func menuOpenClipboard() { openClipboard() }
+    @MainActor @objc private func menuOpenPhoneShare() {
+        guard configStore.config.clipboard.phoneShareEnabled else { return }
+        PhoneSharePresenter.showReceiveFromPhone()
+    }
     @objc private func menuOpenFileSearch() { openFileSearch() }
     @objc private func menuOpenTranslation() { openTranslation() }
     @objc private func menuOpenCleaner() {
+        guard configStore.config.cleaner.enabled else { return }
         MainActor.assumeIsolated { CleanerWindowController.shared.show() }
     }
     @objc private func menuOpenActivityMonitor() {

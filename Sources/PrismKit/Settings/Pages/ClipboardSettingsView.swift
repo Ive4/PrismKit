@@ -108,6 +108,35 @@ struct ClipboardSettingsView: View {
             .settingsAnchor(.clipboardShortcuts)
         }
 
+        SettingsCard(
+            title: L("手机互传（扫码收发）"),
+            footer: L("开启后可在菜单栏与剪贴板右键菜单生成二维码或局域网临时网页，跨设备双向收发文字、图片与文件。")
+        ) {
+            SettingsToggleRow(
+                symbol: "iphone.and.arrow.forward",
+                title: L("启用手机互传（扫码收发）"),
+                subtitle: L("短文本直接生成离线二维码；图片、文件与长文本按需启动一次性局域网临时页"),
+                isOn: $config.phoneShareEnabled
+            )
+            .settingsAnchor(.clipboardPhoneShare)
+
+            if config.phoneShareEnabled {
+                SettingsCardDivider()
+
+                SettingsRow(
+                    symbol: "qrcode",
+                    title: L("从手机接收或扫码互传"),
+                    subtitle: L("打开临时二维码与网页入口，将手机文字、照片或文件传到 Mac")
+                ) {
+                    Button(L("打开手机互传…")) {
+                        NotificationCenter.default.post(name: .openPhoneShare, object: nil)
+                    }
+                    .controlSize(.small)
+                    .nativeButtonHover()
+                }
+            }
+        }
+
         let pinned = store.items.filter(\.pinned).count
         SettingsCard(
             title: L("存储与记录"),
@@ -174,10 +203,79 @@ struct ClipboardSettingsView: View {
                 isOn: $config.enableSnippetVariables
             )
             .settingsAnchor(.clipboardSnippetVariables)
+
+            SettingsCardDivider()
+
+            SettingsToggleRow(
+                symbol: "bolt",
+                title: L("全局快捷短语自动展开"),
+                subtitle: L("在任意输入框敲出为固定片段设置的触发词（如 ;mail）时，自动替换为片段全文"),
+                isOn: $config.enableGlobalSnippetExpansion
+            )
+            .settingsAnchor(.clipboardSnippetExpansion)
+
+            if config.enableGlobalSnippetExpansion {
+                SettingsCardDivider()
+                let triggers = store.snippetTriggerEntries.map(\.trigger)
+                SettingsInfoRow(
+                    symbol: "text.badge.plus",
+                    title: triggers.isEmpty
+                        ? L("暂无已绑定的快捷触发词")
+                        : L("已绑定 %ld 个快捷触发词", triggers.count),
+                    detail: triggers.isEmpty
+                        ? L("在剪贴板历史面板中右键任意文本条目，点击“设置快捷触发词…”即可绑定。")
+                        : triggers.prefix(8).joined(separator: "  ") + (triggers.count > 8 ? " …" : "")
+                )
+            }
         }
         .disabled(!config.enabled)
 
         SettingsCard(title: L("粘贴与显示")) {
+            SettingsToggleRow(
+                symbol: "rectangle.and.text.magnifyingglass",
+                title: L("悬停预览浮窗"),
+                subtitle: L("鼠标停留在列表条目上时，在旁侧弹出可滚动与拖选文字的预览卡片"),
+                isOn: $config.hoverPreviewEnabled
+            )
+            .settingsAnchor(.clipboardHoverPreview)
+
+            SettingsCardDivider()
+
+            SettingsPickerRow(
+                symbol: "line.3.horizontal.decrease.circle",
+                title: L("打开时默认显示栏"),
+                subtitle: L("呼出剪贴板面板时默认定位到指定分类、自定义分组或记住上次栏位"),
+                selection: $config.defaultOpenFilter
+            ) {
+                Text(L("全部")).tag("all")
+                ForEach(ClipboardFilter.allCases.filter { $0 != .all }, id: \.self) { filter in
+                    Text(filter.title).tag(filter.rawValue)
+                }
+                Text(L("记住上次查看的栏")).tag("last")
+                ForEach(store.groups) { group in
+                    Text(L("分组：%@", group.name)).tag("group:\(group.id.uuidString)")
+                }
+                if !isKnownOpenFilter(config.defaultOpenFilter) {
+                    Text(L("全部")).tag(config.defaultOpenFilter)
+                }
+            }
+            .settingsAnchor(.clipboardDefaultFilter)
+
+            SettingsCardDivider()
+
+            SettingsPickerRow(
+                symbol: "text.insert",
+                title: L("多选合并粘贴分隔符"),
+                subtitle: L("按住 ⌘ 或 Shift 多选多条内容后，合并粘贴时使用的连接符"),
+                selection: $config.batchSeparator
+            ) {
+                ForEach(ClipboardBatchSeparator.allCases, id: \.self) { sep in
+                    Text(sep.title).tag(sep)
+                }
+            }
+            .settingsAnchor(.clipboardBatchSeparator)
+
+            SettingsCardDivider()
             SettingsToggleRow(
                 symbol: "text.alignleft",
                 title: L("默认粘贴为纯文本"),
@@ -291,6 +389,54 @@ struct ClipboardSettingsView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
         }
+
+        SettingsDisclosureCard(
+            symbol: "wand.and.stars",
+            title: L("更多面板功能"),
+            subtitle: L("文本转换、色值识别、图片处理、遮住打码与撤销删除")
+        ) {
+            SettingsInfoRow(
+                symbol: "arrow.triangle.2.circlepath",
+                title: L("15 种本地文本转换"),
+                detail: L("右键文本条目可随时进行 JSON 格式化/压缩、Base64/URL 编解码、时间戳互转、大小写/驼峰命名转换及行排序去重。")
+            )
+
+            SettingsCardDivider()
+
+            SettingsInfoRow(
+                symbol: "paintpalette",
+                title: L("色值识别与多格式复制"),
+                detail: L("自动识别 HEX、RGB、HSL 颜色值并展示色块预览，支持一键转换复制对应颜色格式。")
+            )
+
+            SettingsCardDivider()
+
+            SettingsInfoRow(
+                symbol: "photo.on.rectangle.angled",
+                title: L("图片、选段粘贴与分组管理"),
+                detail: L("支持 ⌘Y/空格大图预览与选段粘贴、⌘E 图片二次标注、轻量 JPG 与 1x 尺寸复制、F3 贴屏、自定义分组排序及 ⌘Z 撤销删除。")
+            )
+
+            SettingsCardDivider()
+
+            SettingsInfoRow(
+                symbol: "eye.slash",
+                title: L("单条遮住内容与独立暂停"),
+                detail: L("演示或录屏时可右键单条启用“遮住内容”打码，也可在面板右上角或菜单栏临时暂停采集。")
+            )
+        }
+        .disabled(!config.enabled)
+    }
+
+    private func isKnownOpenFilter(_ raw: String) -> Bool {
+        if raw == "last" || ClipboardFilter(rawValue: raw) != nil {
+            return true
+        }
+        if raw.hasPrefix("group:"),
+           let id = UUID(uuidString: String(raw.dropFirst(6))) {
+            return store.groups.contains { $0.id == id }
+        }
+        return false
     }
 
     private func shortcutRow(

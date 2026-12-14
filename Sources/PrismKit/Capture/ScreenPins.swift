@@ -129,8 +129,11 @@ final class ScreenPins: NSObject, NSWindowDelegate {
     static let shared = ScreenPins()
     private(set) var windows: [ScreenPinPanel] = []
     private(set) var arePinsHidden = false
+    var captureConfig: () -> CaptureConfig = { ConfigStore.shared.config.capture }
     var copyAtLogical1x: () -> Bool = { false }
     var beautifierPreset: () -> String = { "macOS" }
+    var translationConfig: () -> TranslationConfig = { ConfigStore.shared.config.translation }
+    var onOpenTranslation: ((String, TranslationLanguage?) -> Void)?
     // 支持 Ctrl+滚轮调透明度时，让鼠标引擎放过发往贴图的滚轮（由主线程维护，避免事件线程调 AppKit）。
     nonisolated static let frames = Locked([Int: CGRect]())
     nonisolated static let hovered = Locked<Set<Int>>([])
@@ -138,11 +141,7 @@ final class ScreenPins: NSObject, NSWindowDelegate {
     @discardableResult
     func show(_ picture: PinPicture, at selection: CGRect? = nil, pasteboard: NSPasteboard = .general) -> ScreenPinPanel? {
         if arePinsHidden {
-            arePinsHidden = false
-            for existing in windows {
-                existing.orderFrontRegardless()
-                trackFrame(existing)
-            }
+            _ = setAllHidden(false)
         }
         let mouse = NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main else { return nil }
@@ -161,6 +160,26 @@ final class ScreenPins: NSObject, NSWindowDelegate {
         windows.append(panel)
         trackFrame(panel)
         panel.orderFrontRegardless()
+        return panel
+    }
+
+    @discardableResult
+    func showTranslated(
+        overlay: PinPicture,
+        original: PinPicture,
+        sourceText: String,
+        translatedText: String,
+        at selection: CGRect,
+        pasteboard: NSPasteboard = .general
+    ) -> ScreenPinPanel? {
+        guard let panel = show(overlay, at: selection, pasteboard: pasteboard) else { return nil }
+        panel.setTranslationOverlay(ScreenPinPanel.TranslationOverlayState(
+            original: original,
+            translated: overlay,
+            sourceText: sourceText,
+            translatedText: translatedText,
+            showingTranslated: true
+        ))
         return panel
     }
 
@@ -211,11 +230,17 @@ final class ScreenPins: NSObject, NSWindowDelegate {
 
     @discardableResult
     func toggleAllVisibility() -> Bool {
+        setAllHidden(!arePinsHidden)
+    }
+
+    @discardableResult
+    func setAllHidden(_ hidden: Bool) -> Bool {
         guard !windows.isEmpty else {
             arePinsHidden = false
             return false
         }
-        arePinsHidden.toggle()
+        guard arePinsHidden != hidden else { return arePinsHidden }
+        arePinsHidden = hidden
         if arePinsHidden {
             Self.hovered.update { $0.removeAll() }
             Self.frames.update { $0.removeAll() }
@@ -239,6 +264,14 @@ final class ScreenPins: NSObject, NSWindowDelegate {
 
 @MainActor
 final class ScreenPinPanel: NSPanel {
+    struct TranslationOverlayState {
+        let original: PinPicture
+        let translated: PinPicture
+        let sourceText: String
+        let translatedText: String
+        var showingTranslated: Bool
+    }
+
     private(set) var picture: PinPicture
     private(set) var naturalSize: CGSize
     let initialZoom: CGFloat
@@ -246,6 +279,9 @@ final class ScreenPinPanel: NSPanel {
     private var savePanel: NSSavePanel?
     private var editorWindow: NSPanel?
     private var ocrCancelled: Locked<Bool>?
+    private var cutoutCancelled: Locked<Bool>?
+    private var translateCancelled: Locked<Bool>?
+    private(set) var translationOverlay: TranslationOverlayState?
     private let surface: PinSurface
     private(set) var zoom: CGFloat
     private(set) var clickThrough = false
@@ -390,9 +426,14 @@ final class ScreenPinPanel: NSPanel {
         }
     }
 
-    func replacePicture(_ updated: PinPicture, swapDimensions: Bool = false) {
+    func replacePicture(_ updated: PinPicture, swapDimensions: Bool = false, logicalScaleOverride: CGFloat? = nil) {
         picture = updated
-        if swapDimensions {
+        if let logicalScaleOverride, logicalScaleOverride > 0 {
+            naturalSize = CGSize(
+                width: max(1, updated.pixels.width / logicalScaleOverride),
+                height: max(1, updated.pixels.height / logicalScaleOverride)
+            )
+        } else if swapDimensions {
             naturalSize = CGSize(width: naturalSize.height, height: naturalSize.width)
         }
         surface.setPicture(updated.cgImage)
@@ -401,8 +442,114 @@ final class ScreenPinPanel: NSPanel {
         ScreenPins.frames.update { $0[windowNumber] = frame }
     }
 
+    func setTranslationOverlay(_ state: TranslationOverlayState?) {
+        translationOverlay = state
+    }
+
+    func toggleTranslatedOverlay() {
+        guard var overlay = translationOverlay else { return }
+        overlay.showingTranslated.toggle()
+        translationOverlay = overlay
+        let nextPicture = overlay.showingTranslated ? overlay.translated : overlay.original
+        replacePicture(nextPicture)
+        surface.showMessage(overlay.showingTranslated ? L("已切换为译文") : L("已切换为原文"))
+    }
+
+    func copyTranslatedText() {
+        guard let text = translationOverlay?.translatedText, !text.isEmpty else { return }
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        pasteboard.clearContents()
+        if pasteboard.writeObjects([item]) {
+            surface.showMessage(L("已复制译文"))
+        } else {
+            NSSound.beep()
+        }
+    }
+
+    func openInTranslationPanel() {
+        guard let overlay = translationOverlay else { return }
+        ScreenPins.shared.onOpenTranslation?(overlay.sourceText, nil)
+    }
+
+    func removeBackground() {
+        cutoutCancelled?.set(true)
+        let cancelled = Locked(false)
+        cutoutCancelled = cancelled
+        let cg = picture.cgImage
+        let prevScale = logicalScale
+        surface.showMessage(L("正在抠图…"), duration: 10)
+        Task {
+            let pngData: Data? = await Task.detached(priority: .userInitiated) {
+                CaptureCutout.removeBackgroundPNG(from: cg, isCancelled: { cancelled.get() })
+            }.value
+            guard !cancelled.get() else { return }
+            self.cutoutCancelled = nil
+            guard let pngData, let updated = PinPicture(png: pngData) else {
+                self.surface.showMessage(L("未检测到可抠出的前景主体"), duration: 1.5)
+                return
+            }
+            self.translationOverlay = nil
+            self.replacePicture(updated, logicalScaleOverride: prevScale)
+            self.surface.showMessage(L("已去除背景 · ⌘C 可复制"), duration: 1.6)
+        }
+    }
+
+    func translatePicture() {
+        translateCancelled?.set(true)
+        let cancelled = Locked(false)
+        translateCancelled = cancelled
+        let basePic = translationOverlay?.original ?? picture
+        let cg = basePic.cgImage
+        let cfg = ScreenPins.shared.translationConfig()
+        surface.showMessage(L("正在识别并翻译…"), duration: 15)
+        Task {
+            do {
+                let output = try await CaptureTranslationCoordinator.translateImage(
+                    cg,
+                    config: cfg,
+                    isCancelled: { cancelled.get() }
+                )
+                guard !cancelled.get() else { return }
+                self.translateCancelled = nil
+                guard let overlayCG = output.overlayImage,
+                      let overlayPNG = CaptureImage.pngData(overlayCG),
+                      let overlayPic = PinPicture(cgImage: overlayCG, png: overlayPNG) else {
+                    ScreenPins.shared.onOpenTranslation?(output.sourceText, nil)
+                    return
+                }
+                self.translationOverlay = TranslationOverlayState(
+                    original: basePic,
+                    translated: overlayPic,
+                    sourceText: output.sourceText,
+                    translatedText: output.translatedText,
+                    showingTranslated: true
+                )
+                self.replacePicture(overlayPic)
+                self.surface.showMessage(L("已生成译文贴图"), duration: 1.6)
+            } catch is CancellationError {
+                return
+            } catch let error as CaptureTranslationError {
+                guard !cancelled.get() else { return }
+                self.translateCancelled = nil
+                switch error {
+                case .noTextDetected:
+                    self.surface.showMessage(L("选区里没有识别到文字"), duration: 1.4)
+                case .translationFailed(let sourceText, _):
+                    self.surface.showMessage(L("翻译失败，已在窗口打开"), duration: 1.6)
+                    ScreenPins.shared.onOpenTranslation?(sourceText, nil)
+                }
+            } catch {
+                guard !cancelled.get() else { return }
+                self.translateCancelled = nil
+                self.surface.showMessage(error.localizedDescription, duration: 1.6)
+            }
+        }
+    }
+
     func transformPicture(_ op: PinPicture.Transform) {
         guard let updated = picture.transformed(op) else { return }
+        translationOverlay = nil
         replacePicture(updated, swapDimensions: op == .rotate90CW)
         let msg: String
         switch op {
@@ -484,6 +631,7 @@ final class ScreenPinPanel: NSPanel {
                    let rendered = photo.render(photo.bounds, marks: annotations.marks),
                    let data = CaptureImage.pngData(rendered),
                    let updated = PinPicture(cgImage: rendered, png: data) {
+                    self.translationOverlay = nil
                     self.replacePicture(updated)
                     self.surface.showMessage(L("已更新贴图标注"))
                 }
@@ -536,6 +684,10 @@ final class ScreenPinPanel: NSPanel {
     override func close() {
         ocrCancelled?.set(true)
         ocrCancelled = nil
+        cutoutCancelled?.set(true)
+        cutoutCancelled = nil
+        translateCancelled?.set(true)
+        translateCancelled = nil
         editorWindow?.close()
         editorWindow = nil
         savePanel?.cancel(nil)
@@ -776,12 +928,30 @@ private final class PinSurface: NSView {
 
     override func menu(for event: NSEvent) -> NSMenu? {
         guard let panel else { return nil }
+        let cap = ScreenPins.shared.captureConfig()
         let menu = NSMenu()
+        if let overlay = panel.translationOverlay {
+            let toggleTitle = overlay.showingTranslated ? L("查看原文图") : L("查看译文图")
+            menu.addItem(ActionMenuItem(toggleTitle, symbol: "arrow.left.arrow.right") { panel.toggleTranslatedOverlay() })
+            menu.addItem(ActionMenuItem(L("复制译文"), symbol: "doc.on.doc") { panel.copyTranslatedText() })
+            menu.addItem(ActionMenuItem(L("在翻译窗口打开"), symbol: "character.book.closed") { panel.openInTranslationPanel() })
+            menu.addItem(.separator())
+        }
         menu.addItem(ActionMenuItem(L("复制图片"), symbol: "doc.on.doc") { panel.copyPicture() })
         menu.addItem(ActionMenuItem(L("按 1x 尺寸复制"), symbol: "arrow.down.right.and.arrow.up.left") { panel.copyPicture(forceLogical1x: true) })
-        menu.addItem(ActionMenuItem(L("美化并复制"), symbol: "sparkles") { panel.beautifyAndCopy() })
+        if cap.enableBeautifier {
+            menu.addItem(ActionMenuItem(L("美化并复制"), symbol: "sparkles") { panel.beautifyAndCopy() })
+        }
+        if cap.enableCutout {
+            menu.addItem(ActionMenuItem(L("一键抠图（去背景）"), symbol: "scissors") { panel.removeBackground() })
+        }
         menu.addItem(ActionMenuItem(L("识别文字"), symbol: "doc.text.viewfinder") { panel.recognizeText() })
-        menu.addItem(ActionMenuItem(L("识别二维码 / 条形码"), symbol: "qrcode.viewfinder") { panel.recognizeBarcode() })
+        if panel.translationOverlay == nil && ScreenPins.shared.translationConfig().enabled {
+            menu.addItem(ActionMenuItem(L("翻译图中文字"), symbol: "character.book.closed") { panel.translatePicture() })
+        }
+        if cap.enableBarcodeScan {
+            menu.addItem(ActionMenuItem(L("识别二维码 / 条形码"), symbol: "qrcode.viewfinder") { panel.recognizeBarcode() })
+        }
         menu.addItem(ActionMenuItem(L("编辑标注…"), symbol: "pencil.tip.crop.circle") { panel.editAnnotations() })
         menu.addItem(ActionMenuItem(L("保存 PNG…"), symbol: "square.and.arrow.down") { panel.savePicture() })
         menu.addItem(.separator())

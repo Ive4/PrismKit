@@ -12,9 +12,12 @@ final class CleanerWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     var isVisible: Bool { window?.isVisible == true }
 
-    func show(at pointer: CGPoint = NSEvent.mouseLocation) {
+    func show(section: CleanerSidebarSelection? = nil, at pointer: CGPoint = NSEvent.mouseLocation) {
         let controller = CleanerController.shared
         controller.refreshEnvironment(configStore: ConfigStore.shared)
+        if let section {
+            controller.selectSidebar(section)
+        }
 
         var center = false
         if window == nil {
@@ -45,6 +48,10 @@ final class CleanerWindowController: NSObject, NSWindowDelegate {
             WindowPlacement.place(window, on: WindowPlacement.pointerScreen(at: pointer), centered: center)
             Foreground.bring(window)
         }
+    }
+
+    func closeIfVisible() {
+        window?.close()
     }
 
     func windowWillClose(_ notification: Notification) {

@@ -206,7 +206,7 @@ struct PerformanceTests {
     @Test @MainActor func barKeepsWidthWhenValuesChange() {
         let loaded = PerformanceSnapshot(cpu: 100, gpu: 0, memory: MemoryUsage(used: 100, total: 100), temperature: 110)
         let variants: [(PerformanceMenuBarStyle, Bool, CGFloat)] = [
-            (.text, true, 162), (.icons, true, 78), (.icons, false, 98), (.trend, true, 154), (.trend, false, 166),
+            (.text, true, 145), (.icons, true, 74), (.icons, false, 93), (.trend, true, 151), (.trend, false, 163),
         ]
         for (style, combined, width) in variants {
             let config = Self.allMetricsConfig(style: style, combineProcessors: combined)
@@ -221,11 +221,11 @@ struct PerformanceTests {
             network: NetworkUsage(downloadBytesPerSecond: 104_857_600, uploadBytesPerSecond: 52_428_800)
         )
         let networkVariants: [(PerformanceMenuBarStyle, Bool, Bool, CGFloat)] = [
-            (.text, true, false, 208), (.text, true, true, 187),
-            (.icons, true, false, 98), (.icons, true, true, 77),
-            (.icons, false, false, 118), (.icons, false, true, 97),
-            (.trend, true, false, 222), (.trend, true, true, 201),
-            (.trend, false, false, 234), (.trend, false, true, 213),
+            (.text, true, false, 182), (.text, true, true, 163),
+            (.icons, true, false, 93), (.icons, true, true, 74),
+            (.icons, false, false, 112), (.icons, false, true, 93),
+            (.trend, true, false, 218), (.trend, true, true, 199),
+            (.trend, false, false, 230), (.trend, false, true, 211),
         ]
         for (style, combined, hideBrand, width) in networkVariants {
             let config = Self.allMetricsConfig(
@@ -238,8 +238,8 @@ struct PerformanceTests {
             #expect(pending.size == full.size)
             #expect(full.isTemplate)
         }
-        // 默认只开 CPU + 内存且隐藏品牌图标时宽度更紧凑（33 + 2 + 33 = 68）。
-        #expect(PerformanceMenuBarImage.width(for: PerformanceConfig()) == 68)
+        // 默认只开 CPU + 内存且隐藏品牌图标时宽度更紧凑（30 + 1 + 30 = 61）。
+        #expect(PerformanceMenuBarImage.width(for: PerformanceConfig()) == 61)
         #expect(loaded.text(.gpu, compact: true) == "0%")
         #expect(PerformanceSnapshot().text(.gpu, compact: true) == "—")
     }
@@ -370,8 +370,8 @@ struct PerformanceTests {
                 == PerformanceMenuBarImage.visualKey(snapshot: iconB, configuration: iconConfig, needsAttention: false, scale: 2))
         #expect(PerformanceMenuBarImage.visualKey(snapshot: iconA, configuration: iconConfig, needsAttention: false, scale: 2)
                 != PerformanceMenuBarImage.visualKey(snapshot: iconJump, configuration: iconConfig, needsAttention: false, scale: 2))
-        #expect(PerformanceMenuBarImage.width(for: iconConfig) == 78)
-        #expect(PerformanceMenuBarImage.width(for: textConfig) == 162)
+        #expect(PerformanceMenuBarImage.width(for: iconConfig) == 74)
+        #expect(PerformanceMenuBarImage.width(for: textConfig) == 145)
     }
 
     @Test func networkCountersCalculateDeltasAndHandleResetsAndHotplug() throws {
@@ -450,9 +450,9 @@ struct PerformanceTests {
     @Test @MainActor func hideBrandIconFallsBackWhenNoMetricsAreActive() {
         var active = PerformanceConfig()
         active.hideBrandIcon = true
-        #expect(PerformanceMenuBarImage.width(for: active) == 68)
+        #expect(PerformanceMenuBarImage.width(for: active) == 61)
         let activeImage = PerformanceMenuBarImage.make(snapshot: PerformanceSnapshot(cpu: 10), configuration: active, needsAttention: false)
-        #expect(activeImage.size == NSSize(width: 68, height: 22))
+        #expect(activeImage.size == NSSize(width: 61, height: 22))
 
         var visibleBrand = active
         visibleBrand.hideBrandIcon = false
@@ -468,8 +468,8 @@ struct PerformanceTests {
     }
 
     @Test func statusItemLengthEliminatesCapsulePadding() {
-        #expect(StatusMenu.statusItemLength(for: 89, active: true) == 91)
-        #expect(StatusMenu.statusItemLength(for: 68.2, active: true) == 71)
+        #expect(StatusMenu.statusItemLength(for: 89, active: true) == 89)
+        #expect(StatusMenu.statusItemLength(for: 68.2, active: true) == 69)
         #expect(StatusMenu.statusItemLength(for: 89, active: false) == NSStatusItem.squareLength)
     }
 
@@ -1051,14 +1051,14 @@ struct PerformanceTests {
         #expect(PerformanceMenuBarImage.metric(atX: 60, configuration: textConfig) == .gpu)
         #expect(PerformanceMenuBarImage.metric(atX: 95, configuration: textConfig) == .memory)
         #expect(PerformanceMenuBarImage.metric(atX: 132, configuration: textConfig) == .temperature)
-        #expect(PerformanceMenuBarImage.metric(atX: 180, configuration: textConfig) == .network)
+        #expect(PerformanceMenuBarImage.metric(atX: 165, configuration: textConfig) == .network)
         #expect(PerformanceMenuBarImage.metric(atX: 250, configuration: textConfig) == nil)
 
         textConfig.hideBrandIcon = true
         #expect(PerformanceMenuBarImage.metric(atX: 5, configuration: textConfig) == .cpu)
 
         let trendConfig = Self.allMetricsConfig(style: .trend, combineProcessors: true, network: true)
-        // [brand 21] + [processors 55 (21..76)] + gap 4 + [trend(memory, temperature) 74 (80..154)] + gap 4 + [network 64 (158..222)]
+        // [brand 19] + [processors 55 (19..74)] + gap 3 + [trend(memory, temperature) 74 (77..151)] + gap 3 + [network 64 (154..218)]
         #expect(PerformanceMenuBarImage.metric(at: CGPoint(x: 45, y: 12), inHeight: 22, configuration: trendConfig) == .cpu)
         #expect(PerformanceMenuBarImage.metric(at: CGPoint(x: 110, y: 17), inHeight: 22, configuration: trendConfig) == .memory)
         #expect(PerformanceMenuBarImage.metric(at: CGPoint(x: 110, y: 5), inHeight: 22, configuration: trendConfig) == .temperature)

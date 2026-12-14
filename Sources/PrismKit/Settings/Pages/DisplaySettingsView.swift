@@ -35,18 +35,30 @@ private final class DisplaySettingsUIState: ObservableObject {
                     guard let self else { return }
                     self.ddcProbing.remove(id)
                     if let brightness = result.brightness {
+                        let bPercent = brightness.normalizedPercent
+                        let vPercent = result.volume?.normalizedPercent
                         self.ddcSupported[id] = true
-                        self.ddcBrightness[id] = Double(brightness.normalizedPercent)
-                        if let volume = result.volume {
+                        self.ddcBrightness[id] = Double(bPercent)
+                        if let vPercent {
                             self.ddcHasVolume[id] = true
-                            self.ddcVolume[id] = Double(volume.normalizedPercent)
+                            self.ddcVolume[id] = Double(vPercent)
                         } else {
                             self.ddcHasVolume[id] = false
                         }
+                        DisplayExternalController.shared.noteProbeResult(
+                            displayID: id,
+                            brightness: bPercent,
+                            volume: vPercent
+                        )
                         DisplaySoftwareDimmer.shared.setBrightness(1.0, for: id)
                     } else {
                         self.ddcSupported[id] = false
                         self.ddcHasVolume[id] = false
+                        DisplayExternalController.shared.noteProbeResult(
+                            displayID: id,
+                            brightness: nil,
+                            volume: nil
+                        )
                         DisplaySoftwareDimmer.shared.applyLevels(softwareDimLevels)
                     }
                 }
@@ -57,6 +69,11 @@ private final class DisplaySettingsUIState: ObservableObject {
     func setDDCBrightness(_ percent: Double, for displayID: CGDirectDisplayID) {
         let clamped = min(100, max(0, percent.rounded()))
         ddcBrightness[displayID] = clamped
+        DisplayExternalController.shared.noteProbeResult(
+            displayID: displayID,
+            brightness: Int(clamped),
+            volume: ddcHasVolume[displayID] == true ? Int((ddcVolume[displayID] ?? 50).rounded()) : nil
+        )
         scheduleDDCWrite(key: "b:\(displayID)") {
             _ = DisplayDDC.setBrightness(Int(clamped), displayID: displayID)
         }
@@ -65,6 +82,11 @@ private final class DisplaySettingsUIState: ObservableObject {
     func setDDCVolume(_ percent: Double, for displayID: CGDirectDisplayID) {
         let clamped = min(100, max(0, percent.rounded()))
         ddcVolume[displayID] = clamped
+        DisplayExternalController.shared.noteProbeResult(
+            displayID: displayID,
+            brightness: Int((ddcBrightness[displayID] ?? 50).rounded()),
+            volume: Int(clamped)
+        )
         scheduleDDCWrite(key: "v:\(displayID)") {
             _ = DisplayDDC.setVolume(Int(clamped), displayID: displayID)
         }
@@ -199,6 +221,8 @@ struct DisplaySettingsView: View {
 
             profilesCard
 
+            keyboardControlCard
+
             HStack(alignment: .firstTextBaseline, spacing: 7) {
                 Image(systemName: "info.circle")
                     .font(.system(size: 12))
@@ -223,6 +247,20 @@ struct DisplaySettingsView: View {
         }
         .onChange(of: model.displays.map(\.id)) { _, _ in
             ui.probeExternalDisplays(model.displays, softwareDimLevels: config.softwareDimLevels)
+        }
+        .onReceive(DisplayExternalController.shared.$latestDDCBrightness) { latest in
+            for (id, value) in latest where ui.ddcSupported[id] == true {
+                if Int((ui.ddcBrightness[id] ?? -1).rounded()) != value {
+                    ui.ddcBrightness[id] = Double(value)
+                }
+            }
+        }
+        .onReceive(DisplayExternalController.shared.$latestDDCVolume) { latest in
+            for (id, value) in latest where ui.ddcHasVolume[id] == true {
+                if Int((ui.ddcVolume[id] ?? -1).rounded()) != value {
+                    ui.ddcVolume[id] = Double(value)
+                }
+            }
         }
     }
 
@@ -280,6 +318,25 @@ struct DisplaySettingsView: View {
                     }
                 }
             }
+
+            SettingsCardDivider()
+            SettingsRow(
+                symbol: "rectangle.connected.to.line.below",
+                title: L("输入信号源"),
+                subtitle: L("通过 DDC/CI 一键切换外接显示器信号源")
+            ) {
+                Menu(L("切换信号源")) {
+                    ForEach(DisplayInputSource.allCases) { source in
+                        Button(source.title) {
+                            DisplayExternalController.shared.switchInputSource(source, displayID: display.id)
+                        }
+                    }
+                }
+                .menuStyle(.borderedButton)
+                .controlSize(.small)
+                .fixedSize()
+            }
+            .settingsAnchor(isFirstExternal ? .displayInputSource : nil)
         } else {
             let key = DisplayProfileManager.displayKey(for: display)
             let dimPercent = (config.softwareDimLevels[key] ?? 1.0) * 100.0
@@ -313,6 +370,30 @@ struct DisplaySettingsView: View {
                 }
             }
             .settingsAnchor(anchor)
+        }
+    }
+
+    private var keyboardControlCard: some View {
+        SettingsCard(
+            title: L("快捷键控制"),
+            footer: L("光标位于外接显示器时直接用键盘亮度/音量键调节该屏；光标回到内建屏时自动恢复系统原生控制。")
+        ) {
+            SettingsToggleRow(
+                symbol: "sun.max",
+                title: L("键盘亮度键控制外接屏"),
+                subtitle: L("支持 Mac 亮度键（含 F14/F15），按住 ⌥⇧ 可精细微调"),
+                isOn: $config.keyboardBrightnessControlEnabled
+            )
+            .settingsAnchor(.displayKeyboardControl)
+
+            SettingsCardDivider()
+
+            SettingsToggleRow(
+                symbol: "speaker.wave.2",
+                title: L("键盘音量键控制外接屏"),
+                subtitle: L("仅接管确认支持 DDC/CI 音量的外接屏，其余屏幕或耳机仍走系统音量"),
+                isOn: $config.keyboardVolumeControlEnabled
+            )
         }
     }
 

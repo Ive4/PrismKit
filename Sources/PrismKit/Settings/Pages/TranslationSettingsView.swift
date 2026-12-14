@@ -54,7 +54,7 @@ struct TranslationSettingsView: View {
                     subtitle: L("可选。在任意应用呼出或收起悬浮翻译窗口"),
                     shortcut: $config.openShortcut
                 ) { value in
-                    validateShortcut(value, other: config.selectionShortcut, slot: .translationOpen)
+                    validateShortcut(value, others: [config.selectionShortcut, config.captureShortcut], slot: .translationOpen)
                 }
                 .settingsAnchor(.translationShortcuts)
 
@@ -66,7 +66,18 @@ struct TranslationSettingsView: View {
                     subtitle: L("可选。一键翻译当前选中的文字"),
                     shortcut: $config.selectionShortcut
                 ) { value in
-                    validateShortcut(value, other: config.openShortcut, slot: .translationSelection)
+                    validateShortcut(value, others: [config.openShortcut, config.captureShortcut], slot: .translationSelection)
+                }
+
+                SettingsCardDivider()
+
+                SettingsShortcutRow(
+                    symbol: "text.viewfinder",
+                    title: L("截图翻译"),
+                    subtitle: L("可选。框选屏幕区域后自动识别文字并贴出译文对照"),
+                    shortcut: $config.captureShortcut
+                ) { value in
+                    validateShortcut(value, others: [config.openShortcut, config.selectionShortcut], slot: .translationCapture)
                 }
             }
             .disabled(!config.enabled)
@@ -151,8 +162,8 @@ struct TranslationSettingsView: View {
         }
     }
 
-    private func validateShortcut(_ value: WinShortcut, other: WinShortcut?, slot: GlobalShortcutSlot) -> String? {
-        if value == other || otherShortcuts(slot).contains(value) {
+    private func validateShortcut(_ value: WinShortcut, others: [WinShortcut?], slot: GlobalShortcutSlot) -> String? {
+        if others.contains(value) || otherShortcuts(slot).contains(value) {
             return L("该快捷键已被其他功能占用，请换一组快捷键。")
         }
         if !value.canBeGlobalHotkey(layout: FrontAppTracker.shared.keyboardLayout.get()) {

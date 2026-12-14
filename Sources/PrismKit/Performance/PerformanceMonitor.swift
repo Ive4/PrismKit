@@ -67,6 +67,7 @@ final class PerformanceMonitor: ObservableObject {
     private(set) var detailSnapshot = PerformanceDetailSnapshot()
     private(set) var detailHistory = PerformanceDetailHistory()
     @Published private(set) var effectLevel: PerformanceEffectLevel = .standard
+    @Published private(set) var showListeningPorts = true
     private(set) var history = PerformanceHistory()
 
     /// 供状态栏悬停提示、旁白与非活跃页按需读取最新采样，无需在后台每轮唤醒主线程。
@@ -360,9 +361,17 @@ final class PerformanceMonitor: ObservableObject {
         let wasPaused = paused
         enabled = config.enabled
         showBluetoothBattery = config.showBluetoothBattery
+        showListeningPorts = config.showListeningPorts
         if !showBluetoothBattery && !detailSnapshot.bluetoothBatteries.isEmpty {
             objectWillChange.send()
             detailSnapshot.bluetoothBatteries.removeAll()
+        }
+        if !showListeningPorts {
+            listeningPortsExpanded = false
+            if !detailSnapshot.listeningPorts.isEmpty {
+                objectWillChange.send()
+                detailSnapshot.listeningPorts.removeAll()
+            }
         }
         if effectLevel != config.effectLevel {
             effectLevel = config.effectLevel
@@ -397,7 +406,7 @@ final class PerformanceMonitor: ObservableObject {
         precondition(Thread.isMainThread)
         detailTab = tab
         self.processSort = processSort
-        self.listeningPortsExpanded = listeningPortsExpanded
+        self.listeningPortsExpanded = showListeningPorts && listeningPortsExpanded
     }
 
     func setDetailTab(_ tab: PerformancePopoverTab) {
@@ -416,8 +425,9 @@ final class PerformanceMonitor: ObservableObject {
 
     func setListeningPortsExpanded(_ expanded: Bool) {
         precondition(Thread.isMainThread)
-        guard expanded != listeningPortsExpanded else { return }
-        listeningPortsExpanded = expanded
+        let effective = showListeningPorts && expanded
+        guard effective != listeningPortsExpanded else { return }
+        listeningPortsExpanded = effective
         applyDetailScopeChange()
     }
 
@@ -429,7 +439,7 @@ final class PerformanceMonitor: ObservableObject {
             tab: detailTab,
             processSort: processSort,
             showBluetoothBattery: showBluetoothBattery,
-            listeningPortsExpanded: listeningPortsExpanded
+            listeningPortsExpanded: showListeningPorts && listeningPortsExpanded
         )
         if menuVisible {
             var changed = false
@@ -482,7 +492,7 @@ final class PerformanceMonitor: ObservableObject {
             tab: detailTab,
             processSort: processSort,
             showBluetoothBattery: showBluetoothBattery,
-            listeningPortsExpanded: listeningPortsExpanded
+            listeningPortsExpanded: showListeningPorts && listeningPortsExpanded
         )
         if visible {
             syncRunningAppsTracking(needed: plan.needsRunningApps)
@@ -644,7 +654,7 @@ final class PerformanceMonitor: ObservableObject {
             tab: detailTab,
             processSort: processSort,
             showBluetoothBattery: showBluetoothBattery,
-            listeningPortsExpanded: listeningPortsExpanded
+            listeningPortsExpanded: showListeningPorts && listeningPortsExpanded
         )
         let request = SamplingRequest(plan: plan)
         let previous = activeRequest.get()

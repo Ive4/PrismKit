@@ -150,6 +150,12 @@ struct ClipboardConfig: Codable, Equatable {
     var stripTrackingParameters = false
     /// 粘贴固定或分组内的片段时自动展开 {date} / {time} / {uuid} / {clipboard} 等变量。
     var enableSnippetVariables = true
+    /// 在任意输入框敲出已绑定触发词（如 `;mail`）时自动展开对应片段。
+    var enableGlobalSnippetExpansion = true
+    /// 启用扫码传手机 / 局域网双向收发网页。
+    var phoneShareEnabled = true
+    /// 鼠标悬停在剪贴板条目上时弹出预览浮窗。
+    var hoverPreviewEnabled = true
     var sync = ClipboardSyncConfig()
 
     init() {}
@@ -174,6 +180,9 @@ struct ClipboardConfig: Codable, Equatable {
         defaultOpenFilter = c.value(.defaultOpenFilter, default: d.defaultOpenFilter)
         stripTrackingParameters = c.value(.stripTrackingParameters, default: d.stripTrackingParameters)
         enableSnippetVariables = c.value(.enableSnippetVariables, default: d.enableSnippetVariables)
+        enableGlobalSnippetExpansion = c.value(.enableGlobalSnippetExpansion, default: d.enableGlobalSnippetExpansion)
+        phoneShareEnabled = c.value(.phoneShareEnabled, default: d.phoneShareEnabled)
+        hoverPreviewEnabled = c.value(.hoverPreviewEnabled, default: d.hoverPreviewEnabled)
         sync = c.value(.sync, default: d.sync)
     }
 }
@@ -283,6 +292,12 @@ struct FileSearchConfig: Codable, Equatable {
     var quickCalculator = true
     /// 在文件搜索中同时检索当前打开的窗口标题并一键跳转
     var searchOpenWindows = true
+    /// 在搜索框支持按口语、功能名或 Windows 叫法搜索 macOS 系统设置与实用工具
+    var searchSystemFeatures = true
+    /// 允许直接在文件搜索框中执行系统快捷动作（锁屏、切换深色模式等）
+    var enableSystemQuickActions = true
+    /// 当打开/存储文件对话框位于前台时，呼出搜索可直接跳转到选定目录
+    var fileDialogJump = true
     /// 悬浮搜索栏尺寸档位（小 / 中 / 大，默认中）
     var barSize: FileSearchBarSize = .medium
 
@@ -300,6 +315,9 @@ struct FileSearchConfig: Codable, Equatable {
         searchImageText = c.value(.searchImageText, default: d.searchImageText)
         quickCalculator = c.value(.quickCalculator, default: d.quickCalculator)
         searchOpenWindows = c.value(.searchOpenWindows, default: d.searchOpenWindows)
+        searchSystemFeatures = c.value(.searchSystemFeatures, default: d.searchSystemFeatures)
+        enableSystemQuickActions = c.value(.enableSystemQuickActions, default: d.enableSystemQuickActions)
+        fileDialogJump = c.value(.fileDialogJump, default: d.fileDialogJump)
         barSize = c.value(.barSize, default: d.barSize)
     }
 
@@ -398,6 +416,8 @@ struct PerformanceConfig: Codable, Equatable {
     var effectLevel: PerformanceEffectLevel = .standard
     /// 在监控浮窗的“硬件”页显示已连接蓝牙外设的电量（仅打开浮窗时本机读取）
     var showBluetoothBattery = true
+    /// 在监控浮窗的“网络”页显示本机监听 TCP 端口列表与一键终止占用进程
+    var showListeningPorts = true
     /// 可选系统通知提醒（持续高 CPU、内存紧张、蓝牙外设低电量）
     var alertsEnabled = false
     /// CPU 持续高于该阈值百分比时提醒（50–99）
@@ -489,6 +509,7 @@ struct PerformanceConfig: Codable, Equatable {
         refreshInterval = c.value(.refreshInterval, default: d.refreshInterval)
         effectLevel = c.value(.effectLevel, default: d.effectLevel)
         showBluetoothBattery = c.value(.showBluetoothBattery, default: d.showBluetoothBattery)
+        showListeningPorts = c.value(.showListeningPorts, default: d.showListeningPorts)
         alertsEnabled = c.value(.alertsEnabled, default: d.alertsEnabled)
         cpuAlertThreshold = min(max(c.value(.cpuAlertThreshold, default: d.cpuAlertThreshold), 50), 99)
         bluetoothLowBatteryThreshold = min(max(c.value(.bluetoothLowBatteryThreshold, default: d.bluetoothLowBatteryThreshold), 5), 40)
@@ -496,6 +517,8 @@ struct PerformanceConfig: Codable, Equatable {
 }
 
 struct CaptureConfig: Codable, Equatable {
+    /// 启用截图与桌面贴图功能。
+    var enabled = true
     /// 截图默认保存目录（留空时 ⌘S 打开“另存为”对话框；设置后 ⌘S 静默保存，⇧⌘S 另存为）。
     var saveDirectory = ""
     /// 复制截图或贴图时按 1x 逻辑像素尺寸输出（避免在 HiDPI 屏上粘贴到聊天框过大）。
@@ -504,16 +527,50 @@ struct CaptureConfig: Codable, Equatable {
     var togglePinsShortcut: WinShortcut?
     /// 截图美化预设标识（"macOS" / "sunset" / "ocean" / "graphite" / "paper" / "adaptive"）。
     var beautifierPreset = "macOS"
+    /// 自动识别窗口内的按钮/面板等界面元素（关闭即只框窗口）。
+    var detectUIElements = true
+    /// 截图时在角落显示常用快捷键提示浮卡。
+    var showKeyHints = true
+    /// 取色默认格式（HEX / RGB / HSL）。
+    var defaultColorFormat: CaptureColorFormat = .hex
+    /// 保留最近几次截图画面以便通过 , / . 回看。
+    var keepCaptureHistory = true
+    /// 启用桌面悬浮贴图功能（F3 与剪贴板贴图）。
+    var enableScreenPins = true
+    /// 启用滚动拼接长截图功能（⌘L）。
+    var enableScrollingCapture = true
+    /// 启用选区 MP4 / GIF 录屏功能。
+    var enableAreaRecording = true
+    /// 启用本地敏感信息辅助打码功能。
+    var enableSmartRedaction = true
+    /// 启用本地 Vision 一键抠图（去背景）功能。
+    var enableCutout = true
+    /// 启用截图与剪贴板中的二维码/条码识别功能。
+    var enableBarcodeScan = true
+    /// 启用截图渐变背景美化功能。
+    var enableBeautifier = true
 
     init() {}
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = CaptureConfig()
+        enabled = c.value(.enabled, default: d.enabled)
         saveDirectory = c.value(.saveDirectory, default: d.saveDirectory)
         copyAtLogical1x = c.value(.copyAtLogical1x, default: d.copyAtLogical1x)
         togglePinsShortcut = try? c.decodeIfPresent(WinShortcut.self, forKey: .togglePinsShortcut)
         beautifierPreset = c.value(.beautifierPreset, default: d.beautifierPreset)
+        detectUIElements = c.value(.detectUIElements, default: d.detectUIElements)
+        showKeyHints = c.value(.showKeyHints, default: d.showKeyHints)
+        defaultColorFormat = c.value(.defaultColorFormat, default: d.defaultColorFormat)
+        keepCaptureHistory = c.value(.keepCaptureHistory, default: d.keepCaptureHistory)
+        enableScreenPins = c.value(.enableScreenPins, default: d.enableScreenPins)
+        enableScrollingCapture = c.value(.enableScrollingCapture, default: d.enableScrollingCapture)
+        enableAreaRecording = c.value(.enableAreaRecording, default: d.enableAreaRecording)
+        enableSmartRedaction = c.value(.enableSmartRedaction, default: d.enableSmartRedaction)
+        enableCutout = c.value(.enableCutout, default: d.enableCutout)
+        enableBarcodeScan = c.value(.enableBarcodeScan, default: d.enableBarcodeScan)
+        enableBeautifier = c.value(.enableBeautifier, default: d.enableBeautifier)
     }
 }
 
@@ -547,6 +604,12 @@ enum QuitGuardMode: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+enum PresentationMicBehavior: String, Codable, CaseIterable, Equatable, Sendable {
+    case keep
+    case mute
+    case forceLock
+}
+
 struct SystemEnhancementsConfig: Codable, Equatable {
     /// 锁定默认麦克风，阻止蓝牙耳机（HFP）或会议软件抢占输入导致音质变糊。
     var lockMicrophoneEnabled = false
@@ -572,6 +635,20 @@ struct SystemEnhancementsConfig: Codable, Equatable {
     var quitGuardMode: QuitGuardMode = .doubleTap
     /// 不启用防误触退出的排除应用 bundleID 列表。
     var quitGuardExcludedApps: [String] = []
+    /// 启用一键演示/会议模式。
+    var presentationModeEnabled = true
+    /// 演示模式：保持屏幕唤醒。
+    var presentationKeepAwake = true
+    /// 演示模式：隐藏所有桌面贴图。
+    var presentationHidePins = true
+    /// 演示模式：暂停剪贴板历史记录。
+    var presentationPauseClipboard = true
+    /// 演示模式：隐藏桌面文件与磁盘图标。
+    var presentationHideDesktopIcons = false
+    /// 演示模式：麦克风静音/锁定策略。
+    var presentationMicBehavior: PresentationMicBehavior = .keep
+    /// 全局切换演示/会议模式快捷键。
+    var togglePresentationModeShortcut: WinShortcut?
 
     init() {}
 
@@ -590,6 +667,13 @@ struct SystemEnhancementsConfig: Codable, Equatable {
         quitGuardEnabled = c.value(.quitGuardEnabled, default: d.quitGuardEnabled)
         quitGuardMode = c.value(.quitGuardMode, default: d.quitGuardMode)
         quitGuardExcludedApps = c.value(.quitGuardExcludedApps, default: d.quitGuardExcludedApps)
+        presentationModeEnabled = c.value(.presentationModeEnabled, default: d.presentationModeEnabled)
+        presentationKeepAwake = c.value(.presentationKeepAwake, default: d.presentationKeepAwake)
+        presentationHidePins = c.value(.presentationHidePins, default: d.presentationHidePins)
+        presentationPauseClipboard = c.value(.presentationPauseClipboard, default: d.presentationPauseClipboard)
+        presentationHideDesktopIcons = c.value(.presentationHideDesktopIcons, default: d.presentationHideDesktopIcons)
+        presentationMicBehavior = c.value(.presentationMicBehavior, default: d.presentationMicBehavior)
+        togglePresentationModeShortcut = try? c.decodeIfPresent(WinShortcut.self, forKey: .togglePresentationModeShortcut)
     }
 }
 
@@ -619,6 +703,10 @@ struct DisplayConfig: Codable, Equatable {
     var profiles: [DisplayProfile] = []
     /// 软件调光兜底亮度（displayKey -> 0.0...1.0，1.0 表示原亮度无遮罩）。
     var softwareDimLevels: [String: Double] = [:]
+    /// 光标位于外接屏时，使用键盘亮度键调节该外接屏亮度（DDC/CI 或软件调光）。
+    var keyboardBrightnessControlEnabled = true
+    /// 光标位于支持 DDC 音量的外接屏时，使用键盘音量键调节外接屏音量。
+    var keyboardVolumeControlEnabled = false
 
     init() {}
 
@@ -627,6 +715,8 @@ struct DisplayConfig: Codable, Equatable {
         let d = DisplayConfig()
         profiles = c.value(.profiles, default: d.profiles)
         softwareDimLevels = c.value(.softwareDimLevels, default: d.softwareDimLevels)
+        keyboardBrightnessControlEnabled = c.value(.keyboardBrightnessControlEnabled, default: d.keyboardBrightnessControlEnabled)
+        keyboardVolumeControlEnabled = c.value(.keyboardVolumeControlEnabled, default: d.keyboardVolumeControlEnabled)
     }
 }
 
@@ -663,6 +753,10 @@ struct CleanerHistoryEntry: Codable, Equatable, Identifiable, Sendable {
 }
 
 struct CleanerConfig: Codable, Equatable {
+    /// 启用系统清理入口与工作台。
+    var enabled = true
+    /// 全局打开系统清理工作台快捷键。
+    var openShortcut: WinShortcut?
     var customMolePath = ""
     var totalFreedBytes: Int64 = 0
     var lastCleanedAt: Date?
@@ -674,6 +768,8 @@ struct CleanerConfig: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = CleanerConfig()
+        enabled = c.value(.enabled, default: d.enabled)
+        openShortcut = try? c.decodeIfPresent(WinShortcut.self, forKey: .openShortcut)
         customMolePath = c.value(.customMolePath, default: d.customMolePath)
         totalFreedBytes = max(0, c.value(.totalFreedBytes, default: d.totalFreedBytes))
         lastCleanedAt = try? c.decodeIfPresent(Date.self, forKey: .lastCleanedAt)

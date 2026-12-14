@@ -21,10 +21,14 @@ final class KeyboardEngine {
     private var lastPublishedLayout: KeyboardLayoutKind?
     /// 防误触退出守卫（拦截单次 ⌘Q）。
     private let quitGuard = QuitGuard()
+    /// 全局快捷短语触发词滚动缓冲。
+    private var snippetBuffer = SnippetTriggerBuffer()
+    private var lastSnippetFrontBundleID: String?
 
     /// 滚轮缩放或鼠标按键打断连按 Ctrl，避免 Ctrl+滚轮误呼出文件搜索。
     func cancelDoubleControl() {
         _ = doubleControl.feed(.other, at: 0)
+        snippetBuffer.reset()
     }
 
     init(config: Locked<AppConfig>, environment: FrontAppTracker, onCommand: @escaping (SystemCommand) -> Void) {
@@ -175,6 +179,17 @@ final class KeyboardEngine {
                   [KeyCode.returnKey, KeyCode.keypadEnter, KeyCode.escape].contains(keyCode) {
             // 接住完整的按下/松开，避免结束长截图的回车同时发到下面的聊天窗口。
             action = .command(keyCode == KeyCode.escape ? .cancelScrollingCapture : .finishScrollingCapture)
+        } else if appConfig.display.keyboardBrightnessControlEnabled,
+                  !searchPanelActive,
+                  frontAppKind != .excluded,
+                  (keyCode == KeyCode.f14 || keyCode == KeyCode.f15),
+                  let externalDisplayID = externalDisplayUnderPoint(event.location),
+                  event.flags.intersection(.modifierKeys).isEmpty
+                      || event.flags.intersection(.modifierKeys) == [.maskAlternate, .maskShift] {
+            let fine = event.flags.intersection(.modifierKeys) == [.maskAlternate, .maskShift]
+            let step = fine ? MediaKeyDecoder.fineStep : MediaKeyDecoder.normalStep
+            let delta = keyCode == KeyCode.f15 ? step : -step
+            action = .command(.adjustExternalBrightness(displayID: externalDisplayID, delta: delta))
         } else {
             let context = KeyContext(
                 appKind: frontAppKind,
@@ -183,10 +198,17 @@ final class KeyboardEngine {
                 clipboardPastePlainShortcut: appConfig.clipboard.pastePlainShortcut,
                 openSettingsShortcut: appConfig.general.openSettingsShortcut,
                 toggleMicMuteShortcut: appConfig.enhancements.toggleMicMuteShortcut,
+                togglePresentationModeShortcut: appConfig.enhancements.togglePresentationModeShortcut,
                 togglePinsShortcut: appConfig.capture.togglePinsShortcut,
                 translationEnabled: appConfig.translation.enabled,
                 translationOpenShortcut: appConfig.translation.openShortcut,
                 translationSelectionShortcut: appConfig.translation.selectionShortcut,
+                translationCaptureShortcut: appConfig.translation.captureShortcut,
+                captureEnabled: appConfig.capture.enabled,
+                screenPinsEnabled: appConfig.capture.enableScreenPins,
+                presentationModeEnabled: appConfig.enhancements.presentationModeEnabled,
+                cleanerEnabled: appConfig.cleaner.enabled,
+                openCleanerShortcut: appConfig.cleaner.openShortcut,
                 searchPanelActive: searchPanelActive
             )
             action = mapper.action(keyCode: keyCode, flags: event.flags, context: context)
@@ -203,20 +225,146 @@ final class KeyboardEngine {
                     self?.onCopyOrCut?()
                 }
             }
+            if !isRepeat {
+                feedSnippetTrigger(
+                    keyCode: keyCode,
+                    event: event,
+                    mods: mods,
+                    frontApp: frontApp,
+                    frontAppKind: frontAppKind,
+                    searchPanelActive: searchPanelActive,
+                    clipboardConfig: appConfig.clipboard
+                )
+            }
             return Unmanaged.passUnretained(event)
 
         case .command(let command):
+            snippetBuffer.reset()
             activeKeys[keyCode] = action
-            if !isRepeat {
+            let allowRepeat: Bool = if case .adjustExternalBrightness = command { true } else { false }
+            if !isRepeat || allowRepeat {
                 DispatchQueue.main.async { [onCommand] in onCommand(command) }
             }
             return nil
         }
     }
 
+    func handleSystemDefined(event: CGEvent) -> Unmanaged<CGEvent>? {
+        let appConfig = config.get()
+        let displayCfg = appConfig.display
+        guard displayCfg.keyboardBrightnessControlEnabled || displayCfg.keyboardVolumeControlEnabled else {
+            return Unmanaged.passUnretained(event)
+        }
+        guard !environment.recordingShortcut.get(),
+              !environment.captureActive.get(),
+              AppCatalog.kind(of: environment.current.get(), userExcluded: []) != .excluded else {
+            return Unmanaged.passUnretained(event)
+        }
+        guard let nsEvent = NSEvent(cgEvent: event),
+              nsEvent.type == .systemDefined,
+              let mediaAction = MediaKeyDecoder.decode(
+                  subtype: nsEvent.subtype.rawValue,
+                  data1: nsEvent.data1,
+                  flags: event.flags
+              ) else {
+            return Unmanaged.passUnretained(event)
+        }
+        guard let displayID = externalDisplayUnderPoint(event.location) else {
+            return Unmanaged.passUnretained(event)
+        }
+        switch mediaAction {
+        case .brightness(let delta):
+            guard displayCfg.keyboardBrightnessControlEnabled else {
+                return Unmanaged.passUnretained(event)
+            }
+            DispatchQueue.main.async { [onCommand] in
+                onCommand(.adjustExternalBrightness(displayID: displayID, delta: delta))
+            }
+            return nil
+        case .volume(let delta):
+            guard displayCfg.keyboardVolumeControlEnabled,
+                  DisplayExternalController.externalDDCVolumeDisplays.get().contains(displayID) else {
+                return Unmanaged.passUnretained(event)
+            }
+            DispatchQueue.main.async { [onCommand] in
+                onCommand(.adjustExternalVolume(displayID: displayID, delta: delta))
+            }
+            return nil
+        case .muteToggle:
+            guard displayCfg.keyboardVolumeControlEnabled,
+                  DisplayExternalController.externalDDCVolumeDisplays.get().contains(displayID) else {
+                return Unmanaged.passUnretained(event)
+            }
+            DispatchQueue.main.async { [onCommand] in
+                onCommand(.toggleExternalMute(displayID: displayID))
+            }
+            return nil
+        }
+    }
+
+    private func externalDisplayUnderPoint(_ point: CGPoint) -> CGDirectDisplayID? {
+        var displayID: CGDirectDisplayID = 0
+        var count: UInt32 = 0
+        guard CGGetDisplaysWithPoint(point, 1, &displayID, &count) == .success,
+              count > 0,
+              CGDisplayIsBuiltin(displayID) == 0 else {
+            return nil
+        }
+        return displayID
+    }
+
+    private func feedSnippetTrigger(
+        keyCode: CGKeyCode,
+        event: CGEvent,
+        mods: CGEventFlags,
+        frontApp: AppIdentity,
+        frontAppKind: AppKind,
+        searchPanelActive: Bool,
+        clipboardConfig: ClipboardConfig
+    ) {
+        if lastSnippetFrontBundleID != frontApp.bundleID {
+            lastSnippetFrontBundleID = frontApp.bundleID
+            snippetBuffer.reset()
+        }
+        guard clipboardConfig.enabled,
+              clipboardConfig.enableGlobalSnippetExpansion,
+              !searchPanelActive,
+              frontAppKind != .excluded,
+              !(frontApp.bundleID.map { clipboardConfig.excludedApps.contains($0) } ?? false) else {
+            snippetBuffer.reset()
+            return
+        }
+        if keyCode == KeyCode.backspace && mods.isEmpty {
+            snippetBuffer.backspace()
+            return
+        }
+        let resetKeys: Set<CGKeyCode> = [
+            KeyCode.returnKey, KeyCode.keypadEnter, KeyCode.tab, KeyCode.escape,
+            KeyCode.home, KeyCode.end, KeyCode.pageUp, KeyCode.pageDown,
+            KeyCode.forwardDelete, KeyCode.leftArrow, KeyCode.rightArrow,
+            KeyCode.upArrow, KeyCode.downArrow,
+        ]
+        guard !resetKeys.contains(keyCode), mods.subtracting(.maskShift).isEmpty else {
+            snippetBuffer.reset()
+            return
+        }
+        var length = 0
+        var buffer = [UniChar](repeating: 0, count: 4)
+        event.keyboardGetUnicodeString(maxStringLength: buffer.count, actualStringLength: &length, unicodeString: &buffer)
+        guard length > 0 else { return }
+        let chars = String(utf16CodeUnits: buffer, count: length)
+        let snapshot = SnippetTriggerRegistry.shared.get()
+        if let match = snippetBuffer.append(chars, snapshot: snapshot) {
+            DispatchQueue.main.async { [onCommand] in
+                onCommand(.expandSnippet(itemID: match.itemID, triggerLength: match.trigger.count))
+            }
+        }
+    }
+
     /// 拦截被系统暂停后调用：之前记下的按键状态已经不可靠，清空。
     func reset(proxy: CGEventTapProxy) {
         cancelDoubleControl()
+        snippetBuffer.reset()
         quitGuard.reset()
         activeKeys.removeAll()
     }

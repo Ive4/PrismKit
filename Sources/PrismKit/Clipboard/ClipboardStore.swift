@@ -88,6 +88,8 @@ struct ClipboardItem: Codable, Identifiable, Equatable {
     var manualOrder: Int?
     /// 最近一次从历史粘贴的时间（用于“粘贴后保持位置”的已粘贴标记及防过期计算）。
     var lastPasted: Date?
+    /// 全局快捷短语触发词（如 `;mail`），为空时仅在剪贴板面板中粘贴。
+    var snippetTrigger: String? = nil
     /// 跨设备同步来源（本机记录为 nil，兼容旧历史文件）。
     var sourceDeviceID: String?
     var sourceDeviceName: String?
@@ -220,13 +222,17 @@ final class ClipboardStore: ObservableObject {
     static let duplicateDebounceInterval: TimeInterval = 0.5
 
     @Published private(set) var items: [ClipboardItem] = [] {
-        didSet { cachedSortedItems = nil }
+        didSet {
+            cachedSortedItems = nil
+            publishSnippetTriggers()
+        }
     }
     @Published private(set) var groups: [ClipboardGroup] = []
     @Published private(set) var canUndo = false
 
     let directory: URL
     var onRemoveFiles: (([URL]) -> Void)?
+    var onSnippetTriggersChanged: (([SnippetTriggerEntry]) -> Void)?
     private var cachedSortedItems: [ClipboardItem]?
     private var indexes: [UUID: [UInt8]] = [:]
     private var sourceIndexes: [String: [UInt8]] = [:]
@@ -413,7 +419,8 @@ final class ClipboardStore: ObservableObject {
             content = item.imageText ?? item.text
         }
         let groupName = group(for: item.groupID)?.name
-        let parts = [item.note, groupName, item.sourceDeviceName, content].compactMap { $0 }.filter { !$0.isEmpty }
+        let trigger = item.isMasked ? nil : item.snippetTrigger
+        let parts = [item.note, trigger, groupName, item.sourceDeviceName, content].compactMap { $0 }.filter { !$0.isEmpty }
         return parts.isEmpty ? nil : parts.joined(separator: "\n")
     }
 
@@ -807,6 +814,62 @@ final class ClipboardStore: ObservableObject {
         items[index].fingerprint = Self.fingerprint([Data("files".utf8), paths])
         indexes[items[index].id] = nil
         scheduleSave()
+    }
+
+    var snippetTriggerEntries: [SnippetTriggerEntry] {
+        items.compactMap { item in
+            guard item.kind == .text,
+                  !item.isMasked,
+                  item.isProtected,
+                  let trigger = item.snippetTrigger,
+                  !trigger.isEmpty,
+                  let text = item.text,
+                  !text.isEmpty else {
+                return nil
+            }
+            return SnippetTriggerEntry(itemID: item.id, trigger: trigger, text: text)
+        }
+    }
+
+    private func publishSnippetTriggers() {
+        onSnippetTriggersChanged?(snippetTriggerEntries)
+    }
+
+    @discardableResult
+    func setSnippetTrigger(_ raw: String, for id: UUID) -> Result<String?, SnippetTriggerValidator.ValidationError> {
+        guard let index = items.firstIndex(where: { $0.id == id }),
+              items[index].kind == .text,
+              !items[index].isMasked else {
+            return .success(nil)
+        }
+        let existing = items.compactMap { $0.id == id ? nil : $0.snippetTrigger }
+        switch SnippetTriggerValidator.validate(raw, existing: existing) {
+        case .failure(let err):
+            return .failure(err)
+        case .success(let validated):
+            if validated.isEmpty {
+                if items[index].snippetTrigger != nil {
+                    items[index].snippetTrigger = nil
+                    indexes[id] = nil
+                    scheduleSave()
+                }
+                return .success(nil)
+            }
+            var changed = false
+            if items[index].snippetTrigger != validated {
+                items[index].snippetTrigger = validated
+                changed = true
+            }
+            if !items[index].isProtected {
+                items[index].pinned = true
+                changed = true
+            }
+            if changed {
+                indexes[id] = nil
+                scheduleSave()
+            }
+            return .success(validated)
+        }
     }
 
     func togglePin(_ id: UUID) {
