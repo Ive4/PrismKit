@@ -233,6 +233,11 @@ final class PerformancePopoverController {
         )
         monitor.setMenuVisible(true)
         layoutPanel(panel, anchorRect: buttonScreenRect, screen: screen, animated: false)
+        // 冷启动或闲置回收重建时，先强制宿主视图完成首帧布局以获取真实 Header/Body 高度；
+        // 同时在 makeKeyAndOrderFront 后同步复算一次，避免窗口尚未置为 isVisible 时触发的
+        // Preference 回调被 scheduleResize() 丢弃，导致首次打开停留在默认 360pt 高度。
+        panel.layoutIfNeeded()
+        layoutPanel(panel, anchorRect: buttonScreenRect, screen: screen, animated: false)
 
         let level = effectiveEffectLevel
         if level == .off {
@@ -240,12 +245,18 @@ final class PerformancePopoverController {
             model.isPresented = true
             panel.makeKeyAndOrderFront(nil)
             panel.orderFrontRegardless()
-            suppressNextAnimatedResize = false
+            layoutPanel(panel, anchorRect: buttonScreenRect, screen: screen, animated: false)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.transitionGeneration == gen, !self.isClosing else { return }
+                self.relayoutVisiblePanel()
+                self.suppressNextAnimatedResize = false
+            }
         } else {
             panel.alphaValue = 0
             model.isPresented = false
             panel.makeKeyAndOrderFront(nil)
             panel.orderFrontRegardless()
+            layoutPanel(panel, anchorRect: buttonScreenRect, screen: screen, animated: false)
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = level == .vivid ? 0.18 : 0.15
                 context.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -253,13 +264,7 @@ final class PerformancePopoverController {
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.transitionGeneration == gen, !self.isClosing else { return }
-                if let panel = self.panel {
-                    let anchorRect = self.anchorButton.map { self.screenRect(for: $0) } ?? panel.frame
-                    let currentScreen = WindowPlacement.screen(containing: CGPoint(x: panel.frame.midX, y: panel.frame.midY))
-                        ?? self.anchorButton?.window?.screen
-                        ?? NSScreen.main
-                    self.layoutPanel(panel, anchorRect: anchorRect, screen: currentScreen, animated: false)
-                }
+                self.relayoutVisiblePanel()
                 self.suppressNextAnimatedResize = false
                 if level == .vivid {
                     withAnimation(.spring(response: 0.24, dampingFraction: 0.90)) {
@@ -437,6 +442,15 @@ final class PerformancePopoverController {
             if self.isPointInsideAnchorButton(NSEvent.mouseLocation) { return }
             self.close(animated: true)
         }
+    }
+
+    private func relayoutVisiblePanel() {
+        guard let panel else { return }
+        let anchorRect = anchorButton.map { screenRect(for: $0) } ?? panel.frame
+        let currentScreen = WindowPlacement.screen(containing: CGPoint(x: panel.frame.midX, y: panel.frame.midY))
+            ?? anchorButton?.window?.screen
+            ?? NSScreen.main
+        layoutPanel(panel, anchorRect: anchorRect, screen: currentScreen, animated: false)
     }
 
     private func scheduleResize() {

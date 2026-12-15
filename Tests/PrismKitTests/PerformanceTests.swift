@@ -1245,6 +1245,49 @@ struct PerformanceTests {
         }
     }
 
+    @Test @MainActor func popoverColdStartUsesMeasuredHeightOnFirstShow() async throws {
+        _ = NSApplication.shared
+        for level in [PerformanceEffectLevel.off, .standard] {
+            let monitor = PerformanceMonitor()
+            var cfg = PerformanceConfig()
+            cfg.effectLevel = level
+            monitor.apply(cfg)
+            let controller = PerformancePopoverController(
+                monitor: monitor,
+                state: AppState(),
+                onOpenSettings: { _ in }
+            )
+            let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+            defer {
+                controller.close(animated: false)
+                NSStatusBar.system.removeStatusItem(statusItem)
+            }
+            guard let button = statusItem.button else {
+                Issue.record("statusItem.button unavailable")
+                continue
+            }
+
+            controller.show(relativeTo: button, initialTab: .overview)
+            guard let panel = NSApp.windows.first(where: { $0 is PerformancePopoverPanel && $0.isVisible }) else {
+                Issue.record("PerformancePopoverPanel was not visible for level \(level)")
+                continue
+            }
+            let immediateHeight = panel.frame.height
+            #expect(controller.model.measuredContentHeight > 360)
+            let expectedMinHeight = ceil(controller.model.measuredHeaderHeight) + ceil(controller.model.measuredContentHeight) - 1
+            #expect(immediateHeight >= expectedMinHeight)
+
+            try await Task.sleep(nanoseconds: 100_000_000)
+            let settledHeight = panel.frame.height
+            #expect(settledHeight >= expectedMinHeight)
+
+            controller.close(animated: false)
+            try await Task.sleep(nanoseconds: 50_000_000)
+            controller.show(relativeTo: button, initialTab: .overview)
+            #expect(abs(panel.frame.height - settledHeight) <= 1)
+        }
+    }
+
     @Test @MainActor func popoverTabSelectionDirectionAndCleanerCallback() {
         _ = NSApplication.shared
         var cleanerOpened = false
