@@ -221,7 +221,7 @@ struct PerformanceTests {
             network: NetworkUsage(downloadBytesPerSecond: 104_857_600, uploadBytesPerSecond: 52_428_800)
         )
         let networkVariants: [(PerformanceMenuBarStyle, Bool, Bool, CGFloat)] = [
-            (.text, true, false, 182), (.text, true, true, 163),
+            (.text, true, false, 187), (.text, true, true, 168),
             (.icons, true, false, 93), (.icons, true, true, 74),
             (.icons, false, false, 112), (.icons, false, true, 93),
             (.trend, true, false, 218), (.trend, true, true, 199),
@@ -1695,5 +1695,90 @@ struct PerformanceTests {
         #expect(longHardwareExpanded.maxBodyHeight == 760)
         #expect(longHardwareExpanded.bodyHeight == 760)
         #expect(longHardwareExpanded.needsScrolling)
+    }
+
+    @Test @MainActor func textNetworkColumnFitsThreeDigitSpeedsWithoutClipping() throws {
+        PerformanceMenuBarImage.prepareForBackgroundRendering()
+        var config = PerformanceConfig()
+        config.cpu = false
+        config.gpu = false
+        config.memory = false
+        config.temperature = false
+        config.network = true
+        config.menuBarStyle = .text
+        config.hideBrandIcon = true
+
+        #expect(PerformanceMenuBarImage.width(for: config) == 41)
+
+        let speedPairs: [(upload: Double, download: Double)] = [
+            (313 * 1024, 999 * 1_048_576),
+            (9.9 * 1_048_576, 999 * 1_073_741_824),
+        ]
+
+        let renderer = PerformanceMenuBarLayerRenderer()
+        let cgRenderer = PerformanceMenuBarRenderer()
+        for pair in speedPairs {
+            let snapshot = PerformanceSnapshot(
+                network: NetworkUsage(downloadBytesPerSecond: pair.download, uploadBytesPerSecond: pair.upload)
+            )
+            let update = try #require(renderer.renderIncremental(
+                snapshot: snapshot,
+                configuration: config,
+                needsAttention: false,
+                tint: .darkMenuBar,
+                scale: 2,
+                brandCG: nil,
+                emitStatic: true
+            ))
+            let staticLayer = try #require(update.staticLayer)
+            #expect(staticLayer.size == NSSize(width: 41, height: 22))
+            let slot = try #require(staticLayer.slots.first)
+            #expect(slot.frame.width == 34)
+            let patch = try #require(update.patches.first)
+            let surface = try #require(patch.contents as? IOSurface)
+
+            #expect(surface.lock(options: .readOnly, seed: nil) == KERN_SUCCESS)
+            var hasInk = false
+            var leftEdgeClean = true
+            do {
+                let bytes = surface.baseAddress.assumingMemoryBound(to: UInt8.self)
+                let stride = surface.bytesPerRow
+                for py in 0..<surface.height {
+                    let row = py * stride
+                    if bytes[row + 3] != 0 {
+                        leftEdgeClean = false
+                    }
+                    for px in 0..<surface.width where bytes[row + px * 4 + 3] != 0 {
+                        hasInk = true
+                    }
+                }
+                surface.unlock(options: .readOnly, seed: nil)
+            }
+            #expect(hasInk)
+            #expect(leftEdgeClean)
+
+            let full = try #require(PerformanceMenuBarImage.makeCGImage(
+                snapshot: snapshot,
+                configuration: config,
+                needsAttention: false,
+                tint: .darkMenuBar,
+                scale: 2,
+                brandCG: nil,
+                renderer: cgRenderer
+            ))
+            #expect(full.size == NSSize(width: 41, height: 22))
+            let data = try #require(full.image.dataProvider?.data as Data?)
+            let fullStride = full.image.bytesPerRow
+            let gapPx = 13
+            var gapClean = true
+            for py in 0..<full.image.height {
+                let alpha = data[py * fullStride + gapPx * 4 + 3]
+                if alpha != 0 {
+                    gapClean = false
+                    break
+                }
+            }
+            #expect(gapClean)
+        }
     }
 }

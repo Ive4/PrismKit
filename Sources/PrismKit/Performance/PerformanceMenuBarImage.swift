@@ -777,7 +777,7 @@ enum PerformanceMenuBarImage {
         switch metric {
         case .cpu, .gpu, .memory: 30
         case .temperature: 33
-        case .network: 36
+        case .network: 41
         }
     }
 
@@ -1294,10 +1294,10 @@ enum PerformanceMenuBarImage {
         let netTable = textTables.textNet
         let upBaseline = 11.5 + netTable.descent
         let downBaseline = 1.0 + netTable.descent
-        netTable.draw(up, at: CGPoint(x: (width - netTable.measureWidth(up)).rounded(), y: upBaseline),
-                      flipped: false, in: context)
-        netTable.draw(down, at: CGPoint(x: (width - netTable.measureWidth(down)).rounded(), y: downBaseline),
-                      flipped: false, in: context)
+        let upX = max(0, width - netTable.measureWidth(up))
+        let downX = max(0, width - netTable.measureWidth(down))
+        netTable.draw(up, at: CGPoint(x: upX, y: upBaseline), flipped: false, in: context)
+        netTable.draw(down, at: CGPoint(x: downX, y: downBaseline), flipped: false, in: context)
     }
 
     /// 紧凑间距的文字样式（网速列双行显示上传/下载）。
