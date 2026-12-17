@@ -1221,7 +1221,7 @@
 
 /* 工作台导航与模块 */
 "清理" = "Cleanup";
-"应用" = "Apps";
+"应用管理" = "Apps";
 "工具" = "Utilities";
 "智能扫描" = "Smart Scan";
 "清理记录" = "Cleanup History";
@@ -2128,6 +2128,7 @@
 "配置文件格式无效或已损坏" = "The configuration file is invalid or damaged";
 "配置文件版本不受支持（v%ld），请升级 PrismKit 后再导入" = "Unsupported configuration version (v%ld); update PrismKit before importing";
 "繁" = "TC";
+"简中" = "ZH";
 "双" = "SP";
 "五" = "WB";
 "拼" = "PY";

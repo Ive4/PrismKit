@@ -193,7 +193,7 @@ private struct TrioGlassPillModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
 
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
+        if #available(macOS 26.0, *), ScreenshotRenderMode.shouldUseLiquidGlass {
             var glass: Glass = .regular
             if let tint { glass = glass.tint(tint) }
             if interactive { glass = glass.interactive() }

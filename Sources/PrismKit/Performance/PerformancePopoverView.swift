@@ -3319,7 +3319,7 @@ private struct LiquidGlassGroup<Content: View>: View {
     }
 
     var body: some View {
-        if #available(macOS 26.0, *) {
+        if #available(macOS 26.0, *), ScreenshotRenderMode.shouldUseLiquidGlass {
             GlassEffectContainer(spacing: spacing) {
                 content
             }
@@ -3350,7 +3350,7 @@ private struct LiquidGlassTabPillModifier: ViewModifier {
     @Environment(\.performanceEffectLevel) private var effectLevel
 
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
+        if #available(macOS 26.0, *), ScreenshotRenderMode.shouldUseLiquidGlass {
             if selected {
                 content
                     .glassEffect(makeLiquidGlass(tint: tint, interactive: effectLevel == .vivid), in: Capsule())
@@ -3397,7 +3397,7 @@ private struct LiquidGlassShapeModifier<S: InsettableShape>: ViewModifier {
     @Environment(\.performanceEffectLevel) private var effectLevel
 
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
+        if #available(macOS 26.0, *), ScreenshotRenderMode.shouldUseLiquidGlass {
             content
                 .glassEffect(makeLiquidGlass(clear: clear, tint: tint, interactive: interactive && effectLevel == .vivid), in: shape)
         } else {

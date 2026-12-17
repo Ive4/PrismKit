@@ -86,6 +86,15 @@ struct UpdaterTests {
         // 没有 emoji、没有英文那行
         let plain = ReleaseNotes.highlights("## What's new\n- **一条**：说明\n\n## 下载", chinese: false)
         #expect(plain == [ReleaseNotes.Highlight(symbol: "", text: "**一条**：说明")])
+
+        let v100 = try notes("1.0.0")
+        #expect(ReleaseNotes.summary(v100, chinese: true).hasPrefix("PrismKit 1.0.0 正式发布"))
+        #expect(ReleaseNotes.summary(v100, chinese: false).hasPrefix("PrismKit 1.0.0"))
+        #expect(!ReleaseNotes.summary(v100, chinese: false).unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) })
+        let v100Zh = ReleaseNotes.highlights(v100, chinese: true)
+        let v100En = ReleaseNotes.highlights(v100, chinese: false)
+        #expect(v100Zh.count == 9)
+        #expect(v100En.count == 9)
     }
 
     @Test func digest() throws {

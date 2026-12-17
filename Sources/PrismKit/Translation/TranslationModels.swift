@@ -38,7 +38,7 @@ enum TranslationLanguage: String, Codable, CaseIterable, Identifiable, Sendable 
     var shortLabel: String {
         switch self {
         case .auto: L("自动")
-        case .zhCN: L("中")
+        case .zhCN: L("简中")
         case .zhTW: L("繁")
         case .en: "EN"
         case .ja: "JA"

@@ -1150,4 +1150,20 @@ final class PerformanceMonitor: ObservableObject {
             }
         }
     }
+
+    #if DEBUG
+    func showPreview(
+        snapshot: PerformanceSnapshot,
+        history: PerformanceHistory,
+        detailSnapshot: PerformanceDetailSnapshot,
+        detailHistory: PerformanceDetailHistory
+    ) {
+        self.effectLevel = .off
+        self.objectWillChange.send()
+        self.snapshot = snapshot
+        self.history = history
+        self.detailSnapshot = detailSnapshot
+        self.detailHistory = detailHistory
+    }
+    #endif
 }

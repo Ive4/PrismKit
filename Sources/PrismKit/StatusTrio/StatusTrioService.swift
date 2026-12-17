@@ -153,4 +153,20 @@ final class StatusTrioService: ObservableObject {
         refreshTimer = nil
         refreshTimerInterval = 0
     }
+
+    #if DEBUG
+    func showPreview(
+        audio: StatusTrioAudioState,
+        network: StatusTrioNetworkState,
+        bluetooth: StatusTrioBluetoothState,
+        battery: BatteryDetails?
+    ) {
+        self.audio = audio
+        self.network = network
+        self.bluetooth = bluetooth
+        self.battery = battery
+        self.hasBattery = (battery != nil)
+        self.lastRefreshedAt = Date()
+    }
+    #endif
 }

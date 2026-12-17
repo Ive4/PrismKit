@@ -418,6 +418,8 @@ struct DisplaySettingsView: View {
                     Button(L("保存当前布局")) {
                         saveCurrentProfile()
                     }
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .controlSize(.small)
                     .nativeButtonHover()
                     .disabled(model.displays.isEmpty)

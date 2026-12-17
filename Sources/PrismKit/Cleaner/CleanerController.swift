@@ -339,6 +339,9 @@ final class CleanerController: ObservableObject {
     private var confirmResetWorkItem: DispatchWorkItem?
     private var noticeWorkItem: DispatchWorkItem?
     private var workspaceObservers: [NSObjectProtocol] = []
+    #if DEBUG
+    private var isPreviewMode = false
+    #endif
 
     private init() {
         Self.isInstantiated = true
@@ -1271,6 +1274,9 @@ final class CleanerController: ObservableObject {
     }
 
     func refreshEnvironmentIfNeeded(configStore: ConfigStore) {
+        #if DEBUG
+        if isPreviewMode { return }
+        #endif
         let now = CFAbsoluteTimeGetCurrent()
         if now - lastEnvironmentRefreshAt < 2.0 && diskSummary != nil {
             return
@@ -4560,4 +4566,45 @@ final class CleanerController: ObservableObject {
         noticeWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.2, execute: item)
     }
+
+    #if DEBUG
+    func showPreview(
+        moleVersion: String,
+        diskSummary: CleanerDiskSummary,
+        molePreview: MolePreviewResult,
+        devCacheItems: [DevCacheItem],
+        installerItems: [MoleInstallerItem],
+        optimizePreview: MoleOptimizePreview
+    ) {
+        isPreviewMode = true
+        moleAvailability = .available(path: "/usr/local/bin/mo", version: moleVersion)
+        self.diskSummary = diskSummary
+        hasFullDiskAccess = true
+        sidebarSelection = .smartScan
+
+        self.molePreview = molePreview
+        selectedItemIDs = Set(molePreview.items.map(\.id))
+
+        self.devCacheItems = devCacheItems
+        selectedDevCacheIDs = Set(devCacheItems.map(\.id))
+        devCacheHasScanned = true
+        devCachePhase = .ready
+
+        self.installerItems = installerItems
+        selectedInstallerIDs = Set(installerItems.map(\.id))
+        installerHasScanned = true
+
+        self.optimizePreview = optimizePreview
+
+        smartCleanState = .done
+        smartDevCacheState = .done
+        smartInstallerState = .done
+        smartOptimizeState = .done
+        smartIncludeClean = true
+        smartIncludeDevCaches = true
+        smartIncludeInstallers = true
+        phase = .ready
+        smartScanPhase = .ready
+    }
+    #endif
 }

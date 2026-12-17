@@ -28,7 +28,7 @@ enum CleanerModuleGroup: String, CaseIterable, Identifiable, Sendable {
     var title: String {
         switch self {
         case .cleanup: L("清理")
-        case .apps: L("应用")
+        case .apps: L("应用管理")
         case .utilities: L("工具")
         }
     }

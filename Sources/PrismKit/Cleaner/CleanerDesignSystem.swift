@@ -125,7 +125,7 @@ private struct CleanerGlassShapeModifier<S: InsettableShape>: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
 
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
+        if #available(macOS 26.0, *), ScreenshotRenderMode.shouldUseLiquidGlass {
             content
                 .glassEffect(makeCleanerGlass(tint: tint, interactive: interactive), in: shape)
         } else {

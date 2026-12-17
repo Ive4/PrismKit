@@ -327,7 +327,7 @@ struct CleanerSmartScanView: View {
         let topEcosystems = controller.devCacheEcosystemSummaries
             .prefix(3)
             .map(\.ecosystem.title)
-            .joined(separator: "、")
+            .joined(separator: L("、"))
 
         return SettingsCard {
             VStack(alignment: .leading, spacing: 10) {

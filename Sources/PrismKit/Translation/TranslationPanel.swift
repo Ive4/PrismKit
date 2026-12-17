@@ -425,7 +425,7 @@ final class TranslationController {
 }
 
 /// 翻译弹窗 SwiftUI 内容视图（不使用 @State）。
-private struct TranslationView: View {
+struct TranslationView: View {
     @ObservedObject var model: TranslationViewModel
     @Environment(\.colorScheme) private var colorScheme
 

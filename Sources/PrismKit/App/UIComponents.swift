@@ -3,6 +3,17 @@
 import AppKit
 import SwiftUI
 
+#if DEBUG
+enum ScreenshotRenderMode {
+    static var disableLiquidGlass = false
+    static var shouldUseLiquidGlass: Bool { !disableLiquidGlass }
+}
+#else
+enum ScreenshotRenderMode {
+    static let shouldUseLiquidGlass = true
+}
+#endif
+
 extension Text {
     func settingsFooter() -> some View {
         font(.caption).foregroundStyle(.secondary)

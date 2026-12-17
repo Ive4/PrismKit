@@ -94,7 +94,7 @@ struct SettingsGlassGroup<Content: View>: View {
     }
 
     var body: some View {
-        if #available(macOS 26.0, *) {
+        if #available(macOS 26.0, *), ScreenshotRenderMode.shouldUseLiquidGlass {
             GlassEffectContainer(spacing: spacing) {
                 content
             }
@@ -125,7 +125,7 @@ struct SettingsGlassPillModifier<S: InsettableShape>: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
 
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
+        if #available(macOS 26.0, *), ScreenshotRenderMode.shouldUseLiquidGlass {
             if selected {
                 content
                     .glassEffect(makeSettingsGlass(tint: tint, interactive: true), in: shape)
@@ -601,6 +601,7 @@ struct SettingsSliderRow<Detail: View>: View {
                 detail()
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 12)
             VStack(alignment: .trailing, spacing: 3) {
@@ -608,6 +609,8 @@ struct SettingsSliderRow<Detail: View>: View {
                     Text(valueText)
                         .font(.system(size: 11.5, weight: .medium).monospacedDigit())
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 2)
                         .background(Capsule().fill(palette.subSurfaceFill))
@@ -615,11 +618,15 @@ struct SettingsSliderRow<Detail: View>: View {
                         Text(minLabel)
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                         Slider(value: $value, in: range, step: step)
                             .frame(width: 156)
                         Text(maxLabel)
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
             }

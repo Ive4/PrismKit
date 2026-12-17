@@ -6,7 +6,7 @@
 #
 # 用法：
 #   scripts/readme-shots.sh            全部重新生成
-#   scripts/readme-shots.sh search     只生成一种：display、panel、search
+#   scripts/readme-shots.sh search     只生成一种：settings、display、panel、search、translation、cleaner、performance、status-trio
 
 set -euo pipefail
 
