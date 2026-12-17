@@ -592,13 +592,15 @@ final class FileIndex: ObservableObject {
     private static var sharedCreated = false
     static let shared: FileIndex = {
         sharedCreated = true
-        return FileIndex(idleUnloadInterval: 1800)
+        return FileIndex(mainCache: LocalIndexCache(), idleUnloadInterval: 1800)
     }()
     static var isSharedInstantiated: Bool { sharedCreated }
 
     @Published private(set) var fileCount = 0
     /// 第一轮（个人文件夹、应用程序）还没扫完
     @Published private(set) var isIndexing = false
+    /// 正在从本地磁盘快照恢复主盘索引（几乎瞬间完成，UI 不显示“正在建立索引”等待提示）
+    @Published private(set) var isRestoringMainCache = false
     /// 第二轮：正在扫描外接硬盘
     @Published private(set) var isScanningDrives = false
     @Published private(set) var lastIndexed: Date?
@@ -640,6 +642,18 @@ final class FileIndex: ObservableObject {
     private var driveCacheFlushWork: DispatchWorkItem?
     /// 外接盘增量变更后延迟落盘，避免频繁重写大卷缓存；未落盘前依赖上次快照的 eventID 重放。
     private static let driveCacheFlushDebounce: TimeInterval = 60.0
+    /// 主盘快照持久化状态（仅在 queue 上读写）。
+    private var mainSnapshotDirty = false
+    private var mainCacheRoots: [String] = []
+    private var mainDeniedFolders: [String] = []
+    private var mainDeniedPaths: [String] = []
+    private var appliedLocalMaxEventID: UInt64 = 0
+    private var pendingLocalMinEventID: UInt64?
+    private var pendingLocalMaxEventID: UInt64 = 0
+    private var mainCacheFlushWork: DispatchWorkItem?
+    private static let mainCacheFlushDebounce: TimeInterval = 300.0
+    private let mainCacheClearEpoch = Locked(0)
+    private var mainReconciling = false
     /// 后台收起面板时合并本地目录事件：仅本地内容索引开启时每 15 秒同步一次，纯文件名/Spotlight 模式等到下次打开面板再冲刷，减少后台唤醒。
     private static let backgroundLocalDebounce: TimeInterval = 15.0
     /// 搜索面板是否处于显示状态（主线程写，索引队列读）。
@@ -704,6 +718,8 @@ final class FileIndex: ObservableObject {
     private let mountedVolumes: () -> [SearchVolume]
     private let driveCache: DriveIndexCache?
     private let driveIdentity: (String) -> DriveIdentity?
+    private let mainCache: LocalIndexCache?
+    private let mainIdentity: (String) -> LocalIndexIdentity
 
     init(mainRoots: [String] = FileIndex.defaultRoots, mountedVolumes: @escaping () -> [SearchVolume] = SearchVolume.mounted,
          externalRoots: @escaping () -> [String] = FileIndex.driveRoots,
@@ -711,6 +727,8 @@ final class FileIndex: ObservableObject {
          indexQueue: DispatchQueue = DispatchQueue(label: "PrismKit.FileIndex", qos: .utility),
          driveCache: DriveIndexCache? = DriveIndexCache(),
          driveIdentity: @escaping (String) -> DriveIdentity? = DriveIdentity.current(for:),
+         mainCache: LocalIndexCache? = nil,
+         mainIdentity: @escaping (String) -> LocalIndexIdentity = LocalIndexIdentity.current(for:),
          idleUnloadInterval: TimeInterval? = nil) {
         queue = indexQueue
         self.externalRoots = externalRoots
@@ -719,6 +737,8 @@ final class FileIndex: ObservableObject {
         self.mountedVolumes = mountedVolumes
         self.driveCache = driveCache
         self.driveIdentity = driveIdentity
+        self.mainCache = mainCache
+        self.mainIdentity = mainIdentity
         self.idleUnloadInterval = idleUnloadInterval
     }
 
@@ -924,11 +944,12 @@ final class FileIndex: ObservableObject {
         }
     }
 
-    /// 停止并清空，释放内存。关闭文件搜索时可一并清理外接盘磁盘缓存。
-    func stop(clearDriveCache: Bool = false) {
+    /// 停止并清空，释放内存。关闭文件搜索时可一并清理磁盘缓存；闲置卸载默认保留主盘与外接盘缓存以便秒级恢复。
+    func stop(clearDriveCache: Bool = false, clearMainCache: Bool = false) {
         idleUnloadWork?.cancel()
         idleUnloadWork = nil
         if clearDriveCache { self.clearDriveCache() }
+        if clearMainCache { self.clearMainCache() }
         guard started else { return }
         started = false
         asleep = false
@@ -955,8 +976,21 @@ final class FileIndex: ObservableObject {
         networkJobs.removeAll()
         networkPaths = [:]
         locationStatuses = [:]
+        let identity = mainIdentity(mainRoots.first ?? Self.home)
         queue.async {
             self.activeGeneration = gen
+            if !clearMainCache, let cache = self.mainCache, self.mainSnapshotDirty, !self.mainCacheRoots.isEmpty {
+                let subset = self.extractMainFolders()
+                let eventID = self.safeMainSnapshotEventID()
+                let roots = self.mainCacheRoots
+                let denied = self.mainDeniedFolders
+                let deniedPaths = self.mainDeniedPaths
+                let clearEpoch = self.mainCacheClearEpoch.get()
+                self.enqueueMainCacheSave(
+                    cache: cache, roots: roots, identity: identity, eventID: eventID,
+                    folders: subset, deniedFolders: denied, deniedPaths: deniedPaths, clearEpoch: clearEpoch
+                )
+            }
             self.folders = IndexedFolders()
             self.scannedRoots = []
             self.pendingRoots = []
@@ -969,11 +1003,22 @@ final class FileIndex: ObservableObject {
             self.dirtyDriveRoots = []
             self.driveCacheFlushWork?.cancel()
             self.driveCacheFlushWork = nil
+            self.mainSnapshotDirty = false
+            self.mainCacheFlushWork?.cancel()
+            self.mainCacheFlushWork = nil
+            self.mainCacheRoots = []
+            self.mainDeniedFolders = []
+            self.mainDeniedPaths = []
+            self.pendingLocalMinEventID = nil
+            self.pendingLocalMaxEventID = 0
+            self.appliedLocalMaxEventID = 0
+            self.mainReconciling = false
             self.plannedRoots = []
             malloc_zone_pressure_relief(nil, 0)
         }
         fileCount = 0
         isIndexing = false
+        isRestoringMainCache = false
         isScanningDrives = false
         lastIndexed = nil
         deniedFolders = []
@@ -985,35 +1030,70 @@ final class FileIndex: ObservableObject {
         driveCacheQueue.async { cache.clearAll() }
     }
 
-    /// 退出前取消延迟落盘并把较小的脏外接盘快速落盘；超大盘依赖已落盘快照 + 下次启动 FSEvents 追赶，不阻塞退出。
+    /// 清理本机主盘磁盘快照文件。
+    func clearMainCache() {
+        mainCacheClearEpoch.update { $0 &+= 1 }
+        guard let cache = mainCache else { return }
+        driveCacheQueue.async { cache.clear() }
+    }
+
+    /// 退出前取消延迟落盘并把较小的脏外接盘及本机主盘快照快速落盘；超大外接盘依赖已落盘快照 + 下次启动 FSEvents 追赶，不阻塞退出。
     func prepareForQuit() {
-        guard let cache = driveCache else { return }
+        let driveCache = self.driveCache
+        let mainCache = self.mainCache
+        guard driveCache != nil || mainCache != nil else { return }
         let deadline = Date().addingTimeInterval(0.6)
-        var snapshots: [(root: String, identity: DriveIdentity, folders: [String: FolderEntries])] = []
+        var driveSnapshots: [(root: String, identity: DriveIdentity, folders: [String: FolderEntries])] = []
+        var mainSnapshot: (roots: [String], eventID: UInt64, folders: [String: FolderEntries], denied: [String], deniedPaths: [String])?
         queue.sync {
             self.driveCacheFlushWork?.cancel()
             self.driveCacheFlushWork = nil
-            let dirty = self.dirtyDriveRoots
-            self.dirtyDriveRoots.removeAll()
-            for root in dirty {
-                guard let identity = self.driveIdentities[root] else { continue }
-                let subset = self.extractDriveFolders(under: root)
-                // 超过 5 万文件的大盘不在退出主线程同步重写，避免卡住退出；已有磁盘快照会在下次启动由 FSEvents 补齐增量。
-                let count = subset.values.reduce(0) { $0 + $1.count }
-                if count <= 50_000 {
-                    snapshots.append((root, identity, subset))
+            self.mainCacheFlushWork?.cancel()
+            self.mainCacheFlushWork = nil
+            if driveCache != nil {
+                let dirty = self.dirtyDriveRoots
+                self.dirtyDriveRoots.removeAll()
+                for root in dirty {
+                    guard let identity = self.driveIdentities[root] else { continue }
+                    let subset = self.extractDriveFolders(under: root)
+                    // 超过 5 万文件的大盘不在退出主线程同步重写，避免卡住退出；已有磁盘快照会在下次启动由 FSEvents 补齐增量。
+                    let count = subset.values.reduce(0) { $0 + $1.count }
+                    if count <= 50_000 {
+                        driveSnapshots.append((root, identity, subset))
+                    }
                 }
             }
+            if mainCache != nil, self.mainSnapshotDirty, !self.mainCacheRoots.isEmpty {
+                let subset = self.extractMainFolders()
+                let eventID = self.safeMainSnapshotEventID()
+                mainSnapshot = (self.mainCacheRoots, eventID, subset, self.mainDeniedFolders, self.mainDeniedPaths)
+                self.mainSnapshotDirty = false
+            }
         }
-        guard !snapshots.isEmpty else { return }
+        guard !driveSnapshots.isEmpty || mainSnapshot != nil else { return }
         let eventIDs = watchQueue.sync { self.latestExternalEventIDs() }
         let fallbackEventID = FSEventsGetCurrentEventId()
         let group = DispatchGroup()
-        for item in snapshots {
+        if let cache = driveCache {
+            for item in driveSnapshots {
+                group.enter()
+                let eventID = eventIDs[item.root] ?? fallbackEventID
+                driveCacheQueue.async {
+                    cache.save(root: item.root, identity: item.identity, eventID: eventID, folders: item.folders)
+                    group.leave()
+                }
+            }
+        }
+        if let cache = mainCache, let main = mainSnapshot {
+            let identity = mainIdentity(mainRoots.first ?? Self.home)
+            let clearEpoch = mainCacheClearEpoch.get()
             group.enter()
-            let eventID = eventIDs[item.root] ?? fallbackEventID
             driveCacheQueue.async {
-                cache.save(root: item.root, identity: item.identity, eventID: eventID, folders: item.folders)
+                cache.save(
+                    roots: main.roots, identity: identity, eventID: main.eventID,
+                    folders: main.folders, deniedFolders: main.denied, deniedPaths: main.deniedPaths,
+                    isCancelled: { self.mainCacheClearEpoch.get() != clearEpoch }
+                )
                 group.leave()
             }
         }
@@ -1125,8 +1205,8 @@ final class FileIndex: ObservableObject {
         }
     }
 
-    /// 重新扫描一遍：先扫个人文件夹和应用程序，扫完就能搜；再在后台加载/扫描外接硬盘。只在主线程上调用。
-    /// `ignoreDriveCache` 为 true 时（用户手动点“重新建立索引”）强制全盘重扫外接硬盘并刷新磁盘缓存。
+    /// 重新扫描一遍：先恢复主盘磁盘快照（若有）或并行扫盘，再在后台加载/扫描外接硬盘。只在主线程上调用。
+    /// `ignoreDriveCache` 为 true 时（用户手动点“重新建立索引”）同时跳过主盘与外接盘缓存，强制全盘重扫并刷新磁盘缓存。
     func rebuild(ignoreDriveCache: Bool = false) {
         generation += 1
         let gen = generation
@@ -1153,7 +1233,10 @@ final class FileIndex: ObservableObject {
         let driveToken = drives.isEmpty ? 0 : assignDriveToken(for: drives)
         updateLocalStatuses(locals, available: nil)
         let isFirstScan = lastIndexed == nil
+        let sortedMainRoots = Self.uniquePaths(mainRoots).sorted()
+        let useMainCache = !ignoreDriveCache && isFirstScan && !sortedMainRoots.isEmpty && mainCache?.hasSnapshot() == true
         isIndexing = true
+        isRestoringMainCache = useMainCache
         activeDriveScans = drives.isEmpty ? 0 : 1
         isScanningDrives = !drives.isEmpty
         let keepDrives = includeExternalDrives
@@ -1167,7 +1250,13 @@ final class FileIndex: ObservableObject {
             self.pendingLocalFlushWork?.cancel()
             self.pendingLocalFlushWork = nil
             self.pendingLocalChanges = [:]
+            self.pendingLocalMinEventID = nil
+            self.pendingLocalMaxEventID = 0
             self.pendingDriveChanges = FileIndexChanges()
+            self.mainCacheFlushWork?.cancel()
+            self.mainCacheFlushWork = nil
+            self.mainSnapshotDirty = false
+            self.mainReconciling = false
             self.contentIndex?.setSearchRoots(roots)
             if !retired.isEmpty {
                 for (folder, _) in self.folders where !roots.contains(where: { SearchVolume.contains(folder, under: $0) }) {
@@ -1178,17 +1267,82 @@ final class FileIndex: ObservableObject {
             // 关掉了“包括外接硬盘”时，内容索引里外接硬盘上的文件也去掉；只是拔掉了的留着，插回来不用重新读
             self.contentIndex?.prune(keeping: configured + (keepDrives ? ["/Volumes"] : []))
         }
-        scanQueue.async {
+        let workQoS: DispatchQoS = useMainCache ? .userInitiated : .utility
+        scanQueue.async(qos: workQoS) {
+            let begin = Date()
+            let cancelled = { !self.isCurrentScan(gen) }
+            if useMainCache, let cache = self.mainCache,
+               let snapshot = cache.load(expectedRoots: sortedMainRoots, isCancelled: cancelled) {
+                guard !cancelled() else { return }
+                let currentIdentity = self.mainIdentity(mainRoots.first ?? Self.home)
+                let currentEventID = FSEventsGetCurrentEventId()
+                let resumableID = currentIdentity.resumableEventID(from: snapshot.header, currentEventID: currentEventID)
+                let needsFullReconcile = (resumableID == nil) || (snapshot.header.preferredLanguage != currentIdentity.preferredLanguage)
+                var unvisitedDrives = Set<String>()
+                self.queue.sync {
+                    guard self.isCurrentScan(gen) else { return }
+                    for (path, _) in self.folders where drives.contains(where: { SearchVolume.contains(path, under: $0) }) {
+                        unvisitedDrives.insert(path)
+                    }
+                    self.folders = IndexedFolders(snapshot.folders)
+                    self.scannedRoots = mainRoots
+                    self.pendingRoots.removeAll { mainRoots.contains($0) }
+                    self.mainCacheRoots = sortedMainRoots
+                    self.mainDeniedFolders = snapshot.header.deniedFolders
+                    self.mainDeniedPaths = snapshot.header.deniedPaths
+                    self.appliedLocalMaxEventID = snapshot.header.eventID
+                    self.pendingLocalMinEventID = nil
+                    self.pendingLocalMaxEventID = 0
+                    self.mainSnapshotDirty = false
+                    let available = Set(mainLocations.lazy.map(\.path).filter { snapshot.folders[$0] != nil })
+                    self.publishCount { _ in
+                        self.isIndexing = false
+                        self.isRestoringMainCache = false
+                        self.lastIndexed = Date()
+                        self.deniedFolders = snapshot.header.deniedFolders
+                        self.updateLocalStatuses(mainLocations, available: available)
+                    }
+                    self.contentIndex?.syncIfEmpty(folders: snapshot.folders)
+                    malloc_zone_pressure_relief(nil, 0)
+                }
+                guard !cancelled() else { return }
+                let localSince = (needsFullReconcile ? nil : resumableID) ?? FSEventStreamEventId(kFSEventStreamEventIdSinceNow)
+                self.watchQueue.sync {
+                    guard self.isCurrentScan(gen) else { return }
+                    self.restartWatching(mainRoots + drives, localSinceWhen: localSince)
+                }
+                Log.app.notice("文件索引：从缓存恢复 \(snapshot.header.fileCount, privacy: .public) 个（全量核对：\(needsFullReconcile, privacy: .public)），用时 \(Date().timeIntervalSince(begin), format: .fixed(precision: 2), privacy: .public) 秒")
+                if !drives.isEmpty {
+                    self.driveQueue.async {
+                        self.scanDrives(drives, unvisited: unvisitedDrives, locations: driveLocations, generation: gen, driveToken: driveToken, useCache: true)
+                    }
+                }
+                if needsFullReconcile {
+                    self.reconcileMainRootsInBackground(mainRoots: mainRoots, mainLocations: mainLocations, generation: gen)
+                } else {
+                    self.verifySystemAndDeniedAfterRestore(
+                        mainRoots: mainRoots,
+                        deniedPaths: snapshot.header.deniedPaths,
+                        generation: gen
+                    )
+                }
+                return
+            }
+
+            if useMainCache {
+                DispatchQueue.main.async {
+                    guard self.generation == gen else { return }
+                    self.isRestoringMainCache = false
+                }
+            }
+
+            let scanStartEventID = FSEventsGetCurrentEventId()
             self.watchQueue.sync {
                 if self.isCurrentScan(gen) { self.restartWatching(mainRoots + drives) }
             }
-            let begin = Date()
-            var result: [String: FolderEntries] = [:]
-            var denied: [String] = []
-            let cancelled = { !self.isCurrentScan(gen) }
-            Self.scanLocalRoots(mainRoots, denied: &denied, isCancelled: cancelled) { batch in
-                result.merge(batch) { _, new in new }
-                // 冷启动还没有上一轮快照。已经读完的目录先供查询，正文仍在主盘扫描结束后统一核对。
+
+            let threads = Self.localScanThreads
+            let outcome = Self.scanLocalPrimary(mainRoots, threads: threads, isCancelled: cancelled) { batch in
                 if isFirstScan {
                     self.queue.sync {
                         guard self.isCurrentScan(gen) else { return }
@@ -1198,35 +1352,78 @@ final class FileIndex: ObservableObject {
                 }
             }
             guard !cancelled() else { return }
-            Log.app.notice("文件索引：第一轮 \(result.values.reduce(0) { $0 + $1.count }, privacy: .public) 个，用时 \(Date().timeIntervalSince(begin), format: .fixed(precision: 2), privacy: .public) 秒")
-            self.queue.async {
+            Log.app.notice("文件索引：第一轮 \(outcome.primary.values.reduce(0) { $0 + $1.count }, privacy: .public) 个，用时 \(Date().timeIntervalSince(begin), format: .fixed(precision: 2), privacy: .public) 秒")
+
+            var unvisitedDrives = Set<String>()
+            self.queue.sync {
                 guard self.isCurrentScan(gen) else { return }
-                var unvisited = Set<String>()
-                if !isFirstScan && drives.isEmpty {
-                    self.folders = IndexedFolders(result)
-                } else {
-                    // 主盘扫描结束时，外接盘的旧目录仍可搜索。扫描批次会逐项核销。
-                    for (path, _) in self.folders where result[path] == nil {
-                        if drives.contains(where: { SearchVolume.contains(path, under: $0) }) { unvisited.insert(path) }
-                        else { self.folders[path] = nil }
-                    }
-                    if !isFirstScan { self.folders.merge(result) }
+                if !isFirstScan {
+                    self.folders.merge(outcome.primary)
+                }
+                for (path, _) in self.folders where drives.contains(where: { SearchVolume.contains(path, under: $0) }) {
+                    unvisitedDrives.insert(path)
                 }
                 self.scannedRoots = mainRoots
-                let available = Set(mainLocations.lazy.map(\.path).filter { result[$0] != nil })
+                self.mainCacheRoots = sortedMainRoots
+                self.mainDeniedFolders = outcome.deniedFolders
+                self.mainDeniedPaths = outcome.deniedPaths
+                self.appliedLocalMaxEventID = max(self.appliedLocalMaxEventID, scanStartEventID)
+                let available = Set(mainLocations.lazy.map(\.path).filter { outcome.primary[$0] != nil })
                 self.publishCount { _ in
                     self.isIndexing = false
+                    self.isRestoringMainCache = false
                     self.lastIndexed = Date()
-                    self.deniedFolders = denied
+                    self.deniedFolders = outcome.deniedFolders
                     self.updateLocalStatuses(mainLocations, available: available)
                 }
-                self.sendContent(result, scopes: mainRoots.map { ContentIndex.Scope(folder: $0, recursive: true) })
-                self.finishedScanning(mainRoots)
-                malloc_zone_pressure_relief(nil, 0)
-                guard !drives.isEmpty else { return }
+                self.sendContent(outcome.primary, scopes: mainRoots.map { ContentIndex.Scope(folder: $0, recursive: true) })
+            }
+            guard !cancelled() else { return }
+
+            if !drives.isEmpty {
                 self.driveQueue.async {
-                    self.scanDrives(drives, unvisited: unvisited, locations: driveLocations, generation: gen, driveToken: driveToken, useCache: !ignoreDriveCache)
+                    self.scanDrives(drives, unvisited: unvisitedDrives, locations: driveLocations, generation: gen, driveToken: driveToken, useCache: !ignoreDriveCache)
                 }
+            }
+
+            let explicitRoots = Set(Self.uniquePaths(mainRoots))
+            let deferredResult: [String: FolderEntries] = outcome.deferredRoots.isEmpty ? [:] : Self.scanLocalDeferred(
+                outcome.deferredRoots, explicitRoots: explicitRoots, threads: threads, isCancelled: cancelled
+            ) { batch in
+                self.queue.sync {
+                    guard self.isCurrentScan(gen) else { return }
+                    self.folders.merge(batch)
+                    self.publishCount()
+                }
+            }
+            guard !cancelled() else { return }
+
+            let visitedPaths = Set(outcome.primary.keys).union(deferredResult.keys)
+            let identity = self.mainIdentity(mainRoots.first ?? Self.home)
+            self.queue.async {
+                guard self.isCurrentScan(gen) else { return }
+                var pruned = false
+                if !isFirstScan {
+                    for (path, _) in self.folders where !visitedPaths.contains(path) && !drives.contains(where: { SearchVolume.contains(path, under: $0) }) {
+                        self.folders[path] = nil
+                        pruned = true
+                    }
+                }
+                if pruned { self.publishCount() }
+                self.finishedScanning(mainRoots)
+                let latestApplied = self.safeMainSnapshotEventID()
+                if let cache = self.mainCache, !sortedMainRoots.isEmpty {
+                    let subset = self.extractMainFolders()
+                    let clearEpoch = self.mainCacheClearEpoch.get()
+                    self.mainSnapshotDirty = false
+                    self.enqueueMainCacheSave(
+                        cache: cache, roots: sortedMainRoots, identity: identity,
+                        eventID: max(scanStartEventID, latestApplied),
+                        folders: subset, deniedFolders: outcome.deniedFolders,
+                        deniedPaths: outcome.deniedPaths, clearEpoch: clearEpoch
+                    )
+                }
+                malloc_zone_pressure_relief(nil, 0)
             }
         }
     }
@@ -1840,57 +2037,436 @@ final class FileIndex: ObservableObject {
     }
 
     static func scanTree(_ root: String, into result: inout [String: FolderEntries], denied: inout [String], isCancelled: () -> Bool) {
+        var unusedPaths: [String] = []
         var stack = [root]
         while !isCancelled(), let folder = stack.popLast() {
-            guard let listing = readLocalFolder(folder, denied: &denied, isCancelled: isCancelled) else { continue }
+            guard let listing = readLocalFolder(folder, denied: &denied, deniedPaths: &unusedPaths, isCancelled: isCancelled) else { continue }
             result[folder] = listing.entries
             stack.append(contentsOf: listing.subfolders)
         }
     }
 
-    private static func readLocalFolder(_ folder: String, denied: inout [String], isCancelled: () -> Bool) -> FileSearchDirectory? {
-        // 每个目录读完就释放 FileManager 的临时对象。
+    private static var localScanThreads: Int {
+        min(4, max(2, ProcessInfo.processInfo.activeProcessorCount / 2))
+    }
+
+    private struct LocalScanOutcome {
+        let primary: [String: FolderEntries]
+        let deferredRoots: [String]
+        let deniedFolders: [String]
+        let deniedPaths: [String]
+    }
+
+    private static func readLocalFolder(_ folder: String, denied: inout [String], deniedPaths: inout [String], isCancelled: () -> Bool) -> FileSearchDirectory? {
         let listing = autoreleasepool { FileSearchDirectory.read(folder, recordStamp: true, isCancelled: isCancelled) }
         if listing == nil, !isCancelled(), (folder as NSString).deletingLastPathComponent == home {
             denied.append(FileManager.default.displayName(atPath: folder))
+            deniedPaths.append(folder)
         }
         return listing
     }
 
-    /// 逐层扫描常用目录，再扫描隐藏目录和依赖。首层可立即搜索，后续限频发布。
-    private static func scanLocalRoots(_ roots: [String], denied: inout [String], isCancelled: () -> Bool,
-                                       onBatch: ([String: FolderEntries]) -> Void) {
-        let explicitRoots = Set(roots)
-        var level = uniquePaths(roots)
-        var deferred: [String] = []
-        var batch: [String: FolderEntries] = [:]
-        var firstLevel = true
-        var lastPublish = ContinuousClock.now
-        func publish() {
-            guard !batch.isEmpty, !isCancelled() else { return }
-            onBatch(batch)
-            batch.removeAll(keepingCapacity: true)
-            lastPublish = .now
+    private static func isDeferredLocalFolder(_ path: String) -> Bool {
+        let name = (path as NSString).lastPathComponent
+        return name.hasPrefix(".") || skippedForContent.contains(name)
+    }
+
+    /// 第一阶段并行扫描主盘常用目录（先同步读完顶层再多线程并发下钻），并收集点号目录和依赖缓存留在第二阶段后台补齐。
+    private static func scanLocalPrimary(_ roots: [String], threads: Int, isCancelled: () -> Bool,
+                                         onBatch: @escaping ([String: FolderEntries]) -> Void) -> LocalScanOutcome {
+        let explicitRoots = Set(uniquePaths(roots))
+        var primary: [String: FolderEntries] = [:]
+        var level0Batch: [String: FolderEntries] = [:]
+        var firstPhaseQueue: [String] = []
+        var deferredRoots: [String] = []
+        var deniedFolders: [String] = []
+        var deniedPaths: [String] = []
+
+        for root in uniquePaths(roots) {
+            guard !isCancelled() else {
+                return LocalScanOutcome(primary: primary, deferredRoots: [], deniedFolders: [], deniedPaths: [])
+            }
+            guard let listed = readLocalFolder(root, denied: &deniedFolders, deniedPaths: &deniedPaths, isCancelled: isCancelled) else { continue }
+            level0Batch[root] = listed.entries
+            primary[root] = listed.entries
+            for child in listed.subfolders where !explicitRoots.contains(child) {
+                if isDeferredLocalFolder(child) {
+                    deferredRoots.append(child)
+                } else {
+                    firstPhaseQueue.append(child)
+                }
+            }
+        }
+        if !level0Batch.isEmpty && !isCancelled() {
+            onBatch(level0Batch)
+        }
+        guard !firstPhaseQueue.isEmpty, !isCancelled() else {
+            return LocalScanOutcome(primary: primary, deferredRoots: deferredRoots, deniedFolders: deniedFolders, deniedPaths: deniedPaths)
         }
 
-        while !level.isEmpty {
-            var next: [String] = []
-            for folder in level {
-                guard !isCancelled() else { return }
-                guard let listed = readLocalFolder(folder, denied: &denied, isCancelled: isCancelled) else { continue }
-                batch[folder] = listed.entries
-                for child in listed.subfolders where !explicitRoots.contains(child) {
-                    let name = (child as NSString).lastPathComponent
-                    if name.hasPrefix(".") || skippedForContent.contains(name) { deferred.append(child) }
-                    else { next.append(child) }
-                }
-                if lastPublish.duration(to: .now) >= .milliseconds(150) { publish() }
+        let workerCount = max(1, min(threads, firstPhaseQueue.count))
+        let condition = NSCondition()
+        var pending = Array(firstPhaseQueue.reversed())
+        var busy = 0
+        var workerDeferred: [String] = []
+        var workerDeniedFolders: [String] = []
+        var workerDeniedPaths: [String] = []
+        let mergeLock = NSLock()
+
+        DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
+            var local: [String: FolderEntries] = [:]
+            var entryCount = 0
+            var lastPublish = ContinuousClock.now
+            var localDeferred: [String] = []
+            var localDeniedFolders: [String] = []
+            var localDeniedPaths: [String] = []
+
+            func flushLocal() {
+                guard !local.isEmpty, !isCancelled() else { return }
+                let batch = local
+                local = [:]
+                entryCount = 0
+                lastPublish = .now
+                mergeLock.lock()
+                primary.merge(batch) { _, new in new }
+                mergeLock.unlock()
+                onBatch(batch)
             }
-            if firstLevel { publish(); firstLevel = false }
-            if next.isEmpty { swap(&next, &deferred) }
-            level = next
+
+            while !isCancelled() {
+                if !local.isEmpty && (local.count >= 128 || entryCount >= 4096 || lastPublish.duration(to: .now) >= .milliseconds(150)) {
+                    flushLocal()
+                }
+                condition.lock()
+                while pending.isEmpty && busy > 0 && !isCancelled() {
+                    condition.wait(until: Date().addingTimeInterval(0.05))
+                }
+                guard !isCancelled(), let folder = pending.popLast() else {
+                    condition.broadcast()
+                    condition.unlock()
+                    break
+                }
+                busy += 1
+                condition.unlock()
+
+                let listed = readLocalFolder(folder, denied: &localDeniedFolders, deniedPaths: &localDeniedPaths, isCancelled: isCancelled)
+                if let listed {
+                    local[folder] = listed.entries
+                    entryCount += listed.entries.count
+                }
+
+                var nextPrimary: [String] = []
+                if let listed {
+                    for child in listed.subfolders where !explicitRoots.contains(child) {
+                        if isDeferredLocalFolder(child) {
+                            localDeferred.append(child)
+                        } else {
+                            nextPrimary.append(child)
+                        }
+                    }
+                }
+
+                condition.lock()
+                if !nextPrimary.isEmpty {
+                    pending.append(contentsOf: nextPrimary)
+                }
+                busy -= 1
+                if !pending.isEmpty || busy == 0 { condition.broadcast() }
+                condition.unlock()
+            }
+
+            if !isCancelled() {
+                flushLocal()
+                if !localDeferred.isEmpty || !localDeniedFolders.isEmpty || !localDeniedPaths.isEmpty {
+                    mergeLock.lock()
+                    workerDeferred.append(contentsOf: localDeferred)
+                    workerDeniedFolders.append(contentsOf: localDeniedFolders)
+                    workerDeniedPaths.append(contentsOf: localDeniedPaths)
+                    mergeLock.unlock()
+                }
+            }
         }
-        publish()
+
+        return LocalScanOutcome(
+            primary: primary,
+            deferredRoots: deferredRoots + workerDeferred,
+            deniedFolders: deniedFolders + workerDeniedFolders,
+            deniedPaths: deniedPaths + workerDeniedPaths
+        )
+    }
+
+    /// 第二阶段后台并行补齐点号隐藏目录与构建依赖缓存。
+    @discardableResult
+    private static func scanLocalDeferred(_ deferredRoots: [String], explicitRoots: Set<String>, threads: Int,
+                                          isCancelled: () -> Bool, onBatch: @escaping ([String: FolderEntries]) -> Void) -> [String: FolderEntries] {
+        guard !deferredRoots.isEmpty, !isCancelled() else { return [:] }
+        var collected: [String: FolderEntries] = [:]
+        let workerCount = max(1, min(threads, deferredRoots.count))
+        let condition = NSCondition()
+        var pending = Array(deferredRoots.reversed())
+        var busy = 0
+        let mergeLock = NSLock()
+
+        DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
+            var local: [String: FolderEntries] = [:]
+            var entryCount = 0
+            var lastPublish = ContinuousClock.now
+            var unusedDenied: [String] = []
+            var unusedPaths: [String] = []
+
+            func flushLocal() {
+                guard !local.isEmpty, !isCancelled() else { return }
+                let batch = local
+                local = [:]
+                entryCount = 0
+                lastPublish = .now
+                mergeLock.lock()
+                collected.merge(batch) { _, new in new }
+                mergeLock.unlock()
+                onBatch(batch)
+            }
+
+            while !isCancelled() {
+                if !local.isEmpty && (local.count >= 128 || entryCount >= 4096 || lastPublish.duration(to: .now) >= .milliseconds(150)) {
+                    flushLocal()
+                }
+                condition.lock()
+                while pending.isEmpty && busy > 0 && !isCancelled() {
+                    condition.wait(until: Date().addingTimeInterval(0.05))
+                }
+                guard !isCancelled(), let folder = pending.popLast() else {
+                    condition.broadcast()
+                    condition.unlock()
+                    break
+                }
+                busy += 1
+                condition.unlock()
+
+                let listed = readLocalFolder(folder, denied: &unusedDenied, deniedPaths: &unusedPaths, isCancelled: isCancelled)
+                if let listed {
+                    local[folder] = listed.entries
+                    entryCount += listed.entries.count
+                }
+
+                condition.lock()
+                if let listed {
+                    for child in listed.subfolders where !explicitRoots.contains(child) {
+                        pending.append(child)
+                    }
+                }
+                busy -= 1
+                if !pending.isEmpty || busy == 0 { condition.broadcast() }
+                condition.unlock()
+            }
+
+            if !isCancelled() {
+                flushLocal()
+            }
+        }
+
+        return collected
+    }
+
+    // MARK: - 主盘磁盘快照维护
+
+    private func extractMainFolders() -> [String: FolderEntries] {
+        var result: [String: FolderEntries] = [:]
+        for (path, entries) in folders where !path.hasPrefix("/Volumes/") && mainCacheRoots.contains(where: { SearchVolume.contains(path, under: $0) }) {
+            result[path] = entries
+        }
+        return result
+    }
+
+    private func safeMainSnapshotEventID() -> UInt64 {
+        if let pendingMin = pendingLocalMinEventID {
+            let safePending = pendingMin > 1 ? pendingMin - 1 : pendingMin
+            return min(appliedLocalMaxEventID, safePending)
+        }
+        return appliedLocalMaxEventID
+    }
+
+    private func enqueueMainCacheSave(cache: LocalIndexCache, roots: [String], identity: LocalIndexIdentity,
+                                      eventID: UInt64, folders: [String: FolderEntries],
+                                      deniedFolders: [String], deniedPaths: [String], clearEpoch: Int) {
+        driveCacheQueue.async {
+            let begin = Date()
+            let ok = cache.save(
+                roots: roots, identity: identity, eventID: eventID, folders: folders,
+                deniedFolders: deniedFolders, deniedPaths: deniedPaths,
+                isCancelled: { self.mainCacheClearEpoch.get() != clearEpoch }
+            )
+            if ok {
+                Log.app.notice("文件索引：已保存主盘快照（\(folders.count, privacy: .public) 目录），用时 \(Date().timeIntervalSince(begin), format: .fixed(precision: 2), privacy: .public) 秒")
+            }
+        }
+    }
+
+    private func markMainDirty() {
+        guard mainCache != nil, !mainCacheRoots.isEmpty else { return }
+        mainSnapshotDirty = true
+        guard mainCacheFlushWork == nil else { return }
+        let gen = activeGeneration
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.activeGeneration == gen else { return }
+            self.mainCacheFlushWork = nil
+            guard self.mainSnapshotDirty, !self.isBackgroundPaused.get(),
+                  let cache = self.mainCache, !self.mainCacheRoots.isEmpty else { return }
+            let subset = self.extractMainFolders()
+            let eventID = self.safeMainSnapshotEventID()
+            let roots = self.mainCacheRoots
+            let denied = self.mainDeniedFolders
+            let deniedPaths = self.mainDeniedPaths
+            let clearEpoch = self.mainCacheClearEpoch.get()
+            let identity = self.mainIdentity(roots.first ?? Self.home)
+            self.mainSnapshotDirty = false
+            self.enqueueMainCacheSave(
+                cache: cache, roots: roots, identity: identity, eventID: eventID,
+                folders: subset, deniedFolders: denied, deniedPaths: deniedPaths, clearEpoch: clearEpoch
+            )
+        }
+        mainCacheFlushWork = work
+        queue.asyncAfter(deadline: .now() + Self.mainCacheFlushDebounce, execute: work)
+    }
+
+    private func verifySystemAndDeniedAfterRestore(mainRoots: [String], deniedPaths: [String], generation gen: Int) {
+        let systemRoots = mainRoots.filter { $0.hasPrefix("/System/") }
+        guard !systemRoots.isEmpty || !deniedPaths.isEmpty else { return }
+        scanQueue.async {
+            guard self.isCurrentScan(gen) else { return }
+            let cancelled = { !self.isCurrentScan(gen) }
+            var systemUpdates: [String: FolderEntries] = [:]
+            for root in systemRoots {
+                guard !cancelled() else { return }
+                var unusedDenied: [String] = [], unusedPaths: [String] = []
+                if let listed = Self.readLocalFolder(root, denied: &unusedDenied, deniedPaths: &unusedPaths, isCancelled: cancelled) {
+                    systemUpdates[root] = listed.entries
+                }
+            }
+            var recovered: [String: FolderEntries] = [:]
+            var recoveredPaths = Set<String>()
+            for path in deniedPaths {
+                guard !cancelled() else { return }
+                var unusedDenied: [String] = []
+                if FileSearchDirectory.read(path, recordStamp: true, isCancelled: cancelled) != nil {
+                    recoveredPaths.insert(path)
+                    Self.scanTree(path, into: &recovered, denied: &unusedDenied, isCancelled: cancelled)
+                }
+            }
+            guard !cancelled(), !systemUpdates.isEmpty || !recovered.isEmpty else { return }
+            self.queue.async {
+                guard self.isCurrentScan(gen) else { return }
+                var changed = false
+                for (path, entries) in systemUpdates where self.folders[path] != entries {
+                    self.folders[path] = entries
+                    changed = true
+                }
+                if !recovered.isEmpty {
+                    self.folders.merge(recovered)
+                    changed = true
+                }
+                if !recoveredPaths.isEmpty {
+                    let remainingPairs = zip(self.mainDeniedFolders, self.mainDeniedPaths).filter { !recoveredPaths.contains($0.1) }
+                    self.mainDeniedFolders = remainingPairs.map(\.0)
+                    self.mainDeniedPaths = remainingPairs.map(\.1)
+                    let updatedDenied = self.mainDeniedFolders
+                    DispatchQueue.main.async {
+                        guard self.generation == gen else { return }
+                        self.deniedFolders = updatedDenied
+                    }
+                }
+                if changed {
+                    self.publishCount()
+                    self.markMainDirty()
+                }
+            }
+        }
+    }
+
+    /// 当 FSEvents 断点无效、语言切换、事件回绕或收录祖先目录触发重扫时，在后台静默核对主盘差异，同时保留已恢复索引立即可搜。
+    private func reconcileMainRootsInBackground(mainRoots: [String], mainLocations: [FileSearchLocation], generation gen: Int) {
+        queue.async {
+            guard self.isCurrentScan(gen), !self.mainReconciling else { return }
+            self.mainReconciling = true
+            let sortedRoots = Self.uniquePaths(mainRoots).sorted()
+            let scanStartEventID = FSEventsGetCurrentEventId()
+            self.scanQueue.async {
+                defer {
+                    self.queue.async {
+                        if self.isCurrentScan(gen) { self.mainReconciling = false }
+                    }
+                }
+                let cancelled = { !self.isCurrentScan(gen) }
+                let threads = Self.localScanThreads
+                let outcome = Self.scanLocalPrimary(mainRoots, threads: threads, isCancelled: cancelled) { batch in
+                    self.queue.sync {
+                        guard self.isCurrentScan(gen) else { return }
+                        var changed = false
+                        for (path, entries) in batch where self.folders[path] != entries {
+                            self.folders[path] = entries
+                            changed = true
+                        }
+                        if changed { self.publishCount() }
+                    }
+                }
+                guard !cancelled() else { return }
+
+                let explicitRoots = Set(Self.uniquePaths(mainRoots))
+                let deferredResult: [String: FolderEntries] = outcome.deferredRoots.isEmpty ? [:] : Self.scanLocalDeferred(
+                    outcome.deferredRoots, explicitRoots: explicitRoots, threads: threads, isCancelled: cancelled
+                ) { batch in
+                    self.queue.sync {
+                        guard self.isCurrentScan(gen) else { return }
+                        var changed = false
+                        for (path, entries) in batch where self.folders[path] != entries {
+                            self.folders[path] = entries
+                            changed = true
+                        }
+                        if changed { self.publishCount() }
+                    }
+                }
+                guard !cancelled() else { return }
+
+                let visited = Set(outcome.primary.keys).union(deferredResult.keys)
+                let identity = self.mainIdentity(mainRoots.first ?? Self.home)
+                self.queue.async {
+                    guard self.isCurrentScan(gen) else { return }
+                    var changed = false
+                    for (path, _) in self.folders where !visited.contains(path) && mainRoots.contains(where: { SearchVolume.contains(path, under: $0) }) {
+                        self.folders[path] = nil
+                        changed = true
+                    }
+                    self.mainCacheRoots = sortedRoots
+                    self.mainDeniedFolders = outcome.deniedFolders
+                    self.mainDeniedPaths = outcome.deniedPaths
+                    self.appliedLocalMaxEventID = max(self.appliedLocalMaxEventID, scanStartEventID)
+                    let available = Set(mainLocations.lazy.map(\.path).filter { self.folders[$0] != nil })
+                    if changed {
+                        self.publishCount { _ in
+                            self.deniedFolders = outcome.deniedFolders
+                            self.updateLocalStatuses(mainLocations, available: available)
+                        }
+                    } else {
+                        DispatchQueue.main.async {
+                            guard self.generation == gen else { return }
+                            self.deniedFolders = outcome.deniedFolders
+                            self.updateLocalStatuses(mainLocations, available: available)
+                        }
+                    }
+                    self.sendContent(outcome.primary, scopes: mainRoots.map { ContentIndex.Scope(folder: $0, recursive: true) })
+                    if let cache = self.mainCache, !sortedRoots.isEmpty {
+                        let subset = self.extractMainFolders()
+                        let clearEpoch = self.mainCacheClearEpoch.get()
+                        self.mainSnapshotDirty = false
+                        self.enqueueMainCacheSave(
+                            cache: cache, roots: sortedRoots, identity: identity,
+                            eventID: max(scanStartEventID, self.safeMainSnapshotEventID()),
+                            folders: subset, deniedFolders: outcome.deniedFolders,
+                            deniedPaths: outcome.deniedPaths, clearEpoch: clearEpoch
+                        )
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - 跟踪变化
@@ -1953,7 +2529,7 @@ final class FileIndex: ObservableObject {
         }
     }
 
-    private func restartWatching(_ roots: [String]) {
+    private func restartWatching(_ roots: [String], localSinceWhen: FSEventStreamEventId = FSEventStreamEventId(kFSEventStreamEventIdSinceNow)) {
         stopWatching()
         let external = roots.filter { $0.hasPrefix("/Volumes/") }
         // 主盘仍按目录合并通知。缩短这条流的等待，让已经打开的面板更快刷新。
@@ -1961,7 +2537,7 @@ final class FileIndex: ObservableObject {
         restartExternalWatching(external)
         if !directories.isEmpty {
             // 3 秒事件合并进一步降低常驻 fseventsd 唤醒；打开搜索面板时会主动冲刷且优先核对最近/访达目录。
-            if let stream = startWatching(directories, fileEvents: false, latency: 3.0) {
+            if let stream = startWatching(directories, fileEvents: false, latency: 3.0, sinceWhen: localSinceWhen) {
                 localStreams.append(stream)
             } else {
                 Log.app.error("文件索引：无法跟踪文件变化")
@@ -1984,15 +2560,30 @@ final class FileIndex: ObservableObject {
             },
             copyDescription: nil
         )
-        let callback: FSEventStreamCallback = { _, info, count, paths, flags, _ in
+        let callback: FSEventStreamCallback = { _, info, count, paths, flags, eventIds in
             guard let info, let index = Unmanaged<WatchContext>.fromOpaque(info).takeUnretainedValue().index else { return }
             let list = Unmanaged<CFArray>.fromOpaque(paths).takeUnretainedValue() as? [String] ?? []
             var changes = FileIndexChanges()
-            for i in 0..<min(count, list.count) { changes.record(list[i], flags: flags[i]) }
+            var minEventID: UInt64?
+            var maxEventID: UInt64 = 0
+            let sinceNow = FSEventStreamEventId(kFSEventStreamEventIdSinceNow)
+            let itemCount = min(count, list.count)
+            for i in 0..<itemCount {
+                changes.record(list[i], flags: flags[i])
+                let eid = eventIds[i]
+                if eid != sinceNow && eid > 0 {
+                    if let currentMin = minEventID {
+                        if eid < currentMin { minEventID = eid }
+                    } else {
+                        minEventID = eid
+                    }
+                    if eid > maxEventID { maxEventID = eid }
+                }
+            }
             if !changes.files.isEmpty || list.first?.hasPrefix("/Volumes/") == true {
                 index.enqueueDriveChanges(changes)
             } else {
-                index.enqueueLocalChanges(changes.directories)
+                index.enqueueLocalChanges(changes, minEventID: minEventID, maxEventID: maxEventID)
             }
         }
         var flags = UInt32(kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagWatchRoot)
@@ -2017,18 +2608,44 @@ final class FileIndex: ObservableObject {
         return stream
     }
 
-    private func enqueueLocalChanges(_ directories: [String: Bool]) {
-        guard !directories.isEmpty else { return }
-        for (folder, recursive) in directories {
-            pendingLocalChanges[folder] = (pendingLocalChanges[folder] ?? false) || recursive
+    private func enqueueLocalChanges(_ batch: FileIndexChanges, minEventID: UInt64?, maxEventID: UInt64) {
+        if batch.eventIDsWrapped {
+            let gen = activeGeneration
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == gen else { return }
+                let locations = self.indexedLocations.filter { $0.share == nil && !$0.path.hasPrefix("/Volumes/") }
+                let unique = Self.uniquePaths(self.mainRoots.filter { !$0.hasPrefix("/Volumes/") } + locations.map(\.path))
+                if !unique.isEmpty {
+                    self.reconcileMainRootsInBackground(mainRoots: unique, mainLocations: locations, generation: gen)
+                }
+            }
         }
-        if isBackgroundPaused.get() {
+        let directories = batch.directories
+        if !directories.isEmpty {
+            for (folder, recursive) in directories {
+                pendingLocalChanges[folder] = (pendingLocalChanges[folder] ?? false) || recursive
+            }
+            if let minEventID {
+                if let current = pendingLocalMinEventID {
+                    pendingLocalMinEventID = min(current, minEventID)
+                } else {
+                    pendingLocalMinEventID = minEventID
+                }
+            }
+            if maxEventID > pendingLocalMaxEventID {
+                pendingLocalMaxEventID = maxEventID
+            }
+        } else if pendingLocalChanges.isEmpty && maxEventID > appliedLocalMaxEventID {
+            appliedLocalMaxEventID = maxEventID
+        }
+
+        if isBackgroundPaused.get() && !batch.historyDone {
             pendingLocalFlushWork?.cancel()
             pendingLocalFlushWork = nil
             return
         }
-        if isPanelActive.get() {
-            applyPendingLocalChanges()
+        if batch.historyDone || isPanelActive.get() {
+            applyPendingLocalChanges(advanceEventIDTo: maxEventID)
             return
         }
         // Spotlight/纯文件名模式在面板关闭时不定时冲刷，等到下次呼出面板时一次性同步；若累积过多待处理目录则先合并避免字典膨胀。
@@ -2049,12 +2666,19 @@ final class FileIndex: ObservableObject {
         queue.asyncAfter(deadline: .now() + Self.backgroundLocalDebounce, execute: work)
     }
 
-    private func applyPendingLocalChanges() {
+    private func applyPendingLocalChanges(advanceEventIDTo eventID: UInt64 = 0) {
         pendingLocalFlushWork?.cancel()
         pendingLocalFlushWork = nil
         let changes = pendingLocalChanges
+        let maxPending = pendingLocalMaxEventID
         pendingLocalChanges = [:]
+        pendingLocalMinEventID = nil
+        pendingLocalMaxEventID = 0
         if !changes.isEmpty { apply(changes) }
+        let target = max(eventID, maxPending)
+        if target > appliedLocalMaxEventID {
+            appliedLocalMaxEventID = target
+        }
     }
 
     /// 本程序自己动了这个文件夹里的文件（右键“移到废纸篓”）：马上重新列出来，不等 FSEvents。
@@ -2122,6 +2746,7 @@ final class FileIndex: ObservableObject {
         let gen = activeGeneration
         let cancelled = { !self.isCurrentScan(gen) }
         var touched = false
+        var mainTouched = false
         var contentFiles: [String] = []
         var contentScopes: [ContentIndex.Scope] = []
         for (folder, recursive) in changes {
@@ -2130,7 +2755,20 @@ final class FileIndex: ObservableObject {
                 deferredChanges[folder] = (deferredChanges[folder] ?? false) || recursive
                 continue
             }
-            guard isIndexed(folder) else { continue }
+            if !isIndexed(folder) {
+                if recursive && !folder.hasPrefix("/Volumes/") {
+                    let localRoots = scannedRoots.filter { !$0.hasPrefix("/Volumes/") && SearchVolume.contains($0, under: folder) }
+                    if !localRoots.isEmpty {
+                        let genSnapshot = gen
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self, self.generation == genSnapshot else { return }
+                            let locations = self.indexedLocations.filter { $0.share == nil && !$0.path.hasPrefix("/Volumes/") }
+                            self.reconcileMainRootsInBackground(mainRoots: localRoots, mainLocations: locations, generation: genSnapshot)
+                        }
+                    }
+                }
+                continue
+            }
             // 在目录事件上核销查询提前显示的变化。创建和删除可能被合并，最终快照数量不变。
             let hadPendingRecent = pendingRecentFolders.update { $0.remove(folder) } != nil
             if hadPendingRecent { touched = true }
@@ -2156,6 +2794,7 @@ final class FileIndex: ObservableObject {
             let nestedRoots = recursive ? scannedRoots.filter { $0 != folder && SearchVolume.contains($0, under: folder) } : []
             if recursive {
                 touched = true
+                if !folder.hasPrefix("/Volumes/") { mainTouched = true }
                 removeSubtree(folder)
                 for nested in nestedRoots { removeSubtree(nested) }
             }
@@ -2163,7 +2802,8 @@ final class FileIndex: ObservableObject {
                 if cancelled() { return }
                 if folders[folder] != nil {
                     touched = true
-                    markDriveDirty(for: folder)
+                    if folder.hasPrefix("/Volumes/") { markDriveDirty(for: folder) }
+                    else { mainTouched = true }
                 }
                 removeSubtree(folder)   // 文件夹被删了，或外接卷已弹出
                 if !folder.hasPrefix("/Volumes/") || mountedVolumes().contains(where: { $0.contains(folder) }) {
@@ -2188,7 +2828,8 @@ final class FileIndex: ObservableObject {
             if folders[folder] != listed.entries {
                 touched = true
                 folders[folder] = listed.entries
-                markDriveDirty(for: folder)
+                if folder.hasPrefix("/Volumes/") { markDriveDirty(for: folder) }
+                else { mainTouched = true }
             }
             if contentIndex != nil { Self.collectContentFiles(folder, listed.entries, into: &contentFiles) }
             contentScopes.append(ContentIndex.Scope(folder: folder, recursive: recursive))
@@ -2199,7 +2840,8 @@ final class FileIndex: ObservableObject {
                 guard !cancelled() else { return }
                 if !scanned.isEmpty {
                     touched = true
-                    markDriveDirty(for: folder)
+                    if folder.hasPrefix("/Volumes/") { markDriveDirty(for: folder) }
+                    else { mainTouched = true }
                 }
                 folders.merge(scanned)
                 if contentIndex != nil {
@@ -2209,6 +2851,7 @@ final class FileIndex: ObservableObject {
             }
             if !recursive { contentScopes += gone.map { ContentIndex.Scope(folder: $0, recursive: true) } }
         }
+        if mainTouched { markMainDirty() }
         if touched { publishCount() }
         // 只收名称的位置经常有日志和缓存写入，不能因此让全文索引逐条检查已有文档。
         let scopes = contentScopes.filter { Self.indexesContents(in: $0.folder) }

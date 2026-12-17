@@ -152,6 +152,7 @@ final class PerformanceMenuBarLayerRenderer {
         let needsAttention: Bool
         let tint: PerformanceMenuBarImage.Tint
         let scale: Int
+        let trioSlot: PerformanceMenuBarImage.MenuBarTrioSlot?
     }
 
     private enum SlotKind {
@@ -170,6 +171,7 @@ final class PerformanceMenuBarLayerRenderer {
     private var cachedSignature: StaticSignature?
     private var cachedSize = NSSize.zero
     private var cachedSlots: [SlotEntry] = []
+    private var cachedTrioOriginX: CGFloat?
     private let staticRenderer = PerformanceMenuBarRenderer()
 
     func renderIncremental(
@@ -181,6 +183,7 @@ final class PerformanceMenuBarLayerRenderer {
         scale: CGFloat,
         brandCG: CGImage?,
         emitStatic: Bool,
+        trioSlot: PerformanceMenuBarImage.MenuBarTrioSlot? = nil,
         previousVisual: PerformanceMenuBarImage.VisualKey? = nil,
         previousTint: PerformanceMenuBarImage.Tint? = nil,
         previousSlotKeys: [PerformanceMenuBarImage.MenuBarSlotKey]? = nil
@@ -193,14 +196,16 @@ final class PerformanceMenuBarLayerRenderer {
             visual: configuration.visualSignature,
             needsAttention: effectiveAttention,
             tint: tint,
-            scale: quantizedScale
+            scale: quantizedScale,
+            trioSlot: trioSlot
         )
         let visualKey = PerformanceMenuBarImage.visualKey(
             snapshot: snapshot,
             history: history,
             configuration: configuration,
             needsAttention: needsAttention,
-            scale: safeScale
+            scale: safeScale,
+            trioSlot: trioSlot
         )
 
         if signature != cachedSignature {
@@ -208,6 +213,7 @@ final class PerformanceMenuBarLayerRenderer {
                 configuration: configuration,
                 metrics: metrics,
                 scale: safeScale,
+                trioSlot: trioSlot,
                 signature: signature
             )
         }
@@ -226,6 +232,7 @@ final class PerformanceMenuBarLayerRenderer {
             || previousVisual?.visual != visualKey.visual
             || previousVisual?.needsAttention != visualKey.needsAttention
             || previousVisual?.scale != visualKey.scale
+            || previousVisual?.trioSlot != visualKey.trioSlot
         let renderedStatic: PerformanceMenuBarImage.MenuBarStaticLayer?
         if staticChanged {
             let staticImage = renderStaticImage(
@@ -233,13 +240,15 @@ final class PerformanceMenuBarLayerRenderer {
                 configuration: configuration,
                 tint: tint,
                 scale: safeScale,
-                brandCG: brandCG
+                brandCG: brandCG,
+                trioSlot: trioSlot
             )
             renderedStatic = PerformanceMenuBarImage.MenuBarStaticLayer(
                 size: cachedSize,
                 scale: safeScale,
                 cgImage: staticImage,
-                slots: cachedSlots.map(\.layout)
+                slots: cachedSlots.map(\.layout),
+                trioOriginX: cachedTrioOriginX
             )
         } else {
             renderedStatic = nil
@@ -290,6 +299,7 @@ final class PerformanceMenuBarLayerRenderer {
         configuration: PerformanceConfig,
         metrics: [PerformanceMetric],
         scale: CGFloat,
+        trioSlot: PerformanceMenuBarImage.MenuBarTrioSlot?,
         signature: StaticSignature
     ) {
         cachedSignature = signature
@@ -297,68 +307,74 @@ final class PerformanceMenuBarLayerRenderer {
 
         guard !metrics.isEmpty else {
             cachedSize = NSSize(width: 18, height: 18)
+            cachedTrioOriginX = nil
             return
         }
 
         let showBrand = !configuration.hideBrandIcon
-        let leading = PerformanceMenuBarImage.leadingOffset(showBrand: showBrand)
         let style = configuration.menuBarStyle
 
         if style == .text {
-            let totalColumns = metrics.reduce(CGFloat(0)) { $0 + PerformanceMenuBarImage.textColumnWidth(for: $1) }
-            let width = leading + totalColumns + CGFloat(max(0, metrics.count - 1)) * PerformanceMenuBarImage.textGap
-            cachedSize = NSSize(width: width, height: 22)
+            let layout = PerformanceMenuBarImage.textLayout(
+                metrics: metrics,
+                showBrand: showBrand,
+                trioSlot: trioSlot
+            )
+            cachedSize = NSSize(width: layout.totalWidth, height: 22)
+            cachedTrioOriginX = layout.trioOriginX
 
-            var x = leading
-            for metric in metrics {
-                let colWidth = PerformanceMenuBarImage.textColumnWidth(for: metric)
+            for entry in layout.items {
+                guard case .metric(let metric) = entry.item else { continue }
+                let colWidth = entry.width
                 let frame: CGRect
                 let kind: SlotKind
                 if metric == .network {
-                    let inset = PerformanceMenuBarImage.networkArrowInset
-                    frame = CGRect(x: x + inset, y: 0, width: colWidth - inset, height: 22)
+                    frame = CGRect(x: entry.x, y: 0, width: colWidth, height: 22)
                     kind = .textNetwork
                 } else {
-                    frame = CGRect(x: x, y: 0, width: colWidth, height: 14)
+                    frame = CGRect(x: entry.x, y: 0, width: colWidth, height: 12)
                     kind = .textValue(metric)
                 }
-                let layout = PerformanceMenuBarImage.MenuBarSlotLayout(
+                let slotLayout = PerformanceMenuBarImage.MenuBarSlotLayout(
                     id: "text.\(metric.rawValue)",
                     frame: frame,
                     flipped: false
                 )
                 cachedSlots.append(SlotEntry(
-                    layout: layout,
+                    layout: slotLayout,
                     kind: kind,
                     surfacePool: IOSurfacePingPong(size: frame.size, scale: scale, flipped: false),
                     fallbackRenderer: PerformanceMenuBarRenderer()
                 ))
-                x += colWidth + PerformanceMenuBarImage.textGap
             }
             return
         }
 
         let combined = configuration.canCombineProcessors && configuration.combineProcessors
-        let columns = PerformanceMenuBarImage.chartColumns(for: metrics, style: style, combined: combined)
-        let gap = PerformanceMenuBarImage.chartGap(for: style)
-        let width = columns.reduce(leading) { $0 + $1.width } + CGFloat(max(0, columns.count - 1)) * gap
-        cachedSize = NSSize(width: width, height: 22)
+        let layout = PerformanceMenuBarImage.chartLayout(
+            metrics: metrics,
+            style: style,
+            combined: combined,
+            showBrand: showBrand,
+            trioSlot: trioSlot
+        )
+        cachedSize = NSSize(width: layout.totalWidth, height: 22)
+        cachedTrioOriginX = layout.trioOriginX
 
-        var x = leading
-        for (index, column) in columns.enumerated() {
-            let frame = CGRect(x: x, y: 0, width: column.width, height: 22)
-            let layout = PerformanceMenuBarImage.MenuBarSlotLayout(
-                id: "col.\(index).\(style.rawValue)",
+        for entry in layout.columns {
+            if case .trioPlaceholder = entry.column.content { continue }
+            let frame = CGRect(x: entry.x, y: 0, width: entry.column.width, height: 22)
+            let slotLayout = PerformanceMenuBarImage.MenuBarSlotLayout(
+                id: "col.\(cachedSlots.count).\(style.rawValue)",
                 frame: frame,
                 flipped: true
             )
             cachedSlots.append(SlotEntry(
-                layout: layout,
-                kind: .chartColumn(column),
+                layout: slotLayout,
+                kind: .chartColumn(entry.column),
                 surfacePool: IOSurfacePingPong(size: frame.size, scale: scale, flipped: true),
                 fallbackRenderer: PerformanceMenuBarRenderer()
             ))
-            x += column.width + gap
         }
     }
 
@@ -367,7 +383,8 @@ final class PerformanceMenuBarLayerRenderer {
         configuration: PerformanceConfig,
         tint: PerformanceMenuBarImage.Tint,
         scale: CGFloat,
-        brandCG: CGImage?
+        brandCG: CGImage?,
+        trioSlot: PerformanceMenuBarImage.MenuBarTrioSlot?
     ) -> CGImage? {
         let color = tint.cgColor
         guard !metrics.isEmpty else {
@@ -393,7 +410,12 @@ final class PerformanceMenuBarLayerRenderer {
                 if showBrand, let brandCG {
                     PerformanceMenuBarImage.drawMaskedBrand(brandCG, in: CGRect(x: 0, y: 2, width: 18, height: 18), context: context)
                 }
-                PerformanceMenuBarImage.drawStaticTextColumnHeaders(metrics: metrics, showBrand: showBrand, in: context)
+                PerformanceMenuBarImage.drawStaticTextColumnHeaders(
+                    metrics: metrics,
+                    showBrand: showBrand,
+                    trioSlot: trioSlot,
+                    in: context
+                )
             }
         }
 
@@ -514,6 +536,8 @@ final class PerformanceMenuBarLayerRenderer {
                         )
                     }
                 )
+            case .trioPlaceholder:
+                return PerformanceMenuBarImage.MenuBarSlotKey(texts: [], iconLevels: [], trendPoints: [])
             }
         }
     }
@@ -580,11 +604,18 @@ enum PerformanceMenuBarImage {
         }
     }
 
+    struct MenuBarTrioSlot: Equatable, Sendable {
+        let insertIndex: Int
+        let width: CGFloat
+        let spacing: CGFloat
+    }
+
     /// 用于跳过像素完全一致的菜单栏重绘；不含采样时间戳和刷新间隔，按当前样式的实际绘制粒度去重。
     struct VisualKey: Equatable {
         let visual: PerformanceConfig.VisualSignature
         let needsAttention: Bool
         let scale: Int
+        let trioSlot: MenuBarTrioSlot?
         let texts: [String]
         let iconLevels: [Int]
         let trendPoints: [[Int?]]
@@ -601,6 +632,7 @@ enum PerformanceMenuBarImage {
         let scale: CGFloat
         let cgImage: CGImage?
         let slots: [MenuBarSlotLayout]
+        let trioOriginX: CGFloat?
     }
 
     struct MenuBarSlotKey: Equatable {
@@ -629,10 +661,21 @@ enum PerformanceMenuBarImage {
             case trend([PerformanceMetric])
             case processors
             case networkTrend
+            case trioPlaceholder
         }
 
         let width: CGFloat
         let content: Content
+    }
+
+    fileprivate enum TextItem {
+        case metric(PerformanceMetric)
+        case trio(width: CGFloat)
+
+        var isTrio: Bool {
+            if case .trio = self { return true }
+            return false
+        }
     }
 
     /// 预烘焙经过 CoreText `tnum` 等宽数字塑形后的字形表，并用栈缓冲区零堆分配调用 CTFontDrawGlyphs。
@@ -743,7 +786,7 @@ enum PerformanceMenuBarImage {
     private struct TextTables: @unchecked Sendable {
         let readoutLabel = GlyphTable(.systemFont(ofSize: 8, weight: .semibold))
         let readoutNumber = GlyphTable(.monospacedDigitSystemFont(ofSize: 10, weight: .semibold))
-        let textLabel = GlyphTable(.systemFont(ofSize: 8.5, weight: .medium))
+        let textLabel = GlyphTable(.systemFont(ofSize: 8, weight: .semibold))
         let textValue = GlyphTable(.monospacedDigitSystemFont(ofSize: 10, weight: .medium))
         let textNet = GlyphTable(.monospacedDigitSystemFont(ofSize: 8.5, weight: .medium))
     }
@@ -756,7 +799,12 @@ enum PerformanceMenuBarImage {
         ?? CGColor(red: 0, green: 0, blue: 0, alpha: 0.92)
     private static let textTables = TextTables()
     fileprivate static let textGap: CGFloat = 1
-    fileprivate static let networkArrowInset: CGFloat = 7
+    fileprivate static let networkArrowStride: CGFloat = 7.8
+    fileprivate static let textLabelAlpha: CGFloat = 0.78
+    fileprivate static let textLabelBaseline: CGFloat = 13.0
+    fileprivate static let textValueBaseline: CGFloat = 3.5
+    fileprivate static let textNetUpBaseline: CGFloat = 12.75
+    fileprivate static let textNetDownBaseline: CGFloat = 3.25
 
     fileprivate static func chartGap(for style: PerformanceMenuBarStyle) -> CGFloat {
         style == .icons ? 2 : 3
@@ -775,8 +823,8 @@ enum PerformanceMenuBarImage {
 
     fileprivate static func textColumnWidth(for metric: PerformanceMetric) -> CGFloat {
         switch metric {
-        case .cpu, .gpu, .memory: 30
-        case .temperature: 33
+        case .cpu, .gpu, .memory: 29
+        case .temperature: 32
         case .network: 41
         }
     }
@@ -805,28 +853,109 @@ enum PerformanceMenuBarImage {
         max(2, NSScreen.screens.map(\.backingScaleFactor).max() ?? 2)
     }
 
-    static func width(for configuration: PerformanceConfig) -> CGFloat {
-        let metrics = configuration.metrics
-        guard !metrics.isEmpty else { return 18 }
-        let showBrand = !configuration.hideBrandIcon
+    fileprivate static func textLayout(
+        metrics: [PerformanceMetric],
+        showBrand: Bool,
+        trioSlot: MenuBarTrioSlot?
+    ) -> (totalWidth: CGFloat, items: [(item: TextItem, x: CGFloat, width: CGFloat)], trioOriginX: CGFloat?) {
         let leading = leadingOffset(showBrand: showBrand)
+        var rawItems: [TextItem] = metrics.map(TextItem.metric)
+        if let trioSlot, trioSlot.width > 0 {
+            let insertion = min(max(0, trioSlot.insertIndex), rawItems.count)
+            rawItems.insert(.trio(width: trioSlot.width), at: insertion)
+        }
+
+        var x = leading
+        var items: [(item: TextItem, x: CGFloat, width: CGFloat)] = []
+        items.reserveCapacity(rawItems.count)
+        var trioOriginX: CGFloat?
+
+        for (index, item) in rawItems.enumerated() {
+            if index > 0 {
+                let previous = rawItems[index - 1]
+                let gap = (previous.isTrio || item.isTrio) ? (trioSlot?.spacing ?? textGap) : textGap
+                x += gap
+            }
+            let itemWidth: CGFloat
+            switch item {
+            case .metric(let metric):
+                itemWidth = textColumnWidth(for: metric)
+            case .trio(let width):
+                itemWidth = width
+                trioOriginX = x
+            }
+            items.append((item: item, x: x, width: itemWidth))
+            x += itemWidth
+        }
+        return (totalWidth: max(leading, x), items: items, trioOriginX: trioOriginX)
+    }
+
+    fileprivate static func chartLayout(
+        metrics: [PerformanceMetric],
+        style: PerformanceMenuBarStyle,
+        combined: Bool,
+        showBrand: Bool,
+        trioSlot: MenuBarTrioSlot?
+    ) -> (totalWidth: CGFloat, columns: [(column: Column, x: CGFloat)], trioOriginX: CGFloat?) {
+        let columns = chartColumns(for: metrics, style: style, combined: combined, trioSlot: trioSlot)
+        let defaultGap = chartGap(for: style)
+        let leading = leadingOffset(showBrand: showBrand)
+        var x = leading
+        var positioned: [(column: Column, x: CGFloat)] = []
+        positioned.reserveCapacity(columns.count)
+        var trioOriginX: CGFloat?
+
+        for (index, column) in columns.enumerated() {
+            let isTrio: Bool = if case .trioPlaceholder = column.content { true } else { false }
+            if index > 0 {
+                let prevIsTrio: Bool = if case .trioPlaceholder = columns[index - 1].content { true } else { false }
+                let gap = (isTrio || prevIsTrio) ? (trioSlot?.spacing ?? defaultGap) : defaultGap
+                x += gap
+            }
+            if isTrio {
+                trioOriginX = x
+            }
+            positioned.append((column: column, x: x))
+            x += column.width
+        }
+        return (totalWidth: max(leading, x), columns: positioned, trioOriginX: trioOriginX)
+    }
+
+    static func width(for configuration: PerformanceConfig, trioSlot: MenuBarTrioSlot? = nil) -> CGFloat {
+        let metrics = configuration.metrics
+        guard !metrics.isEmpty else {
+            if let trioSlot, trioSlot.width > 0 {
+                return trioSlot.width
+            }
+            return 18
+        }
+        let showBrand = !configuration.hideBrandIcon
         let style = configuration.menuBarStyle
         if style == .text {
-            let totalColumns = metrics.reduce(CGFloat(0)) { $0 + textColumnWidth(for: $1) }
-            return leading + totalColumns + CGFloat(max(0, metrics.count - 1)) * textGap
+            return textLayout(metrics: metrics, showBrand: showBrand, trioSlot: trioSlot).totalWidth
         }
         let combined = configuration.canCombineProcessors && configuration.combineProcessors
-        let columns = chartColumns(for: metrics, style: style, combined: combined)
-        let gap = chartGap(for: style)
-        return columns.reduce(leading) { $0 + $1.width } + CGFloat(max(0, columns.count - 1)) * gap
+        return chartLayout(metrics: metrics, style: style, combined: combined, showBrand: showBrand, trioSlot: trioSlot).totalWidth
     }
 
-    static func metric(atX x: CGFloat, configuration: PerformanceConfig) -> PerformanceMetric? {
-        metric(at: CGPoint(x: x, y: 16), inHeight: 22, configuration: configuration)
+    static func trioOriginX(for configuration: PerformanceConfig, trioSlot: MenuBarTrioSlot) -> CGFloat {
+        let metrics = configuration.metrics
+        guard !metrics.isEmpty else { return 0 }
+        let showBrand = !configuration.hideBrandIcon
+        let style = configuration.menuBarStyle
+        if style == .text {
+            return textLayout(metrics: metrics, showBrand: showBrand, trioSlot: trioSlot).trioOriginX ?? 0
+        }
+        let combined = configuration.canCombineProcessors && configuration.combineProcessors
+        return chartLayout(metrics: metrics, style: style, combined: combined, showBrand: showBrand, trioSlot: trioSlot).trioOriginX ?? 0
     }
 
-    /// 根据状态栏内容坐标（未翻转，原点在左下角）定位点击对应的监控指标；点击左侧品牌图标或超出范围返回 nil。
-    static func metric(at point: CGPoint, inHeight height: CGFloat = 22, configuration: PerformanceConfig) -> PerformanceMetric? {
+    static func metric(atX x: CGFloat, configuration: PerformanceConfig, trioSlot: MenuBarTrioSlot? = nil) -> PerformanceMetric? {
+        metric(at: CGPoint(x: x, y: 16), inHeight: 22, configuration: configuration, trioSlot: trioSlot)
+    }
+
+    /// 根据状态栏内容坐标（未翻转，原点在左下角）定位点击对应的监控指标；点击左侧品牌图标、三合一插槽或超出范围返回 nil。
+    static func metric(at point: CGPoint, inHeight height: CGFloat = 22, configuration: PerformanceConfig, trioSlot: MenuBarTrioSlot? = nil) -> PerformanceMetric? {
         let metrics = configuration.metrics
         guard configuration.isActive, !metrics.isEmpty else { return nil }
         let showBrand = !configuration.hideBrandIcon
@@ -836,28 +965,55 @@ enum PerformanceMenuBarImage {
 
         let style = configuration.menuBarStyle
         if style == .text {
-            var cursor = leading
-            for (index, metric) in metrics.enumerated() {
-                let colWidth = textColumnWidth(for: metric)
-                let start = index == 0 ? leading : cursor - textGap * 0.5
-                let end = cursor + colWidth + (index + 1 < metrics.count ? textGap * 0.5 : 0)
-                if x >= start && x <= end {
-                    return metric
+            let layout = textLayout(metrics: metrics, showBrand: showBrand, trioSlot: trioSlot)
+            let items = layout.items
+            for (index, entry) in items.enumerated() {
+                let start: CGFloat
+                if index == 0 {
+                    start = entry.item.isTrio ? entry.x : leading
+                } else {
+                    let prevIsTrio = items[index - 1].item.isTrio
+                    start = (entry.item.isTrio || prevIsTrio) ? entry.x : entry.x - textGap * 0.5
                 }
-                cursor += colWidth + textGap
+                let end: CGFloat
+                if index + 1 < items.count {
+                    let nextIsTrio = items[index + 1].item.isTrio
+                    end = (entry.item.isTrio || nextIsTrio) ? entry.x + entry.width : entry.x + entry.width + textGap * 0.5
+                } else {
+                    end = entry.x + entry.width
+                }
+                if x >= start && x <= end {
+                    if case .metric(let metric) = entry.item {
+                        return metric
+                    }
+                    return nil
+                }
             }
             return nil
         }
 
         let combined = configuration.canCombineProcessors && configuration.combineProcessors
-        let columns = chartColumns(for: metrics, style: style, combined: combined)
+        let layout = chartLayout(metrics: metrics, style: style, combined: combined, showBrand: showBrand, trioSlot: trioSlot)
+        let columns = layout.columns
         let gap = chartGap(for: style)
-        var cursor = leading
-        for (index, column) in columns.enumerated() {
-            let start = index == 0 ? leading : cursor - gap * 0.5
-            let end = cursor + column.width + (index + 1 < columns.count ? gap * 0.5 : 0)
+        for (index, entry) in columns.enumerated() {
+            let isTrio: Bool = if case .trioPlaceholder = entry.column.content { true } else { false }
+            let start: CGFloat
+            if index == 0 {
+                start = isTrio ? entry.x : leading
+            } else {
+                let prevIsTrio: Bool = if case .trioPlaceholder = columns[index - 1].column.content { true } else { false }
+                start = (isTrio || prevIsTrio) ? entry.x : entry.x - gap * 0.5
+            }
+            let end: CGFloat
+            if index + 1 < columns.count {
+                let nextIsTrio: Bool = if case .trioPlaceholder = columns[index + 1].column.content { true } else { false }
+                end = (isTrio || nextIsTrio) ? entry.x + entry.column.width : entry.x + entry.column.width + gap * 0.5
+            } else {
+                end = entry.x + entry.column.width
+            }
             if x >= start && x <= end {
-                switch column.content {
+                switch entry.column.content {
                 case .icon(let metric):
                     return metric
                 case .processors:
@@ -869,9 +1025,10 @@ enum PerformanceMenuBarImage {
                         return rows[1]
                     }
                     return rows.first
+                case .trioPlaceholder:
+                    return nil
                 }
             }
-            cursor += column.width + gap
         }
         return nil
     }
@@ -881,7 +1038,8 @@ enum PerformanceMenuBarImage {
         history: PerformanceHistory = PerformanceHistory(),
         configuration: PerformanceConfig,
         needsAttention: Bool,
-        scale: CGFloat = backingScale()
+        scale: CGFloat = backingScale(),
+        trioSlot: MenuBarTrioSlot? = nil
     ) -> VisualKey {
         let metrics = configuration.metrics
         let visual = configuration.visualSignature
@@ -890,14 +1048,14 @@ enum PerformanceMenuBarImage {
         guard !metrics.isEmpty else {
             return VisualKey(
                 visual: visual, needsAttention: needsAttention,
-                scale: quantizedScale, texts: [], iconLevels: [], trendPoints: []
+                scale: quantizedScale, trioSlot: trioSlot, texts: [], iconLevels: [], trendPoints: []
             )
         }
         switch configuration.menuBarStyle {
         case .text:
             return VisualKey(
                 visual: visual, needsAttention: effectiveAttention,
-                scale: quantizedScale,
+                scale: quantizedScale, trioSlot: trioSlot,
                 texts: metrics.map { menuBarText($0, snapshot: snapshot) },
                 iconLevels: [], trendPoints: []
             )
@@ -917,7 +1075,7 @@ enum PerformanceMenuBarImage {
             }
             return VisualKey(
                 visual: visual, needsAttention: effectiveAttention,
-                scale: quantizedScale, texts: [], iconLevels: levels, trendPoints: []
+                scale: quantizedScale, trioSlot: trioSlot, texts: [], iconLevels: levels, trendPoints: []
             )
         case .trend:
             let combined = configuration.canCombineProcessors && configuration.combineProcessors
@@ -939,7 +1097,7 @@ enum PerformanceMenuBarImage {
             }
             return VisualKey(
                 visual: visual, needsAttention: effectiveAttention,
-                scale: quantizedScale, texts: texts, iconLevels: [], trendPoints: points
+                scale: quantizedScale, trioSlot: trioSlot, texts: texts, iconLevels: [], trendPoints: points
             )
         }
     }
@@ -980,7 +1138,8 @@ enum PerformanceMenuBarImage {
     }
 
     static func make(snapshot: PerformanceSnapshot, history: PerformanceHistory = PerformanceHistory(),
-                     configuration: PerformanceConfig, needsAttention: Bool) -> NSImage {
+                     configuration: PerformanceConfig, needsAttention: Bool,
+                     trioSlot: MenuBarTrioSlot? = nil) -> NSImage {
         let brand = BrandMark.menuBarImage(needsAttention: needsAttention)
         let metrics = configuration.metrics
         guard !metrics.isEmpty else { return brand }
@@ -992,7 +1151,8 @@ enum PerformanceMenuBarImage {
             needsAttention: needsAttention,
             tint: .template,
             scale: backingScale(),
-            brandCG: brandCG
+            brandCG: brandCG,
+            trioSlot: trioSlot
         ) {
             let image = NSImage(cgImage: rendered.image, size: rendered.size)
             image.isTemplate = true
@@ -1010,7 +1170,8 @@ enum PerformanceMenuBarImage {
         tint: Tint,
         scale: CGFloat,
         brandCG: CGImage?,
-        renderer: PerformanceMenuBarRenderer? = nil
+        renderer: PerformanceMenuBarRenderer? = nil,
+        trioSlot: MenuBarTrioSlot? = nil
     ) -> (image: CGImage, size: NSSize)? {
         let metrics = configuration.metrics
         let safeScale = max(1, scale)
@@ -1037,16 +1198,13 @@ enum PerformanceMenuBarImage {
             return makeTextCGImage(
                 snapshot: snapshot, metrics: metrics, showBrand: showBrand,
                 brandCG: brandCG, color: color, isAlphaOnly: tint.isAlphaOnly,
-                scale: safeScale, renderer: activeRenderer
+                scale: safeScale, renderer: activeRenderer, trioSlot: trioSlot
             )
         }
 
         let combined = configuration.canCombineProcessors && configuration.combineProcessors
-        let columns = chartColumns(for: metrics, style: style, combined: combined)
-        let gap = chartGap(for: style)
-        let leading = leadingOffset(showBrand: showBrand)
-        let width = columns.reduce(leading) { $0 + $1.width } + CGFloat(max(0, columns.count - 1)) * gap
-        let size = NSSize(width: width, height: 22)
+        let layout = chartLayout(metrics: metrics, style: style, combined: combined, showBrand: showBrand, trioSlot: trioSlot)
+        let size = NSSize(width: layout.totalWidth, height: 22)
         let image = activeRenderer.makeImage(
             size: size, scale: safeScale, isAlphaOnly: tint.isAlphaOnly, flipped: true
         ) { context in
@@ -1061,13 +1219,12 @@ enum PerformanceMenuBarImage {
                 context.restoreGState()
             }
 
-            var x = leading
-            for column in columns {
+            for entry in layout.columns {
+                if case .trioPlaceholder = entry.column.content { continue }
                 context.saveGState()
-                context.translateBy(x: x, y: 0)
-                draw(column, style: style, snapshot: snapshot, history: history, in: context)
+                context.translateBy(x: entry.x, y: 0)
+                draw(entry.column, style: style, snapshot: snapshot, history: history, in: context)
                 context.restoreGState()
-                x += column.width + gap
             }
         }
         guard let image else { return nil }
@@ -1081,11 +1238,21 @@ enum PerformanceMenuBarImage {
         context.restoreGState()
     }
 
-    fileprivate static func chartColumns(for metrics: [PerformanceMetric], style: PerformanceMenuBarStyle,
-                                         combined: Bool) -> [Column] {
+    fileprivate static func chartColumns(
+        for metrics: [PerformanceMetric],
+        style: PerformanceMenuBarStyle,
+        combined: Bool,
+        trioSlot: MenuBarTrioSlot? = nil
+    ) -> [Column] {
         var columns: [Column] = []
         var addedProcessors = false
         var pendingRows: [PerformanceMetric] = []
+        let targetInsertIndex: Int? = if let trioSlot, trioSlot.width > 0 {
+            min(max(0, trioSlot.insertIndex), metrics.count)
+        } else {
+            nil
+        }
+        var insertedTrio = false
 
         func flushPending() {
             var index = 0
@@ -1098,7 +1265,15 @@ enum PerformanceMenuBarImage {
             pendingRows.removeAll(keepingCapacity: true)
         }
 
-        for metric in metrics {
+        func appendTrioIfNeeded(at metricIndex: Int) {
+            guard !insertedTrio, let targetInsertIndex, metricIndex == targetInsertIndex, let trioSlot else { return }
+            insertedTrio = true
+            if style == .trend { flushPending() }
+            columns.append(Column(width: trioSlot.width, content: .trioPlaceholder))
+        }
+
+        for (index, metric) in metrics.enumerated() {
+            appendTrioIfNeeded(at: index)
             if combined && (metric == .cpu || metric == .gpu) {
                 if !addedProcessors {
                     addedProcessors = true
@@ -1116,6 +1291,7 @@ enum PerformanceMenuBarImage {
                 pendingRows.append(metric)
             }
         }
+        appendTrioIfNeeded(at: metrics.count)
         if style == .trend {
             flushPending()
         }
@@ -1148,6 +1324,8 @@ enum PerformanceMenuBarImage {
                 drawBaseline(rect, in: context)
                 drawLine(samples, scale: trendScale(samples), rect: rect, in: context)
             }
+        case .trioPlaceholder:
+            break
         }
     }
 
@@ -1260,44 +1438,49 @@ enum PerformanceMenuBarImage {
     fileprivate static func drawStaticTextColumnHeaders(
         metrics: [PerformanceMetric],
         showBrand: Bool,
+        trioSlot: MenuBarTrioSlot? = nil,
         in context: CGContext
     ) {
-        var x = leadingOffset(showBrand: showBrand)
-        let netTable = textTables.textNet
+        let layout = textLayout(metrics: metrics, showBrand: showBrand, trioSlot: trioSlot)
         let labelTable = textTables.textLabel
-        let upBaseline = 11.5 + netTable.descent
-        let downBaseline = 1.0 + netTable.descent
-        let labelBaseline = 23 - labelTable.ascent
 
-        for metric in metrics {
-            let colWidth = textColumnWidth(for: metric)
-            if metric == .network {
-                netTable.draw("↑", at: CGPoint(x: x, y: upBaseline), flipped: false, in: context)
-                netTable.draw("↓", at: CGPoint(x: x, y: downBaseline), flipped: false, in: context)
-            } else {
-                let label = metric.barLabel
-                let labelX = x + (colWidth - labelTable.measureWidth(label)) / 2
-                labelTable.draw(label, at: CGPoint(x: labelX, y: labelBaseline), flipped: false, in: context)
-            }
-            x += colWidth + textGap
+        context.saveGState()
+        context.setAlpha(textLabelAlpha)
+        for entry in layout.items {
+            guard case .metric(let metric) = entry.item, metric != .network else { continue }
+            let label = metric.barLabel
+            let labelX = entry.x + (entry.width - labelTable.measureWidth(label)) / 2
+            labelTable.draw(label, at: CGPoint(x: labelX, y: textLabelBaseline), flipped: false, in: context)
         }
+        context.restoreGState()
     }
 
     fileprivate static func drawTextMetricValue(_ text: String, width: CGFloat, in context: CGContext) {
         let valueTable = textTables.textValue
-        let valueBaseline = 14 - valueTable.ascent
         let valueX = (width - valueTable.measureWidth(text)) / 2
-        valueTable.draw(text, at: CGPoint(x: valueX, y: valueBaseline), flipped: false, in: context)
+        valueTable.draw(text, at: CGPoint(x: valueX, y: textValueBaseline), flipped: false, in: context)
     }
 
     fileprivate static func drawTextNetworkValues(up: String, down: String, width: CGFloat, in context: CGContext) {
         let netTable = textTables.textNet
-        let upBaseline = 11.5 + netTable.descent
-        let downBaseline = 1.0 + netTable.descent
-        let upX = max(0, width - netTable.measureWidth(up))
-        let downX = max(0, width - netTable.measureWidth(down))
-        netTable.draw(up, at: CGPoint(x: upX, y: upBaseline), flipped: false, in: context)
-        netTable.draw(down, at: CGPoint(x: downX, y: downBaseline), flipped: false, in: context)
+        let upWidth = netTable.measureWidth(up)
+        let downWidth = netTable.measureWidth(down)
+        let maxValueWidth = max(upWidth, downWidth)
+        let blockWidth = min(width, networkArrowStride + maxValueWidth)
+        let arrowX = max(0, (width - blockWidth) / 2)
+        let blockRight = arrowX + blockWidth
+        let valueMinX = arrowX + networkArrowStride
+        let upX = max(valueMinX, blockRight - upWidth)
+        let downX = max(valueMinX, blockRight - downWidth)
+
+        context.saveGState()
+        context.setAlpha(textLabelAlpha)
+        netTable.draw("↑", at: CGPoint(x: arrowX, y: textNetUpBaseline), flipped: false, in: context)
+        netTable.draw("↓", at: CGPoint(x: arrowX, y: textNetDownBaseline), flipped: false, in: context)
+        context.restoreGState()
+
+        netTable.draw(up, at: CGPoint(x: upX, y: textNetUpBaseline), flipped: false, in: context)
+        netTable.draw(down, at: CGPoint(x: downX, y: textNetDownBaseline), flipped: false, in: context)
     }
 
     /// 紧凑间距的文字样式（网速列双行显示上传/下载）。
@@ -1309,12 +1492,11 @@ enum PerformanceMenuBarImage {
         color: CGColor,
         isAlphaOnly: Bool,
         scale: CGFloat,
-        renderer: PerformanceMenuBarRenderer
+        renderer: PerformanceMenuBarRenderer,
+        trioSlot: MenuBarTrioSlot? = nil
     ) -> (image: CGImage, size: NSSize)? {
-        let leading = leadingOffset(showBrand: showBrand)
-        let totalColumns = metrics.reduce(CGFloat(0)) { $0 + textColumnWidth(for: $1) }
-        let width = leading + totalColumns + CGFloat(max(0, metrics.count - 1)) * textGap
-        let size = NSSize(width: width, height: 22)
+        let layout = textLayout(metrics: metrics, showBrand: showBrand, trioSlot: trioSlot)
+        let size = NSSize(width: layout.totalWidth, height: 22)
         let image = renderer.makeImage(
             size: size, scale: scale, isAlphaOnly: isAlphaOnly, flipped: false
         ) { context in
@@ -1324,29 +1506,28 @@ enum PerformanceMenuBarImage {
             if showBrand, let brandCG {
                 drawMaskedBrand(brandCG, in: CGRect(x: 0, y: 2, width: 18, height: 18), context: context)
             }
-            drawStaticTextColumnHeaders(metrics: metrics, showBrand: showBrand, in: context)
+            drawStaticTextColumnHeaders(metrics: metrics, showBrand: showBrand, trioSlot: trioSlot, in: context)
 
-            var x = leading
-            for metric in metrics {
-                let colWidth = textColumnWidth(for: metric)
+            for entry in layout.items {
+                guard case .metric(let metric) = entry.item else { continue }
+                let colWidth = entry.width
                 if metric == .network {
                     let net = menuBarNetwork(snapshot)
                     context.saveGState()
-                    context.translateBy(x: x + networkArrowInset, y: 0)
+                    context.translateBy(x: entry.x, y: 0)
                     drawTextNetworkValues(
                         up: net?.compactUpload ?? "—",
                         down: net?.compactDownload ?? "—",
-                        width: colWidth - networkArrowInset,
+                        width: colWidth,
                         in: context
                     )
                     context.restoreGState()
                 } else {
                     context.saveGState()
-                    context.translateBy(x: x, y: 0)
+                    context.translateBy(x: entry.x, y: 0)
                     drawTextMetricValue(menuBarText(metric, snapshot: snapshot), width: colWidth, in: context)
                     context.restoreGState()
                 }
-                x += colWidth + textGap
             }
         }
         guard let image else { return nil }

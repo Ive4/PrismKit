@@ -202,4 +202,197 @@ struct Stage2CaptureTests {
         #expect(pins.toggleAllVisibility() == false)
         #expect(!pins.arePinsHidden && panel.isVisible)
     }
+
+    @Test func recordingConfigDefaultsClampingAndLegacyMigration() throws {
+        let empty = try JSONDecoder().decode(RecordingConfig.self, from: Data("{}".utf8))
+        #expect(empty == RecordingConfig())
+        #expect(empty.enabled == true)
+        #expect(empty.shortcut == nil)
+        #expect(empty.defaultFormat == .mp4)
+        #expect(empty.saveDirectory == "")
+        #expect(empty.showsCursor == true)
+        #expect(empty.mp4FPS == 30)
+        #expect(empty.gifFPS == 12)
+        #expect(empty.gifMaxDuration == 60)
+
+        let rawOutOfRange = Data(#"""
+        {
+            "enabled": true,
+            "defaultFormat": "gif",
+            "saveDirectory": "/tmp/recordings",
+            "showsCursor": false,
+            "mp4FPS": 48,
+            "gifFPS": 24,
+            "gifMaxDuration": 5
+        }
+        """#.utf8)
+        let clamped = try JSONDecoder().decode(RecordingConfig.self, from: rawOutOfRange)
+        #expect(clamped.defaultFormat == .gif)
+        #expect(clamped.saveDirectory == "/tmp/recordings")
+        #expect(clamped.showsCursor == false)
+        #expect(clamped.mp4FPS == 60)
+        #expect(clamped.gifFPS == 15)
+        #expect(clamped.gifMaxDuration == 30)
+
+        let lowRaw = Data(#"{"mp4FPS": 12, "gifFPS": 1, "gifMaxDuration": 999}"#.utf8)
+        let clampedLow = try JSONDecoder().decode(RecordingConfig.self, from: lowRaw)
+        #expect(clampedLow.mp4FPS == 30)
+        #expect(clampedLow.gifFPS == 10)
+        #expect(clampedLow.gifMaxDuration == 120)
+
+        var custom = RecordingConfig()
+        custom.enabled = false
+        custom.shortcut = WinShortcut(keyCode: KeyCode.r, modifiers: [.ctrl, .shift])
+        custom.defaultFormat = .gif
+        custom.saveDirectory = "/tmp/prism-rec"
+        custom.showsCursor = false
+        custom.mp4FPS = 60
+        custom.gifFPS = 15
+        custom.gifMaxDuration = 120
+        let roundTripped = try JSONDecoder().decode(RecordingConfig.self, from: JSONEncoder().encode(custom))
+        #expect(roundTripped == custom)
+
+        // 旧配置只有 capture.enableAreaRecording=false 且缺少 recording 键时，自动迁移到 recording.enabled=false。
+        let legacyDisabledJSON = Data(#"{"capture": {"enableAreaRecording": false}}"#.utf8)
+        let migrated = try JSONDecoder().decode(AppConfig.self, from: legacyDisabledJSON)
+        #expect(migrated.capture.enableAreaRecording == false)
+        #expect(migrated.recording.enabled == false)
+
+        // 若已存在显式 recording 键，则优先使用 recording.enabled。
+        let explicitJSON = Data(#"{"capture": {"enableAreaRecording": false}, "recording": {"enabled": true}}"#.utf8)
+        let explicit = try JSONDecoder().decode(AppConfig.self, from: explicitJSON)
+        #expect(explicit.capture.enableAreaRecording == false)
+        #expect(explicit.recording.enabled == true)
+    }
+
+    @MainActor
+    @Test func areaRecorderPresentFullscreenAndControllerLifecycle() throws {
+        _ = NSApplication.shared
+        let recorder = AreaRecorder.shared
+        recorder.cancelIfRecording()
+        defer { recorder.cancelIfRecording() }
+
+        if let screen = NSScreen.main ?? NSScreen.screens.first {
+            let full = try #require(AreaRecordingRegion.fullscreen(for: screen))
+            #expect(full.screen == screen.frame)
+            #expect(full.area == screen.frame)
+            #expect(full.source == CGRect(origin: .zero, size: screen.frame.size))
+            #expect(full.width >= 2 && full.height >= 2)
+        }
+
+        let syntheticRegion = AreaRecordingRegion(
+            display: 1,
+            screen: CGRect(x: -16000, y: -16000, width: 800, height: 600),
+            area: CGRect(x: -15900, y: -15900, width: 320, height: 240),
+            source: CGRect(x: 100, y: 120, width: 320, height: 240),
+            width: 640,
+            height: 480
+        )
+        var config = RecordingConfig()
+        config.defaultFormat = .gif
+        config.showsCursor = false
+        config.mp4FPS = 60
+        config.gifFPS = 15
+        config.gifMaxDuration = 120
+
+        recorder.present(region: syntheticRegion, config: config)
+        #expect(recorder.phase == .ready)
+        #expect(recorder.format == .gif)
+        #expect(recorder.showsCursor == false)
+        #expect(recorder.mp4FPS == 60)
+        #expect(recorder.gifFPSValue == 15)
+        #expect(recorder.gifMaxDurationValue == 120)
+
+        var areaSelections = 0
+        var activeConfig = config
+        let controller = ScreenRecorderController(
+            recorder: recorder,
+            recordingConfig: { activeConfig },
+            onStartAreaSelection: { areaSelections += 1 },
+            screensProvider: { [] },
+            hasScreenCaptureAccess: { true }
+        )
+        var disabled = RecordingConfig()
+        disabled.enabled = false
+        controller.applyConfig(disabled)
+        #expect(recorder.phase == .idle)
+
+        controller.present(region: syntheticRegion)
+        #expect(recorder.phase == .ready)
+
+        activeConfig.enabled = false
+        controller.startAreaRecording()
+        #expect(areaSelections == 0)
+
+        activeConfig.enabled = true
+        controller.startAreaRecording()
+        #expect(recorder.phase == .idle)
+        #expect(areaSelections == 1)
+    }
+
+    @Test(arguments: KeyboardLayoutKind.allCases)
+    func keyMapperHandlesRecordingScrollAndColorPickerShortcuts(layout: KeyboardLayoutKind) {
+        var kb = KeyboardConfig()
+        kb.layout = layout
+        let mapper = KeyMapper(config: kb)
+
+        let scroll = WinShortcut(keyCode: KeyCode.l, modifiers: [.ctrl, .alt])
+        let picker = WinShortcut(keyCode: KeyCode.k, modifiers: [.ctrl, .alt])
+        let recording = WinShortcut(keyCode: KeyCode.r, modifiers: [.ctrl, .shift])
+
+        let scrollFlags = WinShortcut.flags(for: scroll.winModifiers, layout: layout)
+        let pickerFlags = WinShortcut.flags(for: picker.winModifiers, layout: layout)
+        let recordingFlags = WinShortcut.flags(for: recording.winModifiers, layout: layout)
+
+        var ctx = KeyContext(
+            appKind: .normal,
+            clipboardEnabled: false,
+            captureEnabled: true,
+            recordingEnabled: true,
+            recordingShortcut: recording,
+            scrollCaptureEnabled: true,
+            scrollCaptureShortcut: scroll,
+            colorPickerShortcut: picker
+        )
+
+        #expect(mapper.action(keyCode: KeyCode.l, flags: scrollFlags, context: ctx) == .command(.capture(.scroll)))
+        #expect(mapper.action(keyCode: KeyCode.k, flags: pickerFlags, context: ctx) == .command(.capture(.colorPicker)))
+        #expect(mapper.action(keyCode: KeyCode.r, flags: recordingFlags, context: ctx) == .command(.startRecording))
+
+        // 功能开关关闭时各自回退为 .pass。
+        ctx.scrollCaptureEnabled = false
+        #expect(mapper.action(keyCode: KeyCode.l, flags: scrollFlags, context: ctx) == .pass)
+        #expect(mapper.action(keyCode: KeyCode.k, flags: pickerFlags, context: ctx) == .command(.capture(.colorPicker)))
+        ctx.scrollCaptureEnabled = true
+
+        ctx.captureEnabled = false
+        #expect(mapper.action(keyCode: KeyCode.l, flags: scrollFlags, context: ctx) == .pass)
+        #expect(mapper.action(keyCode: KeyCode.k, flags: pickerFlags, context: ctx) == .pass)
+        #expect(mapper.action(keyCode: KeyCode.r, flags: recordingFlags, context: ctx) == .command(.startRecording))
+        ctx.captureEnabled = true
+
+        ctx.recordingEnabled = false
+        #expect(mapper.action(keyCode: KeyCode.r, flags: recordingFlags, context: ctx) == .pass)
+        ctx.recordingEnabled = true
+
+        // 排除应用（远程桌面等）全部放行。
+        ctx.appKind = .excluded
+        #expect(mapper.action(keyCode: KeyCode.l, flags: scrollFlags, context: ctx) == .pass)
+        #expect(mapper.action(keyCode: KeyCode.k, flags: pickerFlags, context: ctx) == .pass)
+        #expect(mapper.action(keyCode: KeyCode.r, flags: recordingFlags, context: ctx) == .pass)
+        ctx.appKind = .normal
+
+        // 裸字母快捷键与系统截图保留键均不拦截；功能键允许作为录屏全局热键。
+        ctx.recordingShortcut = WinShortcut(keyCode: KeyCode.r, modifiers: [])
+        #expect(mapper.action(keyCode: KeyCode.r, flags: [], context: ctx) == .pass)
+        ctx.recordingShortcut = WinShortcut(keyCode: KeyCode.f9, modifiers: [])
+        #expect(mapper.action(keyCode: KeyCode.f9, flags: [], context: ctx) == .command(.startRecording))
+
+        ctx.colorPickerShortcut = WinShortcut(keyCode: KeyCode.k, modifiers: [])
+        #expect(mapper.action(keyCode: KeyCode.k, flags: [], context: ctx) == .pass)
+
+        let reservedSystem = WinShortcut(keyCode: KeyCode.four, modifiers: WinShortcut.modifiers(of: [.maskCommand, .maskShift], layout: layout))
+        ctx.scrollCaptureShortcut = reservedSystem
+        #expect(mapper.action(keyCode: KeyCode.four, flags: [.maskCommand, .maskShift], context: ctx) == .pass)
+    }
 }

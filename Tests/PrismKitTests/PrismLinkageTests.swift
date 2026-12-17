@@ -701,6 +701,7 @@ struct PrismLinkageTests {
             return nil
         }
         #expect(catalogActions.count == SystemQuickAction.allCases.count)
+        #expect(Set(catalogActions) == Set(SystemQuickAction.allCases))
 
         let firstHits: [(String, SystemQuickAction)] = [
             ("切换深色模式", .toggleDarkMode),
@@ -708,6 +709,9 @@ struct PrismLinkageTests {
             ("推出外接磁盘", .ejectExternalDrives),
             ("演示模式", .togglePresentationMode),
             ("手机互传", .openPhoneShare),
+            ("滚动长截图", .startScrollCapture),
+            ("屏幕取色", .startColorPicker),
+            ("屏幕录制", .startRecording),
         ]
         for (query, action) in firstHits {
             let first = try #require(SystemFeature.search(query, browse: false).first)
@@ -841,6 +845,8 @@ struct PrismLinkageTests {
         capture.enableCutout = false
         capture.enableBarcodeScan = false
         capture.enableBeautifier = false
+        capture.scrollCaptureShortcut = WinShortcut(keyCode: KeyCode.l, modifiers: [.ctrl, .alt])
+        capture.colorPickerShortcut = WinShortcut(keyCode: KeyCode.k, modifiers: [.ctrl, .alt])
         let decodedCapture = try JSONDecoder().decode(CaptureConfig.self, from: JSONEncoder().encode(capture))
         #expect(decodedCapture == capture)
         let legacyCapture = try JSONDecoder().decode(CaptureConfig.self, from: Data("{}".utf8))
@@ -856,6 +862,8 @@ struct PrismLinkageTests {
         #expect(legacyCapture.enableCutout == true)
         #expect(legacyCapture.enableBarcodeScan == true)
         #expect(legacyCapture.enableBeautifier == true)
+        #expect(legacyCapture.scrollCaptureShortcut == nil)
+        #expect(legacyCapture.colorPickerShortcut == nil)
 
         var clipboard = ClipboardConfig()
         clipboard.phoneShareEnabled = false

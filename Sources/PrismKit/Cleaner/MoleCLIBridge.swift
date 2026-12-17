@@ -137,6 +137,28 @@ struct MoleWhitelistStore: Sendable {
         pattern: String,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> Bool {
+        if matchesExpandedHome(path: path, pattern: pattern, homeDirectory: homeDirectory) {
+            return true
+        }
+        if let realPtr = Darwin.realpath(homeDirectory.path, nil) {
+            let realPath = String(cString: realPtr)
+            Darwin.free(realPtr)
+            if CleanerByteCalculator.standardizedPath(realPath) != CleanerByteCalculator.standardizedPath(homeDirectory.path) {
+                return matchesExpandedHome(
+                    path: path,
+                    pattern: pattern,
+                    homeDirectory: URL(fileURLWithPath: realPath, isDirectory: true)
+                )
+            }
+        }
+        return false
+    }
+
+    private static func matchesExpandedHome(
+        path: String,
+        pattern: String,
+        homeDirectory: URL
+    ) -> Bool {
         let stdPath = CleanerByteCalculator.standardizedPath(
             MoleModuleParsers.expandHomePath(path, homeDirectory: homeDirectory)
         )
@@ -580,22 +602,67 @@ enum MoleOutputParser {
     }
 }
 
+enum CleanerRemovalPolicy: Sendable {
+    case standardCache
+    case uninstallOrLeftover
+    case explicitUserFile
+}
+
 /// 对用户逐项勾选后删除的路径做兜底安全校验，防止误删系统目录、用户核心数据、符号链接或 PrismKit 自身存储。
 enum MoleSelectedPathGuard {
-    static func isSafeSelectedPath(
+    private static let protectedPreferencePrefixes: [String] = [
+        "com.apple.",
+        "apple.",
+        "group.com.apple.",
+        "systemgroup.com.apple.",
+        ".globalpreferences",
+        "byhost",
+        "loginwindow",
+        "pbs.",
+        "sharedfilelistd",
+        "contextstoreagent",
+        "localizationswitcherd",
+        "diagnostics_agent",
+        "familycircled",
+    ]
+
+    private static let protectedAppTokens: [String] = [
+        "prismkit",
+        "macshun",
+        "winshun",
+        "io.github.lingcore.winshun",
+    ]
+
+    private static let sensitiveHomeSubtrees: [String] = [
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".kube",
+        "Library/Keychains",
+        "Library/Preferences",
+        "Library/Mobile Documents",
+        "Library/Application Support/MobileSync",
+        "Library/Application Support/PrismKit",
+        "Library/Application Support/MacShun",
+        "Library/Application Support/WinShun",
+        "Library/Caches/io.github.lingcore.winshun",
+        "Library/Caches/PrismKit",
+        "Library/Caches/MacShun",
+    ]
+
+    private static func resolvedPaths(
         _ path: String,
-        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
-    ) -> Bool {
+        homeDirectory: URL
+    ) -> (standardized: String, effectivePath: String, canonicalPath: String, canonicalHome: String, canonicalParent: String, leaf: String)? {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.hasPrefix("/") else { return false }
+        guard !trimmed.isEmpty, trimmed.hasPrefix("/") else { return nil }
 
         let standardizedURL = URL(fileURLWithPath: trimmed).standardizedFileURL
         let standardized = trimTrailingSlash(standardizedURL.path)
 
-        // 拒绝符号链接本身，避免通过 symlink 逃逸删除受保护目录
         var st = stat()
         if lstat(standardized, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK {
-            return false
+            return nil
         }
 
         let rawHome = trimTrailingSlash(homeDirectory.standardizedFileURL.path)
@@ -611,6 +678,18 @@ enum MoleSelectedPathGuard {
             }
             return canonicalPath
         }()
+
+        return (standardized, effectivePath, canonicalPath, canonicalHome, canonicalParent, leaf)
+    }
+
+    static func isSafeSelectedPath(
+        _ path: String,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> Bool {
+        guard let resolved = resolvedPaths(path, homeDirectory: homeDirectory) else { return false }
+        let effectivePath = resolved.effectivePath
+        let canonicalPath = resolved.canonicalPath
+        let canonicalHome = resolved.canonicalHome
 
         // 1. 绝不允许删除系统核心根路径
         let exactSystemRoots: Set<String> = [
@@ -685,7 +764,8 @@ enum MoleSelectedPathGuard {
         return false
     }
 
-    /// 针对“应用卸载”场景扩充的安全守卫：除用户主目录具体条目外，允许直接位于 /Applications、~/Applications 或 /Library/Input Methods 下的非苹果/非自身 .app 包。
+    /// 针对“应用卸载与卸载残留”场景扩充的安全守卫：
+    /// 除标准缓存路径外，允许直接位于 ~/Library/Preferences 下的非苹果/非自身偏好条目，以及标准应用目录下的第三方 .app 包。
     static func isSafeUninstallPath(
         _ path: String,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
@@ -694,40 +774,100 @@ enum MoleSelectedPathGuard {
             return true
         }
 
-        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.hasPrefix("/") else { return false }
+        guard let resolved = resolvedPaths(path, homeDirectory: homeDirectory) else { return false }
+        let lowerLeaf = resolved.leaf.lowercased()
 
-        let standardizedURL = URL(fileURLWithPath: trimmed).standardizedFileURL
-        let standardized = trimTrailingSlash(standardizedURL.path)
-
-        var st = stat()
-        if lstat(standardized, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK {
-            return false
+        // 1. 允许直接位于 ~/Library/Preferences 下的非系统/非自身第三方配置文件或目录
+        let canonicalPrefsDir = "\(resolved.canonicalHome)/Library/Preferences"
+        if resolved.canonicalParent == canonicalPrefsDir || resolved.effectivePath == "\(canonicalPrefsDir)/\(resolved.leaf)" {
+            guard !lowerLeaf.isEmpty, !lowerLeaf.hasPrefix(".") else { return false }
+            if protectedPreferencePrefixes.contains(where: { lowerLeaf.hasPrefix($0) }) {
+                return false
+            }
+            if protectedAppTokens.contains(where: { lowerLeaf.contains($0) }) {
+                return false
+            }
+            return true
         }
 
-        let canonicalParent = trimTrailingSlash(standardizedURL.deletingLastPathComponent().resolvingSymlinksInPath().path)
-        let leaf = standardizedURL.lastPathComponent
-        let lowerLeaf = leaf.lowercased()
+        // 2. 允许标准应用目录下的非苹果/非自身 .app 包
         guard lowerLeaf.hasSuffix(".app"), lowerLeaf.count > 4 else { return false }
         if ["prismkit.app", "macshun.app", "winshun.app"].contains(lowerLeaf) {
             return false
         }
 
-        let canonicalHome = trimTrailingSlash(homeDirectory.standardizedFileURL.resolvingSymlinksInPath().path)
         let allowedAppParents: Set<String> = [
             "/Applications",
             "/Library/Input Methods",
-            "\(canonicalHome)/Applications",
+            "\(resolved.canonicalHome)/Applications",
         ]
-        guard allowedAppParents.contains(canonicalParent) else { return false }
+        guard allowedAppParents.contains(resolved.canonicalParent) else { return false }
 
-        if let bundle = Bundle(path: standardized),
+        if let bundle = Bundle(path: resolved.standardized),
            let bundleID = bundle.bundleIdentifier?.lowercased(),
            bundleID.hasPrefix("com.apple.") || bundleID == "io.github.lingcore.winshun"
         {
             return false
         }
         return true
+    }
+
+    /// 针对“大文件 / 旧安装包”单文件显式清理的安全守卫：
+    /// 严格要求目标为普通文件（非目录、非符号链接），且不得位于系统目录或钥匙串/偏好/凭据等敏感路径下。
+    static func isSafeExplicitUserFilePath(
+        _ path: String,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> Bool {
+        guard let resolved = resolvedPaths(path, homeDirectory: homeDirectory) else { return false }
+
+        var st = stat()
+        guard Darwin.lstat(resolved.standardized, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG
+        else { return false }
+
+        let forbiddenSystemPrefixes = [
+            "/System", "/usr", "/bin", "/sbin", "/etc", "/private/etc",
+            "/var/db", "/private/var/db", "/Library", "/Applications",
+        ]
+        for root in forbiddenSystemPrefixes {
+            if matchesExactOrDescendant(resolved.canonicalPath, root: root)
+                || matchesExactOrDescendant(resolved.effectivePath, root: root)
+            {
+                return false
+            }
+        }
+
+        let userLibrary = "\(resolved.canonicalHome)/Library"
+        let homebrewCache = "\(userLibrary)/Caches/Homebrew"
+        if matchesExactOrDescendant(resolved.effectivePath, root: userLibrary)
+            && !matchesExactOrDescendant(resolved.effectivePath, root: homebrewCache)
+        {
+            return false
+        }
+
+        for rel in sensitiveHomeSubtrees {
+            let full = "\(resolved.canonicalHome)/\(rel)"
+            if matchesExactOrDescendant(resolved.effectivePath, root: full) {
+                return false
+            }
+        }
+
+        let lowerLeaf = resolved.leaf.lowercased()
+        let protectedHomeFiles: Set<String> = [
+            ".zshrc", ".zprofile", ".zshenv", ".bashrc", ".bash_profile",
+            ".gitconfig", ".npmrc", ".pypirc", ".netrc",
+        ]
+        if resolved.canonicalParent == resolved.canonicalHome && protectedHomeFiles.contains(lowerLeaf) {
+            return false
+        }
+
+        if resolved.effectivePath.hasPrefix(resolved.canonicalHome + "/") {
+            return true
+        }
+        if matchesExactOrDescendant(resolved.canonicalPath, root: "/Users/Shared") {
+            return true
+        }
+        return false
     }
 
     private static func matchesExactOrDescendant(_ path: String, root: String) -> Bool {
@@ -750,7 +890,7 @@ final class MoleCLIBridge: @unchecked Sendable {
         string: "https://raw.githubusercontent.com/tw93/mole/main/install.sh"
     )!
 
-    private let activeProcess = Locked<Process?>(nil)
+    private let activeProcesses = Locked<[String: Process]>([:])
 
     static func defaultInstallPrefix(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
@@ -816,6 +956,7 @@ final class MoleCLIBridge: @unchecked Sendable {
             let result = try await runProcess(
                 executablePath: executable,
                 arguments: ["--version"],
+                taskKey: "probe-\(UUID().uuidString)",
                 timeoutSeconds: 5,
                 onLogLine: { _ in }
             )
@@ -877,6 +1018,7 @@ final class MoleCLIBridge: @unchecked Sendable {
             arguments: [tempScript.path, "--prefix", prefixDir.path, "--config", configDir.path],
             homeDirectory: homeDirectory,
             extraPathPrefix: prefixDir.path,
+            taskKey: "installMole",
             timeoutSeconds: 180,
             onLogLine: onLogLine
         )
@@ -908,12 +1050,14 @@ final class MoleCLIBridge: @unchecked Sendable {
     func runClean(
         executablePath: String,
         dryRun: Bool,
+        taskKey: String = "clean",
         onLogLine: @escaping @Sendable (String) -> Void
     ) async throws -> (exitCode: Int32, output: String) {
         let args = dryRun ? ["clean", "--dry-run"] : ["clean"]
         return try await runProcess(
             executablePath: executablePath,
             arguments: args,
+            taskKey: taskKey,
             timeoutSeconds: 300,
             onLogLine: onLogLine
         )
@@ -921,11 +1065,13 @@ final class MoleCLIBridge: @unchecked Sendable {
 
     func runUninstallList(
         executablePath: String,
+        taskKey: String = "uninstallList",
         onLogLine: @escaping @Sendable (String) -> Void = { _ in }
     ) async throws -> [MoleInstalledApp] {
         let result = try await runProcess(
             executablePath: executablePath,
             arguments: ["uninstall", "--list"],
+            taskKey: taskKey,
             timeoutSeconds: 60,
             onLogLine: onLogLine
         )
@@ -936,6 +1082,7 @@ final class MoleCLIBridge: @unchecked Sendable {
         executablePath: String,
         app: MoleInstalledApp,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        taskKey: String = "uninstallPlan",
         onLogLine: @escaping @Sendable (String) -> Void
     ) async throws -> MoleUninstallPlan {
         let targetName = app.uninstallName.isEmpty ? app.name : app.uninstallName
@@ -943,6 +1090,7 @@ final class MoleCLIBridge: @unchecked Sendable {
             executablePath: executablePath,
             arguments: ["uninstall", "--dry-run", "--with-data", targetName],
             homeDirectory: homeDirectory,
+            taskKey: taskKey,
             timeoutSeconds: 120,
             onLogLine: onLogLine
         )
@@ -952,12 +1100,14 @@ final class MoleCLIBridge: @unchecked Sendable {
     func runInstallerDryRun(
         executablePath: String,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        taskKey: String = "installer",
         onLogLine: @escaping @Sendable (String) -> Void
     ) async throws -> [MoleInstallerItem] {
         let result = try await runProcess(
             executablePath: executablePath,
             arguments: ["installer", "--dry-run", "--debug"],
             homeDirectory: homeDirectory,
+            taskKey: taskKey,
             timeoutSeconds: 120,
             onLogLine: onLogLine
         )
@@ -967,12 +1117,14 @@ final class MoleCLIBridge: @unchecked Sendable {
     func runPurgeDryRun(
         executablePath: String,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        taskKey: String = "purge",
         onLogLine: @escaping @Sendable (String) -> Void
     ) async throws -> [MolePurgeItem] {
         let result = try await runProcess(
             executablePath: executablePath,
             arguments: ["purge", "--dry-run"],
             homeDirectory: homeDirectory,
+            taskKey: taskKey,
             timeoutSeconds: 180,
             onLogLine: onLogLine
         )
@@ -983,6 +1135,7 @@ final class MoleCLIBridge: @unchecked Sendable {
         executablePath: String,
         targetPath: String?,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        taskKey: String = "analyze",
         onLogLine: @escaping @Sendable (String) -> Void = { _ in }
     ) async throws -> MoleAnalyzeResult {
         var args = ["analyze", "--json"]
@@ -993,6 +1146,7 @@ final class MoleCLIBridge: @unchecked Sendable {
             executablePath: executablePath,
             arguments: args,
             homeDirectory: homeDirectory,
+            taskKey: taskKey,
             timeoutSeconds: 180,
             onLogLine: onLogLine
         )
@@ -1009,12 +1163,14 @@ final class MoleCLIBridge: @unchecked Sendable {
     func runOptimizeDryRun(
         executablePath: String,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        taskKey: String = "optimize",
         onLogLine: @escaping @Sendable (String) -> Void
     ) async throws -> MoleOptimizePreview {
         let result = try await runProcess(
             executablePath: executablePath,
             arguments: ["optimize", "--dry-run"],
             homeDirectory: homeDirectory,
+            taskKey: taskKey,
             timeoutSeconds: 120,
             onLogLine: onLogLine
         )
@@ -1024,12 +1180,14 @@ final class MoleCLIBridge: @unchecked Sendable {
     func runSlimDryRun(
         executablePath: String,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        taskKey: String = "slim",
         onLogLine: @escaping @Sendable (String) -> Void
     ) async throws -> MoleSlimPreview {
         let result = try await runProcess(
             executablePath: executablePath,
             arguments: ["slim", "--dry-run", "--debug"],
             homeDirectory: homeDirectory,
+            taskKey: taskKey,
             timeoutSeconds: 180,
             onLogLine: onLogLine
         )
@@ -1039,12 +1197,14 @@ final class MoleCLIBridge: @unchecked Sendable {
     func runHistory(
         executablePath: String,
         limit: Int = 50,
-        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        taskKey: String = "history"
     ) async throws -> [MoleHistorySession] {
         let result = try await runProcess(
             executablePath: executablePath,
             arguments: ["history", "--json", "--limit", "\(max(1, min(200, limit)))"],
             homeDirectory: homeDirectory,
+            taskKey: taskKey,
             timeoutSeconds: 30,
             onLogLine: { _ in }
         )
@@ -1054,12 +1214,14 @@ final class MoleCLIBridge: @unchecked Sendable {
     func runUpdate(
         executablePath: String,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        taskKey: String = "updateMole",
         onLogLine: @escaping @Sendable (String) -> Void
     ) async throws -> (exitCode: Int32, output: String) {
         try await runProcess(
             executablePath: executablePath,
             arguments: ["update"],
             homeDirectory: homeDirectory,
+            taskKey: taskKey,
             timeoutSeconds: 180,
             onLogLine: onLogLine
         )
@@ -1096,6 +1258,7 @@ final class MoleCLIBridge: @unchecked Sendable {
         arguments: [String],
         promptMessage: String = L("请输入管理员密码以继续"),
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        taskKey: String = "privileged",
         timeoutSeconds: TimeInterval = 300,
         onLogLine: @escaping @Sendable (String) -> Void
     ) async throws -> (exitCode: Int32, output: String) {
@@ -1104,6 +1267,7 @@ final class MoleCLIBridge: @unchecked Sendable {
             executablePath: "/bin/bash",
             arguments: args,
             homeDirectory: homeDirectory,
+            taskKey: taskKey,
             timeoutSeconds: timeoutSeconds,
             onLogLine: onLogLine
         )
@@ -1159,11 +1323,27 @@ final class MoleCLIBridge: @unchecked Sendable {
         }
     }
 
+    func cancel(taskKey: String) {
+        let process = activeProcesses.update { map -> Process? in
+            map.removeValue(forKey: taskKey)
+        }
+        if let process, process.isRunning {
+            process.terminate()
+        }
+    }
+
     func cancel() {
-        activeProcess.withLock { process in
-            if let process, process.isRunning {
-                process.terminate()
-            }
+        cancelAll()
+    }
+
+    func cancelAll() {
+        let processes = activeProcesses.update { map -> [Process] in
+            let list = Array(map.values)
+            map.removeAll()
+            return list
+        }
+        for process in processes where process.isRunning {
+            process.terminate()
         }
     }
 
@@ -1172,95 +1352,25 @@ final class MoleCLIBridge: @unchecked Sendable {
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         mode: CleanerDeletionMode = .permanent,
         allowAppBundle: Bool = false,
+        policy: CleanerRemovalPolicy? = nil,
         onProgress: @escaping @Sendable (String, Int, Int, Int64) -> Void = { _, _, _, _ in }
     ) async -> CleanerRunReport {
-        let fm = FileManager.default
-        let trashRoot = CleanerByteCalculator.standardizedPath(
-            homeDirectory.appendingPathComponent(".Trash", isDirectory: true).path
-        )
-        let targets = items
-            .compactMap { item -> (item: MolePreviewItem, path: String)? in
-                guard let path = item.path else { return nil }
-                return (item, path)
-            }
-            .sorted { lhs, rhs in
-                if lhs.path.count != rhs.path.count {
-                    return lhs.path.count < rhs.path.count
-                }
-                return lhs.path < rhs.path
-            }
-
-        let total = targets.count
-        var freedBytes: Int64 = 0
-        var removedCount = 0
-        var failedItems: [String] = []
-        var removedPrefixes: [String] = []
-        var succeededIDs: Set<String> = []
-        var wasCancelled = false
-
-        for (index, entry) in targets.enumerated() {
-            if Task.isCancelled {
-                wasCancelled = true
-                break
-            }
-
-            let standardized = CleanerByteCalculator.standardizedPath(entry.path)
-            onProgress(entry.item.title, index, total, freedBytes)
-
-            // 如果祖先目录已被删除，子项无需重复删除或二次计入体积
-            if removedPrefixes.contains(where: { standardized == $0 || standardized.hasPrefix($0 + "/") }) {
-                succeededIDs.insert(entry.item.id)
-                continue
-            }
-
-            let isSafe = allowAppBundle
-                ? MoleSelectedPathGuard.isSafeUninstallPath(entry.path, homeDirectory: homeDirectory)
-                : MoleSelectedPathGuard.isSafeSelectedPath(entry.path, homeDirectory: homeDirectory)
-            guard isSafe else {
-                failedItems.append(L("%@（受保护路径已跳过）", entry.item.title))
-                continue
-            }
-
-            var st = stat()
-            if lstat(standardized, &st) != 0 && !fm.fileExists(atPath: standardized) {
-                succeededIDs.insert(entry.item.id)
-                continue
-            }
-
-            do {
-                let isInsideTrash = standardized == trashRoot || standardized.hasPrefix(trashRoot + "/")
-                if mode == .trash && !isInsideTrash {
-                    try fm.trashItem(at: URL(fileURLWithPath: standardized), resultingItemURL: nil)
-                } else {
-                    try fm.removeItem(atPath: standardized)
-                }
-                removedPrefixes.append(standardized)
-                succeededIDs.insert(entry.item.id)
-                removedCount += 1
-                freedBytes += max(0, entry.item.estimatedBytes)
-            } catch {
-                failedItems.append("\(entry.item.title): \(error.localizedDescription)")
-            }
-        }
-
-        onProgress("", total, total, freedBytes)
-        return CleanerRunReport(
-            finishedAt: Date(),
-            freedBytes: freedBytes,
-            removedItems: removedCount,
-            skippedSystemCount: 0,
-            failedItems: failedItems,
-            wasCancelled: wasCancelled,
-            succeededIDs: succeededIDs,
-            deletionMode: mode
+        await FastFileRemover.removeSelectedItems(
+            items,
+            homeDirectory: homeDirectory,
+            mode: mode,
+            allowAppBundle: allowAppBundle,
+            policy: policy,
+            onProgress: onProgress
         )
     }
 
-    private func runProcess(
+    func runProcess(
         executablePath: String,
         arguments: [String],
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         extraPathPrefix: String? = nil,
+        taskKey: String = UUID().uuidString,
         timeoutSeconds: TimeInterval,
         onLogLine: @escaping @Sendable (String) -> Void
     ) async throws -> (exitCode: Int32, output: String) {
@@ -1326,7 +1436,11 @@ final class MoleCLIBridge: @unchecked Sendable {
                         }
                     }
                 }
-                self?.activeProcess.set(nil)
+                self?.activeProcesses.update { map in
+                    if map[taskKey] === proc {
+                        map.removeValue(forKey: taskKey)
+                    }
+                }
                 let shouldResume = finished.update { done -> Bool in
                     if done { return false }
                     done = true
@@ -1338,12 +1452,23 @@ final class MoleCLIBridge: @unchecked Sendable {
             }
 
             do {
-                activeProcess.set(process)
+                let displaced = activeProcesses.update { map -> Process? in
+                    let previous = map[taskKey]
+                    map[taskKey] = process
+                    return previous
+                }
+                if let displaced, displaced !== process, displaced.isRunning {
+                    displaced.terminate()
+                }
                 try process.run()
             } catch {
                 timeoutItem.cancel()
                 readHandle.readabilityHandler = nil
-                activeProcess.set(nil)
+                activeProcesses.update { map in
+                    if map[taskKey] === process {
+                        map.removeValue(forKey: taskKey)
+                    }
+                }
                 let shouldResume = finished.update { done -> Bool in
                     if done { return false }
                     done = true

@@ -170,10 +170,16 @@ private final class StatusBarContentView: NSView {
     private let contentLayer = CALayer()
     private let staticLayer = CALayer()
     private var slotLayers: [CALayer] = []
+    private let trioLayer = CALayer()
     private var contentSize = NSSize.zero
     private var contentScale: CGFloat = 2
+    private var trioSize = NSSize.zero
+    private var trioScale: CGFloat = 2
+    private var trioOriginX: CGFloat?
     var onAppearanceChanged: (() -> Void)?
     var onWindowChanged: ((NSWindow?) -> Void)?
+    var onTrioScrollWheel: ((NSEvent) -> Void)?
+    var onTrioMiddleClick: (() -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -182,7 +188,9 @@ private final class StatusBarContentView: NSView {
         autoresizingMask = [.width, .height]
         staticLayer.contentsGravity = .resize
         contentLayer.addSublayer(staticLayer)
+        trioLayer.contentsGravity = .resize
         layer?.addSublayer(contentLayer)
+        layer?.addSublayer(trioLayer)
     }
 
     @available(*, unavailable)
@@ -191,7 +199,30 @@ private final class StatusBarContentView: NSView {
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        nil
+        if let event = NSApp.currentEvent,
+           trioSize.width > 0,
+           trioLayer.frame.insetBy(dx: -3, dy: -3).contains(point) {
+            switch event.type {
+            case .scrollWheel, .otherMouseDown, .otherMouseUp:
+                return self
+            default:
+                break
+            }
+        }
+        return nil
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        onTrioScrollWheel?(event)
+    }
+
+    override func otherMouseDown(with event: NSEvent) {}
+
+    override func otherMouseUp(with event: NSEvent) {
+        guard event.buttonNumber == 2 else { return }
+        let local = convert(event.locationInWindow, from: nil)
+        guard trioLayer.frame.insetBy(dx: -3, dy: -3).contains(local) else { return }
+        onTrioMiddleClick?()
     }
 
     var contentOrigin: CGPoint {
@@ -200,6 +231,10 @@ private final class StatusBarContentView: NSView {
 
     var contentSizeValue: NSSize {
         contentSize
+    }
+
+    var trioFrame: CGRect {
+        trioLayer.frame
     }
 
     var currentTint: PerformanceMenuBarImage.Tint {
@@ -222,6 +257,7 @@ private final class StatusBarContentView: NSView {
         if let staticData = update.staticLayer {
             contentSize = staticData.size
             contentScale = max(1, staticData.scale)
+            trioOriginX = staticData.trioOriginX
             staticLayer.contentsScale = contentScale
             staticLayer.contents = staticData.cgImage
             staticLayer.frame = CGRect(origin: .zero, size: contentSize)
@@ -236,8 +272,9 @@ private final class StatusBarContentView: NSView {
         CATransaction.commit()
     }
 
-    func clear() {
+    func clearPerformance() {
         contentSize = .zero
+        trioOriginX = nil
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         staticLayer.contents = nil
@@ -247,6 +284,46 @@ private final class StatusBarContentView: NSView {
             slotLayer.removeFromSuperlayer()
         }
         slotLayers.removeAll()
+        layoutContentLayer()
+        CATransaction.commit()
+    }
+
+    func setTrio(cgImage: CGImage?, size: NSSize, scale: CGFloat) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        trioSize = size
+        trioScale = max(1, scale)
+        trioLayer.contentsScale = trioScale
+        trioLayer.contents = cgImage
+        layoutContentLayer()
+        CATransaction.commit()
+    }
+
+    func clearTrio() {
+        guard trioSize != .zero || trioLayer.contents != nil else { return }
+        trioSize = .zero
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        trioLayer.contents = nil
+        layoutContentLayer()
+        CATransaction.commit()
+    }
+
+    func clear() {
+        contentSize = .zero
+        trioSize = .zero
+        trioOriginX = nil
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        staticLayer.contents = nil
+        staticLayer.frame = .zero
+        for slotLayer in slotLayers {
+            slotLayer.contents = nil
+            slotLayer.removeFromSuperlayer()
+        }
+        slotLayers.removeAll()
+        trioLayer.contents = nil
+        trioLayer.frame = .zero
         contentLayer.frame = .zero
         CATransaction.commit()
     }
@@ -278,14 +355,33 @@ private final class StatusBarContentView: NSView {
     }
 
     private func layoutContentLayer() {
-        guard contentSize.width > 0, contentSize.height > 0 else {
+        let hasPerf = contentSize.width > 0 && contentSize.height > 0
+        let hasTrio = trioSize.width > 0 && trioSize.height > 0
+        let scale = max(1, max(contentScale, trioScale))
+
+        switch (hasPerf, hasTrio) {
+        case (true, true):
+            let startX = (((bounds.width - contentSize.width) * 0.5) * scale).rounded() / scale
+            let perfY = (((bounds.height - contentSize.height) * 0.5) * scale).rounded() / scale
+            let trioOffset = trioOriginX ?? (contentSize.width + StatusMenu.trioSpacing)
+            let trioX = ((startX + trioOffset) * scale).rounded() / scale
+            let trioY = (((bounds.height - trioSize.height) * 0.5) * scale).rounded() / scale
+            contentLayer.frame = CGRect(x: startX, y: perfY, width: contentSize.width, height: contentSize.height)
+            trioLayer.frame = CGRect(x: trioX, y: trioY, width: trioSize.width, height: trioSize.height)
+        case (true, false):
+            let x = (((bounds.width - contentSize.width) * 0.5) * scale).rounded() / scale
+            let y = (((bounds.height - contentSize.height) * 0.5) * scale).rounded() / scale
+            contentLayer.frame = CGRect(x: x, y: y, width: contentSize.width, height: contentSize.height)
+            trioLayer.frame = .zero
+        case (false, true):
+            let x = (((bounds.width - trioSize.width) * 0.5) * scale).rounded() / scale
+            let y = (((bounds.height - trioSize.height) * 0.5) * scale).rounded() / scale
             contentLayer.frame = .zero
-            return
+            trioLayer.frame = CGRect(x: x, y: y, width: trioSize.width, height: trioSize.height)
+        case (false, false):
+            contentLayer.frame = .zero
+            trioLayer.frame = .zero
         }
-        let scale = max(1, contentScale)
-        let x = (((bounds.width - contentSize.width) * 0.5) * scale).rounded() / scale
-        let y = (((bounds.height - contentSize.height) * 0.5) * scale).rounded() / scale
-        contentLayer.frame = CGRect(x: x, y: y, width: contentSize.width, height: contentSize.height)
     }
 }
 
@@ -293,9 +389,36 @@ private final class StatusBarContentView: NSView {
 final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
     /// 状态栏按钮贴合内容宽度本身，不再叠加额外水平留白，尽可能节省顶部菜单栏空间。
     static let compactHorizontalPadding: CGFloat = 0
+    static let trioSpacing: CGFloat = 4
 
     static func statusItemLength(for imageWidth: CGFloat, active: Bool) -> CGFloat {
         active ? ceil(imageWidth) + compactHorizontalPadding : NSStatusItem.squareLength
+    }
+
+    static func combinedWidth(performanceWidth: CGFloat, trioWidth: CGFloat, hasPerformance: Bool, hasTrio: Bool) -> CGFloat {
+        switch (hasPerformance, hasTrio) {
+        case (true, true): performanceWidth + trioSpacing + trioWidth
+        case (true, false): performanceWidth
+        case (false, true): trioWidth + 4
+        case (false, false): NSStatusItem.squareLength
+        }
+    }
+
+    static func trioSlot(
+        performanceConfig: PerformanceConfig,
+        statusTrioConfig: StatusTrioConfig,
+        trioWidth: CGFloat
+    ) -> PerformanceMenuBarImage.MenuBarTrioSlot? {
+        guard performanceConfig.isActive,
+              statusTrioConfig.isIntegratedWithMonitor,
+              trioWidth > 0 else {
+            return nil
+        }
+        return PerformanceMenuBarImage.MenuBarTrioSlot(
+            insertIndex: statusTrioConfig.activeInsertIndex(in: performanceConfig),
+            width: ceil(trioWidth),
+            spacing: trioSpacing
+        )
     }
 
     private var item: NSStatusItem?
@@ -308,16 +431,21 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
     private let openTranslation: () -> Void
     private let capture: (CaptureMode) -> Void
     private let captureDelayed: (CaptureMode, Int) -> Void
+    private let startRecording: (_ fullscreen: Bool) -> Void
+    private let pinClipboard: () -> Void
     private let performance = PerformanceMonitor.shared
     private let contentView = StatusBarContentView()
     private var mainLayerRenderer: PerformanceMenuBarLayerRenderer?
     private var popover: PerformancePopoverController?
     private var performanceConfig = PerformanceConfig()
+    private var statusTrioConfig = StatusTrioConfig()
+    private var trioScrollAccumulator = StatusTrioScrollAccumulator()
     private var hideMenuBarIcon = false
     private var subscriptions: Set<AnyCancellable> = []
 
     private struct ObservedConfig: Equatable {
         let performance: PerformanceConfig
+        let statusTrio: StatusTrioConfig
         let hideMenuBarIcon: Bool
         let cleanerEnabled: Bool
     }
@@ -326,6 +454,10 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         let active: Bool
         let visual: PerformanceConfig.VisualSignature
         let scale: Int
+        let trioIntegrated: Bool
+        let trioSlot: PerformanceMenuBarImage.MenuBarTrioSlot?
+        let trioWidth: Int
+        let trioHeight: Int
     }
 
     private struct RenderKey: Equatable {
@@ -335,6 +467,12 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         let visual: PerformanceMenuBarImage.VisualKey?
     }
 
+    private struct TrioRenderKey: Equatable {
+        let state: StatusTrioIconState
+        let tint: StatusTrioIconTint
+        let scale: Int
+    }
+
     private struct AccessibilityKey: Equatable {
         let allGood: Bool
         let values: [String]
@@ -342,6 +480,7 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
 
     private var lastLayoutKey: LayoutKey?
     private var lastRenderKey: RenderKey?
+    private var lastTrioRenderKey: TrioRenderKey?
     private var lastSlotKeys: [PerformanceMenuBarImage.MenuBarSlotKey]?
     private var lastAllGood: Bool?
     private var lastAccessibilityKey: AccessibilityKey?
@@ -360,7 +499,9 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         openFileSearch: @escaping () -> Void = {},
         openTranslation: @escaping () -> Void = {},
         capture: @escaping (CaptureMode) -> Void = { _ in },
-        captureDelayed: @escaping (CaptureMode, Int) -> Void = { _, _ in }
+        captureDelayed: @escaping (CaptureMode, Int) -> Void = { _, _ in },
+        startRecording: @escaping (_ fullscreen: Bool) -> Void = { _ in },
+        pinClipboard: @escaping () -> Void = { MainActor.assumeIsolated { ScreenPins.shared.showClipboard() } }
     ) {
         self.configStore = configStore
         self.state = state
@@ -371,8 +512,11 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         self.openTranslation = openTranslation
         self.capture = capture
         self.captureDelayed = captureDelayed
+        self.startRecording = startRecording
+        self.pinClipboard = pinClipboard
         let initialConfig = configStore.config
         self.performanceConfig = initialConfig.performance
+        self.statusTrioConfig = initialConfig.statusTrio
         self.hideMenuBarIcon = initialConfig.general.hideMenuBarIcon
         super.init()
 
@@ -381,6 +525,22 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         }
         contentView.onWindowChanged = { [weak self] window in
             self?.observeWindowOcclusion(window)
+        }
+        contentView.onTrioScrollWheel = { [weak self] event in
+            guard let self, self.statusTrioConfig.isIntegratedWithMonitor else { return }
+            MainActor.assumeIsolated {
+                StatusTrioStatusItem.adjustVolumeWithScroll(
+                    event,
+                    accumulator: &self.trioScrollAccumulator,
+                    config: self.statusTrioConfig
+                )
+            }
+        }
+        contentView.onTrioMiddleClick = { [weak self] in
+            guard let self, self.statusTrioConfig.isIntegratedWithMonitor else { return }
+            MainActor.assumeIsolated {
+                StatusTrioStatusItem.toggleOutputMuteWithHUD(config: self.statusTrioConfig)
+            }
         }
 
         performance.onMenuBarFrame = { [weak self] frame in
@@ -394,6 +554,7 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
             .map {
                 ObservedConfig(
                     performance: $0.performance,
+                    statusTrio: $0.statusTrio,
                     hideMenuBarIcon: $0.general.hideMenuBarIcon,
                     cleanerEnabled: $0.cleaner.enabled
                 )
@@ -404,7 +565,11 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
             .sink { [weak self] observed in
                 guard let self else { return }
                 self.performanceConfig = observed.performance
+                self.statusTrioConfig = observed.statusTrio
                 self.hideMenuBarIcon = observed.hideMenuBarIcon
+                if !observed.statusTrio.isIntegratedWithMonitor {
+                    self.trioScrollAccumulator.reset()
+                }
                 MainActor.assumeIsolated {
                     self.popover?.model.cleanerEnabled = observed.cleanerEnabled
                 }
@@ -415,6 +580,22 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
                 self.updateIcon()
             }
             .store(in: &subscriptions)
+
+        MainActor.assumeIsolated {
+            let trioService = StatusTrioService.shared
+            Publishers.MergeMany([
+                trioService.$audio.map { _ in () }.eraseToAnyPublisher(),
+                trioService.$network.map { _ in () }.eraseToAnyPublisher(),
+                trioService.$battery.map { _ in () }.eraseToAnyPublisher(),
+                trioService.$hasBattery.map { _ in () }.eraseToAnyPublisher(),
+            ])
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in
+                guard let self, self.statusTrioConfig.isIntegratedWithMonitor else { return }
+                self.updateIntegratedTrioLayer(force: false)
+            }
+            .store(in: &subscriptions)
+        }
 
         Publishers.Merge3(
             state.$accessibilityGranted.removeDuplicates(),
@@ -472,6 +653,7 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         }
         lastLayoutKey = nil
         lastRenderKey = nil
+        lastTrioRenderKey = nil
         lastSlotKeys = nil
         lastAllGood = nil
         lastAccessibilityKey = nil
@@ -497,6 +679,7 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         mainLayerRenderer = nil
         lastLayoutKey = nil
         lastRenderKey = nil
+        lastTrioRenderKey = nil
         lastSlotKeys = nil
         lastAllGood = nil
         lastAccessibilityKey = nil
@@ -505,9 +688,31 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
     func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint, userData data: UnsafeMutableRawPointer?) -> String {
         let name = state.allGood ? L("PrismKit") : L("PrismKit：需要授权")
         let snapshot = performance.currentSnapshot
-        let values = performanceConfig.isActive
+        var values: [String] = performanceConfig.isActive
             ? performanceConfig.metrics.map { "\($0.title)：\(snapshot.text($0))" }
             : []
+        if statusTrioConfig.isIntegratedWithMonitor {
+            let trioSummary = MainActor.assumeIsolated { () -> String in
+                let trio = StatusTrioService.shared
+                let vol = trio.audio.isOutputMuted
+                    ? L("静音")
+                    : "\(Int((trio.audio.outputVolume * 100).rounded()))%"
+                let net: String = switch trio.network.connectionKind {
+                case .wifi: trio.network.ssid ?? "Wi-Fi"
+                case .ethernet: L("以太网")
+                case .wifiOff: L("Wi-Fi 已关闭")
+                case .disconnected: L("未连接")
+                }
+                if trio.hasBattery, let bat = trio.battery {
+                    return L("状态：音量 %@ · %@ · 电量 %ld%%", vol, net, bat.percent)
+                }
+                return L("状态：音量 %@ · %@", vol, net)
+            }
+            let insertAt = performanceConfig.isActive
+                ? min(max(0, statusTrioConfig.activeInsertIndex(in: performanceConfig)), values.count)
+                : values.count
+            values.insert(trioSummary, at: insertAt)
+        }
         let hint = performanceConfig.enabled ? L("左键查看监控，右键更多操作") : L("点击打开设置")
         let lines = [name] + values + [hint]
         return lines.joined(separator: "\n")
@@ -555,17 +760,39 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         let item = ensureStatusItem()
         guard let button = item.button else { return }
         let active = performanceConfig.isActive
+        let trioIntegrated = statusTrioConfig.isIntegratedWithMonitor
         let needsAttention = !state.allGood
         let scale = PerformanceMenuBarImage.backingScale()
         let quantizedScale = max(1, Int(scale.rounded()))
         let effectiveConfig = active ? performanceConfig : PerformanceConfig()
-        let layoutKey = LayoutKey(active: active, visual: effectiveConfig.visualSignature, scale: quantizedScale)
+        let trioSize = trioIntegrated ? MainActor.assumeIsolated {
+            StatusTrioIconRenderer.iconSize(
+                style: statusTrioConfig.iconStyle,
+                size: statusTrioConfig.iconSize,
+                hasBattery: StatusTrioService.shared.hasBattery
+            )
+        } : .zero
+        let trioSlot = Self.trioSlot(
+            performanceConfig: performanceConfig,
+            statusTrioConfig: statusTrioConfig,
+            trioWidth: trioSize.width
+        )
+        let layoutKey = LayoutKey(
+            active: active,
+            visual: effectiveConfig.visualSignature,
+            scale: quantizedScale,
+            trioIntegrated: trioIntegrated,
+            trioSlot: trioSlot,
+            trioWidth: Int(ceil(trioSize.width)),
+            trioHeight: Int(ceil(trioSize.height))
+        )
         let layoutChanged = layoutKey != lastLayoutKey
 
-        if !active {
+        if !active && !trioIntegrated {
             let renderKey = RenderKey(active: false, needsAttention: needsAttention, tint: .template, visual: nil)
             if layoutChanged || renderKey != lastRenderKey {
                 lastRenderKey = renderKey
+                lastTrioRenderKey = nil
                 lastLayoutKey = layoutKey
                 lastSlotKeys = nil
                 mainLayerRenderer = nil
@@ -581,11 +808,43 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
             return
         }
 
+        if !active && trioIntegrated {
+            let renderKey = RenderKey(active: false, needsAttention: needsAttention, tint: .template, visual: nil)
+            if layoutChanged || renderKey != lastRenderKey {
+                lastRenderKey = renderKey
+                lastLayoutKey = layoutKey
+                lastSlotKeys = nil
+                mainLayerRenderer = nil
+                performance.updateMenuBarTarget(nil)
+                performance.setMenuBarOccluded(false)
+                contentView.clearPerformance()
+                let totalWidth = Self.combinedWidth(
+                    performanceWidth: 0,
+                    trioWidth: trioSize.width,
+                    hasPerformance: false,
+                    hasTrio: true
+                )
+                item.length = Self.statusItemLength(for: totalWidth, active: true)
+                contentView.frame = button.bounds
+                refreshToolTipRegion(on: button)
+            }
+            if button.image != nil {
+                button.image = nil
+            }
+            if contentView.isHidden {
+                contentView.isHidden = false
+            }
+            updateIntegratedTrioLayer(force: layoutChanged)
+            syncAccessibility(active: false, layoutChanged: layoutChanged)
+            return
+        }
+
         let tint = contentView.currentTint
         let current = performance.currentState
         let visual = PerformanceMenuBarImage.visualKey(
             snapshot: current.snapshot, history: current.history,
-            configuration: performanceConfig, needsAttention: needsAttention, scale: scale
+            configuration: performanceConfig, needsAttention: needsAttention, scale: scale,
+            trioSlot: trioSlot
         )
         let renderKey = RenderKey(active: true, needsAttention: needsAttention, tint: tint, visual: visual)
         let brandCG = performanceConfig.hideBrandIcon ? nil : BrandMark.menuBarCGImage(needsAttention: needsAttention)
@@ -594,7 +853,8 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
             needsAttention: needsAttention,
             tint: tint,
             scale: scale,
-            brandCG: brandCG
+            brandCG: brandCG,
+            trioSlot: trioSlot
         )
 
         let needsStatic = layoutChanged
@@ -618,6 +878,7 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
                 scale: scale,
                 brandCG: brandCG,
                 emitStatic: needsStatic,
+                trioSlot: trioSlot,
                 previousVisual: lastRenderKey?.visual,
                 previousTint: lastRenderKey?.tint,
                 previousSlotKeys: lastSlotKeys
@@ -626,8 +887,9 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
                 lastSlotKeys = update.slotKeys
                 if layoutChanged {
                     lastLayoutKey = layoutKey
-                    let width = update.staticLayer?.size.width ?? PerformanceMenuBarImage.width(for: performanceConfig)
-                    item.length = Self.statusItemLength(for: width, active: true)
+                    let totalWidth = update.staticLayer?.size.width
+                        ?? PerformanceMenuBarImage.width(for: performanceConfig, trioSlot: trioSlot)
+                    item.length = Self.statusItemLength(for: totalWidth, active: true)
                     contentView.frame = button.bounds
                     refreshToolTipRegion(on: button)
                 }
@@ -638,6 +900,12 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
                     contentView.isHidden = false
                 }
                 contentView.apply(update)
+                if trioIntegrated {
+                    updateIntegratedTrioLayer(force: layoutChanged)
+                } else {
+                    lastTrioRenderKey = nil
+                    contentView.clearTrio()
+                }
                 if NSScreen.screens.count > 1 {
                     button.setNeedsDisplay(button.bounds)
                 }
@@ -650,8 +918,20 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
                 )
             } else {
                 performance.updateMenuBarTarget(target)
+                if trioIntegrated {
+                    updateIntegratedTrioLayer(force: layoutChanged)
+                } else {
+                    lastTrioRenderKey = nil
+                    contentView.clearTrio()
+                }
             }
         } else {
+            if trioIntegrated {
+                updateIntegratedTrioLayer(force: false)
+            } else {
+                lastTrioRenderKey = nil
+                contentView.clearTrio()
+            }
             performance.updateMenuBarTarget(
                 target,
                 renderedVisual: visual,
@@ -665,6 +945,63 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         syncAccessibility(active: true, layoutChanged: layoutChanged, snapshot: current.snapshot)
     }
 
+    private func updateIntegratedTrioLayer(force: Bool) {
+        guard !hideMenuBarIcon, statusTrioConfig.isIntegratedWithMonitor, let item, let button = item.button else {
+            lastTrioRenderKey = nil
+            contentView.clearTrio()
+            return
+        }
+        let scale = StatusTrioIconRenderer.backingScale()
+        let tint: StatusTrioIconTint = contentView.currentTint == .darkMenuBar ? .darkMenuBar : .lightMenuBar
+        let (iconState, trioSize) = MainActor.assumeIsolated { () -> (StatusTrioIconState, NSSize) in
+            let s = StatusTrioService.shared.iconState(config: statusTrioConfig)
+            let sz = StatusTrioIconRenderer.iconSize(style: s.style, size: s.size, hasBattery: s.hasBattery)
+            return (s, sz)
+        }
+        let expectedWidth = Int(ceil(trioSize.width))
+        let expectedHeight = Int(ceil(trioSize.height))
+        let expectedSlot = Self.trioSlot(
+            performanceConfig: performanceConfig,
+            statusTrioConfig: statusTrioConfig,
+            trioWidth: trioSize.width
+        )
+        if let lastLayoutKey,
+           (!lastLayoutKey.trioIntegrated
+            || lastLayoutKey.trioSlot != expectedSlot
+            || lastLayoutKey.trioWidth != expectedWidth
+            || lastLayoutKey.trioHeight != expectedHeight) {
+            updateIcon()
+            return
+        }
+        let key = TrioRenderKey(state: iconState, tint: tint, scale: max(1, Int(scale.rounded())))
+        if !force && key == lastTrioRenderKey {
+            return
+        }
+        lastTrioRenderKey = key
+        if let cg = StatusTrioIconRenderer.renderCGImage(state: iconState, tint: tint, scale: scale) {
+            contentView.setTrio(cgImage: cg, size: trioSize, scale: scale)
+            let totalWidth: CGFloat = if performanceConfig.isActive {
+                PerformanceMenuBarImage.width(for: performanceConfig, trioSlot: expectedSlot)
+            } else {
+                Self.combinedWidth(
+                    performanceWidth: 0,
+                    trioWidth: trioSize.width,
+                    hasPerformance: false,
+                    hasTrio: true
+                )
+            }
+            let targetLength = Self.statusItemLength(for: totalWidth, active: true)
+            if abs(item.length - targetLength) > 0.5 {
+                item.length = targetLength
+                contentView.frame = button.bounds
+                refreshToolTipRegion(on: button)
+            }
+            if NSScreen.screens.count > 1 {
+                button.setNeedsDisplay(button.bounds)
+            }
+        }
+    }
+
     private func applyMenuBarFrame(_ frame: PerformanceMonitor.MenuBarFrame) {
         guard !hideMenuBarIcon, let button = item?.button, performanceConfig.isActive else { return }
         let needsAttention = !state.allGood
@@ -672,7 +1009,8 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         let expectedAttention = performanceConfig.hideBrandIcon ? false : needsAttention
         guard frame.visualKey.visual == performanceConfig.visualSignature,
               frame.tint == expectedTint,
-              frame.visualKey.needsAttention == expectedAttention
+              frame.visualKey.needsAttention == expectedAttention,
+              frame.visualKey.trioSlot == lastLayoutKey?.trioSlot
         else {
             return
         }
@@ -743,6 +1081,17 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
             return
         }
 
+        if statusTrioConfig.isIntegratedWithMonitor,
+           event?.type == .leftMouseUp,
+           event?.modifierFlags.contains(.option) == true,
+           let windowPoint = event?.locationInWindow {
+            let localPoint = contentView.convert(windowPoint, from: nil)
+            if contentView.trioFrame.insetBy(dx: -3, dy: -3).contains(localPoint) {
+                StatusTrioStatusItem.toggleOutputMuteWithHUD(config: statusTrioConfig)
+                return
+            }
+        }
+
         guard performanceConfig.enabled else {
             popover?.close()
             openSettings(nil)
@@ -752,159 +1101,545 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         ensurePopover().toggle(relativeTo: sender, initialTab: .overview)
     }
 
-    @MainActor private func showContextMenu(from button: NSStatusBarButton) {
-        popover?.close(animated: true)
+    struct ContextMenuSnapshot {
+        var config: AppConfig
+        var allGood: Bool = true
+        var recordingPhase: AreaRecorder.Phase = .idle
+        var pinCount: Int = 0
+        var arePinsHidden: Bool = false
+        var keepAwakeActive: Bool = false
+        var keepAwakeManualMode: KeepAwakeDuration = .off
+        var keepAwakeRemaining: String? = nil
+        var keepAwakeRuleAppName: String? = nil
+        var presentationActive: Bool = false
+        var micMuted: Bool = false
+        var externalDisplays: [(id: CGDirectDisplayID, name: String)] = []
+        var audioMuted: Bool = false
+        var wifiAvailable: Bool = false
+        var wifiPowerOn: Bool = false
 
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        menu.delegate = self
-
-        menu.addItem(menuAction(L("打开设置…"), #selector(menuOpenSettings), key: ",", symbol: "gearshape"))
-        menu.addItem(menuAction(L("监控设置…"), #selector(menuOpenMonitorSettings), symbol: "gauge.with.dots.needle.50percent"))
-        menu.addItem(.separator())
-
-        let captureEnabled = configStore.config.capture.enabled
-        let captureImageItem = menuAction(CaptureMode.image.title, #selector(menuCaptureImage), symbol: "viewfinder")
-        captureImageItem.isEnabled = captureEnabled
-        menu.addItem(captureImageItem)
-        let captureTextItem = menuAction(CaptureMode.text.title, #selector(menuCaptureText), symbol: "text.viewfinder")
-        captureTextItem.isEnabled = captureEnabled
-        menu.addItem(captureTextItem)
-        let captureTranslateItem = menuAction(CaptureMode.translate.title, #selector(menuCaptureTranslate), symbol: "character.book.closed")
-        captureTranslateItem.isEnabled = captureEnabled && configStore.config.translation.enabled
-        menu.addItem(captureTranslateItem)
-
-        let delayedItem = NSMenuItem(title: L("延时截图"), action: nil, keyEquivalent: "")
-        delayedItem.image = NSImage(systemSymbolName: "timer", accessibilityDescription: nil)
-        delayedItem.isEnabled = captureEnabled
-        let delayedMenu = NSMenu()
-        let delayed3 = menuAction(L("3 秒后截图"), #selector(menuCaptureDelayed3s), symbol: "3.circle")
-        delayed3.isEnabled = captureEnabled
-        delayedMenu.addItem(delayed3)
-        let delayed5 = menuAction(L("5 秒后截图"), #selector(menuCaptureDelayed5s), symbol: "5.circle")
-        delayed5.isEnabled = captureEnabled
-        delayedMenu.addItem(delayed5)
-        let delayedText3 = menuAction(L("3 秒后识别文字"), #selector(menuCaptureTextDelayed3s), symbol: "text.viewfinder")
-        delayedText3.isEnabled = captureEnabled
-        delayedMenu.addItem(delayedText3)
-        delayedItem.submenu = delayedMenu
-        menu.addItem(delayedItem)
-
-        if captureEnabled && configStore.config.capture.enableScreenPins && !ScreenPins.shared.windows.isEmpty {
-            let title = ScreenPins.shared.arePinsHidden ? L("显示全部贴图") : L("隐藏全部贴图")
-            let symbol = ScreenPins.shared.arePinsHidden ? "pin" : "pin.slash"
-            menu.addItem(menuAction(title, #selector(menuToggleAllPins), symbol: symbol))
+        var isRecording: Bool {
+            recordingPhase == .recording || recordingPhase == .finalizing
         }
+    }
 
-        let clipboardItem = menuAction(L("剪贴板历史"), #selector(menuOpenClipboard), symbol: "doc.on.clipboard")
-        clipboardItem.isEnabled = configStore.config.clipboard.enabled
-        menu.addItem(clipboardItem)
-        let phoneShareItem = menuAction(L("手机互传（扫码收发）"), #selector(menuOpenPhoneShare), symbol: "iphone.and.arrow.forward")
-        phoneShareItem.isEnabled = configStore.config.clipboard.phoneShareEnabled
-        menu.addItem(phoneShareItem)
-        let searchItem = menuAction(L("文件搜索"), #selector(menuOpenFileSearch), symbol: "doc.text.magnifyingglass")
-        searchItem.isEnabled = configStore.config.fileSearch.enabled
-        menu.addItem(searchItem)
-        let translationItem = menuAction(L("翻译"), #selector(menuOpenTranslation), symbol: "character.book.closed")
-        translationItem.isEnabled = configStore.config.translation.enabled
-        menu.addItem(translationItem)
-        let cleanerItem = menuAction(L("系统清理…"), #selector(menuOpenCleaner), symbol: "bubbles.and.sparkles")
-        cleanerItem.isEnabled = configStore.config.cleaner.enabled
-        menu.addItem(cleanerItem)
-        menu.addItem(.separator())
+    @MainActor private func liveContextMenuSnapshot() -> ContextMenuSnapshot {
+        let config = configStore.config
+        let captureEnabled = config.capture.enabled
+        let pinsEnabled = captureEnabled && config.capture.enableScreenPins
+        let pinCount = pinsEnabled ? ScreenPins.shared.windows.count : 0
+        let arePinsHidden = (pinsEnabled && pinCount > 0) ? ScreenPins.shared.arePinsHidden : false
 
         let keepAwake = KeepAwakeManager.shared
-        let awakeTitle: String = if keepAwake.isActive, let desc = keepAwake.remainingDescription {
-            L("保持亮屏（%@）", desc)
-        } else {
-            L("保持亮屏（防休眠）")
-        }
-        let awakeItem = NSMenuItem(title: awakeTitle, action: nil, keyEquivalent: "")
-        awakeItem.image = NSImage(systemSymbolName: keepAwake.isActive ? "cup.and.saucer.fill" : "cup.and.saucer", accessibilityDescription: nil)
-        let awakeMenu = NSMenu()
-        for (index, duration) in KeepAwakeDuration.allCases.enumerated() {
-            let entry = NSMenuItem(title: duration.title, action: #selector(menuSelectKeepAwake(_:)), keyEquivalent: "")
-            entry.target = self
-            entry.tag = index
-            if keepAwake.manualMode == duration && (duration != .off || !keepAwake.isActive) {
-                entry.state = .on
-            }
-            awakeMenu.addItem(entry)
-        }
-        awakeItem.submenu = awakeMenu
-        menu.addItem(awakeItem)
-
-        let presentation = PresentationModeManager.shared
-        let presentationItem = menuAction(L("演示/会议模式"), #selector(menuTogglePresentationMode), symbol: "person.wave.2")
-        presentationItem.state = presentation.isActive ? .on : .off
-        presentationItem.isEnabled = configStore.config.enhancements.presentationModeEnabled
-        menu.addItem(presentationItem)
+        let presentationActive = config.enhancements.presentationModeEnabled
+            ? PresentationModeManager.shared.isActive
+            : false
 
         let micLocker = MicrophoneLocker.shared
         micLocker.refreshMuteState()
-        let micItem = menuAction(L("麦克风静音"), #selector(menuToggleMicMute), symbol: micLocker.isMuted ? "mic.slash.fill" : "mic.fill")
-        micItem.state = micLocker.isMuted ? .on : .off
-        menu.addItem(micItem)
 
-        let profiles = configStore.config.display.profiles
-        if !profiles.isEmpty {
-            let profileRoot = NSMenuItem(title: L("显示方案"), action: nil, keyEquivalent: "")
-            profileRoot.image = NSImage(systemSymbolName: "display.2", accessibilityDescription: nil)
-            let profileMenu = NSMenu()
-            for (index, profile) in profiles.enumerated() {
-                let entry = NSMenuItem(title: profile.name, action: #selector(menuApplyDisplayProfile(_:)), keyEquivalent: "")
-                entry.target = self
-                entry.tag = index
-                profileMenu.addItem(entry)
-            }
-            profileRoot.submenu = profileMenu
-            menu.addItem(profileRoot)
+        let trioIntegrated = config.statusTrio.isIntegratedWithMonitor
+        let (audioMuted, wifiAvailable, wifiPowerOn): (Bool, Bool, Bool) = if trioIntegrated {
+            (
+                StatusTrioService.shared.audio.isOutputMuted,
+                StatusTrioService.shared.network.wifiAvailable,
+                StatusTrioService.shared.network.wifiPowerOn
+            )
+        } else {
+            (false, false, false)
         }
 
-        let externalDisplays = Self.onlineExternalScreens()
-        if !externalDisplays.isEmpty {
-            let sourceRoot = NSMenuItem(title: L("切换信号源"), action: nil, keyEquivalent: "")
-            sourceRoot.image = NSImage(systemSymbolName: "rectangle.connected.to.line.below", accessibilityDescription: nil)
-            let sourceMenu = NSMenu()
-            if externalDisplays.count == 1, let only = externalDisplays.first {
-                for src in DisplayInputSource.allCases {
-                    let entry = NSMenuItem(title: src.title, action: #selector(menuSwitchInputSource(_:)), keyEquivalent: "")
-                    entry.target = self
-                    entry.representedObject = InputSourceMenuPayload(displayID: only.id, source: src)
-                    sourceMenu.addItem(entry)
-                }
-            } else {
-                for display in externalDisplays {
-                    let displayItem = NSMenuItem(title: display.name, action: nil, keyEquivalent: "")
-                    let sub = NSMenu()
-                    for src in DisplayInputSource.allCases {
-                        let entry = NSMenuItem(title: src.title, action: #selector(menuSwitchInputSource(_:)), keyEquivalent: "")
-                        entry.target = self
-                        entry.representedObject = InputSourceMenuPayload(displayID: display.id, source: src)
-                        sub.addItem(entry)
-                    }
-                    displayItem.submenu = sub
-                    sourceMenu.addItem(displayItem)
-                }
-            }
-            sourceRoot.submenu = sourceMenu
-            menu.addItem(sourceRoot)
-        }
-        menu.addItem(.separator())
+        return ContextMenuSnapshot(
+            config: config,
+            allGood: state.allGood,
+            recordingPhase: AreaRecorder.shared.phase,
+            pinCount: pinCount,
+            arePinsHidden: arePinsHidden,
+            keepAwakeActive: keepAwake.isActive,
+            keepAwakeManualMode: keepAwake.manualMode,
+            keepAwakeRemaining: keepAwake.remainingDescription,
+            keepAwakeRuleAppName: keepAwake.activeRuleAppName,
+            presentationActive: presentationActive,
+            micMuted: micLocker.isMuted,
+            externalDisplays: Self.onlineExternalScreens(),
+            audioMuted: audioMuted,
+            wifiAvailable: wifiAvailable,
+            wifiPowerOn: wifiPowerOn
+        )
+    }
 
-        menu.addItem(menuAction(L("打开活动监视器"), #selector(menuOpenActivityMonitor), symbol: "waveform.path.ecg"))
-        menu.addItem(menuAction(L("退出 PrismKit"), #selector(menuQuit), key: "q", symbol: "power"))
+    @MainActor private func showContextMenu(from button: NSStatusBarButton) {
+        popover?.close(animated: true)
+
+        let menu = Self.buildContextMenu(
+            snapshot: liveContextMenuSnapshot(),
+            target: self,
+            delegate: self
+        )
 
         item?.menu = menu
         button.performClick(nil)
         item?.menu = nil
     }
 
-    private func menuAction(_ title: String, _ selector: Selector, key: String = "", symbol: String? = nil) -> NSMenuItem {
-        let menuItem = NSMenuItem(title: title, action: selector, keyEquivalent: key)
-        menuItem.target = self
-        if let symbol {
-            menuItem.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+    @MainActor static func buildContextMenu(
+        snapshot: ContextMenuSnapshot,
+        target: AnyObject?,
+        delegate: NSMenuDelegate? = nil
+    ) -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.delegate = delegate
+
+        let config = snapshot.config
+
+        // 1. 条件置顶：权限告警与进行中的录制会话
+        var alertItems: [NSMenuItem] = []
+        if !snapshot.allGood {
+            alertItems.append(makeMenuAction(
+                L("需要授予系统权限…"),
+                action: #selector(menuOpenGeneralSettings),
+                target: target,
+                symbol: "exclamationmark.triangle.fill",
+                symbolConfig: .preferringMulticolor()
+            ))
+        }
+        if snapshot.isRecording {
+            let isFinalizing = snapshot.recordingPhase == .finalizing
+            let stopTitle = isFinalizing ? L("正在保存录屏…") : L("停止录屏")
+            alertItems.append(makeMenuAction(
+                stopTitle,
+                action: #selector(menuStopRecording),
+                target: target,
+                symbol: "stop.circle.fill",
+                symbolConfig: NSImage.SymbolConfiguration(hierarchicalColor: .systemRed),
+                isEnabled: !isFinalizing
+            ))
+        }
+        appendSection(title: nil, items: alertItems, to: menu)
+
+        // 2. 屏幕采集
+        let captureEnabled = config.capture.enabled
+        let recordingEnabled = config.recording.enabled
+        var captureItems: [NSMenuItem] = []
+        if captureEnabled {
+            captureItems.append(makeMenuAction(
+                CaptureMode.image.title,
+                action: #selector(menuCaptureImage),
+                target: target,
+                symbol: "viewfinder"
+            ))
+        }
+        if recordingEnabled && !snapshot.isRecording {
+            captureItems.append(makeMenuAction(
+                L("录屏 / GIF"),
+                action: #selector(menuStartAreaRecording),
+                target: target,
+                symbol: "record.circle"
+            ))
+        }
+        if captureEnabled {
+            let toolsItem = NSMenuItem(title: L("屏幕工具"), action: nil, keyEquivalent: "")
+            toolsItem.image = NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: nil)
+            toolsItem.submenu = buildScreenToolsSubmenu(snapshot: snapshot, target: target)
+            captureItems.append(toolsItem)
+        } else if recordingEnabled && !snapshot.isRecording {
+            captureItems.append(makeMenuAction(
+                L("录制全屏"),
+                action: #selector(menuStartFullscreenRecording),
+                target: target,
+                symbol: "record.circle.fill"
+            ))
+        }
+        if captureEnabled && config.capture.enableScreenPins && snapshot.pinCount > 0 {
+            let title = snapshot.arePinsHidden ? L("显示全部贴图") : L("隐藏全部贴图")
+            let symbol = snapshot.arePinsHidden ? "pin" : "pin.slash"
+            captureItems.append(makeMenuAction(
+                title,
+                action: #selector(menuToggleAllPins),
+                target: target,
+                symbol: symbol,
+                badge: NSMenuItemBadge(count: snapshot.pinCount)
+            ))
+        }
+        appendSection(title: L("屏幕采集"), items: captureItems, to: menu)
+
+        // 3. 效率工具
+        var productivityItems: [NSMenuItem] = []
+        if config.clipboard.enabled {
+            productivityItems.append(makeMenuAction(
+                L("剪贴板历史"),
+                action: #selector(menuOpenClipboard),
+                target: target,
+                symbol: "doc.on.clipboard"
+            ))
+        }
+        if config.fileSearch.enabled {
+            productivityItems.append(makeMenuAction(
+                L("文件搜索"),
+                action: #selector(menuOpenFileSearch),
+                target: target,
+                symbol: "doc.text.magnifyingglass"
+            ))
+        }
+        if config.translation.enabled {
+            productivityItems.append(makeMenuAction(
+                L("翻译"),
+                action: #selector(menuOpenTranslation),
+                target: target,
+                symbol: "character.book.closed"
+            ))
+        }
+        if config.clipboard.phoneShareEnabled {
+            productivityItems.append(makeMenuAction(
+                L("手机互传"),
+                action: #selector(menuOpenPhoneShare),
+                target: target,
+                symbol: "iphone.and.arrow.forward"
+            ))
+        }
+        if config.cleaner.enabled {
+            productivityItems.append(makeMenuAction(
+                L("系统清理"),
+                action: #selector(menuOpenCleaner),
+                target: target,
+                symbol: "bubbles.and.sparkles"
+            ))
+        }
+        appendSection(title: L("效率工具"), items: productivityItems, to: menu)
+
+        // 4. 快捷控制
+        var controlItems: [NSMenuItem] = []
+        let awakeItem = NSMenuItem(title: L("防休眠"), action: nil, keyEquivalent: "")
+        awakeItem.image = NSImage(
+            systemSymbolName: snapshot.keepAwakeActive ? "cup.and.saucer.fill" : "cup.and.saucer",
+            accessibilityDescription: nil
+        )
+        awakeItem.state = snapshot.keepAwakeActive ? .on : .off
+        if snapshot.keepAwakeActive, let remaining = snapshot.keepAwakeRemaining {
+            awakeItem.badge = NSMenuItemBadge(string: remaining)
+        }
+        awakeItem.submenu = buildKeepAwakeSubmenu(snapshot: snapshot, target: target)
+        controlItems.append(awakeItem)
+
+        if config.enhancements.presentationModeEnabled {
+            controlItems.append(makeMenuAction(
+                L("演示模式"),
+                action: #selector(menuTogglePresentationMode),
+                target: target,
+                symbol: snapshot.presentationActive ? "person.wave.2.fill" : "person.wave.2",
+                state: snapshot.presentationActive ? .on : .off
+            ))
+        }
+        controlItems.append(makeMenuAction(
+            L("麦克风静音"),
+            action: #selector(menuToggleMicMute),
+            target: target,
+            symbol: snapshot.micMuted ? "mic.slash.fill" : "mic",
+            state: snapshot.micMuted ? .on : .off
+        ))
+        if !config.display.profiles.isEmpty || !snapshot.externalDisplays.isEmpty {
+            let displayItem = NSMenuItem(title: L("显示器"), action: nil, keyEquivalent: "")
+            displayItem.image = NSImage(systemSymbolName: "display.2", accessibilityDescription: nil)
+            displayItem.submenu = buildDisplaySubmenu(snapshot: snapshot, target: target)
+            controlItems.append(displayItem)
+        }
+        appendSection(title: L("快捷控制"), items: controlItems, to: menu)
+
+        // 5. 底部应用级页脚
+        let settingsItem = makeMenuAction(
+            L("设置…"),
+            action: #selector(menuOpenSettings),
+            target: target,
+            key: ",",
+            symbol: "gearshape"
+        )
+        let monitorItem = NSMenuItem(title: L("监控与状态栏"), action: nil, keyEquivalent: "")
+        monitorItem.image = NSImage(systemSymbolName: "gauge.with.dots.needle.50percent", accessibilityDescription: nil)
+        monitorItem.submenu = buildMonitorSubmenu(snapshot: snapshot, target: target)
+        appendSection(title: nil, items: [settingsItem, monitorItem], to: menu)
+
+        let quitItem = makeMenuAction(
+            L("退出 PrismKit"),
+            action: #selector(menuQuit),
+            target: target,
+            key: "q",
+            symbol: "power"
+        )
+        appendSection(title: nil, items: [quitItem], to: menu)
+
+        return menu
+    }
+
+    private static func buildScreenToolsSubmenu(snapshot: ContextMenuSnapshot, target: AnyObject?) -> NSMenu {
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+        let config = snapshot.config
+
+        var moreItems: [NSMenuItem] = []
+        if config.capture.enableScrollingCapture {
+            moreItems.append(makeMenuAction(
+                CaptureMode.scroll.title,
+                action: #selector(menuCaptureScroll),
+                target: target,
+                symbol: "arrow.up.and.down.text.horizontal"
+            ))
+        }
+        moreItems.append(makeMenuAction(
+            CaptureMode.text.title,
+            action: #selector(menuCaptureText),
+            target: target,
+            symbol: "text.viewfinder"
+        ))
+        if config.translation.enabled {
+            moreItems.append(makeMenuAction(
+                CaptureMode.translate.title,
+                action: #selector(menuCaptureTranslate),
+                target: target,
+                symbol: "character.book.closed"
+            ))
+        }
+        if config.capture.enableBarcodeScan {
+            moreItems.append(makeMenuAction(
+                CaptureMode.barcode.title,
+                action: #selector(menuCaptureBarcode),
+                target: target,
+                symbol: "qrcode.viewfinder"
+            ))
+        }
+        appendSection(title: L("更多截图"), items: moreItems, to: submenu)
+
+        let delayedItems = [
+            makeMenuAction(L("3 秒后截图"), action: #selector(menuCaptureDelayed3s), target: target, symbol: "3.circle"),
+            makeMenuAction(L("5 秒后截图"), action: #selector(menuCaptureDelayed5s), target: target, symbol: "5.circle"),
+            makeMenuAction(L("3 秒后识别文字"), action: #selector(menuCaptureTextDelayed3s), target: target, symbol: "timer"),
+        ]
+        appendSection(title: L("延时截图"), items: delayedItems, to: submenu)
+
+        var measureItems = [
+            makeMenuAction(CaptureMode.colorPicker.title, action: #selector(menuCaptureColorPicker), target: target, symbol: "eyedropper"),
+            makeMenuAction(CaptureMode.ruler.title, action: #selector(menuCaptureRuler), target: target, symbol: "ruler"),
+        ]
+        if config.capture.enableScreenPins {
+            measureItems.append(makeMenuAction(
+                L("贴出剪贴板图片"),
+                action: #selector(menuPinClipboard),
+                target: target,
+                symbol: "pin"
+            ))
+        }
+        appendSection(title: L("测量与贴图"), items: measureItems, to: submenu)
+
+        if config.recording.enabled && !snapshot.isRecording {
+            appendSection(
+                title: nil,
+                items: [makeMenuAction(
+                    L("录制全屏"),
+                    action: #selector(menuStartFullscreenRecording),
+                    target: target,
+                    symbol: "record.circle.fill"
+                )],
+                to: submenu
+            )
+        }
+
+        return submenu
+    }
+
+    private static func buildKeepAwakeSubmenu(snapshot: ContextMenuSnapshot, target: AnyObject?) -> NSMenu {
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+
+        if snapshot.keepAwakeManualMode == .off,
+           let appName = snapshot.keepAwakeRuleAppName,
+           !appName.isEmpty {
+            let statusItem = NSMenuItem(title: L("随「%@」自动保持", appName), action: nil, keyEquivalent: "")
+            statusItem.isEnabled = false
+            submenu.addItem(statusItem)
+            submenu.addItem(.separator())
+        }
+
+        for (index, duration) in KeepAwakeDuration.allCases.enumerated() {
+            let isSelected = duration == .off
+                ? (snapshot.keepAwakeManualMode == .off && !snapshot.keepAwakeActive)
+                : (snapshot.keepAwakeManualMode == duration)
+            let entry = makeMenuAction(
+                duration.title,
+                action: #selector(menuSelectKeepAwake(_:)),
+                target: target,
+                tag: index,
+                state: isSelected ? .on : .off
+            )
+            submenu.addItem(entry)
+            if duration == .off {
+                submenu.addItem(.separator())
+            }
+        }
+
+        return submenu
+    }
+
+    private static func buildDisplaySubmenu(snapshot: ContextMenuSnapshot, target: AnyObject?) -> NSMenu {
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+
+        let profiles = snapshot.config.display.profiles
+        if !profiles.isEmpty {
+            let items = profiles.enumerated().map { index, profile in
+                makeMenuAction(
+                    profile.name,
+                    action: #selector(menuApplyDisplayProfile(_:)),
+                    target: target,
+                    tag: index
+                )
+            }
+            appendSection(title: L("显示方案"), items: items, to: submenu)
+        }
+
+        let externalDisplays = snapshot.externalDisplays
+        if !externalDisplays.isEmpty {
+            let sourceItems: [NSMenuItem]
+            if externalDisplays.count == 1, let only = externalDisplays.first {
+                sourceItems = DisplayInputSource.allCases.map { src in
+                    makeMenuAction(
+                        src.title,
+                        action: #selector(menuSwitchInputSource(_:)),
+                        target: target,
+                        representedObject: InputSourceMenuPayload(displayID: only.id, source: src)
+                    )
+                }
+            } else {
+                sourceItems = externalDisplays.map { display in
+                    let displayItem = NSMenuItem(title: display.name, action: nil, keyEquivalent: "")
+                    let sub = NSMenu()
+                    sub.autoenablesItems = false
+                    for src in DisplayInputSource.allCases {
+                        sub.addItem(makeMenuAction(
+                            src.title,
+                            action: #selector(menuSwitchInputSource(_:)),
+                            target: target,
+                            representedObject: InputSourceMenuPayload(displayID: display.id, source: src)
+                        ))
+                    }
+                    displayItem.submenu = sub
+                    return displayItem
+                }
+            }
+            appendSection(title: L("切换信号源"), items: sourceItems, to: submenu)
+        }
+
+        let settingsItem = makeMenuAction(
+            L("显示器设置…"),
+            action: #selector(menuOpenDisplaySettings),
+            target: target,
+            symbol: "slider.horizontal.3"
+        )
+        appendSection(title: nil, items: [settingsItem], to: submenu)
+
+        return submenu
+    }
+
+    private static func buildMonitorSubmenu(snapshot: ContextMenuSnapshot, target: AnyObject?) -> NSMenu {
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+
+        var actionItems: [NSMenuItem] = []
+        if snapshot.config.performance.enabled {
+            actionItems.append(makeMenuAction(
+                L("打开监控浮窗"),
+                action: #selector(menuOpenMonitorPopover),
+                target: target,
+                symbol: "macwindow"
+            ))
+        }
+        actionItems.append(makeMenuAction(
+            L("打开活动监视器"),
+            action: #selector(menuOpenActivityMonitor),
+            target: target,
+            symbol: "waveform.path.ecg"
+        ))
+        appendSection(title: nil, items: actionItems, to: submenu)
+
+        if snapshot.config.statusTrio.isIntegratedWithMonitor {
+            var trioItems: [NSMenuItem] = []
+            let muteTitle = snapshot.audioMuted ? L("取消静音") : L("静音输出")
+            let muteSymbol = snapshot.audioMuted ? "speaker.wave.2.fill" : "speaker.slash.fill"
+            trioItems.append(makeMenuAction(
+                muteTitle,
+                action: #selector(menuToggleOutputMute),
+                target: target,
+                symbol: muteSymbol
+            ))
+            if snapshot.wifiAvailable {
+                let wifiTitle = snapshot.wifiPowerOn ? L("关闭 Wi-Fi") : L("开启 Wi-Fi")
+                let wifiSymbol = snapshot.wifiPowerOn ? "wifi.slash" : "wifi"
+                trioItems.append(makeMenuAction(
+                    wifiTitle,
+                    action: #selector(menuToggleWiFi),
+                    target: target,
+                    symbol: wifiSymbol
+                ))
+            }
+            appendSection(title: L("状态三合一"), items: trioItems, to: submenu)
+        }
+
+        let settingsItems = [
+            makeMenuAction(
+                L("监控设置…"),
+                action: #selector(menuOpenMonitorSettings),
+                target: target,
+                symbol: "gauge.with.dots.needle.50percent"
+            ),
+            makeMenuAction(
+                L("状态三合一设置…"),
+                action: #selector(menuOpenStatusTrioSettings),
+                target: target,
+                symbol: "switch.2"
+            ),
+        ]
+        appendSection(title: nil, items: settingsItems, to: submenu)
+
+        return submenu
+    }
+
+    private static func appendSection(title: String?, items: [NSMenuItem], to menu: NSMenu) {
+        guard !items.isEmpty else { return }
+        if !menu.items.isEmpty {
+            menu.addItem(.separator())
+        }
+        if let title {
+            menu.addItem(.sectionHeader(title: title))
+        }
+        for item in items {
+            menu.addItem(item)
+        }
+    }
+
+    private static func makeMenuAction(
+        _ title: String,
+        action: Selector,
+        target: AnyObject?,
+        key: String = "",
+        symbol: String? = nil,
+        symbolConfig: NSImage.SymbolConfiguration? = nil,
+        tag: Int = 0,
+        state: NSControl.StateValue = .off,
+        isEnabled: Bool = true,
+        badge: NSMenuItemBadge? = nil,
+        representedObject: Any? = nil
+    ) -> NSMenuItem {
+        let menuItem = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        menuItem.target = target
+        menuItem.tag = tag
+        menuItem.state = state
+        menuItem.isEnabled = isEnabled
+        menuItem.badge = badge
+        menuItem.representedObject = representedObject
+        if let symbol, var image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
+            if let symbolConfig, let configured = image.withSymbolConfiguration(symbolConfig) {
+                image = configured
+            }
+            menuItem.image = image
         }
         return menuItem
     }
@@ -919,13 +1654,39 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
     }
 
     @objc private func menuOpenSettings() { openSettings(nil) }
+    @objc private func menuOpenGeneralSettings() { openSettings(.general) }
     @objc private func menuOpenMonitorSettings() { openSettings(.performance) }
+    @objc private func menuOpenStatusTrioSettings() { openSettings(.statusTrio) }
+    @objc private func menuOpenDisplaySettings() { openSettings(.display) }
+    @MainActor @objc private func menuOpenMonitorPopover() {
+        guard performanceConfig.enabled else { return }
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.performanceConfig.enabled, let button = self.item?.button else { return }
+                self.ensurePopover().show(relativeTo: button, initialTab: .overview)
+            }
+        }
+    }
+    @MainActor @objc private func menuToggleOutputMute() {
+        StatusTrioStatusItem.toggleOutputMuteWithHUD(config: statusTrioConfig)
+    }
+    @MainActor @objc private func menuToggleWiFi() {
+        StatusTrioService.shared.networkController.toggleWiFiPower()
+    }
     @objc private func menuCaptureImage() { capture(.image) }
+    @objc private func menuCaptureScroll() { capture(.scroll) }
     @objc private func menuCaptureText() { capture(.text) }
     @objc private func menuCaptureTranslate() { capture(.translate) }
+    @objc private func menuCaptureBarcode() { capture(.barcode) }
+    @objc private func menuCaptureColorPicker() { capture(.colorPicker) }
+    @objc private func menuCaptureRuler() { capture(.ruler) }
     @objc private func menuCaptureDelayed3s() { captureDelayed(.image, 3) }
     @objc private func menuCaptureDelayed5s() { captureDelayed(.image, 5) }
     @objc private func menuCaptureTextDelayed3s() { captureDelayed(.text, 3) }
+    @MainActor @objc private func menuStartAreaRecording() { startRecording(false) }
+    @MainActor @objc private func menuStartFullscreenRecording() { startRecording(true) }
+    @MainActor @objc private func menuStopRecording() { AreaRecorder.shared.stopRecording() }
+    @MainActor @objc private func menuPinClipboard() { pinClipboard() }
     @MainActor @objc private func menuToggleAllPins() {
         guard configStore.config.capture.enabled, configStore.config.capture.enableScreenPins else { return }
         _ = ScreenPins.shared.toggleAllVisibility()
@@ -956,7 +1717,7 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         DisplayExternalController.shared.switchInputSource(payload.source, displayID: payload.displayID)
     }
 
-    private final class InputSourceMenuPayload {
+    final class InputSourceMenuPayload {
         let displayID: CGDirectDisplayID
         let source: DisplayInputSource
 

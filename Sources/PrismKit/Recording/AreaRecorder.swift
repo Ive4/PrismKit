@@ -29,6 +29,35 @@ struct AreaRecordingRegion {
         width = max(2, Int(pixel.width))
         height = max(2, Int(pixel.height))
     }
+
+    init(display: CGDirectDisplayID, screen: CGRect, area: CGRect, source: CGRect, width: Int, height: Int) {
+        self.display = display
+        self.screen = screen
+        self.area = area
+        self.source = source
+        self.width = max(2, width)
+        self.height = max(2, height)
+    }
+
+    static func fullscreen(for screen: NSScreen) -> AreaRecordingRegion? {
+        guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+            return nil
+        }
+        let display = CGDirectDisplayID(number.uint32Value)
+        let frame = screen.frame
+        guard display != 0, frame.width > 0, frame.height > 0 else { return nil }
+        let scale = max(1, screen.backingScaleFactor)
+        let pixelWidth = max(2, Int((frame.width * scale).rounded()))
+        let pixelHeight = max(2, Int((frame.height * scale).rounded()))
+        return AreaRecordingRegion(
+            display: display,
+            screen: frame,
+            area: frame,
+            source: CGRect(origin: .zero, size: frame.size),
+            width: pixelWidth,
+            height: pixelHeight
+        )
+    }
 }
 
 final class RecordingControlPanel: NSPanel {
@@ -75,6 +104,10 @@ final class AreaRecorder: NSObject, ObservableObject {
     nonisolated static let mp4MaxDimension = 3840
 
     @Published var format: RecordingFormat = .mp4
+    @Published var showsCursor: Bool = true
+    var mp4FPS: Int = 30
+    var gifFPSValue: Double = 12
+    var gifMaxDurationValue: TimeInterval = 60
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var elapsedSeconds: Int = 0
     @Published private(set) var errorMessage: String?
@@ -181,8 +214,25 @@ final class AreaRecorder: NSObject, ObservableObject {
 
     // MARK: - 会话流程
 
+    func present(region: AreaRecordingRegion, config: RecordingConfig) {
+        cancelIfRecording()
+        format = config.defaultFormat == .gif ? .gif : .mp4
+        showsCursor = config.showsCursor
+        mp4FPS = min(max(config.mp4FPS, 15), 60)
+        gifFPSValue = min(max(Double(config.gifFPS), 5), 24)
+        gifMaxDurationValue = min(max(TimeInterval(config.gifMaxDuration), 5), 300)
+        let trimmedPath = config.saveDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        presentPrepared(region: region) {
+            trimmedPath.isEmpty ? nil : URL(fileURLWithPath: trimmedPath, isDirectory: true)
+        }
+    }
+
     func present(region: AreaRecordingRegion, defaultSaveDirectory: @escaping @MainActor () -> URL? = { nil }) {
         cancelIfRecording()
+        presentPrepared(region: region, defaultSaveDirectory: defaultSaveDirectory)
+    }
+
+    private func presentPrepared(region: AreaRecordingRegion, defaultSaveDirectory: @escaping @MainActor () -> URL?) {
         self.region = region
         self.defaultSaveDirectory = defaultSaveDirectory
         errorMessage = nil
@@ -222,7 +272,8 @@ final class AreaRecorder: NSObject, ObservableObject {
                 pixelHeight: region.height,
                 onStart: { [weak self] in self?.startRecording() },
                 onStop: { [weak self] in self?.stopRecording() },
-                onCancel: { [weak self] in self?.cancelIfRecording() }
+                onCancel: { [weak self] in self?.cancelIfRecording() },
+                onLayoutChange: { [weak self] in self?.repositionControlPanel() }
             )
             .fixedSize()
         )
@@ -238,6 +289,7 @@ final class AreaRecorder: NSObject, ObservableObject {
         DispatchQueue.main.async { [weak self] in
             guard let self, let region = self.region, let controlPanel = self.controlPanel,
                   let content = controlPanel.contentView else { return }
+            content.layoutSubtreeIfNeeded()
             let visible = NSScreen.screens.first(where: { $0.frame == region.screen })?.visibleFrame ?? region.screen
             self.placeControlPanel(size: content.fittingSize, region: region, visible: visible)
         }
@@ -280,6 +332,10 @@ final class AreaRecorder: NSObject, ObservableObject {
         repositionControlPanel()
 
         let activeFormat = format
+        let activeShowsCursor = showsCursor
+        let activeMP4FPS = min(max(mp4FPS, 15), 60)
+        let activeGifFPS = min(max(gifFPSValue, 5), 24)
+        let activeGifMaxDuration = min(max(gifMaxDurationValue, 5), 300)
         let excludedWindowIDs = Set([
             outlinePanel.map { CGWindowID($0.windowNumber) },
             controlPanel.map { CGWindowID($0.windowNumber) },
@@ -301,16 +357,17 @@ final class AreaRecorder: NSObject, ObservableObject {
                     ? Self.gifPixelSize(width: region.width, height: region.height)
                     : Self.mp4PixelSize(width: region.width, height: region.height)
 
+                let targetFPS = activeFormat == .gif ? activeGifFPS : Double(activeMP4FPS)
                 let config = SCStreamConfiguration()
                 config.sourceRect = region.source
                 config.width = targetSize.width
                 config.height = targetSize.height
-                config.showsCursor = true
+                config.showsCursor = activeShowsCursor
                 config.pixelFormat = kCVPixelFormatType_32BGRA
                 config.queueDepth = 4
                 config.minimumFrameInterval = CMTime(
                     value: 1,
-                    timescale: activeFormat == .gif ? CMTimeScale(Self.gifFPS) : 30
+                    timescale: CMTimeScale(max(1, Int(targetFPS.rounded())))
                 )
 
                 let tempURL = FileManager.default.temporaryDirectory
@@ -319,6 +376,9 @@ final class AreaRecorder: NSObject, ObservableObject {
                     format: activeFormat,
                     width: targetSize.width,
                     height: targetSize.height,
+                    mp4FPS: activeMP4FPS,
+                    gifFPS: activeGifFPS,
+                    gifMaxDuration: activeGifMaxDuration,
                     outputURL: tempURL,
                     onLimitReached: { [weak self] in
                         DispatchQueue.main.async {
@@ -347,7 +407,7 @@ final class AreaRecorder: NSObject, ObservableObject {
                 }
                 self.stream = stream
                 self.streamOutput = output
-                self.startTimer(format: activeFormat, token: token)
+                self.startTimer(format: activeFormat, gifMaxDuration: activeGifMaxDuration, token: token)
             } catch {
                 guard self.sessionToken == token else { return }
                 let nsError = error as NSError
@@ -362,7 +422,7 @@ final class AreaRecorder: NSObject, ObservableObject {
         }
     }
 
-    private func startTimer(format: RecordingFormat, token: UUID) {
+    private func startTimer(format: RecordingFormat, gifMaxDuration: TimeInterval, token: UUID) {
         timer?.invalidate()
         let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -372,7 +432,7 @@ final class AreaRecorder: NSObject, ObservableObject {
                 if whole != self.elapsedSeconds {
                     self.elapsedSeconds = whole
                 }
-                if format == .gif, elapsed >= Self.gifMaxDuration {
+                if format == .gif, elapsed >= gifMaxDuration {
                     self.stopRecording()
                 }
             }
@@ -583,6 +643,7 @@ private struct AreaRecorderHUD: View {
     let onStart: () -> Void
     let onStop: () -> Void
     let onCancel: () -> Void
+    let onLayoutChange: () -> Void
 
     var body: some View {
         HStack(spacing: 10) {
@@ -599,6 +660,8 @@ private struct AreaRecorderHUD: View {
                 .labelsHidden()
                 .pickerStyle(.segmented)
                 .frame(width: 112)
+
+                cursorToggleButton
 
                 CaptureActionButton(title: L("取消"), action: onCancel)
                 CaptureActionButton(title: L("开始录制"), symbol: "record.circle", primary: true, action: onStart)
@@ -633,6 +696,46 @@ private struct AreaRecorderHUD: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.16))
         }
+        .onChange(of: recorder.phase) { onLayoutChange() }
+        .onChange(of: recorder.format) { onLayoutChange() }
+        .background(
+            GeometryReader { proxy in
+                Color.clear
+                    .onChange(of: proxy.size) { onLayoutChange() }
+            }
+        )
+    }
+
+    private var cursorToggleButton: some View {
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        return Button {
+            recorder.showsCursor.toggle()
+        } label: {
+            HoverReader { hovering in
+                Image(systemName: recorder.showsCursor ? "cursorarrow.motionlines" : "cursorarrow.slash")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(recorder.showsCursor ? Color.accentColor : Color.secondary)
+                    .frame(width: 30, height: 30)
+                    .background(
+                        shape.fill(
+                            recorder.showsCursor
+                                ? Color.accentColor.opacity(hovering ? 0.22 : 0.14)
+                                : Color.primary.opacity(hovering ? 0.14 : 0.08)
+                        )
+                    )
+                    .overlay(
+                        shape.strokeBorder(
+                            recorder.showsCursor ? Color.accentColor.opacity(0.35) : Color.clear,
+                            lineWidth: 0.75
+                        )
+                    )
+                    .contentShape(shape)
+            }
+        }
+        .buttonStyle(.plain)
+        .help(recorder.showsCursor ? L("录制鼠标指针：已开启") : L("录制鼠标指针：已关闭"))
+        .accessibilityLabel(L("录制鼠标指针"))
+        .accessibilityValue(recorder.showsCursor ? L("已开启") : L("已关闭"))
     }
 
     private var formattedElapsed: String {
@@ -649,6 +752,9 @@ private final class RecorderStreamOutput: NSObject, SCStreamOutput, SCStreamDele
     private let format: AreaRecorder.RecordingFormat
     private let width: Int
     private let height: Int
+    private let mp4FPS: Int
+    private let gifFPS: Double
+    private let gifMaxDuration: TimeInterval
     private let outputURL: URL
     private let onLimitReached: @Sendable () -> Void
     private let onFailure: @Sendable (String) -> Void
@@ -669,6 +775,9 @@ private final class RecorderStreamOutput: NSObject, SCStreamOutput, SCStreamDele
         format: AreaRecorder.RecordingFormat,
         width: Int,
         height: Int,
+        mp4FPS: Int,
+        gifFPS: Double,
+        gifMaxDuration: TimeInterval,
         outputURL: URL,
         onLimitReached: @escaping @Sendable () -> Void,
         onFailure: @escaping @Sendable (String) -> Void
@@ -676,6 +785,9 @@ private final class RecorderStreamOutput: NSObject, SCStreamOutput, SCStreamDele
         self.format = format
         self.width = width
         self.height = height
+        self.mp4FPS = min(max(mp4FPS, 15), 60)
+        self.gifFPS = min(max(gifFPS, 5), 24)
+        self.gifMaxDuration = min(max(gifMaxDuration, 5), 300)
         self.outputURL = outputURL
         self.onLimitReached = onLimitReached
         self.onFailure = onFailure
@@ -690,7 +802,7 @@ private final class RecorderStreamOutput: NSObject, SCStreamOutput, SCStreamDele
                 AVVideoHeightKey: height,
                 AVVideoCompressionPropertiesKey: [
                     AVVideoAverageBitRateKey: bitrate,
-                    AVVideoExpectedSourceFrameRateKey: 30,
+                    AVVideoExpectedSourceFrameRateKey: self.mp4FPS,
                     AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
                 ],
             ]
@@ -768,17 +880,17 @@ private final class RecorderStreamOutput: NSObject, SCStreamOutput, SCStreamDele
 
     private func appendGIF(pixelBuffer: CVPixelBuffer) {
         let now = ProcessInfo.processInfo.systemUptime
-        let interval = 1.0 / AreaRecorder.gifFPS
+        let interval = 1.0 / max(1, gifFPS)
         if firstGifUptime == 0 {
             firstGifUptime = now
-        } else if now - firstGifUptime >= AreaRecorder.gifMaxDuration {
+        } else if now - firstGifUptime >= gifMaxDuration {
             onLimitReached()
             return
         }
         if lastGifFrameUptime > 0, now - lastGifFrameUptime < interval * 0.85 {
             return
         }
-        let maxFrames = Int(AreaRecorder.gifMaxDuration * AreaRecorder.gifFPS)
+        let maxFrames = max(1, Int((gifMaxDuration * gifFPS).rounded()))
         guard gifFrameData.count < maxFrames else {
             onLimitReached()
             return
@@ -839,7 +951,7 @@ private final class RecorderStreamOutput: NSObject, SCStreamOutput, SCStreamDele
                         continuation.resume(returning: nil)
                         return
                     }
-                    let delay = 1.0 / AreaRecorder.gifFPS
+                    let delay = 1.0 / max(1, self.gifFPS)
                     let gifData = NSMutableData()
                     guard let dest = CGImageDestinationCreateWithData(
                         gifData, UTType.gif.identifier as CFString, encodedFrames.count, nil

@@ -83,6 +83,8 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         return hoverChain[hoverLevel]
     }
     private var loadedToolbar: CaptureToolbar?
+    private var isRefreshing = false
+    private var pendingColorPick = false
     var toolbar: CaptureToolbar {
         if let loadedToolbar { return loadedToolbar }
         let bar = CaptureToolbar(document: isDocument)
@@ -91,6 +93,10 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         bar.changeLineStyle = { [weak self] style in self?.changeLineStyle(style) }
         bar.changeLineMode = { [weak self] mode in self?.changeLineMode(mode) }
         bar.changeRedactionStyle = { [weak self] style in self?.changeRedactionStyle(style) }
+        bar.onLayoutChanged = { [weak self] in
+            guard let self, !self.isDocument, !self.isRefreshing else { return }
+            self.refresh()
+        }
         bar.capabilities = capabilities
         if !isDocument {
             bar.isHidden = true
@@ -198,7 +204,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         isDocument = document != nil
         canRestoreHistory = canRestore
         annotations = document ?? CaptureAnnotations()
-        loupe = document == nil && mode == .image ? CaptureLoupe() : nil
+        loupe = document == nil && (mode == .image || mode == .colorPicker) ? CaptureLoupe() : nil
         self.keyboardCursorScale = loupe == nil
             ? 1
             : (keyboardCursorScale ?? CaptureCursorImage.magnification(in: UserDefaults(suiteName: "com.apple.universalaccess")))
@@ -209,12 +215,22 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             : windowTargets
         self.windowRects = self.windowTargets.map(\.localRect)
         var text: String = switch mode {
+        case .image:
+            L("拖选或点选区域 · 滚轮切层级 · Tab 仅框窗口 · WASD 微调 · P 锚点 · Esc 取消")
         case .text:
             L("拖选文字或点选区域，松开即复制 · 滚轮切层级 · Tab 仅框窗口 · Esc 取消")
         case .translate:
             L("拖选或点选区域，松开即翻译并贴图 · 滚轮切层级 · Tab 仅框窗口 · Esc 取消")
-        case .image:
-            L("拖选或点选区域 · 滚轮切层级 · Tab 仅框窗口 · WASD 微调 · P 锚点 · Esc 取消")
+        case .scroll:
+            L("拖选或点选要长截图的区域 · 滚轮切层级 · Tab 仅框窗口 · Esc 取消")
+        case .barcode:
+            L("拖选或点选二维码区域，松开即识别 · 滚轮切层级 · Tab 仅框窗口 · Esc 取消")
+        case .colorPicker:
+            L("移动鼠标或 WASD 微调取色 · 点击或按 C 复制色值 · Shift 切格式 · Esc 取消")
+        case .ruler:
+            L("移动鼠标测量像素距离 · 点击固定测量 · Delete 清除 · Esc 退出")
+        case .record:
+            L("拖选或点选录制区域 · 滚轮切层级 · Space 录全屏 · Esc 取消")
         }
         if canRestore, mode == .image { text += L(" · R 恢复上次选区") }
         selectionHint = text
@@ -272,7 +288,14 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
                 self.window?.makeFirstResponder(self)
             }
         }
-        if isDocument { refresh() }
+        if isDocument {
+            selection = photo.bounds
+            refresh()
+        } else if mode == .ruler {
+            selection = photo.bounds
+            isMeasuring = true
+            refresh()
+        }
         setAccessibilityLabel(mode.title)
     }
 
@@ -484,6 +507,8 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     }
 
     func clearSelection(keepingPointer: Bool = false, keepingParked: Bool = false, keepingRatioLock: Bool = false) {
+        loadedToolbar?.dismissHoverTooltip()
+        pendingColorPick = false
         if heldDirection?.originalPolygon != nil { stopDirectionRepeat() }
         endAnchors()
         polylineNodes.removeAll()
@@ -517,13 +542,17 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     }
 
     private func refresh(dirtyAnnotation: CGRect? = nil) {
+        let wasRefreshing = isRefreshing
+        isRefreshing = true
+        defer { isRefreshing = wasRefreshing }
+
         let placingAnchors = anchorPoints != nil
         var dimensionsFit = false
         let isPendingOnly: Bool
         if case .pendingSelect = drag { isPendingOnly = true } else { isPendingOnly = false }
         let activelyDragging = drag != nil && !isPendingOnly
         hint.isHidden = isPlacingPolygonMark || !placingAnchors
-        let showsToolbar = isDocument || (mode != .text && selection != nil && !activelyDragging && (!placingAnchors || isPlacingPolygonMark) && !toolbarHidden)
+        let showsToolbar = isDocument || (mode == .image && selection != nil && !activelyDragging && (!placingAnchors || isPlacingPolygonMark) && !toolbarHidden)
         if showsToolbar {
             toolbar.isHidden = false
             toolbar.update(tool: tool, canUndo: annotations.canUndo, canRedo: annotations.canRedo,
@@ -538,7 +567,10 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
                            isMeasuring: isMeasuring,
                            redactionStyle: redactionStyle,
                            canRedactAll: !redactionCandidates.isEmpty)
-        } else { loadedToolbar?.isHidden = true }
+        } else {
+            loadedToolbar?.dismissHoverTooltip()
+            loadedToolbar?.isHidden = true
+        }
         var vertexTargets: [CGRect] = []
         if !isDocument, isPlacingPolygonMark, showsToolbar {
             toolbar.fit(within: bounds.width - 12)
@@ -620,7 +652,8 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
                 dimensionsFit = true
             }
         }
-        dimensions.isHidden = !dimensionsFit || mode != .image || isEditingText || redaction != nil || anchorPoints != nil || isEditingSize
+        let showDimensionsMode = mode == .image || mode == .scroll || mode == .record
+        dimensions.isHidden = !dimensionsFit || !showDimensionsMode || isEditingText || redaction != nil || anchorPoints != nil || isEditingSize
         if !isDocument, let pop = loadedSizePopover, !pop.isHidden {
             let popSize = pop.frame.size
             let anchorRect = selection ?? pointer.map { CGRect(x: $0.x, y: $0.y, width: 1, height: 1) } ?? CGRect(x: bounds.midX, y: bounds.midY, width: 1, height: 1)
@@ -639,6 +672,11 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     private func refreshOverlay(dirtyAnnotation: CGRect?) {
         guard let rectangleOverlay, let overlayView else {
             if let dirtyAnnotation { setNeedsDisplay(dirtyAnnotation) } else { needsDisplay = true }
+            return
+        }
+        if mode == .colorPicker {
+            rectangleOverlay.isHidden = true
+            overlayView.isHidden = true
             return
         }
         let rectangular = polygon == nil && anchorPoints == nil
@@ -1171,6 +1209,10 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             }
             return
         }
+        if mode == .colorPicker {
+            updateLoupe()
+            return
+        }
         guard selection == nil, drag == nil else {
             updateLoupe()
             return
@@ -1291,7 +1333,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         let pt = point(event)
         snapAngles = event.modifierFlags.contains(.shift)
         hover(at: pt)
-        if selection == nil, bounds.contains(pt), window?.isKeyWindow == false { onPointerEntered?() }
+        if (selection == nil || mode == .ruler), bounds.contains(pt), window?.isKeyWindow == false { onPointerEntered?() }
     }
     override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
     override func mouseExited(with event: NSEvent) {
@@ -1595,6 +1637,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     }
 
     override func mouseDown(with event: NSEvent) {
+        loadedToolbar?.dismissHoverTooltip()
         stopDirectionRepeat()
         onChooseDisplay?()
         guard finishText(commit: true) else { return }
@@ -1605,6 +1648,10 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         snapAngles = event.modifierFlags.contains(.shift)
         optionHeld = event.modifierFlags.contains(.option)
         selectedAnchor = nil
+        if mode == .colorPicker {
+            pendingColorPick = true
+            return
+        }
         if isEditingSize {
             closeSizePopover(focusCanvas: true)
             return
@@ -1926,6 +1973,10 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     override func mouseDragged(with event: NSEvent) {
         snapAngles = event.modifierFlags.contains(.shift)
         optionHeld = event.modifierFlags.contains(.option)
+        if mode == .colorPicker, drag == nil {
+            hover(at: point(event))
+            return
+        }
         updateDrag(to: point(event))
     }
 
@@ -1996,6 +2047,10 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         if newWindow == nil {
+            loadedToolbar?.dismissHoverTooltip()
+            if let oldWindow = window {
+                CaptureTooltipHost.existing(for: oldWindow)?.hideAll(allowInstantSwitch: false)
+            }
             stopDirectionRepeat()
             endKeyboardPointer()
         }
@@ -2003,6 +2058,12 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if mode == .colorPicker, pendingColorPick {
+            pendingColorPick = false
+            pointer = point(event)
+            onCopyColor?()
+            return
+        }
         guard let drag else { return }
         let p = point(event)
         snapAngles = event.modifierFlags.contains(.shift)
@@ -2040,7 +2101,20 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         if selection == nil { updateHoverChain(at: p, preserveLevel: false) }
         refresh()
         cursor(at: p).set()
-        if (mode == .text || mode == .translate), selection != nil { onCopy?() }
+        if (mode == .text || mode == .translate), selection != nil {
+            onCopy?()
+        } else if mode == .barcode, selection != nil {
+            onBarcode?()
+        } else if mode == .record, selection != nil {
+            onRecord?()
+        } else if mode == .scroll, selection != nil {
+            if canScroll {
+                onScrollCapture?()
+            } else {
+                clearSelection(keepingPointer: true)
+                showNotice(L("请调整选区大小后再开始长截图"))
+            }
+        }
     }
     override func rightMouseDown(with event: NSEvent) {
         stepBack(fromRightClick: true)
@@ -2186,7 +2260,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     }
 
     private var canScroll: Bool {
-        guard !isDocument, mode == .image, polygon == nil, anchorPoints == nil, polylineNodes.isEmpty,
+        guard !isDocument, mode == .image || mode == .scroll, polygon == nil, anchorPoints == nil, polylineNodes.isEmpty,
               marks.isEmpty, drag == nil, let selection else { return false }
         let r = photo.pixelRect(selection)
         return min(r.width, r.height) >= CGFloat(ScrollStitcher.minimumSide)
@@ -2524,9 +2598,6 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         case .cutout:
             guard capabilities.cutout else { return }
             onCutout?(); return
-        case .record:
-            guard capabilities.record else { return }
-            onRecord?(); return
         case .undo: restoreEdit(annotations.undo())
         case .redo: restoreEdit(annotations.redo())
         case .copy: onCopy?(); return
@@ -2648,14 +2719,40 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         case (KeyCode.p, []) where !isDocument && mode == .image && marks.isEmpty && drag == nil: perform(.anchors)
         case (KeyCode.escape, []):
             stepBack(fromRightClick: false)
+        case (KeyCode.space, []) where !isDocument && mode == .record && drag == nil:
+            guard !event.isARepeat else { break }
+            selection = bounds
+            refresh()
+            onRecord?()
         case (KeyCode.returnKey, []), (KeyCode.keypadEnter, []):
-            if selection == nil, let hovered { selection = hovered }
-            if selection != nil, drag == nil { onCopy?() }
-        case (KeyCode.c, []) where !isDocument && mode == .image:
+            if mode == .record {
+                if selection == nil { selection = hovered ?? bounds }
+                if selection != nil, drag == nil {
+                    refresh()
+                    onRecord?()
+                }
+            } else if mode == .scroll {
+                if selection == nil, let hovered { selection = hovered }
+                if selection != nil, drag == nil {
+                    if canScroll {
+                        onScrollCapture?()
+                    } else {
+                        clearSelection(keepingPointer: true)
+                        showNotice(L("请调整选区大小后再开始长截图"))
+                    }
+                }
+            } else if mode == .barcode {
+                if selection == nil, let hovered { selection = hovered }
+                if selection != nil, drag == nil { onBarcode?() }
+            } else {
+                if selection == nil, let hovered { selection = hovered }
+                if selection != nil, drag == nil { onCopy?() }
+            }
+        case (KeyCode.c, []) where !isDocument && (mode == .image || mode == .colorPicker):
             if !event.isARepeat, drag == nil { onCopyColor?() }
         case (KeyCode.c, .command), (KeyCode.c, .control):
             guard !isDocument else { return false }
-            if selection != nil, drag == nil { onCopy?() }
+            if (mode == .image || mode == .text || mode == .translate), selection != nil, drag == nil { onCopy?() }
         case (KeyCode.s, .command), (KeyCode.s, .control):
             guard !isDocument else { return false }
             if mode == .image, selection != nil, drag == nil { onSave?(false) }
@@ -2716,6 +2813,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
 
     /// 阶梯回退（参考 WinShun）：折线/锚点 → 进行中拖动 → 辅助打码 → 激活工具 → 选区（有标注时暂存支持 ⌘Z 恢复）→ 退出截图。
     private func stepBack(fromRightClick: Bool) {
+        pendingColorPick = false
         if isEditingSize {
             closeSizePopover(focusCanvas: true)
             return
@@ -2754,8 +2852,22 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             if !fromRightClick { onCancel?() }
             return
         }
-        if mode == .text || mode == .translate {
+        if mode == .text || mode == .translate || mode == .barcode || mode == .colorPicker || mode == .record || mode == .scroll {
             onCancel?()
+            return
+        }
+        if mode == .ruler {
+            if fromRightClick, !pinnedMeasurements.isEmpty {
+                pinnedMeasurements.removeLast()
+                refresh()
+            } else {
+                onCancel?()
+            }
+            return
+        }
+        if mode == .image, let bar = loadedToolbar, bar.isToolsDrawerOpen {
+            bar.closeDrawer()
+            refresh()
             return
         }
         if redaction != nil {
@@ -2806,8 +2918,8 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     private func handleDirectionKey(_ event: NSEvent, modifiers: NSEvent.ModifierFlags) -> Bool {
         let key = event.keyCode
         guard !isDocument, modifiers.isEmpty || modifiers == .shift, let direction = Self.directionKeys[key],
-              (direction.arrow && selection != nil && drag == nil && anchorPoints == nil && polylineNodes.isEmpty)
-              || (mode == .image && onNudgePointer != nil) else { return false }
+              (direction.arrow && mode != .ruler && selection != nil && drag == nil && anchorPoints == nil && polylineNodes.isEmpty)
+              || ((mode == .image || mode == .colorPicker || mode == .ruler) && onNudgePointer != nil) else { return false }
         // 单按立即走一步。长按用显示帧驱动，忽略系统的自动连发。
         guard !event.isARepeat, heldDirection?.key != key else { return true }
         stopDirectionRepeat()
@@ -2872,7 +2984,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     private func moveDirection(_ key: CGKeyCode, modifiers: NSEvent.ModifierFlags) {
         guard let (dx, dy, arrow) = Self.directionKeys[key] else { return }
         let shift = modifiers == .shift
-        if arrow, let rect = selection, drag == nil, anchorPoints == nil, polylineNodes.isEmpty {
+        if arrow, mode != .ruler, let rect = selection, drag == nil, anchorPoints == nil, polylineNodes.isEmpty {
             let adjusted: CGRect
             if shift, polygon == nil, let ratio = lockedAspectRatio, ratio > 0 {
                 var r = photo.pixelRect(rect)
@@ -2905,7 +3017,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             }
             refresh()
         } else {
-            guard mode == .image else { return }
+            guard mode == .image || mode == .colorPicker || mode == .ruler else { return }
             let step = shift ? 10 : 1
             onNudgePointer?(dx * step, dy * step)
         }

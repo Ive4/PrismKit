@@ -21,6 +21,7 @@ private final class CapturePanel: NSPanel {
         level = .screenSaver
         hasShadow = false
         hidesOnDeactivate = false
+        allowsToolTipsWhenApplicationIsInactive = true
         animationBehavior = .none
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         acceptsMouseMovedEvents = true
@@ -205,7 +206,9 @@ final class ScreenCaptureController: NSObject {
     var copyAtLogical1x: () -> Bool = { false }
     var beautifierPreset: () -> String = { "macOS" }
     var translationConfig: () -> TranslationConfig = { ConfigStore.shared.config.translation }
+    var recordingConfig: () -> RecordingConfig = { RecordingConfig() }
     var onOpenTranslation: ((String, TranslationLanguage?, TranslationResult?) -> Void)?
+    var onRecordRegionPicked: ((AreaRecordingRegion) -> Void)?
 
     private func currentCapabilities() -> CaptureToolCapabilities {
         let cfg = captureConfig()
@@ -216,9 +219,24 @@ final class ScreenCaptureController: NSObject {
             redact: cfg.enableSmartRedaction,
             scroll: cfg.enableScrollingCapture,
             beautify: cfg.enableBeautifier,
-            cutout: cfg.enableCutout,
-            record: cfg.enableAreaRecording
+            cutout: cfg.enableCutout
         )
+    }
+
+    private func isModeEnabled(_ mode: CaptureMode) -> Bool {
+        let capCfg = captureConfig()
+        switch mode {
+        case .record:
+            return recordingConfig().enabled
+        case .translate:
+            return capCfg.enabled && translationConfig().enabled
+        case .scroll:
+            return capCfg.enabled && capCfg.enableScrollingCapture
+        case .barcode:
+            return capCfg.enabled && capCfg.enableBarcodeScan
+        case .image, .text, .colorPicker, .ruler:
+            return capCfg.enabled
+        }
     }
 
     func applyConfig(_ config: CaptureConfig) {
@@ -247,7 +265,7 @@ final class ScreenCaptureController: NSObject {
         }
         let capabilities = currentCapabilities()
         panels.forEach { $0.canvas.capabilities = capabilities }
-        if !config.enabled {
+        if !config.enabled, panels.allSatisfy({ $0.canvas.mode != .record }) {
             cancel()
         }
     }
@@ -297,9 +315,7 @@ final class ScreenCaptureController: NSObject {
     }
 
     func start(_ mode: CaptureMode, fromMenu: Bool = false) {
-        let capCfg = captureConfig()
-        guard capCfg.enabled else { return }
-        if mode == .translate && !translationConfig().enabled { return }
+        guard isModeEnabled(mode) else { return }
         guard session == nil else { return }
         notice?.orderOut(nil)
         notice = nil
@@ -332,7 +348,7 @@ final class ScreenCaptureController: NSObject {
                 let canRestore = regionHistory.contains { memory in
                     screens.contains { memory.matches($0.displayID, $0.photo) }
                 }
-                let cursorScale = mode == .image
+                let cursorScale = (mode == .image || mode == .colorPicker)
                     ? CaptureCursorImage.magnification(in: UserDefaults(suiteName: "com.apple.universalaccess"))
                     : 1
                 for screen in screens { addPanel(for: screen, mode: mode, canRestore: canRestore, keyboardCursorScale: cursorScale) }
@@ -523,7 +539,7 @@ final class ScreenCaptureController: NSObject {
     }
 
     private func prewarmVisualRegions(on panel: CapturePanel) {
-        guard !windowsOnly else { return }
+        guard !windowsOnly, panel.canvas.mode != .colorPicker, panel.canvas.mode != .ruler else { return }
         let normalLevel = Int(CGWindowLevelForKey(.normalWindow))
         if let frontWindow = panel.canvas.windowTargets.first(where: { $0.layer == normalLevel }) {
             scheduleVisualAnalysis(for: frontWindow, on: panel)
@@ -787,9 +803,7 @@ final class ScreenCaptureController: NSObject {
     }
 
     func startDelayed(_ mode: CaptureMode, seconds: Int) {
-        let capCfg = captureConfig()
-        guard capCfg.enabled else { return }
-        if mode == .translate && !translationConfig().enabled { return }
+        guard isModeEnabled(mode) else { return }
         guard session == nil else { return }
         cancelDelayedCountdown()
         guard seconds > 0 else {
@@ -1044,7 +1058,11 @@ final class ScreenCaptureController: NSObject {
         let remembered = regionMemory(canvas)
         rememberRegion(remembered)
         cancel()
-        AreaRecorder.shared.present(region: region, defaultSaveDirectory: defaultSaveDirectory)
+        if let onRecordRegionPicked {
+            onRecordRegionPicked(region)
+        } else {
+            AreaRecorder.shared.present(region: region, config: recordingConfig())
+        }
     }
 
     private func cutoutAndCopy(_ canvas: CaptureCanvas) {
@@ -1201,8 +1219,8 @@ final class ScreenCaptureController: NSObject {
             let isShift = event.keyCode == KeyCode.shift || event.keyCode == KeyCode.rightShift
             defer { shiftDown = isDown }
             if isShift, !shiftDown, isDown {
-                shiftAlone = modifiers == .shift && canvas.mode == .image && !canvas.isDragging
-                    && !canvas.hasHeldDirection && !canvas.isEditingText
+                shiftAlone = modifiers == .shift && (canvas.mode == .image || canvas.mode == .colorPicker)
+                    && !canvas.isDragging && !canvas.hasHeldDirection && !canvas.isEditingText
             } else {
                 let shouldCycle = isShift && shiftDown && !isDown && modifiers.isEmpty && shiftAlone
                 shiftAlone = false
@@ -1220,7 +1238,8 @@ final class ScreenCaptureController: NSObject {
         let item = NSPasteboardItem()
         item.setString(value, forType: .string)
         guard write(item) else { return }
-        if canvas.polygon != nil || canvas.annotations.canUndo || canvas.annotations.canRedo {
+        if canvas.mode != .colorPicker,
+           canvas.polygon != nil || canvas.annotations.canUndo || canvas.annotations.canRedo {
             canvas.showColorCopied()
         } else {
             cancel()

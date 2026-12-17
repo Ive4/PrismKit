@@ -7,9 +7,10 @@ import SwiftUI
 /// 首字母和额外的关键词都能匹配，不管界面是哪种语言。
 struct SettingsItem: Identifiable {
     enum ID: String {
-        case captureEnabled, captureShortcuts, captureSaveDirectory, captureLogical1x, captureTogglePins
+        case captureEnabled, captureShortcuts, captureScrollShortcut, captureColorShortcut, captureSaveDirectory, captureLogical1x, captureTogglePins
         case captureDetectElements, captureKeyHints, captureHistory, captureColorFormat
-        case captureScreenPins, captureScrolling, captureRecording, captureRedaction, captureCutout, captureBarcode, captureBeautifier
+        case captureScreenPins, captureScrolling, captureRedaction, captureCutout, captureBarcode, captureBeautifier
+        case recordingEnabled, recordingShortcut, recordingFormat, recordingCursor, recordingFPS, recordingSaveDirectory
         case fileSearchEnabled, fileSearchBarSize, fileIndex, quickCalculator, searchOpenWindows
         case searchSystemFeatures, systemQuickActions, fileDialogJump
         case externalDrives, indexedLocations, fileContents, contentEngine, imageText
@@ -17,6 +18,7 @@ struct SettingsItem: Identifiable {
         case displayScale, refreshRate, displayBrightness, displayKeyboardControl, displayInputSource, displayProfiles
         case performanceEnabled, cpuUsage, gpuUsage, memoryUsage, chipTemperature, networkSpeed, bluetoothBattery, listeningPorts, performanceAlerts
         case performanceMenuBarStyle, combinePerformanceProcessors, performanceRefreshInterval, performanceEffects
+        case statusTrioEnabled, statusTrioPlacement, statusTrioPopoverEnabled, statusTrioStyle, statusTrioScrollVolume, statusTrioSections, statusTrioLocation
         case cleanerEnabled, cleanerDeletionMode, cleanerShortcut, cleanerEngine
         case lockMicrophone, toggleMicMute, autoSwitchInputSource, inputSourceIndicator, keepAwake, presentationMode, presentationModeShortcut, quitGuard
         case clipboardEnabled, clipboardPhoneShare, clipboardShortcuts, maxItems, clipboardMaxDays, recordImages, clipboardKeepDuplicates, clipboardStripTracking, clipboardSnippetVariables, clipboardSnippetExpansion
@@ -97,6 +99,10 @@ extension SettingsItem {
               keywords: "截图 截屏 启用 开关 贴图 screenshot capture enable toggle"),
         .init(id: .captureShortcuts, tab: .capture, title: "截图快捷键",
               keywords: "截图 截屏 识别屏幕文字 取字 screenshot capture screen text ocr"),
+        .init(id: .captureScrollShortcut, tab: .capture, title: "滚动长截图快捷键",
+              keywords: "长截图 滚动 拼接 快捷键 热键 scroll capture long screenshot shortcut hotkey"),
+        .init(id: .captureColorShortcut, tab: .capture, title: "屏幕取色快捷键",
+              keywords: "取色 吸管 颜色 放大镜 快捷键 热键 color picker eyedropper shortcut hotkey"),
         .init(id: .captureDetectElements, tab: .capture, title: "智能识别界面元素",
               keywords: "选区 元素 窗口 只框窗口 tab 自动识别 ui element window capture"),
         .init(id: .captureKeyHints, tab: .capture, title: "显示快捷键提示浮卡",
@@ -109,8 +115,6 @@ extension SettingsItem {
               keywords: "贴图 置顶 悬浮 桌面 f3 pin floating image text"),
         .init(id: .captureScrolling, tab: .capture, title: "长截图（滚动拼接）",
               keywords: "长截图 滚动 拼接 scrolling capture long screenshot"),
-        .init(id: .captureRecording, tab: .capture, title: "选区录屏 / GIF",
-              keywords: "录屏 录制 视频 mp4 gif 动图 screen record recording"),
         .init(id: .captureRedaction, tab: .capture, title: "辅助打码（敏感信息识别）",
               keywords: "打码 脱敏 隐私 手机号 邮箱 身份证 银行卡 密钥 ip redact privacy mask"),
         .init(id: .captureCutout, tab: .capture, title: "一键抠图（去背景）",
@@ -125,6 +129,19 @@ extension SettingsItem {
               keywords: "贴图 隐藏 显示 一键 快捷键 热键 pin toggle show hide shortcut"),
         .init(id: .captureBeautifier, tab: .capture, title: "渐变背景美化",
               keywords: "美化 套壳 圆角 阴影 渐变 背景 预设 beautify mockup frame shadow gradient preset"),
+
+        .init(id: .recordingEnabled, tab: .recording, title: "启用录屏与 GIF",
+              keywords: "选区录屏 录屏 录制 视频 全屏录屏 mp4 gif 动图 screen record recording fullscreen enable"),
+        .init(id: .recordingShortcut, tab: .recording, title: "录屏快捷键",
+              keywords: "录屏 录制 视频 gif 快捷键 热键 screen record recording shortcut hotkey"),
+        .init(id: .recordingFormat, tab: .recording, title: "默认格式",
+              keywords: "录屏 默认格式 mp4 gif 动图 视频 format video"),
+        .init(id: .recordingCursor, tab: .recording, title: "录制鼠标指针",
+              keywords: "录屏 光标 鼠标 指针 显示指针 cursor mouse pointer recording"),
+        .init(id: .recordingFPS, tab: .recording, title: "MP4 帧率",
+              keywords: "录屏 帧率 fps 30 60 gif 10 12 15 时长 duration frame rate"),
+        .init(id: .recordingSaveDirectory, tab: .recording, title: "默认保存目录",
+              keywords: "录屏 保存 文件夹 路径 目录 save folder directory recording"),
 
         .init(id: .fileSearchEnabled, tab: .fileSearch, title: "文件搜索",
               keywords: "everything 系统功能 系统搜索 口语搜索 system features system search 搜索文件 查找 找文件 ctrl 连按 双击 file search find spotlight"),
@@ -165,7 +182,7 @@ extension SettingsItem {
         .init(id: .translationLanguages, tab: .translation, title: "默认翻译语种",
               keywords: "语种 语言 中文 英文 日语 韩语 自动检测 language target source"),
         .init(id: .translationProvider, tab: .translation, title: "翻译引擎",
-              keywords: "引擎 google bing 必应 openai deepl api key llm provider engine"),
+              keywords: "引擎 内置 google bing 必应 百度 baidu 腾讯 tencent tmt 有道 youdao 阿里 aliyun 彩云 caiyun openai deepl deepseek ollama 硅基流动 siliconflow api key llm provider engine"),
 
         .init(id: .displayScale, tab: .display, title: "显示器缩放",
               keywords: "缩放 分辨率 文字大小 放大 屏幕 显示器 双屏 高分屏 scale scaling resolution text size monitor screen hidpi retina dpi"),
@@ -206,8 +223,22 @@ extension SettingsItem {
               keywords: "端口 监听 tcp 进程 占用 port listening network process"),
         .init(id: .performanceAlerts, tab: .performance, title: "资源与低电提醒",
               keywords: "通知 告警 警告 cpu 占用过高 内存紧张 低电量 alert notification warning threshold"),
+        .init(id: .statusTrioEnabled, tab: .statusTrio, title: "状态三合一",
+              keywords: "status trio 三合一 菜单栏 状态栏 wifi 电池 电量 音量 蓝牙 快捷 控制中心 menu bar status icon"),
+        .init(id: .statusTrioPlacement, tab: .statusTrio, title: "显示方式",
+              keywords: "status trio 融入监控 合并监控 独立图标 监控栏 顺序 排序 位置 左侧 integrated monitor standalone placement order position left"),
+        .init(id: .statusTrioPopoverEnabled, tab: .statusTrio, title: "点击展开四合一控制浮窗",
+              keywords: "status trio 浮窗 弹窗 关闭浮窗 禁用浮窗 重合 popover control panel toggle"),
+        .init(id: .statusTrioStyle, tab: .statusTrio, title: "图标样式与配色",
+              keywords: "status trio 圆环 胶囊 尺寸 配色 蓝牙耳机 图标 icon style ring capsule size color"),
+        .init(id: .statusTrioScrollVolume, tab: .statusTrio, title: "滚轮调节音量",
+              keywords: "status trio 滚轮 音量 静音 步进 hud 中键 scroll wheel volume mute step"),
+        .init(id: .statusTrioSections, tab: .statusTrio, title: "控制面板模块",
+              keywords: "status trio 音频 麦克风 wifi 蓝牙 电池 排序 开关 sections audio bluetooth battery order"),
+        .init(id: .statusTrioLocation, tab: .statusTrio, title: "Wi-Fi 名称（定位服务）",
+              keywords: "status trio 定位 位置 权限 ssid wifi 名称 location permission privacy"),
         .init(id: .cleanerEnabled, tab: .cleaner, title: "启用系统清理",
-              keywords: "系统清理 垃圾清理 卸载 应用瘦身 磁盘分析 构建产物 mole cleaner uninstall slim purge analyze"),
+              keywords: "系统清理 垃圾清理 语言缓存 开发缓存 rust go cargo npm pnpm python pip uv swift xcode gradle maven 卸载 应用瘦身 磁盘分析 构建产物 mole cleaner uninstall slim purge analyze dev cache 聊天清理 微信 企微 qq 钉钉 飞书 大文件 卸载残留 worktree 用途查询"),
         .init(id: .cleanerShortcut, tab: .cleaner, title: "打开系统清理快捷键",
               keywords: "系统清理 快捷键 热键 cleaner shortcut hotkey"),
         .init(id: .cleanerDeletionMode, tab: .cleaner, title: "默认清理方式",

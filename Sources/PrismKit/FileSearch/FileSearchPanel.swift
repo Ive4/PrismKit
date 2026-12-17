@@ -87,7 +87,7 @@ final class FileSearchController {
         let searchesContent = cfg.enabled && cfg.activated && cfg.searchContents
         let usesLocalContent = searchesContent && cfg.contentEngine == .local
         if !cfg.enabled {
-            index.stop(clearDriveCache: true)
+            index.stop(clearDriveCache: true, clearMainCache: true)
             hide()
             history.clear()
         } else if cfg.activated && usesLocalContent {
@@ -554,8 +554,12 @@ final class FileSearchController {
     private static func actionFilter(for appConfig: AppConfig) -> (SystemQuickAction) -> Bool {
         { action in
             switch action {
-            case .startScreenshot:
+            case .startScreenshot, .startColorPicker:
                 appConfig.capture.enabled
+            case .startScrollCapture:
+                appConfig.capture.enabled && appConfig.capture.enableScrollingCapture
+            case .startRecording:
+                appConfig.recording.enabled
             case .startCaptureTranslate:
                 appConfig.capture.enabled && appConfig.translation.enabled
             case .togglePins:
@@ -1542,7 +1546,11 @@ final class FileSearchModel: ObservableObject {
                     }
                 }
                 self.pendingIndexRefresh = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(120), execute: work)
+                if self.rows.isEmpty && !self.query.isEmpty {
+                    DispatchQueue.main.async(execute: work)
+                } else {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(120), execute: work)
+                }
             }
             .store(in: &subscriptions)
         // 正文改写、收录范围变化也需要刷新，即使文档总数相同。
@@ -3016,7 +3024,7 @@ private struct FileSearchIndexingSpinner: View {
     @ObservedObject var index: FileIndex
 
     var body: some View {
-        if index.isIndexing {
+        if index.isIndexing && !index.isRestoringMainCache {
             ProgressView().controlSize(.small)
         }
     }
@@ -3080,6 +3088,9 @@ private struct FileSearchEmptyStatus: View {
             case .indexing: L("正在收录共享中的文件…")
             }
             return Descriptor(symbol: symbol, isLoading: false, message: msg)
+        }
+        if model.folder == nil && index.isRestoringMainCache && model.searchesNames {
+            return Descriptor(symbol: nil, isLoading: true, message: L("正在搜索…"))
         }
         if model.folder == nil && index.isIndexing && model.searchesNames {
             return Descriptor(symbol: nil, isLoading: true, message: L("正在建立索引，马上就好…"))

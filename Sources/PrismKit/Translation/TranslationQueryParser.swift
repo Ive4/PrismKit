@@ -9,9 +9,9 @@ enum TranslationLanguageAliases {
         guard !normalized.isEmpty else { return nil }
         switch normalized {
         case "auto": return .auto
-        case "zh", "zh-cn", "zh_cn", "zh-hans", "cn", "chs", "中文", "简体", "简体中文", "汉语":
+        case "zh", "zh-cn", "zh_cn", "zh-hans", "zh-chs", "cn", "chs", "中文", "简体", "简体中文", "汉语":
             return .zhCN
-        case "zh-tw", "zh_tw", "zh-hant", "zh-hk", "tw", "cht", "繁体", "繁体中文", "繁體":
+        case "zh-tw", "zh_tw", "zh-hant", "zh-hk", "zh-cht", "tw", "cht", "繁体", "繁体中文", "繁體":
             return .zhTW
         case "en", "en-us", "en-gb", "eng", "英语", "英文":
             return .en

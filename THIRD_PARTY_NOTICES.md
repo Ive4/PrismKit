@@ -2,7 +2,7 @@
 
 | 项目 | 地址 | 许可证 | 借用了哪些文件或代码段 | 放在本仓库的位置 |
 |---|---|---|---|---|
-| Stats | https://github.com/exelban/stats | MIT | 改写只读 SMC 数据结构、读键协议与 CPU/GPU 温度传感器键表；参考风扇实测转速编码、GPU 统计属性名和内存计算口径。未引入风扇控制、提权服务或网络功能。 | `Sources/MacShun/Performance/ChipTemperature.swift`、`SystemMetrics.swift` |
+| Stats | https://github.com/exelban/stats | MIT | 改写 SMC 数据结构、读写协议与 CPU/GPU 温度传感器键表；参考风扇实测转速编码及 Apple Silicon `Ftst`/`F*Md`/`F*Tg` 调速序列、GPU 统计属性名和内存计算口径。未引入常驻提权后台或远程服务。 | `Sources/PrismKit/Performance/ChipTemperature.swift`、`FanControl.swift`、`SystemMetrics.swift` |
 
 ## Stats
 

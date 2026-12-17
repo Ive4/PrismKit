@@ -17,7 +17,9 @@ struct PerformanceSettings: View {
     let monitor: PerformanceMonitor
     @Binding var menuBarIconHidden: Bool
     var cleanerEnabled: Bool = true
+    @Binding var statusTrioConfig: StatusTrioConfig
     var onOpenCleanerSettings: () -> Void = {}
+    var onOpenStatusTrioSettings: () -> Void = {}
     var windowVisible = true
     @StateObject private var dragState = MetricDragState()
 
@@ -44,7 +46,29 @@ struct PerformanceSettings: View {
             }
 
             SettingsCard(title: L("菜单栏外观"), optionalFooter: styleHint) {
-                MenuBarPreviewRow(config: config, monitor: monitor, windowVisible: windowVisible)
+                MenuBarPreviewRow(
+                    config: config,
+                    monitor: monitor,
+                    statusTrioConfig: statusTrioConfig,
+                    windowVisible: windowVisible
+                )
+
+                if statusTrioConfig.isIntegratedWithMonitor {
+                    SettingsCardDivider()
+
+                    SettingsRow(
+                        symbol: "switch.2",
+                        symbolColor: .blue,
+                        title: L("已融入状态三合一图标"),
+                        subtitle: L("可在下方“菜单栏显示”中拖拽或用箭头调整它在监控栏中的顺序")
+                    ) {
+                        Button(L("前往设置")) {
+                            onOpenStatusTrioSettings()
+                        }
+                        .controlSize(.small)
+                        .nativeButtonHover()
+                    }
+                }
 
                 SettingsCardDivider()
 
@@ -85,10 +109,26 @@ struct PerformanceSettings: View {
                 title: L("菜单栏显示"),
                 footer: L("可拖拽或点击上下箭头调整顺序，仅采集勾选的项目。左键点击菜单栏可查看监控详情，右键打开设置与快捷操作；低电量模式会放慢刷新，部分机型可能无法读取 GPU 或温度。")
             ) {
-                let ordered = PerformanceConfig.normalizedOrder(config.order)
-                ForEach(Array(ordered.enumerated()), id: \.element) { index, item in
-                    if index > 0 { SettingsCardDivider() }
-                    metricRow(item, index: index, count: ordered.count)
+                if statusTrioConfig.isIntegratedWithMonitor {
+                    let entries = StatusTrioConfig.combinedMonitorOrder(
+                        performanceOrder: config.order,
+                        trioIndex: statusTrioConfig.monitorBarIndex
+                    )
+                    ForEach(Array(entries.enumerated()), id: \.element) { index, item in
+                        if index > 0 { SettingsCardDivider() }
+                        switch item {
+                        case .metric(let metric):
+                            metricRow(metric, index: index, count: entries.count)
+                        case .statusTrio:
+                            statusTrioRow(index: index, count: entries.count)
+                        }
+                    }
+                } else {
+                    let ordered = PerformanceConfig.normalizedOrder(config.order)
+                    ForEach(Array(ordered.enumerated()), id: \.element) { index, item in
+                        if index > 0 { SettingsCardDivider() }
+                        metricRow(item, index: index, count: ordered.count)
+                    }
                 }
             }
             .disabled(!config.enabled)
@@ -286,9 +326,22 @@ struct PerformanceSettings: View {
                      : L("应用、联动和压缩内存"))
             }
         case .temperature:
-            Text(L("CPU / GPU 的最高传感器读数"))
+            Text(L("CPU 核心传感器的平均温度"))
         case .network:
             Text(L("实时上传与下载速率"))
+        }
+    }
+
+    private func moveEntry(_ entry: MonitorMenuBarEntry, offset: Int) {
+        if statusTrioConfig.isIntegratedWithMonitor {
+            StatusTrioConfig.moveCombinedMonitorEntry(
+                entry,
+                offset: offset,
+                performance: &config,
+                statusTrio: &statusTrioConfig
+            )
+        } else if case .metric(let metric) = entry {
+            config.moveMetric(metric, offset: offset)
         }
     }
 
@@ -332,7 +385,7 @@ struct PerformanceSettings: View {
             HStack(spacing: 2) {
                 Button {
                     withAnimation(.easeInOut(duration: 0.16)) {
-                        config.moveMetric(metric, offset: -1)
+                        moveEntry(.metric(metric), offset: -1)
                     }
                 } label: {
                     Image(systemName: "chevron.up")
@@ -346,7 +399,7 @@ struct PerformanceSettings: View {
 
                 Button {
                     withAnimation(.easeInOut(duration: 0.16)) {
-                        config.moveMetric(metric, offset: 1)
+                        moveEntry(.metric(metric), offset: 1)
                     }
                 } label: {
                     Image(systemName: "chevron.down")
@@ -370,10 +423,84 @@ struct PerformanceSettings: View {
         .contentShape(Rectangle())
         .settingsAnchor(anchor(for: metric))
         .onDrag {
-            dragState.dragging = metric
-            return NSItemProvider(object: metric.rawValue as NSString)
+            let entry = MonitorMenuBarEntry.metric(metric)
+            dragState.dragging = entry
+            return NSItemProvider(object: entry.id as NSString)
         }
-        .onDrop(of: [.plainText], delegate: MetricDropDelegate(target: metric, config: $config, dragState: dragState))
+        .onDrop(of: [.plainText], delegate: MetricDropDelegate(target: .metric(metric), config: $config, statusTrioConfig: $statusTrioConfig, dragState: dragState))
+    }
+
+    private func statusTrioRow(index: Int, count: Int) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "line.3.horizontal")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.tertiary)
+                .frame(width: 14)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L("状态三合一"))
+                    .font(.system(size: 13))
+                Text(L("Wi-Fi、电量与音量合并图标（悬停滚轮调音）"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 8)
+
+            LiveStatusTrioRowBadge(service: StatusTrioService.shared, config: statusTrioConfig)
+                .frame(minWidth: 56, alignment: .trailing)
+
+            HStack(spacing: 2) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        moveEntry(.statusTrio, offset: -1)
+                    }
+                } label: {
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 10, weight: .semibold))
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(HoverIconStyle())
+                .disabled(index == 0)
+                .help(L("上移"))
+                .accessibilityLabel(L("上移"))
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        moveEntry(.statusTrio, offset: 1)
+                    }
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(HoverIconStyle())
+                .disabled(index + 1 >= count)
+                .help(L("下移"))
+                .accessibilityLabel(L("下移"))
+            }
+
+            Button {
+                onOpenStatusTrioSettings()
+            } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 11, weight: .medium))
+                    .frame(width: 28, height: 20)
+            }
+            .buttonStyle(HoverIconStyle())
+            .help(L("前往状态三合一设置"))
+            .accessibilityLabel(L("前往状态三合一设置"))
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .contentShape(Rectangle())
+        .onDrag {
+            dragState.dragging = .statusTrio
+            return NSItemProvider(object: MonitorMenuBarEntry.statusTrio.id as NSString)
+        }
+        .onDrop(of: [.plainText], delegate: MetricDropDelegate(target: .statusTrio, config: $config, statusTrioConfig: $statusTrioConfig, dragState: dragState))
     }
 }
 
@@ -382,6 +509,7 @@ struct PerformanceSettings: View {
 private struct MenuBarPreviewRow: View {
     let config: PerformanceConfig
     let monitor: PerformanceMonitor
+    let statusTrioConfig: StatusTrioConfig
     let windowVisible: Bool
     @Environment(\.colorScheme) private var colorScheme
 
@@ -403,10 +531,11 @@ private struct MenuBarPreviewRow: View {
 
             Group {
                 if config.enabled && windowVisible {
-                    LiveMenuBarPreviewCanvas(config: config, monitor: monitor)
+                    LiveMenuBarPreviewCanvas(config: config, monitor: monitor, statusTrioConfig: statusTrioConfig)
                 } else {
                     MenuBarPreviewCanvas(
                         config: config,
+                        statusTrioConfig: statusTrioConfig,
                         snapshot: PerformanceSnapshot(),
                         history: PerformanceHistory()
                     )
@@ -432,10 +561,12 @@ private struct MenuBarPreviewRow: View {
 private struct LiveMenuBarPreviewCanvas: View {
     let config: PerformanceConfig
     @ObservedObject var monitor: PerformanceMonitor
+    let statusTrioConfig: StatusTrioConfig
 
     var body: some View {
         MenuBarPreviewCanvas(
             config: config,
+            statusTrioConfig: statusTrioConfig,
             snapshot: monitor.snapshot,
             history: monitor.history
         )
@@ -444,6 +575,7 @@ private struct LiveMenuBarPreviewCanvas: View {
 
 private struct MenuBarPreviewCanvas: View {
     let config: PerformanceConfig
+    let statusTrioConfig: StatusTrioConfig
     let snapshot: PerformanceSnapshot
     let history: PerformanceHistory
     @Environment(\.colorScheme) private var colorScheme
@@ -469,23 +601,61 @@ private struct MenuBarPreviewCanvas: View {
         let previewHist = mergedHistory(history, latest: previewSnap)
         let brand = BrandMark.menuBarCGImage(needsAttention: false)
 
-        if let rendered = PerformanceMenuBarImage.makeCGImage(
+        let trioImage: NSImage? = statusTrioConfig.isIntegratedWithMonitor
+            ? StatusTrioIconRenderer.renderNSImage(
+                state: StatusTrioService.shared.iconState(config: statusTrioConfig),
+                tint: colorScheme == .dark ? .darkMenuBar : .lightMenuBar
+            )
+            : nil
+        let trioSlot = trioImage.flatMap { image in
+            StatusMenu.trioSlot(
+                performanceConfig: previewConfig,
+                statusTrioConfig: statusTrioConfig,
+                trioWidth: image.size.width
+            )
+        }
+        let rendered = PerformanceMenuBarImage.makeCGImage(
             snapshot: previewSnap,
             history: previewHist,
             configuration: previewConfig,
             needsAttention: false,
             tint: tint,
             scale: PerformanceMenuBarImage.backingScale(),
-            brandCG: brand
-        ) {
-            let image = NSImage(cgImage: rendered.image, size: rendered.size)
-            Image(nsImage: image)
-                .interpolation(.high)
-                .frame(width: rendered.size.width, height: rendered.size.height)
-        } else {
-            Text("—")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            brandCG: brand,
+            trioSlot: trioSlot
+        )
+
+        Group {
+            if previewConfig.isActive, let rendered, let trioImage, let trioSlot {
+                let image = NSImage(cgImage: rendered.image, size: rendered.size)
+                let trioX = PerformanceMenuBarImage.trioOriginX(for: previewConfig, trioSlot: trioSlot)
+                ZStack(alignment: .leading) {
+                    Image(nsImage: image)
+                        .interpolation(.high)
+                        .frame(width: rendered.size.width, height: rendered.size.height)
+                    Image(nsImage: trioImage)
+                        .interpolation(.high)
+                        .frame(width: trioImage.size.width, height: trioImage.size.height)
+                        .offset(x: trioX)
+                }
+            } else if !previewConfig.isActive, let trioImage {
+                Image(nsImage: trioImage)
+                    .interpolation(.high)
+                    .frame(width: trioImage.size.width, height: trioImage.size.height)
+            } else if let rendered {
+                let image = NSImage(cgImage: rendered.image, size: rendered.size)
+                Image(nsImage: image)
+                    .interpolation(.high)
+                    .frame(width: rendered.size.width, height: rendered.size.height)
+            } else if let trioImage {
+                Image(nsImage: trioImage)
+                    .interpolation(.high)
+                    .frame(width: trioImage.size.width, height: trioImage.size.height)
+            } else {
+                Text("—")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -546,22 +716,41 @@ private struct MenuBarPreviewCanvas: View {
 // MARK: - 拖拽排序与局部实时订阅
 
 private final class MetricDragState: ObservableObject {
-    @Published var dragging: PerformanceMetric?
+    @Published var dragging: MonitorMenuBarEntry?
 }
 
 private struct MetricDropDelegate: DropDelegate {
-    let target: PerformanceMetric
+    let target: MonitorMenuBarEntry
     @Binding var config: PerformanceConfig
+    @Binding var statusTrioConfig: StatusTrioConfig
     @ObservedObject var dragState: MetricDragState
 
     func dropEntered(info: DropInfo) {
         guard let source = dragState.dragging, source != target else { return }
-        let ordered = PerformanceConfig.normalizedOrder(config.order)
-        guard let from = ordered.firstIndex(of: source),
-              let to = ordered.firstIndex(of: target)
-        else { return }
-        withAnimation(.easeInOut(duration: 0.16)) {
-            config.moveMetrics(from: IndexSet(integer: from), to: to > from ? to + 1 : to)
+        if statusTrioConfig.isIntegratedWithMonitor {
+            let entries = StatusTrioConfig.combinedMonitorOrder(
+                performanceOrder: config.order,
+                trioIndex: statusTrioConfig.monitorBarIndex
+            )
+            guard let from = entries.firstIndex(of: source),
+                  let to = entries.firstIndex(of: target)
+            else { return }
+            withAnimation(.easeInOut(duration: 0.16)) {
+                StatusTrioConfig.moveCombinedMonitorEntries(
+                    from: IndexSet(integer: from),
+                    to: to > from ? to + 1 : to,
+                    performance: &config,
+                    statusTrio: &statusTrioConfig
+                )
+            }
+        } else if case .metric(let sourceMetric) = source, case .metric(let targetMetric) = target {
+            let ordered = PerformanceConfig.normalizedOrder(config.order)
+            guard let from = ordered.firstIndex(of: sourceMetric),
+                  let to = ordered.firstIndex(of: targetMetric)
+            else { return }
+            withAnimation(.easeInOut(duration: 0.16)) {
+                config.moveMetrics(from: IndexSet(integer: from), to: to > from ? to + 1 : to)
+            }
         }
     }
 
@@ -572,6 +761,21 @@ private struct MetricDropDelegate: DropDelegate {
     func performDrop(info: DropInfo) -> Bool {
         dragState.dragging = nil
         return true
+    }
+}
+
+private struct LiveStatusTrioRowBadge: View {
+    @ObservedObject var service: StatusTrioService
+    let config: StatusTrioConfig
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let tint: StatusTrioIconTint = colorScheme == .dark ? .darkMenuBar : .lightMenuBar
+        if let image = StatusTrioIconRenderer.renderNSImage(state: service.iconState(config: config), tint: tint) {
+            Image(nsImage: image)
+                .interpolation(.high)
+                .frame(width: image.size.width, height: image.size.height)
+        }
     }
 }
 

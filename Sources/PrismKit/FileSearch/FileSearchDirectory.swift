@@ -91,6 +91,153 @@ struct FileSearchDirectory {
 
     static func read(_ folder: String, recordStamp: Bool = false, isCancelled: () -> Bool) -> Self? {
         if folder.hasPrefix("/Volumes/") { return readDrive(folder, recordStamp: recordStamp, isCancelled: isCancelled) }
+        let bulk = readWithGetAttrListBulk(folder, recordStamp: recordStamp, isCancelled: isCancelled)
+        if !bulk.unsupported { return bulk.result }
+        return readWithFileManager(folder, recordStamp: recordStamp, isCancelled: isCancelled)
+    }
+
+    /// 用内核批读 `getattrlistbulk` 一次取回整个目录的名称、类型、隐藏标记和 Finder 标记，避免逐个构造 URLResourceValues。
+    private static func readWithGetAttrListBulk(_ folder: String, recordStamp: Bool, isCancelled: () -> Bool) -> (result: Self?, unsupported: Bool) {
+        let fd = open(folder, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { return (nil, false) }
+        defer { close(fd) }
+
+        let stamp = recordStamp ? DirectoryStamp(descriptor: fd) : nil
+        var listing = Self()
+        listing.entries.directoryFingerprint = stamp?.hashValue ?? 0
+
+        var attrList = attrlist()
+        attrList.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        attrList.commonattr = attrgroup_t(ATTR_CMN_RETURNED_ATTRS)
+            | attrgroup_t(ATTR_CMN_ERROR)
+            | attrgroup_t(ATTR_CMN_NAME)
+            | attrgroup_t(ATTR_CMN_OBJTYPE)
+            | attrgroup_t(ATTR_CMN_FNDRINFO)
+            | attrgroup_t(ATTR_CMN_FLAGS)
+
+        let bufferSize = 64 * 1024
+        let rawBuffer = UnsafeMutableRawBufferPointer.allocate(byteCount: bufferSize, alignment: 8)
+        defer { rawBuffer.deallocate() }
+        guard let baseAddress = rawBuffer.baseAddress else { return (nil, false) }
+
+        let fm = FileManager()
+        let homeFolder = folder == FileIndex.home
+        let prefix = folder == "/" ? "/" : folder + "/"
+        var offset = 0
+
+        while true {
+            let count = getattrlistbulk(fd, &attrList, baseAddress, bufferSize, 0)
+            if count == 0 { break }
+            if count < 0 {
+                let err = errno
+                if err == EINTR { continue }
+                if err == ENOTSUP || err == EOPNOTSUPP || err == EINVAL {
+                    return (nil, true)
+                }
+                return (nil, false)
+            }
+
+            var entryOffset = 0
+            for _ in 0 ..< Int(count) {
+                if offset.isMultiple(of: 256), isCancelled() { return (nil, false) }
+                offset += 1
+
+                guard entryOffset + MemoryLayout<UInt32>.size <= bufferSize else { return (nil, true) }
+                let entryPtr = baseAddress.advanced(by: entryOffset)
+                let entryLength = Int(entryPtr.loadUnaligned(as: UInt32.self))
+                guard entryLength >= MemoryLayout<UInt32>.size, entryOffset + entryLength <= bufferSize else {
+                    return (nil, true)
+                }
+                let entryEnd = entryOffset + entryLength
+                entryOffset = entryEnd
+
+                var cursor = entryPtr.advanced(by: MemoryLayout<UInt32>.size)
+                guard entryOffset - (cursor - baseAddress) >= MemoryLayout<attribute_set_t>.size else { continue }
+                let returned = cursor.loadUnaligned(as: attribute_set_t.self)
+                cursor = cursor.advanced(by: MemoryLayout<attribute_set_t>.size)
+
+                var entryError: UInt32 = 0
+                if (returned.commonattr & UInt32(ATTR_CMN_ERROR)) != 0 {
+                    entryError = cursor.loadUnaligned(as: UInt32.self)
+                    cursor = cursor.advanced(by: MemoryLayout<UInt32>.size)
+                }
+
+                var name = ""
+                if (returned.commonattr & UInt32(ATTR_CMN_NAME)) != 0 {
+                    let ref = cursor.loadUnaligned(as: attrreference_t.self)
+                    let nameStartOffset = (cursor - baseAddress) + Int(ref.attr_dataoffset)
+                    let maxNameLen = min(Int(ref.attr_length), max(0, entryEnd - nameStartOffset))
+                    if ref.attr_dataoffset >= 0 && nameStartOffset >= 0 && nameStartOffset < entryEnd && maxNameLen > 0 {
+                        let ptr = baseAddress.advanced(by: nameStartOffset).assumingMemoryBound(to: UInt8.self)
+                        let bytes = UnsafeBufferPointer(start: ptr, count: maxNameLen)
+                        let cLen = bytes.firstIndex(of: 0) ?? maxNameLen
+                        name = String(decoding: bytes.prefix(cLen), as: UTF8.self)
+                    }
+                    cursor = cursor.advanced(by: MemoryLayout<attrreference_t>.size)
+                }
+
+                if entryError != 0 || name.isEmpty || skipsName(name) { continue }
+
+                var isDirectory = false
+                var isSymlink = false
+                if (returned.commonattr & UInt32(ATTR_CMN_OBJTYPE)) != 0 {
+                    let objType = cursor.loadUnaligned(as: fsobj_type_t.self)
+                    isDirectory = objType == fsobj_type_t(VDIR.rawValue)
+                    isSymlink = objType == fsobj_type_t(VLNK.rawValue)
+                    cursor = cursor.advanced(by: MemoryLayout<fsobj_type_t>.size)
+                } else {
+                    var st = stat()
+                    if lstat(prefix + name, &st) == 0 {
+                        let mode = st.st_mode & S_IFMT
+                        isDirectory = mode == S_IFDIR
+                        isSymlink = mode == S_IFLNK
+                    }
+                }
+
+                var finderFlags: UInt16 = 0
+                if (returned.commonattr & UInt32(ATTR_CMN_FNDRINFO)) != 0 {
+                    // FinderInfo 为 32 字节（FileInfo/FolderInfo）；第 8–9 字节为大端 finderFlags，0x4000=kIsInvisible，0x2000=kHasBundle。
+                    let b8 = cursor.load(fromByteOffset: 8, as: UInt8.self)
+                    let b9 = cursor.load(fromByteOffset: 9, as: UInt8.self)
+                    finderFlags = (UInt16(b8) << 8) | UInt16(b9)
+                    cursor = cursor.advanced(by: 32)
+                }
+
+                var bsdFlags: UInt32 = 0
+                if (returned.commonattr & UInt32(ATTR_CMN_FLAGS)) != 0 {
+                    bsdFlags = cursor.loadUnaligned(as: UInt32.self)
+                }
+
+                let isHidden = (bsdFlags & UInt32(UF_HIDDEN)) != 0 || (finderFlags & 0x4000) != 0
+                // 点号名称可搜索；继续跳过 Finder 隐藏的系统替身（例如 /Applications/Safari.app）。
+                if isHidden && !name.hasPrefix(".") { continue }
+
+                let childPath = prefix + name
+                var isPackage = false
+                if isDirectory {
+                    if name.hasSuffix(".app") {
+                        isPackage = true
+                    } else if name.dropFirst().contains(".") || (finderFlags & 0x2000) != 0 {
+                        isPackage = (try? URL(fileURLWithPath: childPath, isDirectory: true).resourceValues(forKeys: [.isPackageKey]).isPackage) == true
+                    }
+                }
+
+                var displayName: String?
+                if !name.hasPrefix("."), (isPackage && name.hasSuffix(".app")) || (isDirectory && homeFolder) {
+                    let shown = fm.displayName(atPath: childPath)
+                    let stem = (name as NSString).deletingPathExtension
+                    if shown != name && shown != stem { displayName = shown }
+                }
+
+                listing.append(FileEntry(name: name, isDirectory: isDirectory, isPackage: isPackage, displayName: displayName),
+                               in: folder, isSymlink: isSymlink)
+            }
+        }
+        listing.entries.compact()
+        return (listing, false)
+    }
+
+    private static func readWithFileManager(_ folder: String, recordStamp: Bool, isCancelled: () -> Bool) -> Self? {
         let stamp = recordStamp ? DirectoryStamp(path: folder) : nil
         let url = URL(fileURLWithPath: folder, isDirectory: true)
         guard let children = try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: Array(keys))

@@ -209,7 +209,12 @@ final class KeyboardEngine {
                 presentationModeEnabled: appConfig.enhancements.presentationModeEnabled,
                 cleanerEnabled: appConfig.cleaner.enabled,
                 openCleanerShortcut: appConfig.cleaner.openShortcut,
-                searchPanelActive: searchPanelActive
+                searchPanelActive: searchPanelActive,
+                recordingEnabled: appConfig.recording.enabled,
+                recordingShortcut: appConfig.recording.shortcut,
+                scrollCaptureEnabled: appConfig.capture.enableScrollingCapture,
+                scrollCaptureShortcut: appConfig.capture.scrollCaptureShortcut,
+                colorPickerShortcut: appConfig.capture.colorPickerShortcut
             )
             action = mapper.action(keyCode: keyCode, flags: event.flags, context: context)
         }

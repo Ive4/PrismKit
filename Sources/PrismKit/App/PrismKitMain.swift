@@ -25,6 +25,9 @@ enum PrismKitMain {
             signal(SIGTERM, SIG_DFL)
             ContentExtractor.runHelper(kind: request.kind, path: request.path, ocr: request.ocr)
         }
+        if FanControlDaemon.isDaemonInvocation(CommandLine.arguments) {
+            FanControlDaemon.run()
+        }
         // 改名前（Win顺）留下的数据文件夹和开机自启。要在 AppDelegate 读它们之前做
         FormerName.moveDataFolder()
         if !SelfTest.isRequested && !GuideTest.isRequested { FormerName.refreshLoginItem() }

@@ -443,23 +443,35 @@ final class ContentIndex: ObservableObject {
     /// 扫描队列传来紧凑的目录数据；到写队列实际处理时，才展开本批的完整路径。
     func sync<S: Sequence>(folders: S) where S.Element == (key: String, value: FolderEntries) {
         workQueue.async {
-            guard self.database != nil else { return }
-            var batch: [(String, ContentExtractor.Kind)] = []
-            do {
-                for (folder, entries) in folders {
-                    try FileIndex.forEachContentName(in: folder, entries: entries) { name, kind in
-                        batch.append((folder == "/" ? "/" + name : folder + "/" + name, kind))
-                        if batch.count == 512 {
-                            try autoreleasepool { try self.checkDocuments(batch) }
-                            batch.removeAll(keepingCapacity: true)
-                        }
+            self.syncOnWorkQueue(folders: folders)
+        }
+    }
+
+    /// 仅在数据库尚无记录时同步（例如在 Spotlight 模式下主盘已恢复或闲置后切换为本地内容索引）。
+    func syncIfEmpty(folders: [String: FolderEntries]) {
+        workQueue.async {
+            guard let database = self.database, database.int("SELECT 1 FROM docs LIMIT 1") == 0 else { return }
+            self.syncOnWorkQueue(folders: folders)
+        }
+    }
+
+    private func syncOnWorkQueue<S: Sequence>(folders: S) where S.Element == (key: String, value: FolderEntries) {
+        guard self.database != nil else { return }
+        var batch: [(String, ContentExtractor.Kind)] = []
+        do {
+            for (folder, entries) in folders {
+                try FileIndex.forEachContentName(in: folder, entries: entries) { name, kind in
+                    batch.append((folder == "/" ? "/" + name : folder + "/" + name, kind))
+                    if batch.count == 512 {
+                        try autoreleasepool { try self.checkDocuments(batch) }
+                        batch.removeAll(keepingCapacity: true)
                     }
                 }
-                if !batch.isEmpty { try self.checkDocuments(batch) }
-            } catch { Log.app.error("内容索引：无法核对文件属性") }
-            self.publish(force: false)
-            self.scheduleWork()
-        }
+            }
+            if !batch.isEmpty { try self.checkDocuments(batch) }
+        } catch { Log.app.error("内容索引：无法核对文件属性") }
+        self.publish(force: false)
+        self.scheduleWork()
     }
 
     private func checkDocuments(_ candidates: [(String, ContentExtractor.Kind)]) throws {

@@ -4,16 +4,78 @@ import AppKit
 import Foundation
 
 enum CleanerSidebarSelection: Hashable {
+    case smartScan
     case module(CleanerModule)
     case history
     case whitelistAndSettings
-    case terminalLog
+}
+
+/// 独立终端日志存储：节流合并 CLI 流式输出，避免扫描期高频刷新触发整个主界面重绘。
+@MainActor
+final class CleanerLogStore: ObservableObject {
+    @Published private(set) var text = ""
+    @Published private(set) var hasLogs = false
+
+    private var pendingBuffer = ""
+    private var flushWorkItem: DispatchWorkItem?
+
+    func append(_ chunk: String) {
+        guard !chunk.isEmpty else { return }
+        guard !MoleModuleParsers.isSpinnerOnlyChunk(chunk) else { return }
+        pendingBuffer.append(chunk)
+        if !hasLogs {
+            hasLogs = true
+        }
+        if pendingBuffer.count > 48_000 {
+            pendingBuffer = String(pendingBuffer.suffix(32_000))
+        }
+        scheduleFlush()
+    }
+
+    func flushNow() {
+        flushWorkItem?.cancel()
+        flushWorkItem = nil
+        guard !pendingBuffer.isEmpty else { return }
+        text.append(pendingBuffer)
+        pendingBuffer.removeAll(keepingCapacity: false)
+        if text.count > 96_000 {
+            text = String(text.suffix(64_000))
+        }
+        hasLogs = !text.isEmpty
+    }
+
+    func copy() {
+        flushNow()
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    func clear() {
+        flushWorkItem?.cancel()
+        flushWorkItem = nil
+        pendingBuffer.removeAll(keepingCapacity: false)
+        text = ""
+        hasLogs = false
+    }
+
+    private func scheduleFlush() {
+        guard flushWorkItem == nil else { return }
+        let item = DispatchWorkItem { [weak self] in
+            self?.flushNow()
+        }
+        flushWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: item)
+    }
 }
 
 @MainActor
 final class CleanerController: ObservableObject {
     private(set) static var isInstantiated = false
     static let shared = CleanerController()
+
+    let logStore = CleanerLogStore()
+    @Published var isLogSheetPresented = false
+    @Published var inspectedPathTarget: CleanerPathInspectTarget?
 
     // MARK: - 全局环境状态
 
@@ -22,29 +84,125 @@ final class CleanerController: ObservableObject {
     @Published var moleAvailability: MoleAvailability = .notFound
     @Published var moleProbing = false
     @Published var updatingMole = false
-    @Published var sidebarSelection: CleanerSidebarSelection = .module(.clean)
+    @Published var sidebarSelection: CleanerSidebarSelection = .smartScan
     @Published var whitelist: [String] = []
     @Published var lastAddedWhitelistPath: String?
-    @Published var moleLiveLog = ""
     @Published var hasFullDiskAccess = true
     @Published var notice: String?
 
+    // 运行中应用状态缓存（O(1) 查询，监听 NSWorkspace 通知自动更新）
+    @Published private(set) var runningAppPaths: Set<String> = []
+    @Published private(set) var runningAppBundleIDs: Set<String> = []
+
+    // MARK: - 智能扫描（Smart Scan）
+
+    @Published var smartScanPhase: CleanerSmartScanPhase = .idle
+    @Published var smartCleanState: CleanerSubScanState = .idle
+    @Published var smartDevCacheState: CleanerSubScanState = .idle
+    @Published var smartInstallerState: CleanerSubScanState = .idle
+    @Published var smartOptimizeState: CleanerSubScanState = .idle
+    @Published var smartIncludeClean = true
+    @Published var smartIncludeDevCaches = true
+    @Published var smartIncludeInstallers = true
+    @Published var pendingSmartCleanConfirm = false
+    @Published var lastSmartReport: CleanerRunReport?
+
+    // MARK: - 编程语言与开发缓存（devCache）
+
+    @Published var devCachePhase: CleanerDevCachePhase = .idle
+    @Published var devCacheItems: [DevCacheItem] = []
+    @Published var selectedDevCacheIDs: Set<String> = []
+    @Published var devCacheEcosystemFilter: DevLanguageEcosystem?
+    @Published var devCacheSearchText = ""
+    @Published var devCacheOnlySelected = false
+    @Published var devCacheHasScanned = false
+    @Published var devCacheProgressDetail = ""
+    @Published var devCacheDiscoveredBytes: Int64 = 0
+    @Published var pendingDevCacheConfirm = false
+    @Published var lastDevCacheReport: CleanerRunReport?
+
     // MARK: - 垃圾清理（clean）
 
-    @Published var molePreview: MolePreviewResult?
-    @Published var selectedItemIDs: Set<String> = []
-    @Published var cleanCategoryFilter: String?
-    @Published var cleanSearchText = ""
-    @Published var cleanSortOrder: CleanerCleanSortOrder = .sizeDesc
-    @Published var cleanOnlySelected = false
+    @Published var molePreview: MolePreviewResult? {
+        didSet {
+            guard !suppressCacheDidSet else { return }
+            rebuildCleanCaches(rebuildGroups: true)
+        }
+    }
+    @Published var selectedItemIDs: Set<String> = [] {
+        didSet {
+            guard !suppressCacheDidSet else { return }
+            rebuildCleanCaches(rebuildGroups: cleanOnlySelected)
+        }
+    }
+    @Published var cleanCategoryFilter: String? {
+        didSet {
+            guard !suppressCacheDidSet, cleanCategoryFilter != oldValue else { return }
+            rebuildCleanCaches(rebuildGroups: true)
+        }
+    }
+    @Published var cleanSearchText = "" {
+        didSet {
+            guard !suppressCacheDidSet, cleanSearchText != oldValue else { return }
+            rebuildCleanCaches(rebuildGroups: true)
+        }
+    }
+    @Published var cleanSortOrder: CleanerCleanSortOrder = .sizeDesc {
+        didSet {
+            guard !suppressCacheDidSet, cleanSortOrder != oldValue else { return }
+            rebuildCleanCaches(rebuildGroups: true)
+        }
+    }
+    @Published var cleanOnlySelected = false {
+        didSet {
+            guard !suppressCacheDidSet, cleanOnlySelected != oldValue else { return }
+            rebuildCleanCaches(rebuildGroups: true)
+        }
+    }
     @Published var expandedCleanGroupIDs: Set<String> = []
     @Published var scanProgressDetail = ""
+    @Published var scanDiscoveredBytes: Int64 = 0
     @Published var pendingCleanConfirm = false
-    @Published var pendingSystemCleanConfirm = false
     @Published var cleanSystemRunning = false
 
-    // MARK: - 应用卸载（uninstall）
+    @Published private(set) var cachedFilteredGroups: [CleanerItemGroup] = []
+    @Published private(set) var cachedSelectionStats: CleanerCleanSelectionStats = .empty
+    @Published private(set) var cachedRecommendedIDs: Set<String> = []
 
+    // MARK: - 聊天软件清理（chat）
+
+    @Published var chatPhase: CleanerChatPhase = .idle
+    @Published var chatItems: [ChatCacheItem] = []
+    @Published var chatRestrictedApps: [ChatAppKind] = []
+    @Published var selectedChatItemIDs: Set<String> = []
+    @Published var chatAppFilter: ChatAppKind?
+    @Published var chatSearchText = ""
+    @Published var chatOnlySelected = false
+    @Published var chatHasScanned = false
+    @Published var chatProgressDetail = ""
+    @Published var chatDiscoveredBytes: Int64 = 0
+    @Published var pendingChatConfirm = false
+    @Published var lastChatReport: CleanerRunReport?
+
+    // MARK: - 大文件定位（largeFiles）
+
+    @Published var largeFilesPhase: CleanerLargeFilesPhase = .idle
+    @Published var largeFileItems: [LargeFileItem] = []
+    @Published var selectedLargeFileIDs: Set<String> = []
+    @Published var largeFileThreshold: LargeFileSizeThreshold = .mb100
+    @Published var largeFileCategoryFilter: LargeFileCategory = .all
+    @Published var largeFileSortOrder: LargeFileSortOrder = .sizeDesc
+    @Published var largeFileSearchText = ""
+    @Published var largeFileOnlySelected = false
+    @Published var largeFilesHasScanned = false
+    @Published var largeFileProgressDetail = ""
+    @Published var largeFileDiscoveredBytes: Int64 = 0
+    @Published var pendingLargeFilesConfirm = false
+    @Published var lastLargeFilesReport: CleanerRunReport?
+
+    // MARK: - 应用卸载（uninstall & 卸载残留）
+
+    @Published var uninstallTab: CleanerUninstallTab = .installed
     @Published var installedApps: [MoleInstalledApp] = []
     @Published var uninstallSearchText = ""
     @Published var uninstallLoadingList = false
@@ -58,6 +216,22 @@ final class CleanerController: ObservableObject {
     @Published var uninstallProgressText = ""
     @Published var lastUninstallReport: CleanerRunReport?
 
+    @Published var leftoverGroups: [AppLeftoverGroup] = []
+    @Published var selectedLeftoverIDs: Set<String> = []
+    @Published var selectedLeftoverGroupID: String?
+    @Published var leftoverSearchText = ""
+    @Published var leftoverHasScanned = false
+    @Published var leftoverScanning = false
+    @Published var leftoverCleaning = false
+    @Published var leftoverProgressDetail = ""
+    @Published var leftoverDiscoveredBytes: Int64 = 0
+    @Published var leftoverCleanTarget = ""
+    @Published var leftoverCleanCompleted = 0
+    @Published var leftoverCleanTotal = 0
+    @Published var leftoverCleanFreedBytes: Int64 = 0
+    @Published var pendingLeftoverConfirm = false
+    @Published var lastLeftoverReport: CleanerRunReport?
+
     // MARK: - 旧安装包清理（installer）
 
     @Published var installerItems: [MoleInstallerItem] = []
@@ -69,20 +243,44 @@ final class CleanerController: ObservableObject {
     @Published var pendingInstallerConfirm = false
     @Published var lastInstallerReport: CleanerRunReport?
 
-    // MARK: - 项目构建产物（purge）
+    // MARK: - 项目构建产物与 Git Worktree（purge & worktree）
 
+    @Published var purgeTab: CleanerPurgeTab = .artifacts
     @Published var purgeItems: [MolePurgeItem] = []
     @Published var selectedPurgeIDs: Set<String> = []
     @Published var purgePaths: [String] = []
     @Published var purgePathsExpanded = false
+    @Published var purgeEcosystemFilter: ProjectArtifactEcosystem?
     @Published var purgeSearchText = ""
+    @Published var purgeOnlySelected = false
     @Published var purgeHasScanned = false
     @Published var purgeScanning = false
+    @Published var purgeProgressDetail = ""
+    @Published var purgeDiscoveredBytes: Int64 = 0
     @Published var purgeCleaning = false
+    @Published var purgeCleanTarget = ""
+    @Published var purgeCleanCompleted = 0
+    @Published var purgeCleanTotal = 0
+    @Published var purgeCleanFreedBytes: Int64 = 0
     @Published var pendingPurgeConfirm = false
     @Published var lastPurgeReport: CleanerRunReport?
 
-    // MARK: - 磁盘空间分析（analyze）
+    @Published var worktreeItems: [GitWorktreeItem] = []
+    @Published var selectedWorktreeIDs: Set<String> = []
+    @Published var worktreeSearchText = ""
+    @Published var worktreeHasScanned = false
+    @Published var worktreeScanning = false
+    @Published var worktreeProgressDetail = ""
+    @Published var worktreeDiscoveredBytes: Int64 = 0
+    @Published var worktreeCleaning = false
+    @Published var worktreeCleanTarget = ""
+    @Published var worktreeCleanCompleted = 0
+    @Published var worktreeCleanTotal = 0
+    @Published var worktreeCleanFreedBytes: Int64 = 0
+    @Published var pendingWorktreeConfirm = false
+    @Published var lastWorktreeReport: CleanerRunReport?
+
+    // MARK: - 空间透镜（analyze）
 
     @Published var analyzeResult: MoleAnalyzeResult?
     @Published var analyzeBreadcrumbs: [String] = []
@@ -96,7 +294,6 @@ final class CleanerController: ObservableObject {
     @Published var optimizeScanning = false
     @Published var optimizeRunning = false
     @Published var optimizeProgressDetail = ""
-    @Published var pendingOptimizeConfirm = false
     @Published var optimizeFinishedMessage: String?
 
     // MARK: - 通用应用瘦身（slim）
@@ -123,16 +320,207 @@ final class CleanerController: ObservableObject {
     private let moleBridge = MoleCLIBridge()
     private let whitelistStore = MoleWhitelistStore()
     private let purgePathsStore = MolePurgePathsStore()
-    private var activeTask: Task<Void, Never>?
+
+    private var tasks: [CleanerTaskSlot: Task<Void, Never>] = [:]
+    private var uninstallPlanCache: [String: MoleUninstallPlan] = [:]
+    private var uninstallPlanToken: UInt64 = 0
+    private var analyzeCache: [String: MoleAnalyzeResult] = [:]
+    private var analyzeToken: UInt64 = 0
+    private var installerToken: UInt64 = 0
+    private var devCacheToken: UInt64 = 0
+    private var purgeToken: UInt64 = 0
+    private var chatToken: UInt64 = 0
+    private var largeFilesToken: UInt64 = 0
+    private var worktreeToken: UInt64 = 0
+    private var leftoverToken: UInt64 = 0
+    private var suppressCacheDidSet = false
+    private var lastEnvironmentRefreshAt: CFAbsoluteTime = 0
+    private var idleReleaseWorkItem: DispatchWorkItem?
     private var confirmResetWorkItem: DispatchWorkItem?
     private var noticeWorkItem: DispatchWorkItem?
+    private var workspaceObservers: [NSObjectProtocol] = []
 
     private init() {
         Self.isInstantiated = true
+        refreshRunningApplicationsCache()
+        installRunningAppObservers()
+    }
+
+    deinit {
+        for observer in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+    }
+
+    // MARK: - 分槽忙状态与生命周期
+
+    var isMoleInstalled: Bool {
+        if case .available = moleAvailability { return true }
+        return false
+    }
+
+    var isCleanBusy: Bool {
+        if case .installing = phase { return true }
+        if case .scanning = phase { return true }
+        if case .cleaning = phase { return true }
+        return cleanSystemRunning
+    }
+
+    var isDevCacheBusy: Bool {
+        switch devCachePhase {
+        case .scanning, .cleaning:
+            return true
+        case .idle, .ready, .completed:
+            return false
+        }
+    }
+
+    private var isDevCacheCleaning: Bool {
+        if case .cleaning = devCachePhase { return true }
+        return false
+    }
+
+    var isChatBusy: Bool {
+        switch chatPhase {
+        case .scanning, .cleaning:
+            return true
+        case .idle, .ready, .completed:
+            return false
+        }
+    }
+
+    private var isChatCleaning: Bool {
+        if case .cleaning = chatPhase { return true }
+        return false
+    }
+
+    var isLargeFilesBusy: Bool {
+        switch largeFilesPhase {
+        case .scanning, .cleaning:
+            return true
+        case .idle, .ready, .completed:
+            return false
+        }
+    }
+
+    private var isLargeFilesCleaning: Bool {
+        if case .cleaning = largeFilesPhase { return true }
+        return false
+    }
+
+    var isWorktreeBusy: Bool {
+        worktreeScanning || worktreeCleaning
+    }
+
+    var isLeftoverBusy: Bool {
+        leftoverScanning || leftoverCleaning
+    }
+
+    var isUninstallBusy: Bool {
+        uninstallCleaning
+    }
+
+    var isInstallerBusy: Bool {
+        installerScanning || installerCleaning
+    }
+
+    var isPurgeBusy: Bool {
+        purgeScanning || purgeCleaning
+    }
+
+    var isAnalyzeBusy: Bool {
+        analyzeScanning
+    }
+
+    var isOptimizeBusy: Bool {
+        optimizeScanning || optimizeRunning
+    }
+
+    var isSlimBusy: Bool {
+        slimScanning || slimRunning
+    }
+
+    var isSmartScanBusy: Bool {
+        switch smartScanPhase {
+        case .scanning, .cleaning:
+            return true
+        case .idle, .ready, .completed:
+            return false
+        }
+    }
+
+    var isAnyCleaning: Bool {
+        if case .cleaning = phase { return true }
+        if case .cleaning = devCachePhase { return true }
+        if case .cleaning = chatPhase { return true }
+        if case .cleaning = largeFilesPhase { return true }
+        if case .cleaning = smartScanPhase { return true }
+        return cleanSystemRunning
+            || uninstallCleaning
+            || leftoverCleaning
+            || installerCleaning
+            || purgeCleaning
+            || worktreeCleaning
+            || optimizeRunning
+            || slimRunning
+    }
+
+    var isAnyTaskRunning: Bool {
+        if !tasks.isEmpty { return true }
+        return isCleanBusy
+            || isDevCacheBusy
+            || isChatBusy
+            || isLargeFilesBusy
+            || isWorktreeBusy
+            || isLeftoverBusy
+            || isUninstallBusy
+            || uninstallLoadingList
+            || uninstallLoadingPlan
+            || isInstallerBusy
+            || isPurgeBusy
+            || isAnalyzeBusy
+            || isOptimizeBusy
+            || isSlimBusy
+            || isSmartScanBusy
+            || updatingMole
+            || historyLoading
+    }
+
+    func isModuleBusy(_ module: CleanerModule) -> Bool {
+        switch module {
+        case .clean: isCleanBusy
+        case .devCache: isDevCacheBusy
+        case .chat: isChatBusy
+        case .largeFiles: isLargeFilesBusy
+        case .uninstall: uninstallLoadingList || uninstallLoadingPlan || uninstallCleaning || isLeftoverBusy
+        case .installer: isInstallerBusy
+        case .purge: isPurgeBusy || isWorktreeBusy
+        case .analyze: isAnalyzeBusy
+        case .optimize: isOptimizeBusy
+        case .slim: isSlimBusy
+        }
+    }
+
+    func scheduleIdleRelease() {
+        idleReleaseWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.releaseUIStateIfIdle()
+        }
+        idleReleaseWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 120, execute: item)
+    }
+
+    func cancelIdleRelease() {
+        idleReleaseWorkItem?.cancel()
+        idleReleaseWorkItem = nil
     }
 
     func releaseUIStateIfIdle() {
-        guard !isBusy else { return }
+        idleReleaseWorkItem?.cancel()
+        idleReleaseWorkItem = nil
+        guard !isAnyTaskRunning else { return }
+
+        suppressCacheDidSet = true
         phase = .idle
         molePreview = nil
         selectedItemIDs.removeAll()
@@ -140,31 +528,121 @@ final class CleanerController: ObservableObject {
         cleanCategoryFilter = nil
         cleanSearchText = ""
         scanProgressDetail = ""
-        moleLiveLog = ""
+        scanDiscoveredBytes = 0
+        cachedFilteredGroups = []
+        cachedSelectionStats = .empty
+        cachedRecommendedIDs.removeAll()
+        suppressCacheDidSet = false
+
+        smartScanPhase = .idle
+        smartCleanState = .idle
+        smartDevCacheState = .idle
+        smartInstallerState = .idle
+        smartOptimizeState = .idle
+        lastSmartReport = nil
+
+        devCachePhase = .idle
+        devCacheItems.removeAll()
+        selectedDevCacheIDs.removeAll()
+        devCacheEcosystemFilter = nil
+        devCacheSearchText = ""
+        devCacheOnlySelected = false
+        devCacheHasScanned = false
+        devCacheProgressDetail = ""
+        devCacheDiscoveredBytes = 0
+        lastDevCacheReport = nil
+
+        chatPhase = .idle
+        chatItems.removeAll()
+        chatRestrictedApps.removeAll()
+        selectedChatItemIDs.removeAll()
+        chatAppFilter = nil
+        chatSearchText = ""
+        chatOnlySelected = false
+        chatHasScanned = false
+        chatProgressDetail = ""
+        chatDiscoveredBytes = 0
+        lastChatReport = nil
+
+        largeFilesPhase = .idle
+        largeFileItems.removeAll()
+        selectedLargeFileIDs.removeAll()
+        largeFileCategoryFilter = .all
+        largeFileSortOrder = .sizeDesc
+        largeFileSearchText = ""
+        largeFileOnlySelected = false
+        largeFilesHasScanned = false
+        largeFileProgressDetail = ""
+        largeFileDiscoveredBytes = 0
+        lastLargeFilesReport = nil
+
+        leftoverGroups.removeAll()
+        selectedLeftoverIDs.removeAll()
+        selectedLeftoverGroupID = nil
+        leftoverSearchText = ""
+        leftoverHasScanned = false
+        leftoverProgressDetail = ""
+        leftoverDiscoveredBytes = 0
+        leftoverCleanTarget = ""
+        leftoverCleanCompleted = 0
+        leftoverCleanTotal = 0
+        leftoverCleanFreedBytes = 0
+        lastLeftoverReport = nil
+
+        worktreeItems.removeAll()
+        selectedWorktreeIDs.removeAll()
+        worktreeSearchText = ""
+        worktreeHasScanned = false
+        worktreeProgressDetail = ""
+        worktreeDiscoveredBytes = 0
+        worktreeCleanTarget = ""
+        worktreeCleanCompleted = 0
+        worktreeCleanTotal = 0
+        worktreeCleanFreedBytes = 0
+        lastWorktreeReport = nil
+
+        inspectedPathTarget = nil
+
+        logStore.clear()
         installedApps.removeAll()
         selectedAppForUninstall = nil
         uninstallPlan = nil
+        uninstallPlanCache.removeAll()
         selectedUninstallFileIDs.removeAll()
         uninstallSearchText = ""
         uninstallProgressText = ""
         lastUninstallReport = nil
+
         installerItems.removeAll()
         selectedInstallerIDs.removeAll()
         installerSearchText = ""
         installerHasScanned = false
         lastInstallerReport = nil
+
         purgeItems.removeAll()
         selectedPurgeIDs.removeAll()
         purgePaths.removeAll()
+        purgeEcosystemFilter = nil
         purgeSearchText = ""
+        purgeOnlySelected = false
         purgeHasScanned = false
+        purgeProgressDetail = ""
+        purgeDiscoveredBytes = 0
+        purgeCleanTarget = ""
+        purgeCleanCompleted = 0
+        purgeCleanTotal = 0
+        purgeCleanFreedBytes = 0
         lastPurgeReport = nil
+
         analyzeResult = nil
         analyzeBreadcrumbs.removeAll()
+        analyzeCache.removeAll()
         analyzeError = nil
+
         optimizePreview = nil
         optimizeProgressDetail = ""
         optimizeFinishedMessage = nil
+
         slimPreview = nil
         slimHasScanned = false
         selectedSlimAppIDs.removeAll()
@@ -173,40 +651,16 @@ final class CleanerController: ObservableObject {
         slimCompletedCount = 0
         slimTotalCount = 0
         lastSlimReport = nil
+
         moleHistorySessions.removeAll()
         whitelist.removeAll()
+        lastEnvironmentRefreshAt = 0
+        CleanerAppIconCache.shared.clear()
+
         noticeWorkItem?.cancel()
         noticeWorkItem = nil
         notice = nil
         clearAllConfirmations()
-    }
-
-    var isMoleInstalled: Bool {
-        if case .available = moleAvailability { return true }
-        return false
-    }
-
-    var isBusy: Bool {
-        switch phase {
-        case .installing, .scanning, .cleaning:
-            return true
-        case .idle, .ready, .completed:
-            break
-        }
-        return updatingMole
-            || cleanSystemRunning
-            || uninstallLoadingList
-            || uninstallLoadingPlan
-            || uninstallCleaning
-            || installerScanning
-            || installerCleaning
-            || purgeScanning
-            || purgeCleaning
-            || analyzeScanning
-            || optimizeScanning
-            || optimizeRunning
-            || slimScanning
-            || slimRunning
     }
 
     var isUsingDefaultPurgePaths: Bool {
@@ -217,7 +671,7 @@ final class CleanerController: ObservableObject {
         purgePathsStore.exists ? purgePaths : MolePurgePathsStore.moleDefaultPaths
     }
 
-    // MARK: - Clean 筛选、分组与动态体积计算
+    // MARK: - Clean 筛选、分组与缓存统计
 
     var sections: [MolePreviewSection] {
         molePreview?.sections ?? []
@@ -233,51 +687,72 @@ final class CleanerController: ObservableObject {
     }
 
     var selectedCount: Int {
-        selectedItems.count
+        cachedSelectionStats.selectedCount
     }
 
     var selectedCoveredIDs: Set<String> {
-        CleanerByteCalculator.coveredItemIDs(in: selectedItems)
+        cachedSelectionStats.coveredIDs
     }
 
     var selectedNonDuplicateBytes: Int64 {
-        guard let preview = molePreview else { return 0 }
-        let selected = selectedItems
-        if selected.isEmpty { return 0 }
-        let allSelectable = selectableItems
-        if selected.count == allSelectable.count && preview.estimatedTotalBytes > 0 {
-            return preview.estimatedTotalBytes
-        }
-        return CleanerByteCalculator.netBytes(for: selected)
+        cachedSelectionStats.selectedNetBytes
     }
 
     var recommendedItemIDs: Set<String> {
-        var ids: Set<String> = []
-        for section in sections where section.recommendation == .recommended {
-            for item in section.selectableItems {
-                ids.insert(item.id)
-            }
-        }
-        return ids
+        cachedRecommendedIDs
     }
 
     var activePreset: CleanerSelectionPreset? {
-        let allIDs = Set(selectableItems.map(\.id))
-        guard !allIDs.isEmpty else { return nil }
-        if selectedItemIDs.isEmpty { return CleanerSelectionPreset.none }
-        if selectedItemIDs == allIDs { return .all }
-        if selectedItemIDs == recommendedItemIDs { return .recommended }
-        return nil
+        cachedSelectionStats.activePreset
     }
 
     var filteredCleanItems: [MolePreviewItem] {
-        guard let preview = molePreview else { return [] }
-        let query = cleanSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return preview.items.filter { item in
-            if let filter = cleanCategoryFilter, item.section != filter {
+        Self.filterItems(
+            molePreview?.items ?? [],
+            categoryFilter: cleanCategoryFilter,
+            searchText: cleanSearchText,
+            onlySelected: cleanOnlySelected,
+            selectedIDs: selectedItemIDs
+        )
+    }
+
+    var filteredCleanGroups: [CleanerItemGroup] {
+        cachedFilteredGroups
+    }
+
+    func selectedCount(in section: MolePreviewSection) -> Int {
+        cachedSelectionStats.sectionSelectedCount[section.title] ?? 0
+    }
+
+    func selectedBytes(in section: MolePreviewSection) -> Int64 {
+        cachedSelectionStats.sectionSelectedBytes[section.title] ?? 0
+    }
+
+    func selectedCount(in group: CleanerItemGroup) -> Int {
+        group.items.filter { $0.path != nil && selectedItemIDs.contains($0.id) }.count
+    }
+
+    func selectableCount(in group: CleanerItemGroup) -> Int {
+        group.items.filter { $0.path != nil }.count
+    }
+
+    func needsExplicitConfirm(mode: CleanerDeletionMode, includesTrashItems: Bool) -> Bool {
+        mode == .permanent || includesTrashItems
+    }
+
+    private static func filterItems(
+        _ items: [MolePreviewItem],
+        categoryFilter: String?,
+        searchText: String,
+        onlySelected: Bool,
+        selectedIDs: Set<String>
+    ) -> [MolePreviewItem] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return items.filter { item in
+            if let filter = categoryFilter, item.section != filter {
                 return false
             }
-            if cleanOnlySelected && !selectedItemIDs.contains(item.id) {
+            if onlySelected && !selectedIDs.contains(item.id) {
                 return false
             }
             if !query.isEmpty {
@@ -292,25 +767,400 @@ final class CleanerController: ObservableObject {
         }
     }
 
-    var filteredCleanGroups: [CleanerItemGroup] {
-        CleanerItemGroup.build(from: filteredCleanItems, sortOrder: cleanSortOrder)
+    nonisolated private static func computeRecommendedIDs(from preview: MolePreviewResult?) -> Set<String> {
+        guard let preview else { return [] }
+        var ids: Set<String> = []
+        for section in preview.sections where section.recommendation == .recommended {
+            for item in section.selectableItems {
+                ids.insert(item.id)
+            }
+        }
+        return ids
     }
 
-    func selectedCount(in section: MolePreviewSection) -> Int {
-        section.selectableItems.filter { selectedItemIDs.contains($0.id) }.count
+    private static func computeSelectionStats(
+        preview: MolePreviewResult?,
+        selectedIDs: Set<String>,
+        recommendedIDs: Set<String>
+    ) -> CleanerCleanSelectionStats {
+        guard let preview else { return .empty }
+        let selectable = preview.items.filter { $0.path != nil }
+        let selected = selectable.filter { selectedIDs.contains($0.id) }
+        if selected.isEmpty {
+            return CleanerCleanSelectionStats(
+                selectedCount: 0,
+                selectedNetBytes: 0,
+                coveredIDs: [],
+                activePreset: selectable.isEmpty ? nil : CleanerSelectionPreset.none,
+                sectionSelectedCount: [:],
+                sectionSelectedBytes: [:],
+                includesTrashItems: false
+            )
+        }
+
+        let covered = CleanerByteCalculator.coveredItemIDs(in: selected)
+        let netBytes: Int64
+        if selected.count == selectable.count && preview.estimatedTotalBytes > 0 {
+            netBytes = preview.estimatedTotalBytes
+        } else {
+            netBytes = selected.reduce(Int64(0)) { sum, item in
+                if covered.contains(item.id) { return sum }
+                if item.path == nil && item.isDuplicateUnderAncestor { return sum }
+                return sum + max(0, item.estimatedBytes)
+            }
+        }
+
+        var secCounts: [String: Int] = [:]
+        var secItems: [String: [MolePreviewItem]] = [:]
+        var hasTrash = false
+        for item in selected {
+            secCounts[item.section, default: 0] += 1
+            secItems[item.section, default: []].append(item)
+            if !hasTrash {
+                if item.section == L("废纸篓（~/.Trash）") || item.section.lowercased().contains("trash") {
+                    hasTrash = true
+                } else if let path = item.path, (path.contains("/.Trash/") || path.hasSuffix("/.Trash")) {
+                    hasTrash = true
+                }
+            }
+        }
+        var secBytes: [String: Int64] = [:]
+        for (section, items) in secItems {
+            secBytes[section] = CleanerByteCalculator.netBytes(for: items)
+        }
+
+        let allIDs = Set(selectable.map(\.id))
+        let preset: CleanerSelectionPreset?
+        if selectedIDs == allIDs {
+            preset = .all
+        } else if selectedIDs == recommendedIDs {
+            preset = .recommended
+        } else {
+            preset = nil
+        }
+
+        return CleanerCleanSelectionStats(
+            selectedCount: selected.count,
+            selectedNetBytes: netBytes,
+            coveredIDs: covered,
+            activePreset: preset,
+            sectionSelectedCount: secCounts,
+            sectionSelectedBytes: secBytes,
+            includesTrashItems: hasTrash
+        )
     }
 
-    func selectedBytes(in section: MolePreviewSection) -> Int64 {
-        let selectedInSection = section.selectableItems.filter { selectedItemIDs.contains($0.id) }
-        return CleanerByteCalculator.netBytes(for: selectedInSection)
+    private func rebuildCleanCaches(rebuildGroups: Bool) {
+        let recommended = Self.computeRecommendedIDs(from: molePreview)
+        cachedRecommendedIDs = recommended
+        if rebuildGroups {
+            let filtered = Self.filterItems(
+                molePreview?.items ?? [],
+                categoryFilter: cleanCategoryFilter,
+                searchText: cleanSearchText,
+                onlySelected: cleanOnlySelected,
+                selectedIDs: selectedItemIDs
+            )
+            cachedFilteredGroups = CleanerItemGroup.build(from: filtered, sortOrder: cleanSortOrder)
+        }
+        cachedSelectionStats = Self.computeSelectionStats(
+            preview: molePreview,
+            selectedIDs: selectedItemIDs,
+            recommendedIDs: recommended
+        )
     }
 
-    func selectedCount(in group: CleanerItemGroup) -> Int {
-        group.items.filter { $0.path != nil && selectedItemIDs.contains($0.id) }.count
+    private func applyPreviewResult(
+        _ parsed: MolePreviewResult,
+        groups: [CleanerItemGroup],
+        recommendedIDs: Set<String>
+    ) {
+        suppressCacheDidSet = true
+        molePreview = parsed
+        cleanCategoryFilter = nil
+        selectedItemIDs = recommendedIDs
+        cachedRecommendedIDs = recommendedIDs
+        cachedFilteredGroups = groups
+        cachedSelectionStats = Self.computeSelectionStats(
+            preview: parsed,
+            selectedIDs: recommendedIDs,
+            recommendedIDs: recommendedIDs
+        )
+        suppressCacheDidSet = false
     }
 
-    func selectableCount(in group: CleanerItemGroup) -> Int {
-        group.items.filter { $0.path != nil }.count
+    // MARK: - 智能扫描（Smart Scan）
+
+    private static func deduplicatedPreviewItems(_ items: [MolePreviewItem]) -> [MolePreviewItem] {
+        var seenPaths: Set<String> = []
+        var seenIDs: Set<String> = []
+        var result: [MolePreviewItem] = []
+        result.reserveCapacity(items.count)
+        for item in items {
+            guard seenIDs.insert(item.id).inserted else { continue }
+            if let rawPath = item.path {
+                let std = CleanerByteCalculator.standardizedPath(rawPath)
+                guard seenPaths.insert(std).inserted else { continue }
+            }
+            result.append(item)
+        }
+        return result
+    }
+
+    private func pruneOverlappingModules(
+        succeededIDs: Set<String>,
+        removedTargets: [MolePreviewItem]
+    ) {
+        let removedComponents: [[Substring]] = removedTargets.compactMap { target in
+            guard succeededIDs.contains(target.id), let path = target.path else { return nil }
+            return CleanerByteCalculator.standardizedPath(path).split(separator: "/")
+        }
+        guard !succeededIDs.isEmpty || !removedComponents.isEmpty else { return }
+
+        func isRemovedPath(_ path: String?) -> Bool {
+            guard let path, !removedComponents.isEmpty else { return false }
+            let comps = CleanerByteCalculator.standardizedPath(path).split(separator: "/")
+            return removedComponents.contains { comps.starts(with: $0) }
+        }
+
+        if let preview = molePreview {
+            let remaining = preview.items.filter { item in
+                !succeededIDs.contains(item.id) && !isRemovedPath(item.path)
+            }
+            let removedCleanIDs = Set(preview.items.map(\.id)).subtracting(remaining.map(\.id))
+            if !removedCleanIDs.isEmpty {
+                suppressCacheDidSet = true
+                if remaining.isEmpty {
+                    molePreview = nil
+                } else {
+                    molePreview = MolePreviewResult(
+                        items: remaining,
+                        estimatedTotalBytes: CleanerByteCalculator.netBytes(for: remaining),
+                        rawOutput: preview.rawOutput,
+                        skippedSystemCount: preview.skippedSystemCount
+                    )
+                }
+                selectedItemIDs.subtract(removedCleanIDs)
+                suppressCacheDidSet = false
+                rebuildCleanCaches(rebuildGroups: true)
+            }
+        }
+
+        if !devCacheItems.isEmpty {
+            let remainingDev = devCacheItems.filter { item in
+                !succeededIDs.contains(item.id)
+                    && !succeededIDs.contains("dev:\(item.id)")
+                    && !isRemovedPath(item.path)
+            }
+            if remainingDev.count != devCacheItems.count {
+                let removedDevIDs = Set(devCacheItems.map(\.id)).subtracting(remainingDev.map(\.id))
+                devCacheItems = remainingDev
+                selectedDevCacheIDs.subtract(removedDevIDs)
+                if let filter = devCacheEcosystemFilter, !remainingDev.contains(where: { $0.ecosystem == filter }) {
+                    devCacheEcosystemFilter = nil
+                }
+            }
+        }
+
+        if !installerItems.isEmpty {
+            let remainingInstallers = installerItems.filter { item in
+                !succeededIDs.contains(item.id)
+                    && !succeededIDs.contains("installer:\(item.id)")
+                    && !isRemovedPath(item.path)
+            }
+            if remainingInstallers.count != installerItems.count {
+                let removedInstIDs = Set(installerItems.map(\.id)).subtracting(remainingInstallers.map(\.id))
+                installerItems = remainingInstallers
+                selectedInstallerIDs.subtract(removedInstIDs)
+            }
+        }
+    }
+
+    var smartCleanTargetItems: [MolePreviewItem] {
+        var targets: [MolePreviewItem] = []
+        if smartIncludeClean {
+            targets.append(contentsOf: selectedItems)
+        }
+        if smartIncludeDevCaches {
+            targets.append(contentsOf: selectedDevCacheItems.map { $0.toPreviewItem(idPrefix: "dev:") })
+        }
+        if smartIncludeInstallers {
+            let installerPreview = selectedInstallers.map {
+                MolePreviewItem(
+                    id: "installer:\($0.id)",
+                    section: "installer",
+                    title: $0.name,
+                    path: $0.path,
+                    sizeText: $0.sizeText,
+                    estimatedBytes: $0.estimatedBytes
+                )
+            }
+            targets.append(contentsOf: installerPreview)
+        }
+        return Self.deduplicatedPreviewItems(targets)
+    }
+
+    var smartCleanTotalBytes: Int64 {
+        CleanerByteCalculator.netBytes(for: smartCleanTargetItems)
+    }
+
+    var smartTotalSelectedCount: Int {
+        smartCleanTargetItems.count
+    }
+
+    var smartIncludesTrashItems: Bool {
+        smartIncludeClean && cachedSelectionStats.includesTrashItems
+    }
+
+    var smartTotalDiscoverableBytes: Int64 {
+        var all: [MolePreviewItem] = molePreview?.items ?? []
+        all.append(contentsOf: devCacheItems.map { $0.toPreviewItem(idPrefix: "dev:") })
+        all.append(contentsOf: installerItems.map {
+            MolePreviewItem(
+                id: "installer:\($0.id)",
+                section: "installer",
+                title: $0.name,
+                path: $0.path,
+                sizeText: $0.sizeText,
+                estimatedBytes: $0.estimatedBytes
+            )
+        })
+        return CleanerByteCalculator.netBytes(for: Self.deduplicatedPreviewItems(all))
+    }
+
+    func startSmartScan() {
+        guard case .available = moleAvailability else { return }
+        clearAllConfirmations()
+        cancelSmartScan()
+        lastSmartReport = nil
+        smartIncludeClean = true
+        smartIncludeDevCaches = true
+        smartIncludeInstallers = true
+        smartCleanState = .scanning
+        smartDevCacheState = .scanning
+        smartInstallerState = .scanning
+        smartOptimizeState = .scanning
+        smartScanPhase = .scanning
+
+        startMoleDryRun(switchSidebar: false)
+        scanDevCaches(switchSidebar: false)
+        scanInstallers(switchSidebar: false)
+        scanOptimize(switchSidebar: false)
+        scanPurge(switchSidebar: false)
+    }
+
+    func cancelSmartScan() {
+        cancel(slot: .smartClean)
+        if case .scanning = smartCleanState {
+            cancel(slot: .clean)
+            smartCleanState = .idle
+        }
+        if case .scanning = smartDevCacheState {
+            cancel(slot: .devCache)
+            smartDevCacheState = .idle
+        }
+        if case .scanning = smartInstallerState {
+            cancel(slot: .installer)
+            smartInstallerState = .idle
+        }
+        if case .scanning = smartOptimizeState {
+            cancel(slot: .optimize)
+            smartOptimizeState = .idle
+        }
+        if case .scanning = smartScanPhase {
+            smartScanPhase = hasAnySmartScanResult ? .ready : .idle
+        } else if case .cleaning = smartScanPhase {
+            smartScanPhase = hasAnySmartScanResult ? .ready : .idle
+        }
+    }
+
+    private var hasAnySmartScanResult: Bool {
+        molePreview != nil || devCacheHasScanned || installerHasScanned || optimizePreview != nil
+    }
+
+    private func checkSmartScanCompletion() {
+        guard case .scanning = smartScanPhase else { return }
+        let stillScanning = smartCleanState == .scanning
+            || smartDevCacheState == .scanning
+            || smartInstallerState == .scanning
+            || smartOptimizeState == .scanning
+        if !stillScanning {
+            diskSummary = CleanerDiskSummary.current()
+            smartScanPhase = .ready
+        }
+    }
+
+    func requestSmartClean(configStore: ConfigStore) {
+        let targets = smartCleanTargetItems
+        guard !targets.isEmpty, !isSmartScanBusy else { return }
+        let mode = configStore.config.cleaner.deletionMode
+        if needsExplicitConfirm(mode: mode, includesTrashItems: smartIncludesTrashItems), !pendingSmartCleanConfirm {
+            armConfirmation { [weak self] in self?.pendingSmartCleanConfirm = true }
+            return
+        }
+        confirmSmartClean(configStore: configStore)
+    }
+
+    func confirmSmartClean(configStore: ConfigStore) {
+        let targets = smartCleanTargetItems
+        guard !targets.isEmpty, !isSmartScanBusy else { return }
+        clearAllConfirmations()
+        let mode = configStore.config.cleaner.deletionMode
+
+        smartScanPhase = .cleaning(
+            currentTarget: targets.first?.title ?? "",
+            completed: 0,
+            total: targets.count,
+            freedBytes: 0
+        )
+        Log.cleaner.notice("cleaner.smart.clean started count=\(targets.count, privacy: .public) mode=\(mode.rawValue, privacy: .public)")
+
+        launchTask(slot: .smartClean) { [weak self] in
+            guard let self else { return }
+            let progress: @Sendable (String, Int, Int, Int64) -> Void = { [weak self] target, completed, total, freed in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if case .cleaning = self.smartScanPhase {
+                        self.smartScanPhase = .cleaning(
+                            currentTarget: target,
+                            completed: completed,
+                            total: total,
+                            freedBytes: freed
+                        )
+                    }
+                }
+            }
+
+            let report = await Task.detached(priority: .userInitiated) {
+                await MoleCLIBridge.removeSelectedItems(targets, mode: mode, onProgress: progress)
+            }.value
+
+            self.tasks[.smartClean] = nil
+            self.pruneOverlappingModules(succeededIDs: report.succeededIDs, removedTargets: targets)
+
+            if report.removedItems > 0 || report.freedBytes > 0 {
+                configStore.config.cleaner.recordRun(CleanerHistoryEntry(
+                    id: UUID().uuidString,
+                    date: report.finishedAt,
+                    module: CleanerModule.clean.rawValue,
+                    summary: L("智能清理（%ld 项）", report.removedItems),
+                    removedItems: report.removedItems,
+                    freedBytes: report.freedBytes,
+                    failedCount: report.failedItems.count,
+                    deletionMode: mode
+                ))
+            }
+
+            self.diskSummary = CleanerDiskSummary.current()
+            self.lastSmartReport = report
+            self.smartScanPhase = .completed(report)
+            Log.cleaner.notice("cleaner.smart.clean finished freed=\(report.freedBytes, privacy: .public) removed=\(report.removedItems, privacy: .public)")
+        }
+    }
+
+    func returnToSmartOverview() {
+        sidebarSelection = .smartScan
+        smartScanPhase = hasAnySmartScanResult ? .ready : .idle
     }
 
     // MARK: - 导航与环境探测
@@ -320,12 +1170,39 @@ final class CleanerController: ObservableObject {
         sidebarSelection = selection
 
         switch selection {
+        case .module(.devCache):
+            if !devCacheHasScanned && !isDevCacheBusy {
+                scanDevCaches(switchSidebar: false)
+            }
+        case .module(.chat):
+            if !chatHasScanned && !isChatBusy {
+                scanChatCaches(switchSidebar: false)
+            }
+        case .module(.largeFiles):
+            if !largeFilesHasScanned && !isLargeFilesBusy {
+                scanLargeFiles(switchSidebar: false)
+            }
         case .module(.uninstall):
-            if installedApps.isEmpty && !uninstallLoadingList && isMoleInstalled {
-                loadInstalledApps()
+            if uninstallTab == .installed {
+                if installedApps.isEmpty && !uninstallLoadingList {
+                    loadInstalledApps()
+                }
+            } else {
+                if !leftoverHasScanned && !isLeftoverBusy {
+                    scanLeftovers()
+                }
             }
         case .module(.purge):
             loadPurgePaths()
+            if purgeTab == .artifacts {
+                if !purgeHasScanned && !isPurgeBusy {
+                    scanPurge(switchSidebar: false)
+                }
+            } else {
+                if !worktreeHasScanned && !isWorktreeBusy {
+                    scanWorktrees()
+                }
+            }
         case .history:
             if isMoleInstalled && !historyLoading {
                 loadHistory()
@@ -333,12 +1210,76 @@ final class CleanerController: ObservableObject {
         case .whitelistAndSettings:
             whitelist = whitelistStore.load()
             loadPurgePaths()
-        case .module, .terminalLog:
+        case .smartScan, .module:
             break
         }
     }
 
+    func setUninstallTab(_ tab: CleanerUninstallTab) {
+        clearAllConfirmations()
+        uninstallTab = tab
+        if tab == .leftovers && !leftoverHasScanned && !isLeftoverBusy {
+            scanLeftovers()
+        } else if tab == .installed && installedApps.isEmpty && !uninstallLoadingList {
+            loadInstalledApps()
+        }
+    }
+
+    func setPurgeTab(_ tab: CleanerPurgeTab) {
+        clearAllConfirmations()
+        purgeTab = tab
+        if tab == .worktrees && !worktreeHasScanned && !isWorktreeBusy {
+            scanWorktrees()
+        } else if tab == .artifacts && !purgeHasScanned && !isPurgeBusy {
+            scanPurge(switchSidebar: false)
+        }
+    }
+
+    // MARK: - 路径用途查询与联网检索通道
+
+    func inspectPath(
+        title: String,
+        path: String,
+        sizeText: String,
+        categoryHint: String? = nil,
+        contextSummary: String? = nil
+    ) {
+        inspectedPathTarget = CleanerPathInspectTarget(
+            title: title,
+            path: path,
+            sizeText: sizeText,
+            categoryHint: categoryHint,
+            contextSummary: contextSummary
+        )
+    }
+
+    func openWebSearch(query: String, engine: CleanerWebSearchEngine) {
+        guard let url = engine.url(for: query) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    func copyPathToClipboard(_ path: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(path, forType: .string)
+        showNotice(L("已复制路径：%@", MoleModuleParsers.abbreviateHomePath(path)))
+    }
+
+    func copyAIPromptToClipboard(_ prompt: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(prompt, forType: .string)
+        showNotice(L("已复制 AI 询问词，可直接粘贴询问"))
+    }
+
+    func refreshEnvironmentIfNeeded(configStore: ConfigStore) {
+        let now = CFAbsoluteTimeGetCurrent()
+        if now - lastEnvironmentRefreshAt < 2.0 && diskSummary != nil {
+            return
+        }
+        refreshEnvironment(configStore: configStore)
+    }
+
     func refreshEnvironment(configStore: ConfigStore) {
+        lastEnvironmentRefreshAt = CFAbsoluteTimeGetCurrent()
         diskSummary = CleanerDiskSummary.current()
         hasFullDiskAccess = Permissions.hasFullDiskAccess
         whitelist = whitelistStore.load()
@@ -357,21 +1298,26 @@ final class CleanerController: ObservableObject {
     }
 
     func updateMole(configStore: ConfigStore) {
-        guard case .available(let executablePath, _) = moleAvailability, !isBusy else { return }
-        cancelAll()
+        guard case .available(let executablePath, _) = moleAvailability, !updatingMole else { return }
+        cancel(slot: .updateMole)
         clearAllConfirmations()
         updatingMole = true
-        appendMoleLog("\n$ mo update\n")
+        logStore.append("\n$ mo update\n")
 
-        activeTask = Task { [weak self] in
+        launchTask(slot: .updateMole) { [weak self] in
             guard let self else { return }
             let onLogLine: @Sendable (String) -> Void = { [weak self] chunk in
                 Task { @MainActor [weak self] in
-                    self?.appendMoleLog(chunk)
+                    self?.logStore.append(chunk)
                 }
             }
             do {
-                let result = try await self.moleBridge.runUpdate(executablePath: executablePath, onLogLine: onLogLine)
+                let result = try await self.moleBridge.runUpdate(
+                    executablePath: executablePath,
+                    taskKey: CleanerTaskSlot.updateMole.rawValue,
+                    onLogLine: onLogLine
+                )
+                self.tasks[.updateMole] = nil
                 guard !Task.isCancelled else { return }
                 self.updatingMole = false
                 if result.exitCode == 0 {
@@ -381,6 +1327,7 @@ final class CleanerController: ObservableObject {
                     self.showNotice(L("更新 Mole 失败（状态码 %ld），请查看终端日志", Int(result.exitCode)))
                 }
             } catch {
+                self.tasks[.updateMole] = nil
                 guard !Task.isCancelled else { return }
                 self.updatingMole = false
                 self.showNotice(L("无法执行 Mole：%@", error.localizedDescription))
@@ -391,13 +1338,13 @@ final class CleanerController: ObservableObject {
     // MARK: - 一键自动下载安装 Mole
 
     func installMoleAutomatically(configStore: ConfigStore, autoScanAfterInstall: Bool = true) {
-        cancelAll()
+        cancel(slot: .installMole)
         clearAllConfirmations()
-        moleLiveLog = ""
+        logStore.clear()
         phase = .installing(status: L("正在准备下载 Mole…"))
         Log.cleaner.notice("cleaner.mole.install started")
 
-        activeTask = Task { [weak self] in
+        launchTask(slot: .installMole) { [weak self] in
             guard let self else { return }
             let onStatus: @Sendable (String) -> Void = { [weak self] status in
                 Task { @MainActor [weak self] in
@@ -409,7 +1356,7 @@ final class CleanerController: ObservableObject {
             }
             let onLogLine: @Sendable (String) -> Void = { [weak self] chunk in
                 Task { @MainActor [weak self] in
-                    self?.appendMoleLog(chunk)
+                    self?.logStore.append(chunk)
                 }
             }
 
@@ -418,6 +1365,7 @@ final class CleanerController: ObservableObject {
                     onStatus: onStatus,
                     onLogLine: onLogLine
                 )
+                self.tasks[.installMole] = nil
                 guard !Task.isCancelled else { return }
                 self.moleAvailability = availability
                 if case .available(let installedPath, _) = availability,
@@ -428,20 +1376,21 @@ final class CleanerController: ObservableObject {
                 self.whitelist = self.whitelistStore.load()
                 self.purgePaths = self.purgePathsStore.load()
                 self.diskSummary = CleanerDiskSummary.current()
-                self.sidebarSelection = .module(.clean)
+                self.phase = .idle
                 Log.cleaner.notice("cleaner.mole.install succeeded")
                 if autoScanAfterInstall {
-                    self.showNotice(L("Mole 安装完成，正在预扫描可清理项…"))
-                    self.startMoleDryRun()
+                    self.sidebarSelection = .smartScan
+                    self.showNotice(L("Mole 安装完成，正在开始智能扫描…"))
+                    self.startSmartScan()
                 } else {
-                    self.phase = .idle
                     self.showNotice(L("Mole 安装完成"))
                 }
             } catch {
+                self.tasks[.installMole] = nil
                 guard !Task.isCancelled else { return }
                 self.phase = .idle
-                if !self.moleLiveLog.isEmpty {
-                    self.sidebarSelection = .terminalLog
+                if self.logStore.hasLogs {
+                    self.isLogSheetPresented = true
                 }
                 self.showNotice(L("自动下载安装 Mole 失败：%@", error.localizedDescription))
                 Log.cleaner.error("cleaner.mole.install failed: \(error.localizedDescription, privacy: .public)")
@@ -449,30 +1398,45 @@ final class CleanerController: ObservableObject {
         }
     }
 
-    // MARK: - 垃圾与缓存清理（clean）
+    // MARK: - 系统垃圾清理（clean）
 
-    func startMoleDryRun() {
+    func startMoleDryRun(switchSidebar: Bool = true) {
         guard case .available(let executablePath, _) = moleAvailability else { return }
-        cancelAll()
+        cancel(slot: .clean)
         clearAllConfirmations()
-        sidebarSelection = .module(.clean)
-        moleLiveLog = ""
+        if switchSidebar {
+            sidebarSelection = .module(.clean)
+        }
+        suppressCacheDidSet = true
         molePreview = nil
         selectedItemIDs.removeAll()
         expandedCleanGroupIDs.removeAll()
         cleanCategoryFilter = nil
+        cachedFilteredGroups = []
+        cachedSelectionStats = .empty
+        cachedRecommendedIDs.removeAll()
+        suppressCacheDidSet = false
+
         scanProgressDetail = L("正在初始化扫描…")
+        scanDiscoveredBytes = 0
         phase = .scanning
+        if case .scanning = smartScanPhase {
+            smartCleanState = .scanning
+        }
         Log.cleaner.notice("cleaner.mole.dryRun started")
 
-        activeTask = Task { [weak self] in
+        launchTask(slot: .clean) { [weak self] in
             guard let self else { return }
             let onLogLine: @Sendable (String) -> Void = { [weak self] chunk in
+                let update = MoleModuleParsers.parseCleanStreamUpdate(chunk)
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    self.appendMoleLog(chunk)
-                    if let hint = MoleModuleParsers.parseCleanProgressHint(chunk) {
+                    self.logStore.append(chunk)
+                    if let hint = update.sectionHint {
                         self.scanProgressDetail = hint
+                    }
+                    if update.discoveredBytesDelta > 0 {
+                        self.scanDiscoveredBytes += update.discoveredBytesDelta
                     }
                 }
             }
@@ -480,28 +1444,49 @@ final class CleanerController: ObservableObject {
                 let result = try await self.moleBridge.runClean(
                     executablePath: executablePath,
                     dryRun: true,
+                    taskKey: CleanerTaskSlot.clean.rawValue,
                     onLogLine: onLogLine
                 )
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled else {
+                    self.tasks[.clean] = nil
+                    return
+                }
+
+                let sortOrder = self.cleanSortOrder
                 let cleanListURL = MoleCLIBridge.defaultConfigDirectory()
                     .appendingPathComponent("clean-list.txt", isDirectory: false)
-                let parsed = MoleOutputParser.parseDryRunWithExportFile(
-                    stdout: result.output,
-                    cleanListURL: cleanListURL
-                )
-                self.molePreview = parsed
-                self.applyPreset(.recommended)
-                self.cleanCategoryFilter = nil
+                let built = await Task.detached(priority: .userInitiated) {
+                    let parsed = MoleOutputParser.parseDryRunWithExportFile(
+                        stdout: result.output,
+                        cleanListURL: cleanListURL
+                    )
+                    let recommended = Self.computeRecommendedIDs(from: parsed)
+                    let groups = CleanerItemGroup.build(from: parsed.items, sortOrder: sortOrder)
+                    return (parsed, recommended, groups)
+                }.value
+
+                self.tasks[.clean] = nil
+                guard !Task.isCancelled else { return }
+
+                self.applyPreviewResult(built.0, groups: built.2, recommendedIDs: built.1)
+                self.scanDiscoveredBytes = built.0.estimatedTotalBytes
                 self.diskSummary = CleanerDiskSummary.current()
                 self.phase = .ready
-                if result.exitCode != 0 && parsed.items.isEmpty {
-                    self.sidebarSelection = .terminalLog
+                self.smartCleanState = .done
+                self.checkSmartScanCompletion()
+
+                if result.exitCode != 0 && built.0.items.isEmpty {
+                    self.smartCleanState = .failed(L("扫描异常退出（%ld）", Int(result.exitCode)))
+                    self.checkSmartScanCompletion()
                     self.showNotice(L("Mole 预扫描退出（状态码 %ld），请查看终端日志", Int(result.exitCode)))
                 }
-                Log.cleaner.notice("cleaner.mole.dryRun finished items=\(parsed.items.count, privacy: .public) bytes=\(parsed.estimatedTotalBytes, privacy: .public)")
+                Log.cleaner.notice("cleaner.mole.dryRun finished items=\(built.0.items.count, privacy: .public) bytes=\(built.0.estimatedTotalBytes, privacy: .public)")
             } catch {
+                self.tasks[.clean] = nil
                 guard !Task.isCancelled else { return }
                 self.phase = .idle
+                self.smartCleanState = .failed(error.localizedDescription)
+                self.checkSmartScanCompletion()
                 self.showNotice(L("无法执行 Mole：%@", error.localizedDescription))
             }
         }
@@ -511,7 +1496,7 @@ final class CleanerController: ObservableObject {
         clearAllConfirmations()
         switch preset {
         case .recommended:
-            selectedItemIDs = recommendedItemIDs
+            selectedItemIDs = cachedRecommendedIDs
         case .all:
             selectedItemIDs = Set(selectableItems.map(\.id))
         case .none:
@@ -520,7 +1505,7 @@ final class CleanerController: ObservableObject {
     }
 
     func toggleItem(_ item: MolePreviewItem) {
-        guard item.path != nil, !isBusy else { return }
+        guard item.path != nil, !isCleanBusy else { return }
         clearAllConfirmations()
         if selectedItemIDs.contains(item.id) {
             selectedItemIDs.remove(item.id)
@@ -529,8 +1514,20 @@ final class CleanerController: ObservableObject {
         }
     }
 
+    func toggleSectionSelection(_ section: MolePreviewSection) {
+        guard !isCleanBusy else { return }
+        clearAllConfirmations()
+        let ids = Set(section.selectableItems.map(\.id))
+        guard !ids.isEmpty else { return }
+        if ids.isSubset(of: selectedItemIDs) {
+            selectedItemIDs.subtract(ids)
+        } else {
+            selectedItemIDs.formUnion(ids)
+        }
+    }
+
     func toggleGroupSelection(_ group: CleanerItemGroup) {
-        guard !isBusy else { return }
+        guard !isCleanBusy else { return }
         clearAllConfirmations()
         let ids = Set(group.items.compactMap { $0.path != nil ? $0.id : nil })
         guard !ids.isEmpty else { return }
@@ -562,8 +1559,9 @@ final class CleanerController: ObservableObject {
     }
 
     func requestCleanSelected(configStore: ConfigStore) {
-        guard !selectedItems.isEmpty, !isBusy else { return }
-        if !pendingCleanConfirm {
+        guard !selectedItems.isEmpty, !isCleanBusy else { return }
+        let mode = configStore.config.cleaner.deletionMode
+        if needsExplicitConfirm(mode: mode, includesTrashItems: cachedSelectionStats.includesTrashItems), !pendingCleanConfirm {
             armConfirmation { [weak self] in self?.pendingCleanConfirm = true }
             return
         }
@@ -572,7 +1570,7 @@ final class CleanerController: ObservableObject {
 
     func confirmCleanSelected(configStore: ConfigStore) {
         let targets = selectedItems
-        guard !targets.isEmpty, !isBusy else { return }
+        guard !targets.isEmpty, !isCleanBusy else { return }
         clearAllConfirmations()
         let mode = configStore.config.cleaner.deletionMode
 
@@ -584,7 +1582,7 @@ final class CleanerController: ObservableObject {
         )
         Log.cleaner.notice("cleaner.selective.clean started count=\(targets.count, privacy: .public) mode=\(mode.rawValue, privacy: .public)")
 
-        activeTask = Task { [weak self] in
+        launchTask(slot: .clean) { [weak self] in
             guard let self else { return }
             let progress: @Sendable (String, Int, Int, Int64) -> Void = { [weak self] target, completed, total, freed in
                 Task { @MainActor [weak self] in
@@ -600,9 +1598,11 @@ final class CleanerController: ObservableObject {
                 }
             }
 
-            let report = await Task.detached(priority: .utility) {
+            let report = await Task.detached(priority: .userInitiated) {
                 await MoleCLIBridge.removeSelectedItems(targets, mode: mode, onProgress: progress)
             }.value
+
+            self.tasks[.clean] = nil
 
             if report.removedItems > 0 || report.freedBytes > 0 {
                 configStore.config.cleaner.recordRun(CleanerHistoryEntry(
@@ -617,23 +1617,7 @@ final class CleanerController: ObservableObject {
                 ))
             }
 
-            // 仅从列表中移除真正删除成功的条目，失败或受保护项保留在列表中便于用户查看或处理
-            let succeededIDs = report.succeededIDs
-            if let preview = self.molePreview {
-                let remaining = preview.items.filter { !succeededIDs.contains($0.id) }
-                let remainingBytes = CleanerByteCalculator.netBytes(for: remaining)
-                if remaining.isEmpty {
-                    self.molePreview = nil
-                } else {
-                    self.molePreview = MolePreviewResult(
-                        items: remaining,
-                        estimatedTotalBytes: remainingBytes,
-                        rawOutput: preview.rawOutput,
-                        skippedSystemCount: preview.skippedSystemCount
-                    )
-                }
-            }
-            self.selectedItemIDs.subtract(succeededIDs)
+            self.pruneOverlappingModules(succeededIDs: report.succeededIDs, removedTargets: targets)
             self.diskSummary = CleanerDiskSummary.current()
             self.phase = .completed(report)
             Log.cleaner.notice("cleaner.selective.clean finished freed=\(report.freedBytes, privacy: .public) removed=\(report.removedItems, privacy: .public)")
@@ -641,27 +1625,22 @@ final class CleanerController: ObservableObject {
     }
 
     func requestPrivilegedSystemClean(configStore: ConfigStore) {
-        guard case .available = moleAvailability, !isBusy else { return }
-        if !pendingSystemCleanConfirm {
-            armConfirmation { [weak self] in self?.pendingSystemCleanConfirm = true }
-            return
-        }
         confirmPrivilegedSystemClean(configStore: configStore)
     }
 
     func confirmPrivilegedSystemClean(configStore: ConfigStore) {
-        guard case .available(let executablePath, _) = moleAvailability, !isBusy else { return }
+        guard case .available(let executablePath, _) = moleAvailability, !cleanSystemRunning else { return }
         clearAllConfirmations()
         cleanSystemRunning = true
-        appendMoleLog("\n$ sudo mo clean\n")
+        logStore.append("\n$ sudo mo clean\n")
 
-        activeTask = Task { [weak self] in
+        launchTask(slot: .cleanSystem) { [weak self] in
             guard let self else { return }
             let onLogLine: @Sendable (String) -> Void = { [weak self] chunk in
                 let filtered = Self.stripAuthSentinels(chunk)
                 guard !filtered.isEmpty else { return }
                 Task { @MainActor [weak self] in
-                    self?.appendMoleLog(filtered)
+                    self?.logStore.append(filtered)
                 }
             }
             do {
@@ -669,9 +1648,11 @@ final class CleanerController: ObservableObject {
                     executablePath: executablePath,
                     arguments: ["clean"],
                     promptMessage: L("请输入管理员密码以清理系统缓存"),
+                    taskKey: CleanerTaskSlot.cleanSystem.rawValue,
                     timeoutSeconds: 300,
                     onLogLine: onLogLine
                 )
+                self.tasks[.cleanSystem] = nil
                 guard !Task.isCancelled else { return }
                 self.cleanSystemRunning = false
 
@@ -708,8 +1689,9 @@ final class CleanerController: ObservableObject {
                 } else {
                     self.showNotice(L("系统级清理执行完成"))
                 }
-                self.startMoleDryRun()
+                self.startMoleDryRun(switchSidebar: false)
             } catch {
+                self.tasks[.cleanSystem] = nil
                 guard !Task.isCancelled else { return }
                 self.cleanSystemRunning = false
                 self.showNotice(L("无法执行 Mole：%@", error.localizedDescription))
@@ -724,6 +1706,263 @@ final class CleanerController: ObservableObject {
         } else {
             phase = .idle
         }
+    }
+
+    // MARK: - 编程语言与开发缓存（devCache）
+
+    var devCacheEcosystemSummaries: [DevCacheEcosystemSummary] {
+        DevCacheScanner.summarizeByEcosystem(devCacheItems)
+    }
+
+    var filteredDevCacheItems: [DevCacheItem] {
+        let query = devCacheSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return devCacheItems.filter { item in
+            if let filter = devCacheEcosystemFilter, item.ecosystem != filter {
+                return false
+            }
+            if devCacheOnlySelected && !selectedDevCacheIDs.contains(item.id) {
+                return false
+            }
+            if !query.isEmpty {
+                let matchesText = item.title.lowercased().contains(query)
+                    || item.subtitle.lowercased().contains(query)
+                    || item.displayPath.lowercased().contains(query)
+                    || item.path.lowercased().contains(query)
+                    || item.ecosystem.title.lowercased().contains(query)
+                if !matchesText {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+
+    var selectedDevCacheItems: [DevCacheItem] {
+        devCacheItems.filter { selectedDevCacheIDs.contains($0.id) }
+    }
+
+    var selectedDevCacheBytes: Int64 {
+        selectedDevCacheItems.reduce(0) { $0 + max(0, $1.estimatedBytes) }
+    }
+
+    var devCacheTotalBytes: Int64 {
+        devCacheItems.reduce(0) { $0 + max(0, $1.estimatedBytes) }
+    }
+
+    var devCacheRecommendedIDs: Set<String> {
+        Set(devCacheItems.compactMap { $0.recommendation == .recommended ? $0.id : nil })
+    }
+
+    var devCacheActivePreset: CleanerSelectionPreset? {
+        guard !devCacheItems.isEmpty else { return nil }
+        if selectedDevCacheIDs.isEmpty {
+            return CleanerSelectionPreset.none
+        }
+        let allIDs = Set(devCacheItems.map(\.id))
+        if selectedDevCacheIDs == allIDs {
+            return .all
+        }
+        if selectedDevCacheIDs == devCacheRecommendedIDs {
+            return .recommended
+        }
+        return nil
+    }
+
+    func selectedDevCacheCount(in summary: DevCacheEcosystemSummary) -> Int {
+        summary.items.filter { selectedDevCacheIDs.contains($0.id) }.count
+    }
+
+    func selectedDevCacheBytes(in summary: DevCacheEcosystemSummary) -> Int64 {
+        summary.items.reduce(0) { sum, item in
+            selectedDevCacheIDs.contains(item.id) ? sum + max(0, item.estimatedBytes) : sum
+        }
+    }
+
+    func scanDevCaches(switchSidebar: Bool = true) {
+        guard !isDevCacheCleaning else { return }
+        cancel(slot: .devCache)
+        clearAllConfirmations()
+        if switchSidebar {
+            sidebarSelection = .module(.devCache)
+        }
+        devCacheToken &+= 1
+        let expectedToken = devCacheToken
+        devCacheProgressDetail = L("正在扫描多语言开发缓存…")
+        devCacheDiscoveredBytes = 0
+        devCachePhase = .scanning
+        lastDevCacheReport = nil
+        if case .scanning = smartScanPhase {
+            smartDevCacheState = .scanning
+        }
+        let currentWhitelist = whitelist
+
+        launchTask(slot: .devCache) { [weak self] in
+            guard let self else { return }
+            let progress: @Sendable (String, Int64) -> Void = { [weak self] detail, discovered in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if case .scanning = self.devCachePhase {
+                        if !detail.isEmpty {
+                            self.devCacheProgressDetail = detail
+                        }
+                        self.devCacheDiscoveredBytes = discovered
+                    }
+                }
+            }
+
+            let items = await Task.detached(priority: .userInitiated) {
+                await DevCacheScanner.scan(
+                    whitelistPatterns: currentWhitelist,
+                    onProgress: progress
+                )
+            }.value
+
+            self.tasks[.devCache] = nil
+            guard !Task.isCancelled, self.devCacheToken == expectedToken else { return }
+
+            let previousAllIDs = Set(self.devCacheItems.map(\.id))
+            let newAllIDs = Set(items.map(\.id))
+            let recommended = Set(items.compactMap { $0.recommendation == .recommended ? $0.id : nil })
+
+            self.devCacheItems = items
+            if !self.devCacheHasScanned {
+                self.selectedDevCacheIDs = recommended
+            } else {
+                let kept = self.selectedDevCacheIDs.intersection(newAllIDs)
+                let newlyDiscoveredRecommended = recommended.subtracting(previousAllIDs)
+                self.selectedDevCacheIDs = kept.union(newlyDiscoveredRecommended)
+            }
+            if let filter = self.devCacheEcosystemFilter, !items.contains(where: { $0.ecosystem == filter }) {
+                self.devCacheEcosystemFilter = nil
+            }
+
+            self.devCacheDiscoveredBytes = items.reduce(0) { $0 + max(0, $1.estimatedBytes) }
+            self.devCacheHasScanned = true
+            self.devCachePhase = .ready
+            self.smartDevCacheState = .done
+            self.checkSmartScanCompletion()
+            Log.cleaner.notice("cleaner.devCache.scan finished items=\(items.count, privacy: .public) bytes=\(self.devCacheDiscoveredBytes, privacy: .public)")
+        }
+    }
+
+    func toggleDevCacheItem(_ item: DevCacheItem) {
+        guard !isDevCacheBusy else { return }
+        clearAllConfirmations()
+        if selectedDevCacheIDs.contains(item.id) {
+            selectedDevCacheIDs.remove(item.id)
+        } else {
+            selectedDevCacheIDs.insert(item.id)
+        }
+    }
+
+    func toggleDevCacheEcosystem(_ summary: DevCacheEcosystemSummary) {
+        guard !isDevCacheBusy else { return }
+        clearAllConfirmations()
+        let ids = Set(summary.items.map(\.id))
+        guard !ids.isEmpty else { return }
+        if ids.isSubset(of: selectedDevCacheIDs) {
+            selectedDevCacheIDs.subtract(ids)
+        } else {
+            selectedDevCacheIDs.formUnion(ids)
+        }
+    }
+
+    func applyDevCachePreset(_ preset: CleanerSelectionPreset) {
+        guard !isDevCacheBusy else { return }
+        clearAllConfirmations()
+        switch preset {
+        case .recommended:
+            selectedDevCacheIDs = devCacheRecommendedIDs
+        case .all:
+            selectedDevCacheIDs = Set(devCacheItems.map(\.id))
+        case .none:
+            selectedDevCacheIDs.removeAll()
+        }
+    }
+
+    func selectAllDevCachesInCurrentFilter() {
+        guard !isDevCacheBusy else { return }
+        clearAllConfirmations()
+        selectedDevCacheIDs.formUnion(filteredDevCacheItems.map(\.id))
+    }
+
+    func deselectAllDevCachesInCurrentFilter() {
+        guard !isDevCacheBusy else { return }
+        clearAllConfirmations()
+        selectedDevCacheIDs.subtract(filteredDevCacheItems.map(\.id))
+    }
+
+    func requestCleanDevCaches(configStore: ConfigStore) {
+        guard !selectedDevCacheItems.isEmpty, !isDevCacheBusy else { return }
+        let mode = configStore.config.cleaner.deletionMode
+        if needsExplicitConfirm(mode: mode, includesTrashItems: false), !pendingDevCacheConfirm {
+            armConfirmation { [weak self] in self?.pendingDevCacheConfirm = true }
+            return
+        }
+        confirmCleanDevCaches(configStore: configStore)
+    }
+
+    func confirmCleanDevCaches(configStore: ConfigStore) {
+        let targets = selectedDevCacheItems
+        guard !targets.isEmpty, !isDevCacheBusy else { return }
+        clearAllConfirmations()
+        let mode = configStore.config.cleaner.deletionMode
+        let previewTargets = targets.map { $0.toPreviewItem() }
+
+        devCachePhase = .cleaning(
+            currentTarget: targets.first?.title ?? "",
+            completed: 0,
+            total: previewTargets.count,
+            freedBytes: 0
+        )
+        Log.cleaner.notice("cleaner.devCache.clean started count=\(previewTargets.count, privacy: .public) mode=\(mode.rawValue, privacy: .public)")
+
+        launchTask(slot: .devCache) { [weak self] in
+            guard let self else { return }
+            let progress: @Sendable (String, Int, Int, Int64) -> Void = { [weak self] target, completed, total, freed in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if case .cleaning = self.devCachePhase {
+                        self.devCachePhase = .cleaning(
+                            currentTarget: target,
+                            completed: completed,
+                            total: total,
+                            freedBytes: freed
+                        )
+                    }
+                }
+            }
+
+            let report = await Task.detached(priority: .userInitiated) {
+                await MoleCLIBridge.removeSelectedItems(previewTargets, mode: mode, onProgress: progress)
+            }.value
+
+            self.tasks[.devCache] = nil
+            self.pruneOverlappingModules(succeededIDs: report.succeededIDs, removedTargets: previewTargets)
+
+            if report.removedItems > 0 || report.freedBytes > 0 {
+                configStore.config.cleaner.recordRun(CleanerHistoryEntry(
+                    id: UUID().uuidString,
+                    date: report.finishedAt,
+                    module: CleanerModule.devCache.rawValue,
+                    summary: L("语言缓存清理（%ld 项）", report.removedItems),
+                    removedItems: report.removedItems,
+                    freedBytes: report.freedBytes,
+                    failedCount: report.failedItems.count,
+                    deletionMode: mode
+                ))
+            }
+
+            self.diskSummary = CleanerDiskSummary.current()
+            self.lastDevCacheReport = report
+            self.devCachePhase = .completed(report)
+            Log.cleaner.notice("cleaner.devCache.clean finished freed=\(report.freedBytes, privacy: .public) removed=\(report.removedItems, privacy: .public)")
+        }
+    }
+
+    func returnToDevCacheList() {
+        sidebarSelection = .module(.devCache)
+        devCachePhase = devCacheHasScanned ? .ready : .idle
     }
 
     // MARK: - 应用彻底卸载（uninstall）
@@ -747,63 +1986,123 @@ final class CleanerController: ObservableObject {
         selectedUninstallItems.reduce(0) { $0 + max(0, $1.estimatedBytes) }
     }
 
-    func loadInstalledApps() {
-        guard case .available(let executablePath, _) = moleAvailability, !isBusy else { return }
+    func loadInstalledApps(forceRefresh: Bool = false) {
+        guard !uninstallCleaning else { return }
         clearAllConfirmations()
-        uninstallLoadingList = true
         lastUninstallReport = nil
+        cancel(slot: .uninstallList)
 
-        activeTask = Task { [weak self] in
+        let hadApps = !installedApps.isEmpty
+        if !hadApps || forceRefresh {
+            uninstallLoadingList = true
+        }
+
+        launchTask(slot: .uninstallList) { [weak self] in
             guard let self else { return }
-            do {
-                let apps = try await self.moleBridge.runUninstallList(executablePath: executablePath)
-                guard !Task.isCancelled else { return }
-                self.installedApps = apps
-                self.uninstallLoadingList = false
-                if let current = self.selectedAppForUninstall,
-                   !apps.contains(where: { $0.path == current.path })
-                {
-                    self.selectedAppForUninstall = nil
-                    self.uninstallPlan = nil
-                    self.selectedUninstallFileIDs.removeAll()
+
+            // 1. 先用纯 Swift 极速扫描秒出本地应用列表（~20ms）
+            if self.installedApps.isEmpty {
+                let fastApps = await Task.detached(priority: .userInitiated) {
+                    FastAppEnumerator.scan()
+                }.value
+                guard !Task.isCancelled else {
+                    self.tasks[.uninstallList] = nil
+                    return
                 }
+                if !fastApps.isEmpty {
+                    self.installedApps = fastApps
+                }
+            }
+
+            // 2. 后台调用 `mo uninstall --list` 补齐体积、Homebrew 来源与准确 uninstallName
+            guard case .available(let executablePath, _) = self.moleAvailability else {
+                self.uninstallLoadingList = false
+                self.tasks[.uninstallList] = nil
+                return
+            }
+
+            do {
+                let apps = try await self.moleBridge.runUninstallList(
+                    executablePath: executablePath,
+                    taskKey: CleanerTaskSlot.uninstallList.rawValue
+                )
+                self.tasks[.uninstallList] = nil
+                guard !Task.isCancelled else { return }
+                if !apps.isEmpty {
+                    self.installedApps = apps
+                    if let current = self.selectedAppForUninstall {
+                        if let updated = apps.first(where: {
+                            CleanerByteCalculator.standardizedPath($0.path) == CleanerByteCalculator.standardizedPath(current.path)
+                        }) {
+                            self.selectedAppForUninstall = updated
+                        } else {
+                            self.selectedAppForUninstall = nil
+                            self.uninstallPlan = nil
+                            self.selectedUninstallFileIDs.removeAll()
+                        }
+                    }
+                }
+                self.uninstallLoadingList = false
             } catch {
+                self.tasks[.uninstallList] = nil
                 guard !Task.isCancelled else { return }
                 self.uninstallLoadingList = false
-                self.showNotice(L("加载已安装应用列表失败：%@", error.localizedDescription))
+                if self.installedApps.isEmpty {
+                    self.showNotice(L("加载已安装应用列表失败：%@", error.localizedDescription))
+                }
             }
         }
     }
 
     func selectAppForUninstall(_ app: MoleInstalledApp) {
-        guard case .available(let executablePath, _) = moleAvailability, !isBusy else { return }
+        guard !uninstallCleaning else { return }
         clearAllConfirmations()
+
+        let cacheKey = CleanerByteCalculator.standardizedPath(app.path)
         selectedAppForUninstall = app
+        lastUninstallReport = nil
+
+        if let cached = uninstallPlanCache[cacheKey] {
+            cancel(slot: .uninstallPlan)
+            uninstallLoadingPlan = false
+            uninstallPlan = cached
+            applyUninstallSelectionPreset()
+            return
+        }
+
+        guard case .available(let executablePath, _) = moleAvailability else { return }
+
+        cancel(slot: .uninstallPlan)
+        uninstallPlanToken &+= 1
+        let expectedToken = uninstallPlanToken
         uninstallPlan = nil
         selectedUninstallFileIDs.removeAll()
-        lastUninstallReport = nil
         uninstallLoadingPlan = true
-        appendMoleLog("\n$ mo uninstall --dry-run --with-data \(app.uninstallName)\n")
+        logStore.append("\n$ mo uninstall --dry-run --with-data \(app.uninstallName)\n")
 
-        activeTask = Task { [weak self] in
+        launchTask(slot: .uninstallPlan) { [weak self] in
             guard let self else { return }
             let onLogLine: @Sendable (String) -> Void = { [weak self] chunk in
                 Task { @MainActor [weak self] in
-                    self?.appendMoleLog(chunk)
+                    self?.logStore.append(chunk)
                 }
             }
             do {
                 let plan = try await self.moleBridge.runUninstallDryRun(
                     executablePath: executablePath,
                     app: app,
+                    taskKey: CleanerTaskSlot.uninstallPlan.rawValue,
                     onLogLine: onLogLine
                 )
-                guard !Task.isCancelled else { return }
+                self.tasks[.uninstallPlan] = nil
+                guard !Task.isCancelled, self.uninstallPlanToken == expectedToken else { return }
+                self.uninstallPlanCache[cacheKey] = plan
                 self.uninstallPlan = plan
                 self.applyUninstallSelectionPreset()
                 self.uninstallLoadingPlan = false
             } catch {
-                guard !Task.isCancelled else { return }
+                self.tasks[.uninstallPlan] = nil
+                guard !Task.isCancelled, self.uninstallPlanToken == expectedToken else { return }
                 self.uninstallLoadingPlan = false
                 self.showNotice(L("扫描应用关联文件失败：%@", error.localizedDescription))
             }
@@ -828,7 +2127,7 @@ final class CleanerController: ObservableObject {
     }
 
     func toggleUninstallFile(_ item: MoleUninstallFileItem) {
-        guard !isBusy else { return }
+        guard !uninstallCleaning else { return }
         clearAllConfirmations()
         if selectedUninstallFileIDs.contains(item.id) {
             selectedUninstallFileIDs.remove(item.id)
@@ -838,34 +2137,39 @@ final class CleanerController: ObservableObject {
     }
 
     func isAppRunning(_ app: MoleInstalledApp) -> Bool {
-        runningApplications(for: app).contains { !$0.isTerminated }
+        isAppBundleRunning(path: app.path, bundleID: app.bundleID)
     }
 
     func quitRunningApp(_ app: MoleInstalledApp) {
-        let running = runningApplications(for: app)
-        for instance in running {
-            instance.terminate()
-        }
-        showNotice(L("已向 %@ 发送退出请求", app.name))
+        terminateApp(path: app.path, bundleID: app.bundleID, displayName: app.name)
     }
 
-    private func runningApplications(for app: MoleInstalledApp) -> [NSRunningApplication] {
-        let stdAppPath = CleanerByteCalculator.standardizedPath(app.path)
-        return NSWorkspace.shared.runningApplications.filter { running in
-            if !app.bundleID.isEmpty, app.bundleID != "unknown",
-               running.bundleIdentifier?.caseInsensitiveCompare(app.bundleID) == .orderedSame
-            {
-                return true
-            }
-            if let bundlePath = running.bundleURL?.path {
-                return CleanerByteCalculator.standardizedPath(bundlePath) == stdAppPath
-            }
-            return false
+    func isAppBundleRunning(path: String, bundleID: String?) -> Bool {
+        let stdPath = CleanerByteCalculator.standardizedPath(path)
+        if runningAppPaths.contains(stdPath) {
+            return true
         }
+        if let bundleID, !bundleID.isEmpty, bundleID != "unknown" {
+            return runningAppBundleIDs.contains(bundleID.lowercased())
+        }
+        return false
+    }
+
+    private func terminateApp(path: String, bundleID: String?, displayName: String) {
+        let stdAppPath = CleanerByteCalculator.standardizedPath(path)
+        let targetBundle = (bundleID?.isEmpty == false && bundleID != "unknown") ? bundleID?.lowercased() : nil
+        for running in NSWorkspace.shared.runningApplications where !running.isTerminated {
+            let idMatch = targetBundle != nil && running.bundleIdentifier?.lowercased() == targetBundle
+            let pathMatch = running.bundleURL.map { CleanerByteCalculator.standardizedPath($0.path) == stdAppPath } ?? false
+            if idMatch || pathMatch {
+                running.terminate()
+            }
+        }
+        showNotice(L("已向 %@ 发送退出请求", displayName))
     }
 
     func requestUninstallSelected(configStore: ConfigStore) {
-        guard !selectedUninstallItems.isEmpty, !isBusy else { return }
+        guard !selectedUninstallItems.isEmpty, !uninstallCleaning else { return }
         if !pendingUninstallConfirm {
             armConfirmation { [weak self] in self?.pendingUninstallConfirm = true }
             return
@@ -876,7 +2180,7 @@ final class CleanerController: ObservableObject {
     func confirmUninstallSelected(configStore: ConfigStore) {
         guard let app = selectedAppForUninstall else { return }
         let chosen = selectedUninstallItems
-        guard !chosen.isEmpty, !isBusy else { return }
+        guard !chosen.isEmpty, !uninstallCleaning else { return }
         clearAllConfirmations()
         let mode = configStore.config.cleaner.deletionMode
 
@@ -895,7 +2199,7 @@ final class CleanerController: ObservableObject {
             )
         }
 
-        activeTask = Task { [weak self] in
+        launchTask(slot: .uninstallClean) { [weak self] in
             guard let self else { return }
             let progress: @Sendable (String, Int, Int, Int64) -> Void = { [weak self] target, _, _, _ in
                 Task { @MainActor [weak self] in
@@ -903,7 +2207,7 @@ final class CleanerController: ObservableObject {
                 }
             }
 
-            var report = await Task.detached(priority: .utility) {
+            var report = await Task.detached(priority: .userInitiated) {
                 await MoleCLIBridge.removeSelectedItems(
                     previewTargets,
                     mode: mode,
@@ -931,13 +2235,15 @@ final class CleanerController: ObservableObject {
                         deletionMode: mode
                     )
                 } catch {
-                    // 保留原始失败信息（用户取消或系统拒绝时如实反馈）
+                    // 保留原始失败信息
                 }
             }
 
+            self.tasks[.uninstallClean] = nil
             self.uninstallCleaning = false
             self.lastUninstallReport = report
             self.diskSummary = CleanerDiskSummary.current()
+            self.uninstallPlanCache.removeValue(forKey: CleanerByteCalculator.standardizedPath(app.path))
 
             if report.removedItems > 0 || report.freedBytes > 0 {
                 configStore.config.cleaner.recordRun(CleanerHistoryEntry(
@@ -995,41 +2301,110 @@ final class CleanerController: ObservableObject {
         selectedInstallers.reduce(0) { $0 + max(0, $1.estimatedBytes) }
     }
 
-    func scanInstallers() {
-        guard case .available(let executablePath, _) = moleAvailability, !isBusy else { return }
-        cancelAll()
+    func scanInstallers(switchSidebar: Bool = true) {
+        guard !installerCleaning else { return }
+        cancel(slot: .installer)
         clearAllConfirmations()
+        if switchSidebar {
+            sidebarSelection = .module(.installer)
+        }
+        installerToken &+= 1
+        let expectedToken = installerToken
         installerScanning = true
         lastInstallerReport = nil
-        appendMoleLog("\n$ mo installer --dry-run --debug\n")
+        if case .scanning = smartScanPhase {
+            smartInstallerState = .scanning
+        }
+        let currentWhitelist = whitelist
 
-        activeTask = Task { [weak self] in
+        launchTask(slot: .installer) { [weak self] in
             guard let self else { return }
+
+            // 1. 先用原生并行扫描（~15ms）瞬间展示 .dmg / .pkg / .iso / .xip
+            let fastItems = await FastInstallerScanner.scan(whitelistPatterns: currentWhitelist)
+            guard !Task.isCancelled, self.installerToken == expectedToken else {
+                self.tasks[.installer] = nil
+                return
+            }
+            if !fastItems.isEmpty {
+                self.installerItems = fastItems
+                self.selectedInstallerIDs = Set(fastItems.map(\.id))
+                self.installerHasScanned = true
+            }
+
+            // 2. 若 Mole 已安装，后台用 `mo installer --dry-run` 补充检查安装包型 .zip 并合并
+            guard case .available(let executablePath, _) = self.moleAvailability else {
+                self.installerHasScanned = true
+                self.installerScanning = false
+                self.smartInstallerState = .done
+                self.checkSmartScanCompletion()
+                self.tasks[.installer] = nil
+                return
+            }
+
+            self.logStore.append("\n$ mo installer --dry-run --debug\n")
             let onLogLine: @Sendable (String) -> Void = { [weak self] chunk in
                 Task { @MainActor [weak self] in
-                    self?.appendMoleLog(chunk)
+                    self?.logStore.append(chunk)
                 }
             }
             do {
-                let items = try await self.moleBridge.runInstallerDryRun(
+                let moleItems = try await self.moleBridge.runInstallerDryRun(
                     executablePath: executablePath,
+                    taskKey: CleanerTaskSlot.installer.rawValue,
                     onLogLine: onLogLine
                 )
-                guard !Task.isCancelled else { return }
-                self.installerItems = items
-                self.selectedInstallerIDs = Set(items.map(\.id))
+                self.tasks[.installer] = nil
+                guard !Task.isCancelled, self.installerToken == expectedToken else { return }
+
+                let merged = Self.mergeInstallerItems(fast: fastItems, mole: moleItems)
+                let existingIDs = Set(self.installerItems.map(\.id))
+                self.installerItems = merged
+                if !self.installerHasScanned {
+                    self.selectedInstallerIDs = Set(merged.map(\.id))
+                } else {
+                    let newlyDiscovered = Set(merged.map(\.id)).subtracting(existingIDs)
+                    self.selectedInstallerIDs.formUnion(newlyDiscovered)
+                    self.selectedInstallerIDs.formIntersection(Set(merged.map(\.id)))
+                }
                 self.installerHasScanned = true
                 self.installerScanning = false
+                self.smartInstallerState = .done
+                self.checkSmartScanCompletion()
             } catch {
-                guard !Task.isCancelled else { return }
+                self.tasks[.installer] = nil
+                guard !Task.isCancelled, self.installerToken == expectedToken else { return }
+                self.installerHasScanned = true
                 self.installerScanning = false
-                self.showNotice(L("扫描旧安装包失败：%@", error.localizedDescription))
+                if !fastItems.isEmpty {
+                    self.smartInstallerState = .done
+                } else {
+                    self.smartInstallerState = .failed(error.localizedDescription)
+                    self.showNotice(L("扫描旧安装包失败：%@", error.localizedDescription))
+                }
+                self.checkSmartScanCompletion()
             }
         }
     }
 
+    private static func mergeInstallerItems(fast: [MoleInstallerItem], mole: [MoleInstallerItem]) -> [MoleInstallerItem] {
+        var byPath: [String: MoleInstallerItem] = [:]
+        for item in fast {
+            byPath[item.path] = item
+        }
+        for item in mole {
+            byPath[item.path] = item
+        }
+        return byPath.values.sorted { lhs, rhs in
+            if lhs.estimatedBytes != rhs.estimatedBytes {
+                return lhs.estimatedBytes > rhs.estimatedBytes
+            }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }
+    }
+
     func toggleInstallerItem(_ item: MoleInstallerItem) {
-        guard !isBusy else { return }
+        guard !installerCleaning else { return }
         clearAllConfirmations()
         if selectedInstallerIDs.contains(item.id) {
             selectedInstallerIDs.remove(item.id)
@@ -1049,8 +2424,9 @@ final class CleanerController: ObservableObject {
     }
 
     func requestCleanInstallers(configStore: ConfigStore) {
-        guard !selectedInstallers.isEmpty, !isBusy else { return }
-        if !pendingInstallerConfirm {
+        guard !selectedInstallers.isEmpty, !isInstallerBusy else { return }
+        let mode = configStore.config.cleaner.deletionMode
+        if needsExplicitConfirm(mode: mode, includesTrashItems: false), !pendingInstallerConfirm {
             armConfirmation { [weak self] in self?.pendingInstallerConfirm = true }
             return
         }
@@ -1059,7 +2435,7 @@ final class CleanerController: ObservableObject {
 
     func confirmCleanInstallers(configStore: ConfigStore) {
         let targets = selectedInstallers
-        guard !targets.isEmpty, !isBusy else { return }
+        guard !targets.isEmpty, !isInstallerBusy else { return }
         clearAllConfirmations()
         let mode = configStore.config.cleaner.deletionMode
         installerCleaning = true
@@ -1068,12 +2444,17 @@ final class CleanerController: ObservableObject {
             MolePreviewItem(id: $0.id, section: "installer", title: $0.name, path: $0.path, sizeText: $0.sizeText, estimatedBytes: $0.estimatedBytes)
         }
 
-        activeTask = Task { [weak self] in
+        launchTask(slot: .installer) { [weak self] in
             guard let self else { return }
-            let report = await Task.detached(priority: .utility) {
-                await MoleCLIBridge.removeSelectedItems(previewTargets, mode: mode)
+            let report = await Task.detached(priority: .userInitiated) {
+                await MoleCLIBridge.removeSelectedItems(
+                    previewTargets,
+                    mode: mode,
+                    policy: .explicitUserFile
+                )
             }.value
 
+            self.tasks[.installer] = nil
             self.installerCleaning = false
             self.lastInstallerReport = report
             self.installerItems.removeAll { report.succeededIDs.contains($0.id) }
@@ -1097,13 +2478,52 @@ final class CleanerController: ObservableObject {
 
     // MARK: - 项目构建产物（purge）
 
+    var purgeTotalBytes: Int64 {
+        purgeItems.reduce(0) { $0 + max(0, $1.estimatedBytes) }
+    }
+
+    var purgeEcosystemCounts: [(ecosystem: ProjectArtifactEcosystem, count: Int, bytes: Int64)] {
+        var bucket: [ProjectArtifactEcosystem: (count: Int, bytes: Int64)] = [:]
+        for item in purgeItems {
+            let current = bucket[item.ecosystem] ?? (0, 0)
+            bucket[item.ecosystem] = (current.count + 1, current.bytes + max(0, item.estimatedBytes))
+        }
+        return bucket.map { ($0.key, $0.value.count, $0.value.bytes) }
+            .sorted { lhs, rhs in
+                if lhs.bytes != rhs.bytes {
+                    return lhs.bytes > rhs.bytes
+                }
+                return lhs.ecosystem.title < rhs.ecosystem.title
+            }
+    }
+
+    var purgeStaleItemIDs: Set<String> {
+        Set(purgeItems.compactMap { ($0.ageDays ?? 0) >= 7 ? $0.id : nil })
+    }
+
+    var purgeWorktreeItemIDs: Set<String> {
+        Set(purgeItems.compactMap { $0.isWorktree ? $0.id : nil })
+    }
+
     var filteredPurgeItems: [MolePurgeItem] {
         let query = purgeSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !query.isEmpty else { return purgeItems }
-        return purgeItems.filter {
-            $0.projectName.lowercased().contains(query)
-                || $0.artifactKind.lowercased().contains(query)
-                || $0.displayPath.lowercased().contains(query)
+        return purgeItems.filter { item in
+            if let filter = purgeEcosystemFilter, item.ecosystem != filter {
+                return false
+            }
+            if purgeOnlySelected && !selectedPurgeIDs.contains(item.id) {
+                return false
+            }
+            if !query.isEmpty {
+                let matches = item.projectName.lowercased().contains(query)
+                    || item.artifactKind.lowercased().contains(query)
+                    || item.displayPath.lowercased().contains(query)
+                    || item.ecosystem.title.lowercased().contains(query)
+                if !matches {
+                    return false
+                }
+            }
+            return true
         }
     }
 
@@ -1146,41 +2566,63 @@ final class CleanerController: ObservableObject {
         }
     }
 
-    func scanPurge() {
-        guard case .available(let executablePath, _) = moleAvailability, !isBusy else { return }
-        cancelAll()
+    func scanPurge(switchSidebar: Bool = true) {
+        guard !purgeCleaning else { return }
+        cancel(slot: .purge)
         clearAllConfirmations()
+        loadPurgePaths()
+        if switchSidebar {
+            sidebarSelection = .module(.purge)
+        }
+        purgeToken &+= 1
+        let expectedToken = purgeToken
         purgeScanning = true
+        purgeProgressDetail = L("正在搜索项目目录与 Git Worktree…")
+        purgeDiscoveredBytes = 0
         lastPurgeReport = nil
-        appendMoleLog("\n$ mo purge --dry-run\n")
 
-        activeTask = Task { [weak self] in
+        let scanRoots = effectivePurgePathsDisplay
+        let currentWhitelist = whitelist
+
+        launchTask(slot: .purge) { [weak self] in
             guard let self else { return }
-            let onLogLine: @Sendable (String) -> Void = { [weak self] chunk in
+            let progress: @Sendable (String, Int64) -> Void = { [weak self] detail, discovered in
                 Task { @MainActor [weak self] in
-                    self?.appendMoleLog(chunk)
+                    guard let self, self.purgeScanning else { return }
+                    if !detail.isEmpty {
+                        self.purgeProgressDetail = detail
+                    }
+                    self.purgeDiscoveredBytes = discovered
                 }
             }
-            do {
-                let items = try await self.moleBridge.runPurgeDryRun(
-                    executablePath: executablePath,
-                    onLogLine: onLogLine
+
+            let items = await Task.detached(priority: .userInitiated) {
+                await ProjectArtifactScanner.scan(
+                    roots: scanRoots,
+                    whitelistPatterns: currentWhitelist,
+                    minBytes: 256 * 1024,
+                    onProgress: progress
                 )
-                guard !Task.isCancelled else { return }
-                self.purgeItems = items
-                self.selectedPurgeIDs.removeAll()
-                self.purgeHasScanned = true
-                self.purgeScanning = false
-            } catch {
-                guard !Task.isCancelled else { return }
-                self.purgeScanning = false
-                self.showNotice(L("扫描项目构建产物失败：%@", error.localizedDescription))
+            }.value
+
+            self.tasks[.purge] = nil
+            guard !Task.isCancelled, self.purgeToken == expectedToken else { return }
+
+            let validIDs = Set(items.map(\.id))
+            self.purgeItems = items
+            self.selectedPurgeIDs.formIntersection(validIDs)
+            if let filter = self.purgeEcosystemFilter, !items.contains(where: { $0.ecosystem == filter }) {
+                self.purgeEcosystemFilter = nil
             }
+            self.purgeDiscoveredBytes = items.reduce(0) { $0 + max(0, $1.estimatedBytes) }
+            self.purgeHasScanned = true
+            self.purgeScanning = false
+            Log.cleaner.notice("cleaner.purge.scan finished items=\(items.count, privacy: .public) bytes=\(self.purgeDiscoveredBytes, privacy: .public)")
         }
     }
 
     func togglePurgeItem(_ item: MolePurgeItem) {
-        guard !isBusy else { return }
+        guard !isPurgeBusy else { return }
         clearAllConfirmations()
         if selectedPurgeIDs.contains(item.id) {
             selectedPurgeIDs.remove(item.id)
@@ -1199,9 +2641,30 @@ final class CleanerController: ObservableObject {
         selectedPurgeIDs.subtract(filteredPurgeItems.map(\.id))
     }
 
+    func selectStalePurgeItems() {
+        clearAllConfirmations()
+        let stale = purgeStaleItemIDs
+        if selectedPurgeIDs == stale {
+            selectedPurgeIDs.removeAll()
+        } else {
+            selectedPurgeIDs = stale
+        }
+    }
+
+    func selectWorktreePurgeItems() {
+        clearAllConfirmations()
+        let worktrees = purgeWorktreeItemIDs
+        if selectedPurgeIDs == worktrees {
+            selectedPurgeIDs.removeAll()
+        } else {
+            selectedPurgeIDs = worktrees
+        }
+    }
+
     func requestCleanPurge(configStore: ConfigStore) {
-        guard !selectedPurgeTargets.isEmpty, !isBusy else { return }
-        if !pendingPurgeConfirm {
+        guard !selectedPurgeTargets.isEmpty, !isPurgeBusy else { return }
+        let mode = configStore.config.cleaner.deletionMode
+        if needsExplicitConfirm(mode: mode, includesTrashItems: false), !pendingPurgeConfirm {
             armConfirmation { [weak self] in self?.pendingPurgeConfirm = true }
             return
         }
@@ -1210,25 +2673,48 @@ final class CleanerController: ObservableObject {
 
     func confirmCleanPurge(configStore: ConfigStore) {
         let targets = selectedPurgeTargets
-        guard !targets.isEmpty, !isBusy else { return }
+        guard !targets.isEmpty, !isPurgeBusy else { return }
         clearAllConfirmations()
         let mode = configStore.config.cleaner.deletionMode
-        purgeCleaning = true
-
         let previewTargets = targets.map {
             MolePreviewItem(id: $0.id, section: "purge", title: "\($0.projectName)/\($0.artifactKind)", path: $0.path, sizeText: $0.sizeText, estimatedBytes: $0.estimatedBytes)
         }
 
-        activeTask = Task { [weak self] in
+        purgeCleaning = true
+        purgeCleanTarget = previewTargets.first?.title ?? ""
+        purgeCleanCompleted = 0
+        purgeCleanTotal = previewTargets.count
+        purgeCleanFreedBytes = 0
+        Log.cleaner.notice("cleaner.purge.clean started count=\(previewTargets.count, privacy: .public) mode=\(mode.rawValue, privacy: .public)")
+
+        launchTask(slot: .purge) { [weak self] in
             guard let self else { return }
-            let report = await Task.detached(priority: .utility) {
-                await MoleCLIBridge.removeSelectedItems(previewTargets, mode: mode)
+            let progress: @Sendable (String, Int, Int, Int64) -> Void = { [weak self] target, completed, total, freed in
+                Task { @MainActor [weak self] in
+                    guard let self, self.purgeCleaning else { return }
+                    self.purgeCleanTarget = target
+                    self.purgeCleanCompleted = completed
+                    self.purgeCleanTotal = total
+                    self.purgeCleanFreedBytes = freed
+                }
+            }
+
+            let report = await Task.detached(priority: .userInitiated) {
+                await MoleCLIBridge.removeSelectedItems(previewTargets, mode: mode, onProgress: progress)
             }.value
 
+            self.tasks[.purge] = nil
             self.purgeCleaning = false
+            self.purgeCleanTarget = ""
+            self.purgeCleanCompleted = 0
+            self.purgeCleanTotal = 0
+            self.purgeCleanFreedBytes = 0
             self.lastPurgeReport = report
             self.purgeItems.removeAll { report.succeededIDs.contains($0.id) }
             self.selectedPurgeIDs.subtract(report.succeededIDs)
+            if let filter = self.purgeEcosystemFilter, !self.purgeItems.contains(where: { $0.ecosystem == filter }) {
+                self.purgeEcosystemFilter = nil
+            }
             self.diskSummary = CleanerDiskSummary.current()
 
             if report.removedItems > 0 || report.freedBytes > 0 {
@@ -1243,45 +2729,934 @@ final class CleanerController: ObservableObject {
                     deletionMode: mode
                 ))
             }
+            Log.cleaner.notice("cleaner.purge.clean finished freed=\(report.freedBytes, privacy: .public) removed=\(report.removedItems, privacy: .public)")
         }
     }
 
-    // MARK: - 磁盘空间分析（analyze）
+    // MARK: - 聊天软件清理（chat）
 
-    func runAnalyzeOverview() {
-        runAnalyze(path: nil)
+    var chatTotalBytes: Int64 {
+        chatItems.reduce(0) { $0 + max(0, $1.estimatedBytes) }
     }
 
-    func runAnalyze(path: String?) {
-        guard case .available(let executablePath, _) = moleAvailability, !isBusy else { return }
-        cancelAll()
+    var chatAppSummaries: [ChatAppSummary] {
+        ChatAppCleanerScanner.summarizeByApp(chatItems, restrictedApps: chatRestrictedApps)
+    }
+
+    var filteredChatItems: [ChatCacheItem] {
+        let query = chatSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return chatItems.filter { item in
+            if let filter = chatAppFilter, item.app != filter {
+                return false
+            }
+            if chatOnlySelected && !selectedChatItemIDs.contains(item.id) {
+                return false
+            }
+            if !query.isEmpty {
+                let matches = item.title.lowercased().contains(query)
+                    || item.subtitle.lowercased().contains(query)
+                    || item.displayPath.lowercased().contains(query)
+                    || item.app.title.lowercased().contains(query)
+                if !matches {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+
+    var selectedChatItems: [ChatCacheItem] {
+        chatItems.filter { selectedChatItemIDs.contains($0.id) }
+    }
+
+    var selectedChatBytes: Int64 {
+        selectedChatItems.reduce(0) { $0 + max(0, $1.estimatedBytes) }
+    }
+
+    var chatRecommendedIDs: Set<String> {
+        Set(chatItems.compactMap { $0.recommendation == .recommended ? $0.id : nil })
+    }
+
+    var chatActivePreset: CleanerSelectionPreset? {
+        guard !chatItems.isEmpty else { return nil }
+        if selectedChatItemIDs.isEmpty { return CleanerSelectionPreset.none }
+        let allIDs = Set(chatItems.map(\.id))
+        if selectedChatItemIDs == allIDs { return .all }
+        if selectedChatItemIDs == chatRecommendedIDs { return .recommended }
+        return nil
+    }
+
+    func selectedChatCount(in summary: ChatAppSummary) -> Int {
+        summary.items.filter { selectedChatItemIDs.contains($0.id) }.count
+    }
+
+    func isChatAppRunning(_ app: ChatAppKind) -> Bool {
+        app.bundleIDs.contains { runningAppBundleIDs.contains($0) }
+    }
+
+    func quitChatApp(_ app: ChatAppKind) {
+        let targets = Set(app.bundleIDs)
+        for running in NSWorkspace.shared.runningApplications where !running.isTerminated {
+            if let bid = running.bundleIdentifier?.lowercased(), targets.contains(bid) {
+                running.terminate()
+            }
+        }
+        showNotice(L("已向 %@ 发送退出请求", app.title))
+    }
+
+    func scanChatCaches(switchSidebar: Bool = true) {
+        guard !isChatCleaning else { return }
+        cancel(slot: .chat)
         clearAllConfirmations()
+        if switchSidebar {
+            sidebarSelection = .module(.chat)
+        }
+        chatToken &+= 1
+        let expectedToken = chatToken
+        chatProgressDetail = L("正在扫描微信、企微、QQ、钉钉、飞书缓存…")
+        chatDiscoveredBytes = 0
+        chatPhase = .scanning
+        lastChatReport = nil
+        let currentWhitelist = whitelist
+
+        launchTask(slot: .chat) { [weak self] in
+            guard let self else { return }
+            let progress: @Sendable (String, Int64) -> Void = { [weak self] detail, bytes in
+                Task { @MainActor [weak self] in
+                    guard let self, case .scanning = self.chatPhase else { return }
+                    if !detail.isEmpty { self.chatProgressDetail = detail }
+                    self.chatDiscoveredBytes = bytes
+                }
+            }
+
+            let result = await Task.detached(priority: .userInitiated) {
+                await ChatAppCleanerScanner.scan(
+                    whitelistPatterns: currentWhitelist,
+                    onProgress: progress
+                )
+            }.value
+
+            self.tasks[.chat] = nil
+            guard !Task.isCancelled, self.chatToken == expectedToken else { return }
+
+            let previousAllIDs = Set(self.chatItems.map(\.id))
+            let newAllIDs = Set(result.items.map(\.id))
+            let recommended = Set(result.items.compactMap { $0.recommendation == .recommended ? $0.id : nil })
+
+            self.chatItems = result.items
+            self.chatRestrictedApps = result.restrictedApps
+            if !self.chatHasScanned {
+                self.selectedChatItemIDs = recommended
+            } else {
+                let kept = self.selectedChatItemIDs.intersection(newAllIDs)
+                let addedRecommended = recommended.subtracting(previousAllIDs)
+                self.selectedChatItemIDs = kept.union(addedRecommended)
+            }
+            if let filter = self.chatAppFilter,
+               !result.items.contains(where: { $0.app == filter }) && !result.restrictedApps.contains(filter)
+            {
+                self.chatAppFilter = nil
+            }
+            self.chatDiscoveredBytes = result.items.reduce(0) { $0 + max(0, $1.estimatedBytes) }
+            self.chatHasScanned = true
+            self.chatPhase = .ready
+            self.hasFullDiskAccess = Permissions.hasFullDiskAccess
+            Log.cleaner.notice("cleaner.chat.scan finished items=\(result.items.count, privacy: .public) restricted=\(result.restrictedApps.count, privacy: .public)")
+        }
+    }
+
+    func toggleChatItem(_ item: ChatCacheItem) {
+        guard !isChatBusy else { return }
+        clearAllConfirmations()
+        if selectedChatItemIDs.contains(item.id) {
+            selectedChatItemIDs.remove(item.id)
+        } else {
+            selectedChatItemIDs.insert(item.id)
+        }
+    }
+
+    func toggleChatApp(_ summary: ChatAppSummary) {
+        guard !isChatBusy else { return }
+        clearAllConfirmations()
+        let ids = Set(summary.items.map(\.id))
+        guard !ids.isEmpty else { return }
+        if ids.isSubset(of: selectedChatItemIDs) {
+            selectedChatItemIDs.subtract(ids)
+        } else {
+            selectedChatItemIDs.formUnion(ids)
+        }
+    }
+
+    func applyChatPreset(_ preset: CleanerSelectionPreset) {
+        guard !isChatBusy else { return }
+        clearAllConfirmations()
+        switch preset {
+        case .recommended: selectedChatItemIDs = chatRecommendedIDs
+        case .all: selectedChatItemIDs = Set(chatItems.map(\.id))
+        case .none: selectedChatItemIDs.removeAll()
+        }
+    }
+
+    func selectAllChatInCurrentFilter() {
+        guard !isChatBusy else { return }
+        clearAllConfirmations()
+        selectedChatItemIDs.formUnion(filteredChatItems.map(\.id))
+    }
+
+    func deselectAllChatInCurrentFilter() {
+        guard !isChatBusy else { return }
+        clearAllConfirmations()
+        selectedChatItemIDs.subtract(filteredChatItems.map(\.id))
+    }
+
+    func requestCleanChat(configStore: ConfigStore) {
+        guard !selectedChatItems.isEmpty, !isChatBusy else { return }
+        let mode = configStore.config.cleaner.deletionMode
+        if needsExplicitConfirm(mode: mode, includesTrashItems: false), !pendingChatConfirm {
+            armConfirmation { [weak self] in self?.pendingChatConfirm = true }
+            return
+        }
+        confirmCleanChat(configStore: configStore)
+    }
+
+    func confirmCleanChat(configStore: ConfigStore) {
+        let targets = selectedChatItems
+        guard !targets.isEmpty, !isChatBusy else { return }
+        clearAllConfirmations()
+        let mode = configStore.config.cleaner.deletionMode
+        let previewTargets = targets.map { $0.toPreviewItem() }
+
+        chatPhase = .cleaning(
+            currentTarget: targets.first?.title ?? "",
+            completed: 0,
+            total: previewTargets.count,
+            freedBytes: 0
+        )
+        Log.cleaner.notice("cleaner.chat.clean started count=\(previewTargets.count, privacy: .public) mode=\(mode.rawValue, privacy: .public)")
+
+        launchTask(slot: .chat) { [weak self] in
+            guard let self else { return }
+            let progress: @Sendable (String, Int, Int, Int64) -> Void = { [weak self] target, completed, total, freed in
+                Task { @MainActor [weak self] in
+                    guard let self, case .cleaning = self.chatPhase else { return }
+                    self.chatPhase = .cleaning(currentTarget: target, completed: completed, total: total, freedBytes: freed)
+                }
+            }
+
+            let report = await Task.detached(priority: .userInitiated) {
+                await MoleCLIBridge.removeSelectedItems(previewTargets, mode: mode, onProgress: progress)
+            }.value
+
+            self.tasks[.chat] = nil
+            self.chatItems.removeAll { report.succeededIDs.contains($0.id) }
+            self.selectedChatItemIDs.subtract(report.succeededIDs)
+            self.pruneOverlappingModules(succeededIDs: report.succeededIDs, removedTargets: previewTargets)
+            if let filter = self.chatAppFilter,
+               !self.chatItems.contains(where: { $0.app == filter }) && !self.chatRestrictedApps.contains(filter)
+            {
+                self.chatAppFilter = nil
+            }
+
+            if report.removedItems > 0 || report.freedBytes > 0 {
+                configStore.config.cleaner.recordRun(CleanerHistoryEntry(
+                    id: UUID().uuidString,
+                    date: report.finishedAt,
+                    module: CleanerModule.chat.rawValue,
+                    summary: L("聊天缓存清理（%ld 项）", report.removedItems),
+                    removedItems: report.removedItems,
+                    freedBytes: report.freedBytes,
+                    failedCount: report.failedItems.count,
+                    deletionMode: mode
+                ))
+            }
+
+            self.diskSummary = CleanerDiskSummary.current()
+            self.lastChatReport = report
+            self.chatPhase = .completed(report)
+            Log.cleaner.notice("cleaner.chat.clean finished freed=\(report.freedBytes, privacy: .public)")
+        }
+    }
+
+    func returnToChatList() {
+        sidebarSelection = .module(.chat)
+        chatPhase = chatHasScanned ? .ready : .idle
+    }
+
+    // MARK: - 大文件定位（largeFiles）
+
+    var largeFilesTotalBytes: Int64 {
+        largeFileItems.reduce(0) { $0 + max(0, $1.sizeBytes) }
+    }
+
+    var largeFileCategoryCounts: [(category: LargeFileCategory, count: Int, bytes: Int64)] {
+        var counts: [LargeFileCategory: (Int, Int64)] = [:]
+        for item in largeFileItems {
+            let cur = counts[item.category] ?? (0, 0)
+            counts[item.category] = (cur.0 + 1, cur.1 + item.sizeBytes)
+        }
+        return LargeFileCategory.allCases.compactMap { cat in
+            if cat == .all {
+                return (cat, largeFileItems.count, largeFilesTotalBytes)
+            }
+            guard let entry = counts[cat], entry.0 > 0 else { return nil }
+            return (cat, entry.0, entry.1)
+        }
+    }
+
+    var filteredLargeFileItems: [LargeFileItem] {
+        let query = largeFileSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered = largeFileItems.filter { item in
+            if largeFileCategoryFilter != .all && item.category != largeFileCategoryFilter {
+                return false
+            }
+            if largeFileOnlySelected && !selectedLargeFileIDs.contains(item.id) {
+                return false
+            }
+            if !query.isEmpty {
+                let matches = item.name.lowercased().contains(query) || item.displayPath.lowercased().contains(query)
+                if !matches { return false }
+            }
+            return true
+        }
+
+        switch largeFileSortOrder {
+        case .sizeDesc:
+            return filtered.sorted { lhs, rhs in
+                if lhs.sizeBytes != rhs.sizeBytes { return lhs.sizeBytes > rhs.sizeBytes }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            }
+        case .oldestFirst:
+            return filtered.sorted { lhs, rhs in
+                let lDate = lhs.modifiedAt ?? Date.distantFuture
+                let rDate = rhs.modifiedAt ?? Date.distantFuture
+                if lDate != rDate { return lDate < rDate }
+                return lhs.sizeBytes > rhs.sizeBytes
+            }
+        }
+    }
+
+    var selectedLargeFiles: [LargeFileItem] {
+        largeFileItems.filter { selectedLargeFileIDs.contains($0.id) }
+    }
+
+    var selectedLargeFilesBytes: Int64 {
+        selectedLargeFiles.reduce(0) { $0 + max(0, $1.sizeBytes) }
+    }
+
+    func setLargeFileThreshold(_ threshold: LargeFileSizeThreshold) {
+        guard threshold != largeFileThreshold, !isLargeFilesCleaning else { return }
+        largeFileThreshold = threshold
+        scanLargeFiles(switchSidebar: false)
+    }
+
+    func scanLargeFiles(switchSidebar: Bool = true) {
+        guard !isLargeFilesCleaning else { return }
+        cancel(slot: .largeFiles)
+        clearAllConfirmations()
+        if switchSidebar {
+            sidebarSelection = .module(.largeFiles)
+        }
+        largeFilesToken &+= 1
+        let expectedToken = largeFilesToken
+        largeFileProgressDetail = L("正在扫描大文件…")
+        largeFileDiscoveredBytes = 0
+        largeFilesPhase = .scanning
+        lastLargeFilesReport = nil
+
+        let thresholdBytes = largeFileThreshold.bytes
+        let currentWhitelist = whitelist
+
+        launchTask(slot: .largeFiles) { [weak self] in
+            guard let self else { return }
+            let progress: @Sendable (String, Int64) -> Void = { [weak self] detail, bytes in
+                Task { @MainActor [weak self] in
+                    guard let self, case .scanning = self.largeFilesPhase else { return }
+                    if !detail.isEmpty { self.largeFileProgressDetail = detail }
+                    self.largeFileDiscoveredBytes = bytes
+                }
+            }
+
+            let items = await Task.detached(priority: .userInitiated) {
+                await LargeFileScanner.scan(
+                    thresholdBytes: thresholdBytes,
+                    whitelistPatterns: currentWhitelist,
+                    onProgress: progress
+                )
+            }.value
+
+            self.tasks[.largeFiles] = nil
+            guard !Task.isCancelled, self.largeFilesToken == expectedToken else { return }
+
+            let validIDs = Set(items.map(\.id))
+            self.largeFileItems = items
+            self.selectedLargeFileIDs.formIntersection(validIDs)
+            if self.largeFileCategoryFilter != .all && !items.contains(where: { $0.category == self.largeFileCategoryFilter }) {
+                self.largeFileCategoryFilter = .all
+            }
+            self.largeFileDiscoveredBytes = items.reduce(0) { $0 + $1.sizeBytes }
+            self.largeFilesHasScanned = true
+            self.largeFilesPhase = .ready
+            Log.cleaner.notice("cleaner.largeFiles.scan finished items=\(items.count, privacy: .public)")
+        }
+    }
+
+    func toggleLargeFile(_ item: LargeFileItem) {
+        guard !isLargeFilesBusy else { return }
+        clearAllConfirmations()
+        if selectedLargeFileIDs.contains(item.id) {
+            selectedLargeFileIDs.remove(item.id)
+        } else {
+            selectedLargeFileIDs.insert(item.id)
+        }
+    }
+
+    func selectAllLargeFiles() {
+        guard !isLargeFilesBusy else { return }
+        clearAllConfirmations()
+        selectedLargeFileIDs.formUnion(filteredLargeFileItems.map(\.id))
+    }
+
+    func deselectAllLargeFiles() {
+        guard !isLargeFilesBusy else { return }
+        clearAllConfirmations()
+        selectedLargeFileIDs.subtract(filteredLargeFileItems.map(\.id))
+    }
+
+    func requestCleanLargeFiles(configStore: ConfigStore) {
+        guard !selectedLargeFiles.isEmpty, !isLargeFilesBusy else { return }
+        let mode = configStore.config.cleaner.deletionMode
+        if needsExplicitConfirm(mode: mode, includesTrashItems: false), !pendingLargeFilesConfirm {
+            armConfirmation { [weak self] in self?.pendingLargeFilesConfirm = true }
+            return
+        }
+        confirmCleanLargeFiles(configStore: configStore)
+    }
+
+    func confirmCleanLargeFiles(configStore: ConfigStore) {
+        let targets = selectedLargeFiles
+        guard !targets.isEmpty, !isLargeFilesBusy else { return }
+        clearAllConfirmations()
+        let mode = configStore.config.cleaner.deletionMode
+        let previewTargets = targets.map { $0.toPreviewItem() }
+
+        largeFilesPhase = .cleaning(
+            currentTarget: targets.first?.name ?? "",
+            completed: 0,
+            total: previewTargets.count,
+            freedBytes: 0
+        )
+
+        launchTask(slot: .largeFiles) { [weak self] in
+            guard let self else { return }
+            let progress: @Sendable (String, Int, Int, Int64) -> Void = { [weak self] target, completed, total, freed in
+                Task { @MainActor [weak self] in
+                    guard let self, case .cleaning = self.largeFilesPhase else { return }
+                    self.largeFilesPhase = .cleaning(currentTarget: target, completed: completed, total: total, freedBytes: freed)
+                }
+            }
+
+            let report = await Task.detached(priority: .userInitiated) {
+                await MoleCLIBridge.removeSelectedItems(
+                    previewTargets,
+                    mode: mode,
+                    policy: .explicitUserFile,
+                    onProgress: progress
+                )
+            }.value
+
+            self.tasks[.largeFiles] = nil
+            self.largeFileItems.removeAll { report.succeededIDs.contains($0.id) }
+            self.selectedLargeFileIDs.subtract(report.succeededIDs)
+            if self.largeFileCategoryFilter != .all && !self.largeFileItems.contains(where: { $0.category == self.largeFileCategoryFilter }) {
+                self.largeFileCategoryFilter = .all
+            }
+
+            if report.removedItems > 0 || report.freedBytes > 0 {
+                configStore.config.cleaner.recordRun(CleanerHistoryEntry(
+                    id: UUID().uuidString,
+                    date: report.finishedAt,
+                    module: CleanerModule.largeFiles.rawValue,
+                    summary: L("大文件清理（%ld 个）", report.removedItems),
+                    removedItems: report.removedItems,
+                    freedBytes: report.freedBytes,
+                    failedCount: report.failedItems.count,
+                    deletionMode: mode
+                ))
+            }
+
+            self.diskSummary = CleanerDiskSummary.current()
+            self.lastLargeFilesReport = report
+            self.largeFilesPhase = .completed(report)
+        }
+    }
+
+    func returnToLargeFilesList() {
+        sidebarSelection = .module(.largeFiles)
+        largeFilesPhase = largeFilesHasScanned ? .ready : .idle
+    }
+
+    // MARK: - 已合并 Git Worktree（worktree）
+
+    var worktreeTotalBytes: Int64 {
+        worktreeItems.reduce(0) { $0 + max(0, $1.estimatedBytes) }
+    }
+
+    var worktreeSafeItemIDs: Set<String> {
+        Set(worktreeItems.compactMap { $0.isSafeToRemove ? $0.id : nil })
+    }
+
+    var worktreeSafeTotalBytes: Int64 {
+        worktreeItems.reduce(0) { $0 + ($1.isSafeToRemove ? max(0, $1.estimatedBytes) : 0) }
+    }
+
+    var filteredWorktreeItems: [GitWorktreeItem] {
+        let query = worktreeSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !query.isEmpty else { return worktreeItems }
+        return worktreeItems.filter {
+            $0.repoName.lowercased().contains(query)
+                || $0.worktreeName.lowercased().contains(query)
+                || $0.branchName.lowercased().contains(query)
+                || $0.displayPath.lowercased().contains(query)
+        }
+    }
+
+    var selectedWorktreeTargets: [GitWorktreeItem] {
+        worktreeItems.filter { selectedWorktreeIDs.contains($0.id) }
+    }
+
+    var selectedWorktreeBytes: Int64 {
+        selectedWorktreeTargets.reduce(0) { $0 + max(0, $1.estimatedBytes) }
+    }
+
+    func scanWorktrees() {
+        guard !worktreeCleaning else { return }
+        cancel(slot: .worktree)
+        clearAllConfirmations()
+        loadPurgePaths()
+        worktreeToken &+= 1
+        let expectedToken = worktreeToken
+        worktreeScanning = true
+        worktreeProgressDetail = L("正在检查 Git 仓库与 Worktree 合并状态…")
+        worktreeDiscoveredBytes = 0
+        lastWorktreeReport = nil
+
+        let scanRoots = effectivePurgePathsDisplay
+        let currentWhitelist = whitelist
+
+        launchTask(slot: .worktree) { [weak self] in
+            guard let self else { return }
+            let progress: @Sendable (String, Int64) -> Void = { [weak self] detail, bytes in
+                Task { @MainActor [weak self] in
+                    guard let self, self.worktreeScanning else { return }
+                    if !detail.isEmpty { self.worktreeProgressDetail = detail }
+                    self.worktreeDiscoveredBytes = bytes
+                }
+            }
+
+            let items = await Task.detached(priority: .userInitiated) {
+                await GitWorktreeScanner.scan(
+                    roots: scanRoots,
+                    whitelistPatterns: currentWhitelist,
+                    onProgress: progress
+                )
+            }.value
+
+            self.tasks[.worktree] = nil
+            guard !Task.isCancelled, self.worktreeToken == expectedToken else { return }
+
+            let validIDs = Set(items.map(\.id))
+            self.worktreeItems = items
+            self.selectedWorktreeIDs.formIntersection(validIDs)
+            self.worktreeDiscoveredBytes = items.reduce(0) { $0 + max(0, $1.estimatedBytes) }
+            self.worktreeHasScanned = true
+            self.worktreeScanning = false
+        }
+    }
+
+    func toggleWorktreeItem(_ item: GitWorktreeItem) {
+        guard !isWorktreeBusy else { return }
+        clearAllConfirmations()
+        if selectedWorktreeIDs.contains(item.id) {
+            selectedWorktreeIDs.remove(item.id)
+        } else {
+            selectedWorktreeIDs.insert(item.id)
+        }
+    }
+
+    func selectSafeWorktrees() {
+        guard !isWorktreeBusy else { return }
+        clearAllConfirmations()
+        let safe = worktreeSafeItemIDs
+        if selectedWorktreeIDs == safe {
+            selectedWorktreeIDs.removeAll()
+        } else {
+            selectedWorktreeIDs = safe
+        }
+    }
+
+    func selectAllWorktrees() {
+        guard !isWorktreeBusy else { return }
+        clearAllConfirmations()
+        selectedWorktreeIDs.formUnion(filteredWorktreeItems.map(\.id))
+    }
+
+    func deselectAllWorktrees() {
+        guard !isWorktreeBusy else { return }
+        clearAllConfirmations()
+        selectedWorktreeIDs.subtract(filteredWorktreeItems.map(\.id))
+    }
+
+    func requestCleanWorktrees(configStore: ConfigStore) {
+        guard !selectedWorktreeTargets.isEmpty, !isWorktreeBusy else { return }
+        let mode = configStore.config.cleaner.deletionMode
+        let includesRisky = selectedWorktreeTargets.contains { !$0.isSafeToRemove }
+        if (includesRisky || needsExplicitConfirm(mode: mode, includesTrashItems: false)), !pendingWorktreeConfirm {
+            armConfirmation { [weak self] in self?.pendingWorktreeConfirm = true }
+            return
+        }
+        confirmCleanWorktrees(configStore: configStore)
+    }
+
+    func confirmCleanWorktrees(configStore: ConfigStore) {
+        let targets = selectedWorktreeTargets
+        guard !targets.isEmpty, !isWorktreeBusy else { return }
+        clearAllConfirmations()
+        let mode = configStore.config.cleaner.deletionMode
+        let previewTargets = targets.map { $0.toPreviewItem() }
+
+        worktreeCleaning = true
+        worktreeCleanTarget = previewTargets.first?.title ?? ""
+        worktreeCleanCompleted = 0
+        worktreeCleanTotal = previewTargets.count
+        worktreeCleanFreedBytes = 0
+
+        launchTask(slot: .worktree) { [weak self] in
+            guard let self else { return }
+            let progress: @Sendable (String, Int, Int, Int64) -> Void = { [weak self] target, completed, total, freed in
+                Task { @MainActor [weak self] in
+                    guard let self, self.worktreeCleaning else { return }
+                    self.worktreeCleanTarget = target
+                    self.worktreeCleanCompleted = completed
+                    self.worktreeCleanTotal = total
+                    self.worktreeCleanFreedBytes = freed
+                }
+            }
+
+            let report = await Task.detached(priority: .userInitiated) {
+                let res = await MoleCLIBridge.removeSelectedItems(previewTargets, mode: mode, onProgress: progress)
+                let touchedRepos = Set(targets.filter { res.succeededIDs.contains($0.id) }.map(\.repoPath))
+                if !touchedRepos.isEmpty {
+                    await GitWorktreeScanner.pruneWorktrees(in: touchedRepos)
+                }
+                return res
+            }.value
+
+            self.tasks[.worktree] = nil
+            self.worktreeCleaning = false
+            self.worktreeCleanTarget = ""
+            self.worktreeCleanCompleted = 0
+            self.worktreeCleanTotal = 0
+            self.worktreeCleanFreedBytes = 0
+            self.lastWorktreeReport = report
+            self.worktreeItems.removeAll { report.succeededIDs.contains($0.id) }
+            self.selectedWorktreeIDs.subtract(report.succeededIDs)
+            self.pruneOverlappingModules(succeededIDs: report.succeededIDs, removedTargets: previewTargets)
+            self.diskSummary = CleanerDiskSummary.current()
+
+            if report.removedItems > 0 || report.freedBytes > 0 {
+                configStore.config.cleaner.recordRun(CleanerHistoryEntry(
+                    id: UUID().uuidString,
+                    date: report.finishedAt,
+                    module: CleanerModule.purge.rawValue,
+                    summary: L("清理 Git Worktree（%ld 个）", report.removedItems),
+                    removedItems: report.removedItems,
+                    freedBytes: report.freedBytes,
+                    failedCount: report.failedItems.count,
+                    deletionMode: mode
+                ))
+            }
+        }
+    }
+
+    // MARK: - 已卸载软件残留（leftover）
+
+    var leftoverTotalBytes: Int64 {
+        leftoverGroups.reduce(0) { $0 + max(0, $1.totalBytes) }
+    }
+
+    var filteredLeftoverGroups: [AppLeftoverGroup] {
+        let query = leftoverSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !query.isEmpty else { return leftoverGroups }
+        return leftoverGroups.filter { group in
+            group.displayName.lowercased().contains(query)
+                || group.items.contains {
+                    $0.title.lowercased().contains(query) || $0.displayPath.lowercased().contains(query)
+                }
+        }
+    }
+
+    var selectedLeftoverGroup: AppLeftoverGroup? {
+        if let id = selectedLeftoverGroupID,
+           let match = filteredLeftoverGroups.first(where: { $0.id == id })
+        {
+            return match
+        }
+        return filteredLeftoverGroups.first
+    }
+
+    var selectedLeftoverTargets: [AppLeftoverItem] {
+        leftoverGroups.flatMap(\.items).filter { selectedLeftoverIDs.contains($0.id) }
+    }
+
+    var selectedLeftoverBytes: Int64 {
+        selectedLeftoverTargets.reduce(0) { $0 + max(0, $1.estimatedBytes) }
+    }
+
+    func selectedLeftoverCount(in group: AppLeftoverGroup) -> Int {
+        group.items.filter { selectedLeftoverIDs.contains($0.id) }.count
+    }
+
+    func scanLeftovers() {
+        guard !leftoverCleaning else { return }
+        cancel(slot: .leftover)
+        clearAllConfirmations()
+        leftoverToken &+= 1
+        let expectedToken = leftoverToken
+        leftoverScanning = true
+        leftoverProgressDetail = L("正在比对已安装应用与系统目录…")
+        leftoverDiscoveredBytes = 0
+        lastLeftoverReport = nil
+        let currentWhitelist = whitelist
+
+        launchTask(slot: .leftover) { [weak self] in
+            guard let self else { return }
+            let progress: @Sendable (String, Int64) -> Void = { [weak self] detail, bytes in
+                Task { @MainActor [weak self] in
+                    guard let self, self.leftoverScanning else { return }
+                    if !detail.isEmpty { self.leftoverProgressDetail = detail }
+                    self.leftoverDiscoveredBytes = bytes
+                }
+            }
+
+            let groups = await Task.detached(priority: .userInitiated) {
+                await AppLeftoverScanner.scan(
+                    whitelistPatterns: currentWhitelist,
+                    onProgress: progress
+                )
+            }.value
+
+            self.tasks[.leftover] = nil
+            guard !Task.isCancelled, self.leftoverToken == expectedToken else { return }
+
+            let validIDs = Set(groups.flatMap(\.items).map(\.id))
+            self.leftoverGroups = groups
+            self.selectedLeftoverIDs.formIntersection(validIDs)
+            if let currentID = self.selectedLeftoverGroupID,
+               !groups.contains(where: { $0.id == currentID })
+            {
+                self.selectedLeftoverGroupID = groups.first?.id
+            } else if self.selectedLeftoverGroupID == nil {
+                self.selectedLeftoverGroupID = groups.first?.id
+            }
+            self.leftoverDiscoveredBytes = groups.reduce(0) { $0 + max(0, $1.totalBytes) }
+            self.leftoverHasScanned = true
+            self.leftoverScanning = false
+        }
+    }
+
+    func toggleLeftoverItem(_ item: AppLeftoverItem) {
+        guard !isLeftoverBusy else { return }
+        clearAllConfirmations()
+        if selectedLeftoverIDs.contains(item.id) {
+            selectedLeftoverIDs.remove(item.id)
+        } else {
+            selectedLeftoverIDs.insert(item.id)
+        }
+    }
+
+    func toggleLeftoverGroup(_ group: AppLeftoverGroup) {
+        guard !isLeftoverBusy else { return }
+        clearAllConfirmations()
+        let ids = Set(group.items.map(\.id))
+        guard !ids.isEmpty else { return }
+        if ids.isSubset(of: selectedLeftoverIDs) {
+            selectedLeftoverIDs.subtract(ids)
+        } else {
+            selectedLeftoverIDs.formUnion(ids)
+        }
+    }
+
+    func selectAllLeftovers() {
+        guard !isLeftoverBusy else { return }
+        clearAllConfirmations()
+        selectedLeftoverIDs.formUnion(filteredLeftoverGroups.flatMap(\.items).map(\.id))
+    }
+
+    func deselectAllLeftovers() {
+        guard !isLeftoverBusy else { return }
+        clearAllConfirmations()
+        selectedLeftoverIDs.subtract(filteredLeftoverGroups.flatMap(\.items).map(\.id))
+    }
+
+    func requestCleanLeftovers(configStore: ConfigStore) {
+        guard !selectedLeftoverTargets.isEmpty, !isLeftoverBusy else { return }
+        let mode = configStore.config.cleaner.deletionMode
+        if needsExplicitConfirm(mode: mode, includesTrashItems: false), !pendingLeftoverConfirm {
+            armConfirmation { [weak self] in self?.pendingLeftoverConfirm = true }
+            return
+        }
+        confirmCleanLeftovers(configStore: configStore)
+    }
+
+    func confirmCleanLeftovers(configStore: ConfigStore) {
+        let targets = selectedLeftoverTargets
+        guard !targets.isEmpty, !isLeftoverBusy else { return }
+        clearAllConfirmations()
+        let mode = configStore.config.cleaner.deletionMode
+        let previewTargets = targets.map { $0.toPreviewItem() }
+
+        leftoverCleaning = true
+        leftoverCleanTarget = previewTargets.first?.title ?? ""
+        leftoverCleanCompleted = 0
+        leftoverCleanTotal = previewTargets.count
+        leftoverCleanFreedBytes = 0
+
+        launchTask(slot: .leftover) { [weak self] in
+            guard let self else { return }
+            let progress: @Sendable (String, Int, Int, Int64) -> Void = { [weak self] target, completed, total, freed in
+                Task { @MainActor [weak self] in
+                    guard let self, self.leftoverCleaning else { return }
+                    self.leftoverCleanTarget = target
+                    self.leftoverCleanCompleted = completed
+                    self.leftoverCleanTotal = total
+                    self.leftoverCleanFreedBytes = freed
+                }
+            }
+
+            let report = await Task.detached(priority: .userInitiated) {
+                await MoleCLIBridge.removeSelectedItems(
+                    previewTargets,
+                    mode: mode,
+                    policy: .uninstallOrLeftover,
+                    onProgress: progress
+                )
+            }.value
+
+            self.tasks[.leftover] = nil
+            self.leftoverCleaning = false
+            self.leftoverCleanTarget = ""
+            self.leftoverCleanCompleted = 0
+            self.leftoverCleanTotal = 0
+            self.leftoverCleanFreedBytes = 0
+            self.lastLeftoverReport = report
+            self.pruneLeftovers(matching: { report.succeededIDs.contains($0.id) })
+            self.selectedLeftoverIDs.subtract(report.succeededIDs)
+            self.diskSummary = CleanerDiskSummary.current()
+
+            if report.removedItems > 0 || report.freedBytes > 0 {
+                configStore.config.cleaner.recordRun(CleanerHistoryEntry(
+                    id: UUID().uuidString,
+                    date: report.finishedAt,
+                    module: CleanerModule.uninstall.rawValue,
+                    summary: L("清理卸载残留（%ld 项）", report.removedItems),
+                    removedItems: report.removedItems,
+                    freedBytes: report.freedBytes,
+                    failedCount: report.failedItems.count,
+                    deletionMode: mode
+                ))
+            }
+        }
+    }
+
+    private func pruneLeftovers(matching shouldRemove: (AppLeftoverItem) -> Bool) {
+        guard !leftoverGroups.isEmpty else { return }
+        var rebuilt: [AppLeftoverGroup] = []
+        var removedIDs: Set<String> = []
+        for group in leftoverGroups {
+            var remainingItems: [AppLeftoverItem] = []
+            for item in group.items {
+                if shouldRemove(item) {
+                    removedIDs.insert(item.id)
+                } else {
+                    remainingItems.append(item)
+                }
+            }
+            if !remainingItems.isEmpty {
+                let newTotal = remainingItems.reduce(Int64(0)) { $0 + max(0, $1.estimatedBytes) }
+                rebuilt.append(AppLeftoverGroup(
+                    id: group.id,
+                    displayName: group.displayName,
+                    items: remainingItems,
+                    totalBytes: newTotal
+                ))
+            }
+        }
+        leftoverGroups = rebuilt
+        selectedLeftoverIDs.subtract(removedIDs)
+        if let cur = selectedLeftoverGroupID, !rebuilt.contains(where: { $0.id == cur }) {
+            selectedLeftoverGroupID = rebuilt.first?.id
+        }
+    }
+
+    // MARK: - 空间透镜（analyze）
+
+    func runAnalyzeOverview(bypassCache: Bool = false) {
+        runAnalyze(path: nil, bypassCache: bypassCache)
+    }
+
+    func runAnalyze(path: String?, bypassCache: Bool = false) {
+        guard case .available(let executablePath, _) = moleAvailability else { return }
+        clearAllConfirmations()
+
+        let cacheKey = path.map { CleanerByteCalculator.standardizedPath($0) } ?? "__overview__"
+        if !bypassCache, let cached = analyzeCache[cacheKey] {
+            cancel(slot: .analyze)
+            analyzeScanning = false
+            analyzeError = nil
+            applyAnalyzeResult(cached, requestedPath: path)
+            return
+        }
+
+        cancel(slot: .analyze)
+        analyzeToken &+= 1
+        let expectedToken = analyzeToken
         analyzeScanning = true
         analyzeError = nil
 
-        activeTask = Task { [weak self] in
+        launchTask(slot: .analyze) { [weak self] in
             guard let self else { return }
             do {
-                let result = try await self.moleBridge.runAnalyze(executablePath: executablePath, targetPath: path)
-                guard !Task.isCancelled else { return }
-                self.analyzeResult = result
+                let result = try await self.moleBridge.runAnalyze(
+                    executablePath: executablePath,
+                    targetPath: path,
+                    taskKey: CleanerTaskSlot.analyze.rawValue
+                )
+                self.tasks[.analyze] = nil
+                guard !Task.isCancelled, self.analyzeToken == expectedToken else { return }
+                self.analyzeCache[cacheKey] = result
                 self.analyzeScanning = false
-                if result.overview || path == nil {
-                    self.analyzeBreadcrumbs = []
-                } else {
-                    let std = CleanerByteCalculator.standardizedPath(result.path)
-                    if let idx = self.analyzeBreadcrumbs.firstIndex(of: std) {
-                        self.analyzeBreadcrumbs = Array(self.analyzeBreadcrumbs.prefix(idx + 1))
-                    } else if let last = self.analyzeBreadcrumbs.last, std.hasPrefix(last + "/") {
-                        self.analyzeBreadcrumbs.append(std)
-                    } else {
-                        self.analyzeBreadcrumbs = [std]
-                    }
-                }
+                self.applyAnalyzeResult(result, requestedPath: path)
             } catch {
-                guard !Task.isCancelled else { return }
+                self.tasks[.analyze] = nil
+                guard !Task.isCancelled, self.analyzeToken == expectedToken else { return }
                 self.analyzeScanning = false
                 self.analyzeError = error.localizedDescription
+            }
+        }
+    }
+
+    private func applyAnalyzeResult(_ result: MoleAnalyzeResult, requestedPath: String?) {
+        analyzeResult = result
+        if result.overview || requestedPath == nil {
+            analyzeBreadcrumbs = []
+        } else {
+            let std = CleanerByteCalculator.standardizedPath(result.path)
+            if let idx = analyzeBreadcrumbs.firstIndex(of: std) {
+                analyzeBreadcrumbs = Array(analyzeBreadcrumbs.prefix(idx + 1))
+            } else if let last = analyzeBreadcrumbs.last, std.hasPrefix(last + "/") {
+                analyzeBreadcrumbs.append(std)
+            } else {
+                analyzeBreadcrumbs = [std]
             }
         }
     }
@@ -1302,8 +3677,8 @@ final class CleanerController: ObservableObject {
     }
 
     func requestTrashAnalyzeEntry(_ entry: MoleAnalyzeEntry, configStore: ConfigStore) {
-        guard !isBusy else { return }
-        if pendingAnalyzeTrashPath != entry.path {
+        let mode = configStore.config.cleaner.deletionMode
+        if needsExplicitConfirm(mode: mode, includesTrashItems: false), pendingAnalyzeTrashPath != entry.path {
             armConfirmation { [weak self] in self?.pendingAnalyzeTrashPath = entry.path }
             return
         }
@@ -1322,18 +3697,21 @@ final class CleanerController: ObservableObject {
             estimatedBytes: entry.size
         )
 
-        activeTask = Task { [weak self] in
+        Task { [weak self] in
             guard let self else { return }
-            let report = await Task.detached(priority: .utility) {
+            let report = await Task.detached(priority: .userInitiated) {
                 await MoleCLIBridge.removeSelectedItems([item], mode: mode)
             }.value
 
             self.diskSummary = CleanerDiskSummary.current()
             if report.succeededIDs.contains(entry.path) {
+                self.analyzeCache.removeValue(forKey: "__overview__")
+                self.analyzeCache.removeValue(forKey: CleanerByteCalculator.standardizedPath(entry.path))
                 if let current = self.analyzeResult {
+                    let currentKey = current.overview ? "__overview__" : CleanerByteCalculator.standardizedPath(current.path)
                     let remaining = current.entries.filter { $0.path != entry.path }
                     let newTotal = current.totalSize.map { max(0, $0 - max(0, entry.size)) }
-                    self.analyzeResult = MoleAnalyzeResult(
+                    let updated = MoleAnalyzeResult(
                         scanStatus: current.scanStatus,
                         path: current.path,
                         overview: current.overview,
@@ -1342,6 +3720,8 @@ final class CleanerController: ObservableObject {
                         totalFiles: current.totalFiles,
                         durationMs: current.durationMs
                     )
+                    self.analyzeResult = updated
+                    self.analyzeCache[currentKey] = updated
                 }
                 configStore.config.cleaner.recordRun(CleanerHistoryEntry(
                     id: UUID().uuidString,
@@ -1363,62 +3743,70 @@ final class CleanerController: ObservableObject {
 
     // MARK: - 系统维护优化（optimize）
 
-    func scanOptimize() {
-        guard case .available(let executablePath, _) = moleAvailability, !isBusy else { return }
-        cancelAll()
+    func scanOptimize(switchSidebar: Bool = true) {
+        guard case .available(let executablePath, _) = moleAvailability, !optimizeRunning else { return }
+        cancel(slot: .optimize)
         clearAllConfirmations()
+        if switchSidebar {
+            sidebarSelection = .module(.optimize)
+        }
         optimizeScanning = true
         optimizeFinishedMessage = nil
-        appendMoleLog("\n$ mo optimize --dry-run\n")
+        if case .scanning = smartScanPhase {
+            smartOptimizeState = .scanning
+        }
+        logStore.append("\n$ mo optimize --dry-run\n")
 
-        activeTask = Task { [weak self] in
+        launchTask(slot: .optimize) { [weak self] in
             guard let self else { return }
             let onLogLine: @Sendable (String) -> Void = { [weak self] chunk in
                 Task { @MainActor [weak self] in
-                    self?.appendMoleLog(chunk)
+                    self?.logStore.append(chunk)
                 }
             }
             do {
                 let preview = try await self.moleBridge.runOptimizeDryRun(
                     executablePath: executablePath,
+                    taskKey: CleanerTaskSlot.optimize.rawValue,
                     onLogLine: onLogLine
                 )
+                self.tasks[.optimize] = nil
                 guard !Task.isCancelled else { return }
                 self.optimizePreview = preview
                 self.optimizeScanning = false
+                self.smartOptimizeState = .done
+                self.checkSmartScanCompletion()
             } catch {
+                self.tasks[.optimize] = nil
                 guard !Task.isCancelled else { return }
                 self.optimizeScanning = false
+                self.smartOptimizeState = .failed(error.localizedDescription)
+                self.checkSmartScanCompletion()
                 self.showNotice(L("获取优化项目预览失败：%@", error.localizedDescription))
             }
         }
     }
 
     func requestRunOptimize(configStore: ConfigStore) {
-        guard optimizePreview != nil, !isBusy else { return }
-        if !pendingOptimizeConfirm {
-            armConfirmation { [weak self] in self?.pendingOptimizeConfirm = true }
-            return
-        }
         confirmRunOptimize(configStore: configStore)
     }
 
     func confirmRunOptimize(configStore: ConfigStore) {
-        guard case .available(let executablePath, _) = moleAvailability, !isBusy else { return }
+        guard case .available(let executablePath, _) = moleAvailability, !optimizeRunning, !optimizeScanning else { return }
         clearAllConfirmations()
         optimizeRunning = true
         optimizeProgressDetail = ""
         optimizeFinishedMessage = nil
-        appendMoleLog("\n$ sudo mo optimize\n")
+        logStore.append("\n$ sudo mo optimize\n")
 
-        activeTask = Task { [weak self] in
+        launchTask(slot: .optimize) { [weak self] in
             guard let self else { return }
             let onLogLine: @Sendable (String) -> Void = { [weak self] chunk in
                 let filtered = Self.stripAuthSentinels(chunk)
                 guard !filtered.isEmpty else { return }
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    self.appendMoleLog(filtered)
+                    self.logStore.append(filtered)
                     if let hint = MoleModuleParsers.parseCleanProgressHint(filtered) {
                         self.optimizeProgressDetail = hint
                     }
@@ -1429,9 +3817,11 @@ final class CleanerController: ObservableObject {
                     executablePath: executablePath,
                     arguments: ["optimize"],
                     promptMessage: L("请输入管理员密码以执行系统优化"),
+                    taskKey: CleanerTaskSlot.optimize.rawValue,
                     timeoutSeconds: 240,
                     onLogLine: onLogLine
                 )
+                self.tasks[.optimize] = nil
                 guard !Task.isCancelled else { return }
                 self.optimizeRunning = false
                 self.optimizeProgressDetail = ""
@@ -1477,6 +3867,7 @@ final class CleanerController: ObservableObject {
                     deletionMode: .permanent
                 ))
             } catch {
+                self.tasks[.optimize] = nil
                 guard !Task.isCancelled else { return }
                 self.optimizeRunning = false
                 self.optimizeProgressDetail = ""
@@ -1498,31 +3889,34 @@ final class CleanerController: ObservableObject {
 
     func scanSlim() {
         guard CleanerPlatform.isAppleSilicon else { return }
-        guard case .available(let executablePath, _) = moleAvailability, !isBusy else { return }
-        cancelAll()
+        guard case .available(let executablePath, _) = moleAvailability, !slimRunning else { return }
+        cancel(slot: .slim)
         clearAllConfirmations()
         slimScanning = true
         lastSlimReport = nil
-        appendMoleLog("\n$ mo slim --dry-run --debug\n")
+        logStore.append("\n$ mo slim --dry-run --debug\n")
 
-        activeTask = Task { [weak self] in
+        launchTask(slot: .slim) { [weak self] in
             guard let self else { return }
             let onLogLine: @Sendable (String) -> Void = { [weak self] chunk in
                 Task { @MainActor [weak self] in
-                    self?.appendMoleLog(chunk)
+                    self?.logStore.append(chunk)
                 }
             }
             do {
                 let preview = try await self.moleBridge.runSlimDryRun(
                     executablePath: executablePath,
+                    taskKey: CleanerTaskSlot.slim.rawValue,
                     onLogLine: onLogLine
                 )
+                self.tasks[.slim] = nil
                 guard !Task.isCancelled else { return }
                 self.slimPreview = preview
                 self.selectedSlimAppIDs = Set(preview.apps.filter { !self.isSlimAppRunning($0) }.map(\.id))
                 self.slimHasScanned = true
                 self.slimScanning = false
             } catch {
+                self.tasks[.slim] = nil
                 guard !Task.isCancelled else { return }
                 self.slimScanning = false
                 self.showNotice(L("扫描可瘦身应用失败：%@", error.localizedDescription))
@@ -1531,7 +3925,7 @@ final class CleanerController: ObservableObject {
     }
 
     func toggleSlimApp(_ app: MoleSlimApp) {
-        guard !isBusy else { return }
+        guard !isSlimBusy else { return }
         clearAllConfirmations()
         if selectedSlimAppIDs.contains(app.id) {
             selectedSlimAppIDs.remove(app.id)
@@ -1552,36 +3946,11 @@ final class CleanerController: ObservableObject {
     }
 
     func isSlimAppRunning(_ app: MoleSlimApp) -> Bool {
-        let target = CleanerByteCalculator.standardizedPath(app.appPath)
-        let bundleID = Bundle(path: target)?.bundleIdentifier?.lowercased()
-        return NSWorkspace.shared.runningApplications.contains { running in
-            guard !running.isTerminated else { return false }
-            if let bundlePath = running.bundleURL?.path,
-               CleanerByteCalculator.standardizedPath(bundlePath) == target
-            {
-                return true
-            }
-            if let bundleID,
-               let runningID = running.bundleIdentifier?.lowercased(),
-               runningID == bundleID
-            {
-                return true
-            }
-            return false
-        }
+        isAppBundleRunning(path: app.appPath, bundleID: nil)
     }
 
     func quitSlimApp(_ app: MoleSlimApp) {
-        let target = CleanerByteCalculator.standardizedPath(app.appPath)
-        let bundleID = Bundle(path: target)?.bundleIdentifier?.lowercased()
-        for running in NSWorkspace.shared.runningApplications where !running.isTerminated {
-            let pathMatch = running.bundleURL.map { CleanerByteCalculator.standardizedPath($0.path) == target } ?? false
-            let idMatch = bundleID != nil && running.bundleIdentifier?.lowercased() == bundleID
-            if pathMatch || idMatch {
-                running.terminate()
-            }
-        }
-        showNotice(L("已向 %@ 发送退出请求", app.name))
+        terminateApp(path: app.appPath, bundleID: nil, displayName: app.name)
     }
 
     func whitelistSlimApp(_ app: MoleSlimApp) {
@@ -1607,7 +3976,7 @@ final class CleanerController: ObservableObject {
     }
 
     func requestSlimSelected(configStore: ConfigStore) {
-        guard !selectedSlimApps.isEmpty, !isBusy else { return }
+        guard !selectedSlimApps.isEmpty, !isSlimBusy else { return }
         if !pendingSlimConfirm {
             armConfirmation { [weak self] in self?.pendingSlimConfirm = true }
             return
@@ -1617,7 +3986,7 @@ final class CleanerController: ObservableObject {
 
     func confirmSlimSelected(configStore: ConfigStore) {
         let targets = selectedSlimApps
-        guard !targets.isEmpty, !isBusy else { return }
+        guard !targets.isEmpty, !isSlimBusy else { return }
         clearAllConfirmations()
         slimRunning = true
         lastSlimReport = nil
@@ -1627,7 +3996,7 @@ final class CleanerController: ObservableObject {
         slimProgressStage = L("准备中…")
         Log.cleaner.notice("cleaner.slim started count=\(targets.count, privacy: .public)")
 
-        activeTask = Task { [weak self] in
+        launchTask(slot: .slim) { [weak self] in
             guard let self else { return }
             let progress: @Sendable (String, String, Int, Int, Int64) -> Void = { [weak self] appName, stage, completed, total, _ in
                 Task { @MainActor [weak self] in
@@ -1639,10 +4008,11 @@ final class CleanerController: ObservableObject {
                 }
             }
 
-            let report = await Task.detached(priority: .utility) {
+            let report = await Task.detached(priority: .userInitiated) {
                 await AppSlimmer.slimApps(targets, onProgress: progress)
             }.value
 
+            self.tasks[.slim] = nil
             self.slimRunning = false
             self.lastSlimReport = report
             self.diskSummary = CleanerDiskSummary.current()
@@ -1680,25 +4050,138 @@ final class CleanerController: ObservableObject {
 
     func loadHistory() {
         guard case .available(let executablePath, _) = moleAvailability else { return }
+        cancel(slot: .history)
         historyLoading = true
-        Task { [weak self] in
+        launchTask(slot: .history) { [weak self] in
             guard let self else { return }
             do {
-                let sessions = try await self.moleBridge.runHistory(executablePath: executablePath, limit: 80)
+                let sessions = try await self.moleBridge.runHistory(
+                    executablePath: executablePath,
+                    limit: 80,
+                    taskKey: CleanerTaskSlot.history.rawValue
+                )
+                self.tasks[.history] = nil
+                guard !Task.isCancelled else { return }
                 self.moleHistorySessions = sessions
                 self.historyLoading = false
             } catch {
+                self.tasks[.history] = nil
+                guard !Task.isCancelled else { return }
                 self.historyLoading = false
             }
         }
     }
 
-    // MARK: - 取消与白名单管理
+    // MARK: - 分槽取消与白名单管理
+
+    func cancel(slot: CleanerTaskSlot) {
+        tasks[slot]?.cancel()
+        tasks[slot] = nil
+        moleBridge.cancel(taskKey: slot.rawValue)
+
+        switch slot {
+        case .installMole:
+            if case .installing = phase { phase = .idle }
+        case .updateMole:
+            updatingMole = false
+        case .clean:
+            if case .scanning = phase {
+                phase = molePreview != nil ? .ready : .idle
+            } else if case .cleaning = phase {
+                phase = molePreview != nil ? .ready : .idle
+            }
+            if smartCleanState == .scanning {
+                smartCleanState = molePreview != nil ? .done : .idle
+            }
+        case .cleanSystem:
+            cleanSystemRunning = false
+        case .devCache:
+            switch devCachePhase {
+            case .scanning, .cleaning:
+                devCachePhase = devCacheHasScanned ? .ready : .idle
+            case .idle, .ready, .completed:
+                break
+            }
+            if smartDevCacheState == .scanning {
+                smartDevCacheState = devCacheHasScanned ? .done : .idle
+            }
+        case .chat:
+            switch chatPhase {
+            case .scanning, .cleaning:
+                chatPhase = chatHasScanned ? .ready : .idle
+            case .idle, .ready, .completed:
+                break
+            }
+        case .largeFiles:
+            switch largeFilesPhase {
+            case .scanning, .cleaning:
+                largeFilesPhase = largeFilesHasScanned ? .ready : .idle
+            case .idle, .ready, .completed:
+                break
+            }
+        case .worktree:
+            worktreeScanning = false
+            worktreeCleaning = false
+            worktreeProgressDetail = ""
+            worktreeCleanTarget = ""
+            worktreeCleanCompleted = 0
+            worktreeCleanTotal = 0
+            worktreeCleanFreedBytes = 0
+        case .leftover:
+            leftoverScanning = false
+            leftoverCleaning = false
+            leftoverProgressDetail = ""
+            leftoverCleanTarget = ""
+            leftoverCleanCompleted = 0
+            leftoverCleanTotal = 0
+            leftoverCleanFreedBytes = 0
+        case .uninstallList:
+            uninstallLoadingList = false
+        case .uninstallPlan:
+            uninstallLoadingPlan = false
+        case .uninstallClean:
+            uninstallCleaning = false
+        case .installer:
+            installerScanning = false
+            installerCleaning = false
+            if smartInstallerState == .scanning {
+                smartInstallerState = installerHasScanned ? .done : .idle
+            }
+        case .purge:
+            purgeScanning = false
+            purgeCleaning = false
+            purgeProgressDetail = ""
+            purgeCleanTarget = ""
+            purgeCleanCompleted = 0
+            purgeCleanTotal = 0
+            purgeCleanFreedBytes = 0
+        case .analyze:
+            analyzeScanning = false
+        case .optimize:
+            optimizeScanning = false
+            optimizeRunning = false
+            optimizeProgressDetail = ""
+            if smartOptimizeState == .scanning {
+                smartOptimizeState = optimizePreview != nil ? .done : .idle
+            }
+        case .slim:
+            slimScanning = false
+            slimRunning = false
+        case .history:
+            historyLoading = false
+        case .smartClean:
+            if case .cleaning = smartScanPhase {
+                smartScanPhase = hasAnySmartScanResult ? .ready : .idle
+            }
+        }
+    }
 
     func cancelAll() {
-        activeTask?.cancel()
-        activeTask = nil
-        moleBridge.cancel()
+        for task in tasks.values {
+            task.cancel()
+        }
+        tasks.removeAll()
+        moleBridge.cancelAll()
         clearAllConfirmations()
 
         updatingMole = false
@@ -1710,12 +4193,32 @@ final class CleanerController: ObservableObject {
         installerCleaning = false
         purgeScanning = false
         purgeCleaning = false
+        purgeProgressDetail = ""
+        purgeCleanTarget = ""
+        purgeCleanCompleted = 0
+        purgeCleanTotal = 0
+        purgeCleanFreedBytes = 0
+        worktreeScanning = false
+        worktreeCleaning = false
+        worktreeProgressDetail = ""
+        worktreeCleanTarget = ""
+        worktreeCleanCompleted = 0
+        worktreeCleanTotal = 0
+        worktreeCleanFreedBytes = 0
+        leftoverScanning = false
+        leftoverCleaning = false
+        leftoverProgressDetail = ""
+        leftoverCleanTarget = ""
+        leftoverCleanCompleted = 0
+        leftoverCleanTotal = 0
+        leftoverCleanFreedBytes = 0
         analyzeScanning = false
         optimizeScanning = false
         optimizeRunning = false
         optimizeProgressDetail = ""
         slimScanning = false
         slimRunning = false
+        historyLoading = false
 
         switch phase {
         case .installing:
@@ -1724,6 +4227,45 @@ final class CleanerController: ObservableObject {
             phase = molePreview != nil ? .ready : .idle
         case .idle, .ready, .completed:
             break
+        }
+
+        switch devCachePhase {
+        case .scanning, .cleaning:
+            devCachePhase = devCacheHasScanned ? .ready : .idle
+        case .idle, .ready, .completed:
+            break
+        }
+
+        switch chatPhase {
+        case .scanning, .cleaning:
+            chatPhase = chatHasScanned ? .ready : .idle
+        case .idle, .ready, .completed:
+            break
+        }
+
+        switch largeFilesPhase {
+        case .scanning, .cleaning:
+            largeFilesPhase = largeFilesHasScanned ? .ready : .idle
+        case .idle, .ready, .completed:
+            break
+        }
+
+        switch smartScanPhase {
+        case .scanning, .cleaning:
+            smartScanPhase = hasAnySmartScanResult ? .ready : .idle
+            if smartCleanState == .scanning { smartCleanState = .idle }
+            if smartDevCacheState == .scanning { smartDevCacheState = .idle }
+            if smartInstallerState == .scanning { smartInstallerState = .idle }
+            if smartOptimizeState == .scanning { smartOptimizeState = .idle }
+        case .idle, .ready, .completed:
+            break
+        }
+    }
+
+    private func launchTask(slot: CleanerTaskSlot, operation: @escaping @MainActor () async -> Void) {
+        tasks[slot]?.cancel()
+        tasks[slot] = Task { @MainActor in
+            await operation()
         }
     }
 
@@ -1804,22 +4346,83 @@ final class CleanerController: ObservableObject {
     }
 
     private func filterPreviewByWhitelistPattern(_ pattern: String) {
-        guard let preview = molePreview else { return }
-        let removed = preview.items.filter { item in
-            guard let itemPath = item.path else { return false }
-            return MoleWhitelistStore.matches(path: itemPath, pattern: pattern)
+        if let preview = molePreview {
+            let removed = preview.items.filter { item in
+                guard let itemPath = item.path else { return false }
+                return MoleWhitelistStore.matches(path: itemPath, pattern: pattern)
+            }
+            if !removed.isEmpty {
+                let removedIDs = Set(removed.map(\.id))
+                let remaining = preview.items.filter { !removedIDs.contains($0.id) }
+                let newTotal = CleanerByteCalculator.netBytes(for: remaining)
+                suppressCacheDidSet = true
+                selectedItemIDs.subtract(removedIDs)
+                molePreview = MolePreviewResult(
+                    items: remaining,
+                    estimatedTotalBytes: newTotal,
+                    rawOutput: preview.rawOutput,
+                    skippedSystemCount: preview.skippedSystemCount
+                )
+                suppressCacheDidSet = false
+                rebuildCleanCaches(rebuildGroups: true)
+            }
         }
-        guard !removed.isEmpty else { return }
-        let removedIDs = Set(removed.map(\.id))
-        let remaining = preview.items.filter { !removedIDs.contains($0.id) }
-        selectedItemIDs.subtract(removedIDs)
-        let newTotal = CleanerByteCalculator.netBytes(for: remaining)
-        molePreview = MolePreviewResult(
-            items: remaining,
-            estimatedTotalBytes: newTotal,
-            rawOutput: preview.rawOutput,
-            skippedSystemCount: preview.skippedSystemCount
-        )
+
+        if !devCacheItems.isEmpty {
+            let remainingDev = devCacheItems.filter { item in
+                !MoleWhitelistStore.matches(path: item.path, pattern: pattern)
+            }
+            if remainingDev.count != devCacheItems.count {
+                let removedDevIDs = Set(devCacheItems.map(\.id)).subtracting(remainingDev.map(\.id))
+                devCacheItems = remainingDev
+                selectedDevCacheIDs.subtract(removedDevIDs)
+                if let filter = devCacheEcosystemFilter, !remainingDev.contains(where: { $0.ecosystem == filter }) {
+                    devCacheEcosystemFilter = nil
+                }
+            }
+        }
+        if !purgeItems.isEmpty {
+            let remainingPurge = purgeItems.filter { item in
+                !MoleWhitelistStore.matches(path: item.path, pattern: pattern)
+            }
+            if remainingPurge.count != purgeItems.count {
+                let removedPurgeIDs = Set(purgeItems.map(\.id)).subtracting(remainingPurge.map(\.id))
+                purgeItems = remainingPurge
+                selectedPurgeIDs.subtract(removedPurgeIDs)
+                if let filter = purgeEcosystemFilter, !remainingPurge.contains(where: { $0.ecosystem == filter }) {
+                    purgeEcosystemFilter = nil
+                }
+            }
+        }
+
+        if !chatItems.isEmpty {
+            let remainingChat = chatItems.filter { !MoleWhitelistStore.matches(path: $0.path, pattern: pattern) }
+            if remainingChat.count != chatItems.count {
+                let removedIDs = Set(chatItems.map(\.id)).subtracting(remainingChat.map(\.id))
+                chatItems = remainingChat
+                selectedChatItemIDs.subtract(removedIDs)
+            }
+        }
+
+        if !largeFileItems.isEmpty {
+            let remainingLarge = largeFileItems.filter { !MoleWhitelistStore.matches(path: $0.path, pattern: pattern) }
+            if remainingLarge.count != largeFileItems.count {
+                let removedIDs = Set(largeFileItems.map(\.id)).subtracting(remainingLarge.map(\.id))
+                largeFileItems = remainingLarge
+                selectedLargeFileIDs.subtract(removedIDs)
+            }
+        }
+
+        if !worktreeItems.isEmpty {
+            let remainingWT = worktreeItems.filter { !MoleWhitelistStore.matches(path: $0.worktreePath, pattern: pattern) }
+            if remainingWT.count != worktreeItems.count {
+                let removedIDs = Set(worktreeItems.map(\.id)).subtracting(remainingWT.map(\.id))
+                worktreeItems = remainingWT
+                selectedWorktreeIDs.subtract(removedIDs)
+            }
+        }
+
+        pruneLeftovers { MoleWhitelistStore.matches(path: $0.path, pattern: pattern) }
     }
 
     func revealInFinder(_ path: String) {
@@ -1856,22 +4459,51 @@ final class CleanerController: ObservableObject {
     }
 
     func copyTerminalLog() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(moleLiveLog, forType: .string)
+        logStore.copy()
         showNotice(L("已复制终端日志"))
     }
 
     func clearTerminalLog() {
-        moleLiveLog = ""
+        logStore.clear()
     }
 
     // MARK: - 内部状态辅助
 
-    private func appendMoleLog(_ chunk: String) {
-        moleLiveLog.append(chunk)
-        if moleLiveLog.count > 96_000 {
-            moleLiveLog = String(moleLiveLog.suffix(64_000))
+    private func installRunningAppObservers() {
+        let center = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(center.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.refreshRunningApplicationsCache()
+            }
+        })
+        workspaceObservers.append(center.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.refreshRunningApplicationsCache()
+            }
+        })
+    }
+
+    private func refreshRunningApplicationsCache() {
+        var paths: Set<String> = []
+        var bundleIDs: Set<String> = []
+        for app in NSWorkspace.shared.runningApplications where !app.isTerminated {
+            if let path = app.bundleURL?.path {
+                paths.insert(CleanerByteCalculator.standardizedPath(path))
+            }
+            if let id = app.bundleIdentifier?.lowercased(), !id.isEmpty {
+                bundleIDs.insert(id)
+            }
         }
+        runningAppPaths = paths
+        runningAppBundleIDs = bundleIDs
     }
 
     private func armConfirmation(_ setFlag: () -> Void) {
@@ -1888,12 +4520,16 @@ final class CleanerController: ObservableObject {
         confirmResetWorkItem?.cancel()
         confirmResetWorkItem = nil
         pendingCleanConfirm = false
-        pendingSystemCleanConfirm = false
+        pendingDevCacheConfirm = false
+        pendingChatConfirm = false
+        pendingLargeFilesConfirm = false
+        pendingWorktreeConfirm = false
+        pendingLeftoverConfirm = false
+        pendingSmartCleanConfirm = false
         pendingUninstallConfirm = false
         pendingInstallerConfirm = false
         pendingPurgeConfirm = false
         pendingAnalyzeTrashPath = nil
-        pendingOptimizeConfirm = false
         pendingSlimConfirm = false
     }
 
@@ -1922,6 +4558,6 @@ final class CleanerController: ObservableObject {
             self?.notice = nil
         }
         noticeWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.2, execute: item)
     }
 }

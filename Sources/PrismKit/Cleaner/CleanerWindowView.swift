@@ -18,9 +18,15 @@ struct CleanerWindowView: View {
                 onboardingWorkspace
             }
         }
-        .frame(minWidth: 820, idealWidth: 940, minHeight: 540, idealHeight: 640)
+        .frame(minWidth: 840, idealWidth: 980, minHeight: 560, idealHeight: 660)
         .onAppear {
-            controller.refreshEnvironment(configStore: configStore)
+            controller.refreshEnvironmentIfNeeded(configStore: configStore)
+        }
+        .sheet(isPresented: $controller.isLogSheetPresented) {
+            CleanerTerminalLogSheet(logStore: controller.logStore, isPresented: $controller.isLogSheetPresented)
+        }
+        .sheet(item: $controller.inspectedPathTarget) { target in
+            CleanerPathInspectorSheet(target: target, controller: controller, isPresented: $controller.inspectedPathTarget)
         }
     }
 
@@ -28,109 +34,92 @@ struct CleanerWindowView: View {
 
     private var onboardingWorkspace: some View {
         let palette = SettingsPalette(colorScheme)
-        return ScrollView(.vertical) {
-            VStack(alignment: .leading, spacing: 18) {
-                HStack(spacing: 14) {
-                    IconBadge(symbol: "bubbles.and.sparkles.fill", tint: .mint, size: 46)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(L("系统清理"))
-                            .font(.title2.weight(.semibold))
-                        Text(L("清理缓存、卸载应用、释放空间（基于开源 tw93/Mole）"))
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                }
-                .padding(.top, 12)
-
-                if let notice = controller.notice {
-                    SettingsBanner(tone: .info, symbol: "info.circle.fill", title: notice)
-                }
-
-                CleanerDiskSummaryCard(controller: controller, config: config)
-
-                SettingsCard(title: L("安装 Mole 清理引擎")) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        if case .installing(let status) = controller.phase {
-                            HStack(spacing: 10) {
-                                ProgressView()
-                                    .controlSize(.small)
-                                Text(status)
-                                    .font(.system(size: 13))
-                                Spacer()
-                                Button(L("停止")) {
-                                    controller.cancelAll()
-                                }
-                                .nativeButtonHover()
-                            }
-                        } else {
-                            HStack(spacing: 10) {
-                                Button(L("一键下载并安装 Mole")) {
-                                    controller.installMoleAutomatically(configStore: configStore, autoScanAfterInstall: true)
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .nativeButtonHover()
-
-                                Button(L("选择已有 mo…")) {
-                                    CleanerFilePickers.chooseCustomMoleExecutable(configStore: configStore, controller: controller)
-                                }
-                                .nativeButtonHover()
-
-                                Spacer()
-
+        return ZStack(alignment: .bottom) {
+            Group {
+                if case .installing(let status) = controller.phase {
+                    CleanerScanningStage(
+                        symbol: "arrow.down.circle.fill",
+                        tint: .mint,
+                        title: L("正在安装 Mole 清理引擎"),
+                        detail: status,
+                        subtitle: L("从 GitHub 安装到 ~/.local/bin（GPL-3.0，无需密码），完成后自动扫描。"),
+                        onStop: { controller.cancel(slot: .installMole) }
+                    )
+                } else {
+                    CleanerHeroStage(
+                        symbol: "bubbles.and.sparkles.fill",
+                        tint: .mint,
+                        title: L("系统清理"),
+                        subtitle: L("清理缓存、卸载应用、释放空间（基于开源 tw93/Mole）"),
+                        highlights: [
+                            CleanerHeroHighlight(symbol: "sparkles", text: L("智能扫描")),
+                            CleanerHeroHighlight(symbol: "trash.square.fill", text: L("应用卸载")),
+                            CleanerHeroHighlight(symbol: "chart.pie.fill", text: L("空间透镜")),
+                        ],
+                        primaryTitle: L("一键下载并安装 Mole"),
+                        primarySymbol: "arrow.down.circle.fill",
+                        primaryAction: {
+                            controller.installMoleAutomatically(configStore: configStore, autoScanAfterInstall: true)
+                        },
+                        secondaryTitle: L("选择已有 mo…"),
+                        secondaryAction: {
+                            CleanerFilePickers.chooseCustomMoleExecutable(configStore: configStore, controller: controller)
+                        }
+                    ) {
+                        VStack(spacing: 10) {
+                            HStack(spacing: 14) {
                                 Button(L("重新检测")) {
                                     controller.probeMole(customPath: config.customMolePath)
                                 }
-                                .controlSize(.small)
                                 .buttonStyle(.hoverLink)
+                                .font(.system(size: 12))
                                 .disabled(controller.moleProbing)
 
                                 Button(L("打开 GitHub")) {
                                     controller.openMoleGitHub()
                                 }
-                                .controlSize(.small)
                                 .buttonStyle(.hoverLink)
+                                .font(.system(size: 12))
+
+                                if controller.logStore.hasLogs {
+                                    Button(L("查看安装日志")) {
+                                        controller.isLogSheetPresented = true
+                                    }
+                                    .buttonStyle(.hoverLink)
+                                    .font(.system(size: 12))
+                                }
                             }
 
                             Text(L("从 GitHub 安装到 ~/.local/bin（GPL-3.0，无需密码），完成后自动扫描。"))
-                                .font(.system(size: 12))
+                                .font(.system(size: 11.5))
                                 .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
                         }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-                }
-
-                if !controller.moleLiveLog.isEmpty {
-                    SettingsCard(title: L("安装日志")) {
-                        ScrollView {
-                            Text(verbatim: controller.moleLiveLog)
-                                .font(.system(size: 11, design: .monospaced))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .textSelection(.enabled)
-                                .padding(12)
-                        }
-                        .frame(maxHeight: 180)
+                        .padding(.top, 4)
                     }
                 }
             }
-            .frame(maxWidth: 700, alignment: .leading)
-            .padding(.horizontal, 28)
-            .padding(.top, 24)
-            .padding(.bottom, 28)
-            .frame(maxWidth: .infinity)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(palette.canvasBackground.ignoresSafeArea())
+
+            if let notice = controller.notice {
+                CleanerFloatingToast(
+                    message: notice,
+                    onDismiss: { controller.notice = nil }
+                )
+                .padding(.bottom, 18)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
-        .background(palette.canvasBackground.ignoresSafeArea())
+        .animation(.easeOut(duration: 0.2), value: controller.notice)
     }
 
-    // MARK: - 主双栏工作台
+    // MARK: - 主双栏工作台（对齐 SettingsView 视觉体系）
 
     private var installedWorkspace: some View {
         let palette = SettingsPalette(colorScheme)
         return HStack(spacing: 0) {
             sidebar
-                .frame(width: 244)
+                .frame(width: 216)
                 .background {
                     VisualEffect(material: .sidebar).ignoresSafeArea()
                 }
@@ -150,143 +139,142 @@ struct CleanerWindowView: View {
     private var sidebar: some View {
         let palette = SettingsPalette(colorScheme)
         return VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 10) {
-                    IconBadge(symbol: "bubbles.and.sparkles.fill", tint: .mint, size: 28)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(L("系统清理"))
-                            .font(.system(size: 14, weight: .semibold))
-                        if case .available(_, let version) = controller.moleAvailability {
-                            Text(version)
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-                    Spacer()
-                }
-
-                if let disk = controller.diskSummary {
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack {
-                            Text(disk.volumeName)
-                                .font(.system(size: 11, weight: .medium))
-                                .lineLimit(1)
-                            Spacer()
-                            Text(L("可用 %@", CleanerByteFormatter.format(disk.availableBytes)))
-                                .font(.system(size: 10.5).monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        ProgressView(value: disk.usedFraction, total: 1)
-                            .progressViewStyle(.linear)
-                            .tint(disk.usedFraction >= 0.9 ? .red : .mint)
-                            .controlSize(.mini)
+            HStack(spacing: 9) {
+                IconBadge(symbol: "bubbles.and.sparkles.fill", tint: .mint, size: 24)
+                VStack(alignment: .leading, spacing: 0.5) {
+                    Text(L("系统清理"))
+                        .font(.system(size: 13.5, weight: .semibold))
+                    if case .available(_, let version) = controller.moleAvailability {
+                        Text(version)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                 }
+                Spacer(minLength: 0)
             }
             .padding(.horizontal, 14)
-            .padding(.top, 34)
+            .padding(.top, 36)
             .padding(.bottom, 10)
 
-            Rectangle()
-                .fill(palette.sidebarSeparator)
-                .frame(height: 0.5)
-                .padding(.horizontal, 12)
-
             ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(L("清理工具"))
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 10)
-                        .padding(.bottom, 2)
+                VStack(alignment: .leading, spacing: 12) {
+                    sidebarSmartScanRow
 
-                    ForEach(CleanerModule.allCases) { module in
-                        sidebarModuleRow(module)
+                    ForEach(CleanerModuleGroup.allCases) { group in
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(group.title)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 10)
+                                .padding(.bottom, 1)
+
+                            ForEach(group.modules) { module in
+                                sidebarModuleRow(module)
+                            }
+                        }
                     }
                 }
                 .padding(.horizontal, 10)
-                .padding(.vertical, 10)
+                .padding(.top, 4)
+                .padding(.bottom, 12)
             }
 
             Spacer(minLength: 0)
 
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 6) {
+                if let disk = controller.diskSummary {
+                    CleanerDiskMiniGauge(disk: disk)
+                        .padding(.horizontal, 10)
+                }
+
                 Rectangle()
                     .fill(palette.sidebarSeparator)
                     .frame(height: 0.5)
                     .padding(.horizontal, 10)
-                    .padding(.bottom, 4)
 
-                sidebarUtilityRow(
-                    selection: .history,
-                    symbol: "clock.arrow.circlepath",
-                    title: L("清理记录"),
-                    badgeText: config.recentRuns.isEmpty ? nil : "\(config.recentRuns.count)"
-                )
-
-                sidebarUtilityRow(
-                    selection: .whitelistAndSettings,
-                    symbol: "shield.lefthalf.filled",
-                    title: L("白名单与设置"),
-                    badgeText: controller.whitelist.isEmpty ? nil : "\(controller.whitelist.count)"
-                )
-
-                if !controller.moleLiveLog.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
                     sidebarUtilityRow(
-                        selection: .terminalLog,
-                        symbol: "terminal",
-                        title: L("终端日志"),
-                        badgeText: nil
+                        selection: .history,
+                        symbol: "clock.arrow.circlepath",
+                        title: L("清理记录"),
+                        badgeText: config.recentRuns.isEmpty ? nil : "\(config.recentRuns.count)"
                     )
+
+                    HStack(spacing: 4) {
+                        sidebarUtilityRow(
+                            selection: .whitelistAndSettings,
+                            symbol: "shield.lefthalf.filled",
+                            title: L("白名单与设置"),
+                            badgeText: controller.whitelist.isEmpty ? nil : "\(controller.whitelist.count)"
+                        )
+
+                        Button {
+                            controller.isLogSheetPresented = true
+                        } label: {
+                            HoverReader { hovering in
+                                ZStack(alignment: .topTrailing) {
+                                    Image(systemName: "terminal")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 26, height: 26)
+                                    if controller.isAnyTaskRunning {
+                                        Circle()
+                                            .fill(Color.mint)
+                                            .frame(width: 6, height: 6)
+                                            .offset(x: -3, y: 3)
+                                    }
+                                }
+                                .background(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .fill(Color.primary.opacity(hovering ? 0.065 : 0))
+                                )
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .help(L("查看运行日志"))
+                    }
                 }
+                .padding(.horizontal, 10)
             }
-            .padding(.horizontal, 10)
-            .padding(.bottom, 12)
+            .padding(.bottom, 10)
         }
     }
 
-    private func sidebarModuleRow(_ module: CleanerModule) -> some View {
-        let selection = CleanerSidebarSelection.module(module)
-        let isSelected = controller.sidebarSelection == selection
-        let badge = moduleBadge(for: module)
-        let tint = moduleTint(module)
+    private var sidebarSmartScanRow: some View {
+        let isSelected = controller.sidebarSelection == .smartScan
+        let isBusy = controller.isSmartScanBusy
+        let badge: String? = {
+            guard !isBusy else { return nil }
+            if case .ready = controller.smartScanPhase, controller.smartCleanTotalBytes > 0 {
+                return CleanerByteFormatter.format(controller.smartCleanTotalBytes)
+            }
+            return nil
+        }()
 
         return Button {
-            controller.selectSidebar(selection)
+            controller.selectSidebar(.smartScan)
         } label: {
             HoverReader { hovering in
-                HStack(spacing: 8) {
-                    Image(systemName: module.symbol)
-                        .font(.system(size: 13))
-                        .foregroundStyle(isSelected ? Color.white : tint)
-                        .frame(width: 16)
-
-                    Text(module.title)
-                        .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                HStack(spacing: 9) {
+                    IconBadge(symbol: "sparkles", tint: .mint, size: 20)
+                    Text(L("智能扫描"))
+                        .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
                         .lineLimit(1)
-
                     Spacer(minLength: 4)
-
-                    if let badge {
-                        Text(badge)
-                            .font(.system(size: 10, weight: .medium).monospacedDigit())
-                            .foregroundStyle(isSelected ? Color.white.opacity(0.92) : Color.secondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background(
-                                Capsule()
-                                    .fill(isSelected ? Color.white.opacity(0.22) : Color.primary.opacity(0.08))
-                            )
-                            .lineLimit(1)
+                    if isBusy {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else if let badge {
+                        sidebarBadgePill(badge, selected: isSelected)
                     }
                 }
                 .foregroundStyle(isSelected ? Color.white : Color.primary)
                 .padding(.horizontal, 8)
-                .padding(.vertical, 6.5)
+                .padding(.vertical, 5.5)
                 .background(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(isSelected ? Color.accentColor : Color.primary.opacity(hovering ? 0.06 : 0))
+                        .fill(isSelected ? Color.accentColor : Color.primary.opacity(hovering ? 0.065 : 0))
                 )
                 .contentShape(Rectangle())
             }
@@ -294,51 +282,103 @@ struct CleanerWindowView: View {
         .buttonStyle(.plain)
     }
 
+    private func sidebarModuleRow(_ module: CleanerModule) -> some View {
+        let selection = CleanerSidebarSelection.module(module)
+        let isSelected = controller.sidebarSelection == selection
+        let isBusy = controller.isModuleBusy(module)
+        let badge = isBusy ? nil : moduleBadge(for: module)
+
+        return Button {
+            controller.selectSidebar(selection)
+        } label: {
+            HoverReader { hovering in
+                HStack(spacing: 9) {
+                    IconBadge(symbol: module.symbol, tint: module.tint, size: 20)
+                    Text(module.title)
+                        .font(.system(size: 13, weight: isSelected ? .medium : .regular))
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    if isBusy {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else if let badge {
+                        sidebarBadgePill(badge, selected: isSelected)
+                    }
+                }
+                .foregroundStyle(isSelected ? Color.white : Color.primary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(isSelected ? Color.accentColor : Color.primary.opacity(hovering ? 0.065 : 0))
+                )
+                .contentShape(Rectangle())
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func sidebarBadgePill(_ text: String, selected: Bool) -> some View {
+        Text(text)
+            .font(.system(size: 10, weight: .medium).monospacedDigit())
+            .foregroundStyle(selected ? Color.white.opacity(0.92) : Color.secondary)
+            .padding(.horizontal, 5.5)
+            .padding(.vertical, 1.5)
+            .background(
+                Capsule()
+                    .fill(selected ? Color.white.opacity(0.22) : Color.primary.opacity(0.08))
+            )
+            .lineLimit(1)
+    }
+
     private func moduleBadge(for module: CleanerModule) -> String? {
         switch module {
         case .clean:
-            if case .scanning = controller.phase { return L("扫描中") }
             if let preview = controller.molePreview, !preview.items.isEmpty {
                 return CleanerByteFormatter.format(preview.estimatedTotalBytes)
             }
             return nil
+        case .devCache:
+            return controller.devCacheTotalBytes > 0
+                ? CleanerByteFormatter.format(controller.devCacheTotalBytes)
+                : nil
+        case .chat:
+            return controller.chatTotalBytes > 0
+                ? CleanerByteFormatter.format(controller.chatTotalBytes)
+                : nil
+        case .largeFiles:
+            return controller.largeFilesTotalBytes > 0
+                ? CleanerByteFormatter.format(controller.largeFilesTotalBytes)
+                : nil
         case .uninstall:
-            if controller.uninstallLoadingList { return L("读取中") }
+            if controller.uninstallTab == .leftovers || controller.installedApps.isEmpty {
+                if controller.leftoverTotalBytes > 0 {
+                    return CleanerByteFormatter.format(controller.leftoverTotalBytes)
+                }
+            }
             return controller.installedApps.isEmpty ? nil : "\(controller.installedApps.count)"
         case .installer:
-            if controller.installerScanning { return L("扫描中") }
             return controller.installerItems.isEmpty ? nil : "\(controller.installerItems.count)"
         case .purge:
-            if controller.purgeScanning { return L("扫描中") }
+            if controller.purgeTab == .worktrees || controller.purgeItems.isEmpty {
+                if controller.worktreeTotalBytes > 0 {
+                    return CleanerByteFormatter.format(controller.worktreeTotalBytes)
+                }
+            }
             if !controller.purgeItems.isEmpty {
                 let total = controller.purgeItems.reduce(Int64(0)) { $0 + max(0, $1.estimatedBytes) }
                 return CleanerByteFormatter.format(total)
             }
             return nil
-        case .analyze:
-            if controller.analyzeScanning { return L("分析中") }
-            return nil
-        case .optimize:
-            if controller.optimizeRunning { return L("执行中") }
+        case .analyze, .optimize:
             return nil
         case .slim:
-            if controller.slimScanning { return L("扫描中") }
             if let preview = controller.slimPreview, !preview.apps.isEmpty {
                 return CleanerByteFormatter.format(preview.totalBytes)
             }
             return nil
-        }
-    }
-
-    private func moduleTint(_ module: CleanerModule) -> Color {
-        switch module {
-        case .clean: .mint
-        case .uninstall: .red
-        case .installer: .orange
-        case .purge: .indigo
-        case .analyze: .blue
-        case .optimize: .teal
-        case .slim: .purple
         }
     }
 
@@ -355,26 +395,22 @@ struct CleanerWindowView: View {
             HoverReader { hovering in
                 HStack(spacing: 8) {
                     Image(systemName: symbol)
-                        .font(.system(size: 13))
+                        .font(.system(size: 12.5))
                         .frame(width: 16)
                     Text(title)
-                        .font(.system(size: 12.5, weight: isSelected ? .medium : .regular))
+                        .font(.system(size: 12, weight: isSelected ? .medium : .regular))
                         .lineLimit(1)
-                    Spacer()
+                    Spacer(minLength: 2)
                     if let badgeText {
-                        Text(badgeText)
-                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .background(Capsule().fill(isSelected ? Color.white.opacity(0.24) : Color.primary.opacity(0.08)))
+                        sidebarBadgePill(badgeText, selected: isSelected)
                     }
                 }
                 .foregroundStyle(isSelected ? Color.white : Color.primary)
                 .padding(.horizontal, 8)
-                .padding(.vertical, 6)
+                .padding(.vertical, 5.5)
                 .background(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(isSelected ? Color.accentColor : Color.primary.opacity(hovering ? 0.06 : 0))
+                        .fill(isSelected ? Color.accentColor : Color.primary.opacity(hovering ? 0.065 : 0))
                 )
                 .contentShape(Rectangle())
             }
@@ -382,301 +418,136 @@ struct CleanerWindowView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - 右侧内容区
+    // MARK: - 右侧内容区与悬浮 Toast
 
     private var detailPane: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if controller.notice != nil || !controller.hasFullDiskAccess {
-                VStack(spacing: 10) {
-                    if let notice = controller.notice {
-                        SettingsBanner(
-                            tone: .info,
-                            symbol: "info.circle.fill",
-                            title: notice,
-                            secondaryTitle: controller.lastAddedWhitelistPath != nil ? L("撤销") : nil,
-                            secondaryAction: controller.lastAddedWhitelistPath != nil ? { controller.undoLastWhitelistAdd() } : nil
-                        )
-                    }
-                    if !controller.hasFullDiskAccess {
-                        SettingsBanner(
-                            tone: .warning,
-                            symbol: "lock.shield.fill",
-                            title: L("需要“完全磁盘访问权限”"),
-                            detail: L("未授权将跳过 Safari、废纸篓等受保护目录。"),
-                            primaryTitle: L("前往授权"),
-                            primaryAction: { Permissions.openFullDiskAccessSettings() }
-                        )
-                    }
+        ZStack(alignment: .bottom) {
+            VStack(alignment: .leading, spacing: 0) {
+                if !controller.hasFullDiskAccess {
+                    fdaCompactStrip
                 }
-                .padding(.horizontal, 24)
-                .padding(.top, 22)
-                .padding(.bottom, 6)
+
+                activeModuleView
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            switch controller.sidebarSelection {
-            case .module(.clean):
-                CleanerCleanView(configStore: configStore, controller: controller)
-            case .module(.uninstall):
-                CleanerUninstallView(configStore: configStore, controller: controller)
-            case .module(.installer):
-                CleanerInstallerView(configStore: configStore, controller: controller)
-            case .module(.purge):
-                CleanerPurgeView(configStore: configStore, controller: controller)
-            case .module(.analyze):
-                CleanerAnalyzeView(configStore: configStore, controller: controller)
-            case .module(.optimize):
-                CleanerOptimizeView(configStore: configStore, controller: controller)
-            case .module(.slim):
-                CleanerSlimView(configStore: configStore, controller: controller)
-            case .history:
-                CleanerHistoryView(configStore: configStore, controller: controller)
-            case .whitelistAndSettings:
-                CleanerSettingsView(configStore: configStore, controller: controller)
-            case .terminalLog:
-                CleanerTerminalLogView(controller: controller)
+            if let notice = controller.notice {
+                CleanerFloatingToast(
+                    message: notice,
+                    actionTitle: controller.lastAddedWhitelistPath != nil ? L("撤销") : nil,
+                    action: controller.lastAddedWhitelistPath != nil ? { controller.undoLastWhitelistAdd() } : nil,
+                    onDismiss: { controller.notice = nil }
+                )
+                .padding(.horizontal, 20)
+                .padding(.bottom, shouldRaiseToastAboveActionBar ? 58 : 16)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
+        .animation(.easeOut(duration: 0.2), value: controller.notice)
     }
-}
 
-// MARK: - 共用组件（无 @State）
-
-struct CleanerSearchBar: View {
-    @Binding var text: String
-    let placeholder: String
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        let palette = SettingsPalette(colorScheme)
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
+    private var fdaCompactStrip: some View {
+        let isDark = colorScheme == .dark
+        return HStack(spacing: 8) {
+            Image(systemName: "lock.shield.fill")
                 .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-            TextField(placeholder, text: $text)
-                .textFieldStyle(.plain)
-                .font(.system(size: 12.5))
-            if !text.isEmpty {
-                Button {
-                    text = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
+                .foregroundStyle(.orange)
+            Text(L("未开启“完全磁盘访问权限”，将跳过 Safari、废纸篓等受保护目录。"))
+                .font(.system(size: 11.5))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            Spacer()
+            Button(L("前往授权")) {
+                Permissions.openFullDiskAccessSettings()
             }
+            .buttonStyle(.hoverLink)
+            .font(.system(size: 11.5, weight: .medium))
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 5.5)
-        .background(shape.fill(palette.searchFieldFill))
-        .overlay(shape.strokeBorder(palette.searchFieldBorder, lineWidth: 0.75))
-    }
-}
-
-struct CleanerDeletionModeMenu: View {
-    @ObservedObject var configStore: ConfigStore
-    var disabled: Bool = false
-
-    private var mode: CleanerDeletionMode {
-        configStore.config.cleaner.deletionMode
+        .padding(.horizontal, 18)
+        .padding(.vertical, 7)
+        .background(Color.orange.opacity(isDark ? 0.13 : 0.09))
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(Color.orange.opacity(0.22))
+                .frame(height: 0.5)
+        }
     }
 
-    var body: some View {
-        Menu {
-            ForEach(CleanerDeletionMode.allCases) { item in
-                Button {
-                    configStore.config.cleaner.deletionMode = item
-                } label: {
-                    HStack {
-                        Text(item.title)
-                        if item == mode {
-                            Image(systemName: "checkmark")
-                        }
-                    }
-                }
+    @ViewBuilder
+    private var activeModuleView: some View {
+        switch controller.sidebarSelection {
+        case .smartScan:
+            CleanerSmartScanView(configStore: configStore, controller: controller)
+        case .module(.clean):
+            CleanerCleanView(configStore: configStore, controller: controller)
+        case .module(.devCache):
+            CleanerDevCacheView(configStore: configStore, controller: controller)
+        case .module(.chat):
+            CleanerChatView(configStore: configStore, controller: controller)
+        case .module(.largeFiles):
+            CleanerLargeFilesView(configStore: configStore, controller: controller)
+        case .module(.uninstall):
+            CleanerUninstallView(configStore: configStore, controller: controller)
+        case .module(.installer):
+            CleanerInstallerView(configStore: configStore, controller: controller)
+        case .module(.purge):
+            CleanerPurgeView(configStore: configStore, controller: controller)
+        case .module(.analyze):
+            CleanerAnalyzeView(configStore: configStore, controller: controller)
+        case .module(.optimize):
+            CleanerOptimizeView(configStore: configStore, controller: controller)
+        case .module(.slim):
+            CleanerSlimView(configStore: configStore, controller: controller)
+        case .history:
+            CleanerHistoryView(configStore: configStore, controller: controller)
+        case .whitelistAndSettings:
+            CleanerSettingsView(configStore: configStore, controller: controller)
+        }
+    }
+
+    private var shouldRaiseToastAboveActionBar: Bool {
+        switch controller.sidebarSelection {
+        case .smartScan:
+            if case .ready = controller.smartScanPhase {
+                return controller.smartTotalDiscoverableBytes > 0 || controller.smartTotalSelectedCount > 0
             }
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: mode == .trash ? "trash" : "flame")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(mode == .trash ? Color.mint : Color.orange)
-                Text(mode.title)
-                    .font(.system(size: 11.5, weight: .medium))
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 9))
-                    .foregroundStyle(.secondary)
+            return false
+        case .module(.clean):
+            if case .ready = controller.phase {
+                return !controller.sections.isEmpty
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(Capsule().fill(Color.primary.opacity(0.06)))
-        }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
-        .disabled(disabled)
-        .help(mode.subtitle)
-    }
-}
-
-struct CleanerAppIconView: View {
-    let appPath: String
-    var size: CGFloat = 24
-
-    var body: some View {
-        let icon = NSWorkspace.shared.icon(forFile: appPath)
-        Image(nsImage: icon)
-            .resizable()
-            .interpolation(.high)
-            .frame(width: size, height: size)
-    }
-}
-
-struct CleanerDiskSummaryCard: View {
-    @ObservedObject var controller: CleanerController
-    let config: CleanerConfig
-
-    var body: some View {
-        SettingsCard {
-            VStack(alignment: .leading, spacing: 8) {
-                if let disk = controller.diskSummary {
-                    HStack(spacing: 8) {
-                        Image(systemName: "internaldrive.fill")
-                            .foregroundStyle(.mint)
-                        Text(disk.volumeName)
-                            .font(.system(size: 13, weight: .medium))
-                        Spacer()
-                        Text(L("可用 %@ / %@", CleanerByteFormatter.format(disk.availableBytes), CleanerByteFormatter.format(disk.totalBytes)))
-                            .font(.system(size: 12).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                    ProgressView(value: disk.usedFraction, total: 1)
-                        .progressViewStyle(.linear)
-                        .tint(disk.usedFraction >= 0.9 ? .red : .mint)
-                }
-                Text(CleanerFormatters.lastCleanedSummary(config: config))
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
+            return false
+        case .module(.devCache):
+            if case .ready = controller.devCachePhase {
+                return !controller.devCacheItems.isEmpty
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-        }
-    }
-}
-
-struct CleanerModuleHeader: View {
-    let module: CleanerModule
-    let tint: Color
-
-    var body: some View {
-        HStack(spacing: 12) {
-            IconBadge(symbol: module.symbol, tint: tint, size: 36)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(module.title)
-                    .font(.title3.weight(.semibold))
-                Text(module.subtitle)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+            return false
+        case .module(.chat):
+            if case .ready = controller.chatPhase {
+                return !controller.chatItems.isEmpty
             }
-            Spacer(minLength: 8)
+            return false
+        case .module(.largeFiles):
+            if case .ready = controller.largeFilesPhase {
+                return !controller.largeFileItems.isEmpty
+            }
+            return false
+        case .module(.uninstall):
+            if controller.uninstallTab == .leftovers {
+                return controller.leftoverHasScanned && !controller.leftoverGroups.isEmpty && !controller.isLeftoverBusy
+            }
+            return controller.uninstallPlan != nil && !controller.uninstallCleaning && !controller.uninstallLoadingPlan
+        case .module(.installer):
+            return controller.installerHasScanned && !controller.installerItems.isEmpty && !controller.installerCleaning
+        case .module(.purge):
+            if controller.purgeTab == .worktrees {
+                return controller.worktreeHasScanned && !controller.worktreeItems.isEmpty && !controller.isWorktreeBusy
+            }
+            return controller.purgeHasScanned && !controller.purgeItems.isEmpty && !controller.purgeCleaning
+        case .module(.slim):
+            return CleanerPlatform.isAppleSilicon && !(controller.slimPreview?.apps.isEmpty ?? true) && !controller.isSlimBusy
+        default:
+            return false
         }
-    }
-}
-
-enum CleanerFormatters {
-    private static let relativeFormatter: RelativeDateTimeFormatter = {
-        let f = RelativeDateTimeFormatter()
-        f.unitsStyle = .short
-        return f
-    }()
-
-    private static let dateFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateStyle = .medium
-        f.timeStyle = .short
-        return f
-    }()
-
-    static func lastCleanedSummary(config: CleanerConfig) -> String {
-        guard let last = config.lastCleanedAt else {
-            return L("尚未执行清理 · 累计已释放 0 字节")
-        }
-        relativeFormatter.locale = AppLanguage.uiLocale
-        let relative = relativeFormatter.localizedString(for: last, relativeTo: Date())
-        return L("上次清理：%@ · 累计已释放 %@", relative, CleanerByteFormatter.format(config.totalFreedBytes))
-    }
-
-    static func shortDate(_ date: Date) -> String {
-        dateFormatter.locale = AppLanguage.uiLocale
-        return dateFormatter.string(from: date)
-    }
-
-    static func actionVerbTitle(for mode: CleanerDeletionMode, bytesText: String) -> String {
-        switch mode {
-        case .trash: L("移入废纸篓（%@）", bytesText)
-        case .permanent: L("永久删除（%@）", bytesText)
-        }
-    }
-
-    static func confirmVerbTitle(for mode: CleanerDeletionMode, count: Int, bytesText: String) -> String {
-        switch mode {
-        case .trash: L("确认移入废纸篓 %ld 项（%@）", count, bytesText)
-        case .permanent: L("确认永久删除 %ld 项（%@）", count, bytesText)
-        }
-    }
-}
-
-enum CleanerFilePickers {
-    @MainActor
-    static func chooseCustomMoleExecutable(configStore: ConfigStore, controller: CleanerController) {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.showsHiddenFiles = true
-        panel.directoryURL = MoleCLIBridge.defaultInstallPrefix()
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        configStore.config.cleaner.customMolePath = url.path
-        controller.probeMole(customPath: url.path)
-    }
-
-    @MainActor
-    static func chooseWhitelistPath(controller: CleanerController) {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = true
-        panel.showsHiddenFiles = true
-        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches")
-        guard panel.runModal() == .OK else { return }
-        for url in panel.urls {
-            controller.addToWhitelist(url.path)
-        }
-    }
-
-    @MainActor
-    static func choosePurgeDirectory(controller: CleanerController) {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = true
-        panel.showsHiddenFiles = true
-        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser
-        guard panel.runModal() == .OK else { return }
-        for url in panel.urls {
-            controller.addPurgePath(url.path)
-        }
-    }
-
-    @MainActor
-    static func chooseAnalyzeDirectory(controller: CleanerController) {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.showsHiddenFiles = true
-        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        controller.runAnalyze(path: url.path)
     }
 }

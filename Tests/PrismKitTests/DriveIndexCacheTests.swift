@@ -76,15 +76,19 @@ struct DriveIndexCacheTests {
         let changedFS = DriveIdentity(volumeID: "uuid:A", fseventsUUID: "FS-2", bootUUID: "BOOT-1")
         #expect(changedFS.resumableEventID(from: matchingHeader, currentEventID: 600) == nil)
 
-        // 无 fseventsUUID（如 exFAT/NTFS）时，同一系统会话（bootUUID 相同）内仍可续接。
+        // 无 fseventsUUID（如 exFAT/NTFS 或刚挂载尚在初始化 .fseventsd）时，同一系统会话（bootUUID 相同）内仍可续接。
         let exfat = DriveIdentity(volumeID: "uuid:B", fseventsUUID: nil, bootUUID: "BOOT-1")
         let exfatHeader = DriveIndexCache.Header(
             volumeID: "uuid:B", fseventsUUID: nil, bootUUID: "BOOT-1",
             eventID: 120, savedAt: 0, folderCount: 1, fileCount: 1
         )
         #expect(exfat.resumableEventID(from: exfatHeader, currentEventID: 200) == 120)
+        let initializedFS = DriveIdentity(volumeID: "uuid:B", fseventsUUID: "FS-NEW", bootUUID: "BOOT-1")
+        #expect(initializedFS.resumableEventID(from: exfatHeader, currentEventID: 200) == 120)
         let rebooted = DriveIdentity(volumeID: "uuid:B", fseventsUUID: nil, bootUUID: "BOOT-2")
         #expect(rebooted.resumableEventID(from: exfatHeader, currentEventID: 200) == nil)
+        let rebootedWithFS = DriveIdentity(volumeID: "uuid:B", fseventsUUID: "FS-NEW", bootUUID: "BOOT-2")
+        #expect(rebootedWithFS.resumableEventID(from: exfatHeader, currentEventID: 200) == nil)
     }
 
     @Test func historyDoneFlagIsIgnoredByFileIndexChanges() {
@@ -264,5 +268,291 @@ struct DriveIndexCacheTests {
         #expect(await searchPaths(second, "kept_photo") == [keptFile])
         #expect(await searchPaths(second, "created_while_quit") == [createdFile])
         #expect(await searchPaths(second, "to_delete").isEmpty)
+    }
+
+    @Test func localIndexCacheRoundTripPreservesDisplayNamesPinyinAndDeniedPaths() throws {
+        let fm = FileManager.default
+        let cacheDir = fm.temporaryDirectory.appendingPathComponent("LocalIndexCacheTest-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: cacheDir) }
+
+        let cache = LocalIndexCache(directory: cacheDir)
+        let identity = LocalIndexIdentity(
+            fseventsUUID: "MAIN-FS-UUID",
+            bootUUID: "BOOT-UUID",
+            osBuild: "macOS 15.0",
+            preferredLanguage: "zh-Hans"
+        )
+
+        var appsEntries = FolderEntries()
+        appsEntries.append(FileEntry(name: "Notes.app", isDirectory: true, isPackage: true, displayName: "备忘录"), mayDescend: false)
+        appsEntries.compact()
+
+        var docsEntries = FolderEntries()
+        docsEntries.append(FileEntry(name: "年度总结.pdf", isDirectory: false, isPackage: false), mayDescend: false)
+        docsEntries.compact()
+
+        let roots = ["/Applications", "/Users/tester"]
+        let original: [String: FolderEntries] = [
+            "/Users/tester": docsEntries,
+            "/Applications": appsEntries,
+        ]
+
+        #expect(!cache.hasSnapshot())
+        let saved = cache.save(
+            roots: roots.reversed(),
+            identity: identity,
+            eventID: 99_887,
+            folders: original,
+            deniedFolders: ["桌面"],
+            deniedPaths: ["/Users/tester/Desktop"]
+        )
+        #expect(saved)
+        #expect(cache.hasSnapshot())
+
+        // 根目录顺序不同也应命中同一个快照。
+        let loaded = try #require(cache.load(expectedRoots: roots))
+        #expect(loaded.header.eventID == 99_887)
+        #expect(loaded.header.deniedFolders == ["桌面"])
+        #expect(loaded.header.deniedPaths == ["/Users/tester/Desktop"])
+        #expect(loaded.folders["/Applications"] == appsEntries)
+        #expect(loaded.folders["/Users/tester"] == docsEntries)
+
+        let apps = try #require(loaded.folders["/Applications"])
+        var matchedDisplay: [String?] = []
+        apps.forEachMatch(FileMatcher.terms(of: "bwl"), depth: 1) { index, _ in
+            matchedDisplay.append(apps.displayName(at: index))
+        }
+        #expect(matchedDisplay == ["备忘录"])
+
+        // 搜索范围变化时视为失效（不删除原快照也不报错）。
+        #expect(cache.load(expectedRoots: ["/Users/tester"]) == nil)
+        #expect(cache.hasSnapshot())
+
+        // 损坏的快照会被自动清理并返回 nil。
+        try Data("bad-mslx".utf8).write(to: cache.snapshotURL)
+        #expect(cache.load(expectedRoots: roots) == nil)
+        #expect(!cache.hasSnapshot())
+    }
+
+    @Test func localIndexIdentityResumableEventIDValidatesContinuity() {
+        let identity = LocalIndexIdentity(
+            fseventsUUID: "DATA-FS-1",
+            bootUUID: "BOOT-2",
+            osBuild: "macOS 15.0",
+            preferredLanguage: "zh-Hans"
+        )
+        let matching = LocalIndexCache.Header(
+            roots: ["/Users/tester"],
+            fseventsUUID: "DATA-FS-1",
+            bootUUID: "BOOT-1",
+            osBuild: "macOS 15.0",
+            preferredLanguage: "zh-Hans",
+            eventID: 800,
+            savedAt: 0,
+            folderCount: 1,
+            fileCount: 1,
+            deniedFolders: [],
+            deniedPaths: []
+        )
+        #expect(identity.resumableEventID(from: matching, currentEventID: 1_000) == 800)
+        #expect(identity.resumableEventID(from: matching, currentEventID: 799) == nil)
+
+        let zeroEvent = LocalIndexCache.Header(
+            roots: ["/Users/tester"],
+            fseventsUUID: "DATA-FS-1",
+            bootUUID: "BOOT-1",
+            osBuild: "macOS 15.0",
+            preferredLanguage: "zh-Hans",
+            eventID: 0,
+            savedAt: 0,
+            folderCount: 1,
+            fileCount: 1,
+            deniedFolders: [],
+            deniedPaths: []
+        )
+        #expect(identity.resumableEventID(from: zeroEvent, currentEventID: 1_000) == nil)
+
+        let mismatchedFS = LocalIndexIdentity(
+            fseventsUUID: "DATA-FS-2",
+            bootUUID: "BOOT-2",
+            osBuild: "macOS 15.0",
+            preferredLanguage: "zh-Hans"
+        )
+        #expect(mismatchedFS.resumableEventID(from: matching, currentEventID: 1_000) == nil)
+    }
+
+    @Test func fileIndexChangesTracksHistoryDoneAndEventIDsWrapped() {
+        var doneBatch = FileIndexChanges()
+        doneBatch.record("/Users/tester", flags: UInt32(kFSEventStreamEventFlagHistoryDone))
+        #expect(doneBatch.isEmpty)
+        #expect(doneBatch.historyDone)
+        #expect(!doneBatch.eventIDsWrapped)
+
+        var wrappedBatch = FileIndexChanges()
+        wrappedBatch.record("/Users/tester", flags: UInt32(kFSEventStreamEventFlagEventIdsWrapped))
+        #expect(wrappedBatch.isEmpty)
+        #expect(!wrappedBatch.historyDone)
+        #expect(wrappedBatch.eventIDsWrapped)
+
+        doneBatch.merge(wrappedBatch)
+        #expect(doneBatch.historyDone && doneBatch.eventIDsWrapped && doneBatch.isEmpty)
+    }
+
+    @Test @MainActor func mainIndexReusesCacheAfterIdleUnloadAndCatchesUpViaRealFSEvents() async throws {
+        let fm = FileManager.default
+        let resolvedBasePtr = try #require(realpath(fm.temporaryDirectory.path, nil))
+        defer { free(resolvedBasePtr) }
+        let base = URL(fileURLWithPath: String(cString: resolvedBasePtr)).appendingPathComponent("MainCacheE2E-\(UUID().uuidString)")
+        let mainRoot = base.appendingPathComponent("HomeRoot")
+        let cacheDir = base.appendingPathComponent("IndexCache")
+        try fm.createDirectory(at: mainRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: base) }
+
+        let keptFile = mainRoot.appendingPathComponent("kept_note.md")
+        let deletedFile = mainRoot.appendingPathComponent("removed_while_unloaded.txt")
+        try Data("keep".utf8).write(to: keptFile)
+        try Data("bye".utf8).write(to: deletedFile)
+
+        let cache = LocalIndexCache(directory: cacheDir)
+
+        func waitForReady(_ index: FileIndex) async throws {
+            let deadline = ContinuousClock.now + .seconds(10)
+            while index.isIndexing && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try #require(!index.isIndexing)
+        }
+
+        func searchPaths(_ index: FileIndex, _ query: String) async -> Set<String> {
+            await withCheckedContinuation { continuation in
+                index.search(query) { continuation.resume(returning: Set($0.map(\.path))) }
+            }
+        }
+
+        // 1. 首次冷扫并保存主盘快照。
+        let first = FileIndex(mainRoots: [mainRoot.path], recentFolders: [], driveCache: nil, mainCache: cache)
+        first.includeExternalDrives = false
+        first.start()
+        try await waitForReady(first)
+
+        let cacheDeadline = ContinuousClock.now + .seconds(10)
+        while !cache.hasSnapshot() && ContinuousClock.now < cacheDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(cache.hasSnapshot())
+        #expect(await searchPaths(first, "kept_note") == [keptFile.path])
+        #expect(await searchPaths(first, "removed_while_unloaded") == [deletedFile.path])
+
+        // 2. 模拟闲置卸载：释放内存索引，同时保留主盘磁盘快照。
+        first.releaseIdleMemory()
+        #expect(!first.isStarted)
+        #expect(cache.hasSnapshot())
+
+        // 在卸载期间修改磁盘文件。
+        let createdFile = mainRoot.appendingPathComponent("created_while_unloaded.txt")
+        try Data("new".utf8).write(to: createdFile)
+        try fm.removeItem(at: deletedFile)
+        try await Task.sleep(for: .milliseconds(300))
+
+        // 3. 再次启动（模拟再次呼出搜索）：瞬间恢复快照，并通过 FSEvents 历史重放自动追赶期间增删。
+        let second = FileIndex(mainRoots: [mainRoot.path], recentFolders: [], driveCache: nil, mainCache: cache)
+        second.includeExternalDrives = false
+        second.start()
+        defer { second.stop() }
+        try await waitForReady(second)
+
+        let catchupDeadline = ContinuousClock.now + .seconds(10)
+        while ContinuousClock.now < catchupDeadline {
+            let added = await searchPaths(second, "created_while_unloaded")
+            let removed = await searchPaths(second, "removed_while_unloaded")
+            if added == [createdFile.path] && removed.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(await searchPaths(second, "kept_note") == [keptFile.path])
+        #expect(await searchPaths(second, "created_while_unloaded") == [createdFile.path])
+        #expect(await searchPaths(second, "removed_while_unloaded").isEmpty)
+
+        // 4. 手动点击“重新建立索引”（ignoreDriveCache: true）：绕过缓存强制重扫并刷新磁盘快照。
+        let forcedFile = mainRoot.appendingPathComponent("forced_rebuild_check.md")
+        try Data("forced".utf8).write(to: forcedFile)
+        second.rebuild(ignoreDriveCache: true)
+        try await waitForReady(second)
+        #expect(await searchPaths(second, "forced_rebuild_check") == [forcedFile.path])
+    }
+
+    @Test @MainActor func mainIndexSilentlyReconcilesWhenSnapshotIdentityIsNotResumable() async throws {
+        let fm = FileManager.default
+        let resolvedBasePtr = try #require(realpath(fm.temporaryDirectory.path, nil))
+        defer { free(resolvedBasePtr) }
+        let base = URL(fileURLWithPath: String(cString: resolvedBasePtr)).appendingPathComponent("MainReconcile-\(UUID().uuidString)")
+        let mainRoot = base.appendingPathComponent("HomeRoot")
+        let cacheDir = base.appendingPathComponent("IndexCache")
+        try fm.createDirectory(at: mainRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: base) }
+
+        let oldFile = mainRoot.appendingPathComponent("stale_removed.txt")
+        let keptFile = mainRoot.appendingPathComponent("persistent_file.txt")
+        try Data("1".utf8).write(to: oldFile)
+        try Data("2".utf8).write(to: keptFile)
+
+        let cache = LocalIndexCache(directory: cacheDir)
+        let savedIdentity = LocalIndexIdentity(
+            fseventsUUID: "OLD-FS-UUID",
+            bootUUID: "OLD-BOOT",
+            osBuild: "macOS 15.0",
+            preferredLanguage: "zh-Hans"
+        )
+        let newIdentity = LocalIndexIdentity(
+            fseventsUUID: "NEW-FS-UUID",
+            bootUUID: "NEW-BOOT",
+            osBuild: "macOS 15.0",
+            preferredLanguage: "zh-Hans"
+        )
+
+        var entries = FolderEntries()
+        entries.append(FileEntry(name: oldFile.lastPathComponent, isDirectory: false, isPackage: false), mayDescend: false)
+        entries.append(FileEntry(name: keptFile.lastPathComponent, isDirectory: false, isPackage: false), mayDescend: false)
+        entries.compact()
+        #expect(cache.save(roots: [mainRoot.path], identity: savedIdentity, eventID: 12_345, folders: [mainRoot.path: entries]))
+
+        // 在离线期间删除 oldFile、新增 offlineAdded。
+        try fm.removeItem(at: oldFile)
+        let offlineAdded = mainRoot.appendingPathComponent("offline_reconciled.txt")
+        try Data("3".utf8).write(to: offlineAdded)
+
+        let index = FileIndex(
+            mainRoots: [mainRoot.path],
+            recentFolders: [],
+            driveCache: nil,
+            mainCache: cache,
+            mainIdentity: { _ in newIdentity }
+        )
+        index.includeExternalDrives = false
+        index.start()
+        defer { index.stop() }
+
+        func searchPaths(_ query: String) async -> Set<String> {
+            await withCheckedContinuation { continuation in
+                index.search(query) { continuation.resume(returning: Set($0.map(\.path))) }
+            }
+        }
+
+        // 先瞬间恢复使旧快照立即可搜，同时后台静默核对会很快补齐新增文件并清理已删除文件。
+        let readyDeadline = ContinuousClock.now + .seconds(10)
+        while index.isIndexing && ContinuousClock.now < readyDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(!index.isIndexing)
+        #expect(await searchPaths("persistent_file") == [keptFile.path])
+
+        let reconcileDeadline = ContinuousClock.now + .seconds(10)
+        while ContinuousClock.now < reconcileDeadline {
+            let added = await searchPaths("offline_reconciled")
+            let stale = await searchPaths("stale_removed")
+            if added == [offlineAdded.path] && stale.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(await searchPaths("offline_reconciled") == [offlineAdded.path])
+        #expect(await searchPaths("stale_removed").isEmpty)
     }
 }

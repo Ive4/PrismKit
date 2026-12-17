@@ -127,6 +127,50 @@ final class ChipTemperatureReader {
     static let hotKeysPerFamily = 2
     /// Apple Silicon 上未接入或休眠供电域常返回 -4°C~5°C 哨兵值，主芯片读数过滤低于该阈值的异常值。
     static let minValidChipCelsius: Double = 10.0
+    static let maxValidChipCelsius: Double = 125.0
+
+    private static let m3GPUKeys: Set<String> = [
+        "Tf14", "Tf18", "Tf19", "Tf1A", "Tf24", "Tf28", "Tf29", "Tf2A",
+    ]
+    /// 与 exelban/stats `average: true` 对齐的核心温度键集合（Intel 与 Apple Silicon M1–M5）。
+    private static let canonicalCPUKeys: Set<String> = [
+        "TC0c", "TC1c", "TC2c", "TC3c", "TC4c", "TC5c", "TC6c", "TC7c", "TC8c", "TC9c",
+        "TC0C", "TC1C", "TC2C", "TC3C", "TC4C", "TC5C", "TC6C", "TC7C", "TC8C", "TC9C",
+        "Tp09", "Tp0T", "Tp01", "Tp05", "Tp0D", "Tp0H", "Tp0L", "Tp0P", "Tp0X", "Tp0b",
+        "Tp1h", "Tp1t", "Tp1p", "Tp1l", "Tp0f", "Tp0j",
+        "Te05", "Te0L", "Te0P", "Te0S", "Tf04", "Tf09", "Tf0A", "Tf0B", "Tf0D", "Tf0E",
+        "Tf44", "Tf49", "Tf4A", "Tf4B", "Tf4D", "Tf4E",
+        "Te09", "Te0H", "Tp0V", "Tp0Y", "Tp0e",
+        "Tp00", "Tp04", "Tp08", "Tp0C", "Tp0G", "Tp0K", "Tp0O", "Tp0R", "Tp0U", "Tp0a",
+        "Tp0d", "Tp0g", "Tp0m", "Tp0p", "Tp0u", "Tp0y",
+    ]
+
+    static func isGPUKey(_ key: String) -> Bool {
+        key.hasPrefix("TG") || key.hasPrefix("Tg") || m3GPUKeys.contains(key)
+    }
+
+    static func isPeakOrAggregateKey(_ key: String) -> Bool {
+        key == "TCMz" || key == "TCMb" || key.hasPrefix("Tpx") || key.hasPrefix("Tex")
+    }
+
+    static func isAverageableCPUKey(_ key: String) -> Bool {
+        !isGPUKey(key) && !isPeakOrAggregateKey(key)
+    }
+
+    static func isValidChipCelsius(_ celsius: Double) -> Bool {
+        celsius.isFinite && celsius >= minValidChipCelsius && celsius <= maxValidChipCelsius
+    }
+
+    static func averageCelsius(_ values: [Double]) -> Double? {
+        var sum = 0.0
+        var count = 0
+        for value in values where isValidChipCelsius(value) {
+            sum += value
+            count += 1
+        }
+        guard count > 0 else { return nil }
+        return sum / Double(count)
+    }
 
     init() {
         openConnection()
@@ -179,13 +223,14 @@ final class ChipTemperatureReader {
 
     private func discoverPrimaryKeysIfNeeded(now: TimeInterval) {
         guard availableKeys == nil || (availableKeys?.isEmpty == true && now >= retryAfter) else { return }
-        var retired: [String] = []
+        // 仅校验键存在且 SMC 可读，不按首次启动瞬时值 >= 10°C 过滤，避免休眠中的 P-core（0°C）被永久丢弃。
         let discovered = Self.sensorKeys.filter { key in
             guard let entry = keyInfo(key),
                   (entry.info.type == Self.sp78Code && entry.info.size == 2) ||
-                  (entry.info.type == Self.fltCode && entry.info.size == 4),
-                  let celsius = readValue(key, retired: &retired) else { return false }
-            return celsius >= Self.minValidChipCelsius
+                  (entry.info.type == Self.fltCode && entry.info.size == 4) else {
+                return false
+            }
+            return readBytes(entry, decode: { _ in true }) != nil
         }
         availableKeys = discovered
         hotKeys = nil
@@ -198,20 +243,23 @@ final class ChipTemperatureReader {
         }
     }
 
-    private func aggregateCPUKey(in allKeys: [String]) -> String? {
-        if allKeys.contains("TCMz") { return "TCMz" }
-        if allKeys.contains("TC0D"),
-           !allKeys.contains(where: { $0.hasPrefix("Tp") || $0.hasPrefix("Te") || $0.hasPrefix("Tf") || $0 == "TCMb" }) {
-            return "TC0D"
-        }
-        return nil
-    }
-
     private func ensureHIDFallback() -> HIDThermalFallback {
         if let hidFallback { return hidFallback }
         let created = HIDThermalFallback()
         hidFallback = created
         return created
+    }
+
+    private func readAverageTemperature(for keys: [String], retired: inout [String]) -> Double? {
+        guard !keys.isEmpty else { return nil }
+        var readings: [Double] = []
+        readings.reserveCapacity(keys.count)
+        for key in keys {
+            if let value = readValue(key, retired: &retired), Self.isValidChipCelsius(value) {
+                readings.append(value)
+            }
+        }
+        return Self.averageCelsius(readings)
     }
 
     func read(minInterval: TimeInterval = 0) -> Double? {
@@ -222,103 +270,48 @@ final class ChipTemperatureReader {
         if ensureConnection(now: now) {
             discoverPrimaryKeysIfNeeded(now: now)
             if let allKeys = availableKeys, !allKeys.isEmpty {
-                // M 系列固件汇总键（TCMz）直接给出全核最高温，搭配最多 2 个活跃 GPU 键即可，避免每轮几十次 SMC IPC 与 180s 全扫。
-                if let aggKey = aggregateCPUKey(in: allKeys) {
-                    let gpuKeys = allKeys.filter { $0.hasPrefix("TG") || $0.hasPrefix("Tg") }
-                    var aggRetired: [String] = []
-                    if gpuKeys.count > 2, hotGPUKeys == nil {
-                        var gpuReadings: [(key: String, value: Double)] = []
-                        gpuReadings.reserveCapacity(gpuKeys.count)
-                        for key in gpuKeys {
-                            if let value = readValue(key, retired: &aggRetired), value >= Self.minValidChipCelsius {
-                                gpuReadings.append((key, value))
-                            }
-                        }
-                        lastGPUFullScanAt = now
-                        let selected = Self.selectHotKeys(from: gpuReadings, perFamily: Self.hotKeysPerFamily)
-                        if !selected.isEmpty { hotGPUKeys = Array(selected.prefix(2)) }
+                var retired: [String] = []
+                let canonicalTargets = allKeys.filter { Self.canonicalCPUKeys.contains($0) }
+                var resolved = readAverageTemperature(for: canonicalTargets, retired: &retired)
+
+                if resolved == nil {
+                    let otherTargets = allKeys.filter {
+                        Self.isAverageableCPUKey($0) && !Self.canonicalCPUKeys.contains($0)
                     }
-                    let sampledGPUKeys = Array((hotGPUKeys ?? gpuKeys).prefix(2))
-                    var warmestAgg: Double?
-                    if let aggValue = readValue(aggKey, retired: &aggRetired), aggValue >= Self.minValidChipCelsius {
-                        var warmest = aggValue
-                        for key in sampledGPUKeys {
-                            if let value = readValue(key, retired: &aggRetired), value >= Self.minValidChipCelsius {
-                                warmest = max(warmest, value)
-                            }
-                        }
-                        warmestAgg = warmest
-                    }
-                    if !aggRetired.isEmpty {
-                        let drop = Set(aggRetired)
-                        availableKeys?.removeAll { drop.contains($0) }
-                        hotKeys?.removeAll { drop.contains($0) }
-                        hotGPUKeys?.removeAll { drop.contains($0) }
-                        if hotGPUKeys?.isEmpty == true { hotGPUKeys = nil }
-                    }
-                    if let warmestAgg {
-                        lastReadAt = now
-                        cachedValue = warmestAgg
-                        return warmestAgg
+                    resolved = readAverageTemperature(for: otherTargets, retired: &retired)
+                }
+
+                if resolved == nil {
+                    let fallbackTargets = ["TC0D", "TC0E", "TC0F", "TCAD", "TCMb"].filter { allKeys.contains($0) }
+                    resolved = readAverageTemperature(for: fallbackTargets, retired: &retired)
+                }
+
+                if resolved == nil {
+                    let gpuTargets = allKeys.filter(Self.isGPUKey)
+                    resolved = readAverageTemperature(for: gpuTargets, retired: &retired)
+                }
+
+                if !retired.isEmpty {
+                    let drop = Set(retired)
+                    availableKeys?.removeAll { drop.contains($0) }
+                    hotKeys?.removeAll { drop.contains($0) }
+                    hotGPUKeys?.removeAll { drop.contains($0) }
+                    if hotGPUKeys?.isEmpty == true { hotGPUKeys = nil }
+                    if availableKeys?.isEmpty == true {
+                        // 全部传感器键连续失效，说明 SMC 连接可能已失效，关闭并退避重连而不是立即对死连接重扫。
+                        IOServiceClose(connection)
+                        connection = 0
+                        resetConnectionState()
+                        openRetryAfter = now + openBackoff
+                        openBackoff = min(openBackoff * 3, 300)
+                        return fallbackRead(now: now)
                     }
                 }
 
-                let remainingKeys = availableKeys ?? []
-                if !remainingKeys.isEmpty {
-                    let useFullScan = remainingKeys.count <= Self.hotSubsetThreshold
-                        || hotKeys == nil
-                        || hotKeys?.isEmpty == true
-                        || (now - lastFullScanAt) >= Self.fullScanInterval
-                    let targetKeys = useFullScan ? remainingKeys : (hotKeys ?? remainingKeys)
-
-                    // 只用已识别的 CPU/GPU 芯片传感器，不用电池、硬盘或机身温度代替。
-                    var warmest: Double?
-                    var readings: [(key: String, value: Double)] = []
-                    if useFullScan && remainingKeys.count > Self.hotSubsetThreshold {
-                        readings.reserveCapacity(remainingKeys.count)
-                    }
-                    var retired: [String] = []
-                    for key in targetKeys {
-                        if let value = readValue(key, retired: &retired), value >= Self.minValidChipCelsius {
-                            warmest = warmest.map { max($0, value) } ?? value
-                            if useFullScan && remainingKeys.count > Self.hotSubsetThreshold {
-                                readings.append((key, value))
-                            }
-                        }
-                    }
-                    if !retired.isEmpty {
-                        let drop = Set(retired)
-                        availableKeys?.removeAll { drop.contains($0) }
-                        hotKeys?.removeAll { drop.contains($0) }
-                        if !useFullScan {
-                            // 热键子集中有键退役时下次触发全量校准，避免漏掉同族其他传感器。
-                            hotKeys = nil
-                        }
-                        if availableKeys?.isEmpty == true {
-                            // 全部传感器键连续失效，说明 SMC 连接可能已失效，关闭并退避重连而不是立即对死连接重扫。
-                            IOServiceClose(connection)
-                            connection = 0
-                            resetConnectionState()
-                            openRetryAfter = now + openBackoff
-                            openBackoff = min(openBackoff * 3, 300)
-                            return fallbackRead(now: now)
-                        }
-                    }
-                    if useFullScan {
-                        lastFullScanAt = now
-                        if remainingKeys.count > Self.hotSubsetThreshold {
-                            let selected = Self.selectHotKeys(from: readings, perFamily: Self.hotKeysPerFamily)
-                            hotKeys = selected.isEmpty ? nil : selected
-                        }
-                    } else if warmest == nil {
-                        // 仅读子集全部无有效读数时立即清空子集，下一轮全量扫描。
-                        hotKeys = nil
-                    }
-                    if let warmest {
-                        lastReadAt = now
-                        cachedValue = warmest
-                        return warmest
-                    }
+                if let resolved {
+                    lastReadAt = now
+                    cachedValue = resolved
+                    return resolved
                 }
             }
         }
@@ -367,7 +360,7 @@ final class ChipTemperatureReader {
         return connection != 0
     }
 
-    /// 仅在处理器分页读取 GPU 热点温度，避免全量扫描其它模块传感器。
+    /// 仅在处理器分页读取 GPU 平均温度，避免全量扫描其它模块传感器。
     func readGPUTemperature(minInterval: TimeInterval = 4) -> Double? {
         let now = ProcessInfo.processInfo.systemUptime
         if minInterval > 0, lastGPUTempReadAt > 0, now - lastGPUTempReadAt < minInterval {
@@ -375,45 +368,20 @@ final class ChipTemperatureReader {
         }
         if ensureConnection(now: now) {
             discoverPrimaryKeysIfNeeded(now: now)
-            let gpuKeys = (availableKeys ?? []).filter { $0.hasPrefix("TG") || $0.hasPrefix("Tg") }
+            let gpuKeys = (availableKeys ?? []).filter(Self.isGPUKey)
             if !gpuKeys.isEmpty {
-                let useFullScan = gpuKeys.count <= 4
-                    || hotGPUKeys == nil
-                    || hotGPUKeys?.isEmpty == true
-                    || (now - lastGPUFullScanAt) >= Self.fullScanInterval
-                let targetKeys = useFullScan ? gpuKeys : (hotGPUKeys ?? gpuKeys)
-
-                var warmest: Double?
-                var readings: [(key: String, value: Double)] = []
                 var retired: [String] = []
-                for key in targetKeys {
-                    if let value = readValue(key, retired: &retired), value >= Self.minValidChipCelsius {
-                        warmest = warmest.map { max($0, value) } ?? value
-                        if useFullScan && gpuKeys.count > 4 {
-                            readings.append((key, value))
-                        }
-                    }
-                }
+                let avg = readAverageTemperature(for: gpuKeys, retired: &retired)
                 if !retired.isEmpty {
                     let drop = Set(retired)
                     availableKeys?.removeAll { drop.contains($0) }
                     hotKeys?.removeAll { drop.contains($0) }
                     hotGPUKeys?.removeAll { drop.contains($0) }
-                    if !useFullScan { hotGPUKeys = nil }
                 }
-                if useFullScan {
-                    lastGPUFullScanAt = now
-                    if gpuKeys.count > 4 {
-                        let selected = Self.selectHotKeys(from: readings, perFamily: Self.hotKeysPerFamily)
-                        hotGPUKeys = selected.isEmpty ? nil : selected
-                    }
-                } else if warmest == nil {
-                    hotGPUKeys = nil
-                }
-                if let warmest {
+                if let avg {
                     lastGPUTempReadAt = now
-                    cachedGPUTemp = warmest
-                    return warmest
+                    cachedGPUTemp = avg
+                    return avg
                 }
             }
         }
@@ -450,9 +418,14 @@ final class ChipTemperatureReader {
 
             var retired: [String] = []
             for key in availableKeys ?? [] {
-                guard let celsius = readValue(key, retired: &retired), celsius >= Self.minValidChipCelsius else { continue }
-                let category: ThermalSensorCategory = (key.hasPrefix("TG") || key.hasPrefix("Tg")) ? .gpu : .cpu
-                let label = category == .gpu ? "GPU (\(key))" : "CPU (\(key))"
+                guard let celsius = readValue(key, retired: &retired), Self.isValidChipCelsius(celsius) else { continue }
+                let category: ThermalSensorCategory = Self.isGPUKey(key) ? .gpu : .cpu
+                let label: String
+                if key == "TCMz" {
+                    label = L("CPU 峰值 (TCMz)")
+                } else {
+                    label = category == .gpu ? "GPU (\(key))" : "CPU (\(key))"
+                }
                 readings.append(ThermalSensorReading(id: key, category: category, label: label, celsius: celsius))
             }
 
@@ -605,10 +578,10 @@ final class ChipTemperatureReader {
 
     private func readValue(_ key: String, retired: inout [String]) -> Double? {
         guard let entry = keyInfo(key) else { return nil }
-        guard let value = readBytes(entry, decode: { Self.decode(type: entry.info.type, bytes: $0) }) else {
+        guard let decoded = readBytes(entry, decode: { Self.decode(type: entry.info.type, bytes: $0) }) else {
             let failures = (consecutiveFailures[key] ?? 0) + 1
             consecutiveFailures[key] = failures
-            // 单次瞬时读取失败不立即清空元数据，连续 3 次失败再退役该键。
+            // 单次瞬时读取失败不立即清空元数据，连续 3 次 IPC 失败再退役该键。
             if failures >= 3 {
                 metadata.removeValue(forKey: key)
                 consecutiveFailures.removeValue(forKey: key)
@@ -617,7 +590,8 @@ final class ChipTemperatureReader {
             return nil
         }
         consecutiveFailures[key] = 0
-        return value
+        // decoded == nil 代表核心休眠哨兵值（如 0°C），不计为读取失败。
+        return decoded
     }
 
     static func decode(type: UInt32, bytes: [UInt8]) -> Double? {
@@ -723,21 +697,16 @@ private final class HIDThermalFallback {
     }
 
     func readPrimaryChipCelsius() -> Double? {
-        var warmest: Double?
-        for reading in readAll(filterMinChipCelsius: true) {
-            if reading.category == .cpu || reading.category == .gpu {
-                warmest = warmest.map { max($0, reading.celsius) } ?? reading.celsius
-            }
+        let all = readAll(filterMinChipCelsius: true)
+        if let cpuAvg = ChipTemperatureReader.averageCelsius(all.filter { $0.category == .cpu }.map(\.celsius)) {
+            return cpuAvg
         }
-        return warmest
+        return ChipTemperatureReader.averageCelsius(all.filter { $0.category == .gpu }.map(\.celsius))
     }
 
     func readGPUTemperature() -> Double? {
-        var warmest: Double?
-        for reading in readAll(filterMinChipCelsius: true) where reading.category == .gpu {
-            warmest = warmest.map { max($0, reading.celsius) } ?? reading.celsius
-        }
-        return warmest
+        let all = readAll(filterMinChipCelsius: true)
+        return ChipTemperatureReader.averageCelsius(all.filter { $0.category == .gpu }.map(\.celsius))
     }
 
     func readDetailedSensors() -> [ThermalSensorReading] {
@@ -807,7 +776,7 @@ private final class HIDThermalFallback {
             let celsius = getFloatFn(event, 15 << 16)
             guard celsius.isFinite, celsius > 0, celsius < 150 else { continue }
             let category = categorize(lowerName: lower)
-            if filterMinChipCelsius, (category == .cpu || category == .gpu), celsius < ChipTemperatureReader.minValidChipCelsius {
+            if filterMinChipCelsius, (category == .cpu || category == .gpu), !ChipTemperatureReader.isValidChipCelsius(celsius) {
                 continue
             }
             readings.append(ThermalSensorReading(

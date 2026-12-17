@@ -1,10 +1,72 @@
 // SPDX-License-Identifier: MIT
 
+import AppKit
 import SwiftUI
+
+/// 设置页「测试连接」独立状态模型（避免在 SwiftUI 视图内使用 @State）。
+@MainActor
+final class TranslationEngineTestModel: ObservableObject {
+    enum Status: Equatable {
+        case idle
+        case testing
+        case success(String)
+        case failure(String)
+    }
+
+    @Published var status: Status = .idle
+    private var task: Task<Void, Never>?
+
+    func reset() {
+        task?.cancel()
+        task = nil
+        status = .idle
+    }
+
+    func runTest(config: TranslationConfig) {
+        task?.cancel()
+        status = .testing
+        let started = Date()
+        task = Task { @MainActor [weak self] in
+            do {
+                let result = try await TranslationService.shared.translate(
+                    text: "Hello world",
+                    source: .en,
+                    target: .zhCN,
+                    config: config,
+                    bypassCache: true
+                )
+                guard !Task.isCancelled, let self else { return }
+                let elapsedMs = max(1, Int(Date().timeIntervalSince(started) * 1000))
+                self.status = .success(L("%@（%@ · %ld ms）", result.translatedText, result.providerName, elapsedMs))
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                self.status = .failure(error.localizedDescription)
+            }
+        }
+    }
+}
 
 struct TranslationSettingsView: View {
     @Binding var config: TranslationConfig
     let otherShortcuts: (GlobalShortcutSlot) -> [WinShortcut]
+
+    @StateObject private var testModel = TranslationEngineTestModel()
+
+    private struct OpenAIPreset: Identifiable {
+        let name: String
+        let baseURL: String
+        let model: String
+        var id: String { name }
+    }
+
+    private static let openAIPresets: [OpenAIPreset] = [
+        OpenAIPreset(name: "OpenAI", baseURL: "https://api.openai.com/v1", model: "gpt-4o-mini"),
+        OpenAIPreset(name: "DeepSeek", baseURL: "https://api.deepseek.com/v1", model: "deepseek-chat"),
+        OpenAIPreset(name: L("硅基流动"), baseURL: "https://api.siliconflow.cn/v1", model: "Qwen/Qwen2.5-7B-Instruct"),
+        OpenAIPreset(name: "Ollama", baseURL: "http://127.0.0.1:11434/v1", model: "qwen2.5:7b"),
+    ]
 
     var body: some View {
         SettingsScrollPage(
@@ -113,52 +175,239 @@ struct TranslationSettingsView: View {
                 SettingsPickerRow(
                     symbol: "network",
                     title: L("翻译引擎"),
-                    subtitle: L("内置引擎无需配置，支持 Google 与必应自动回退；也可接入 OpenAI 兼容模型或 DeepL"),
+                    subtitle: config.provider.setupHint,
                     selection: $config.provider
                 ) {
-                    ForEach(TranslationProviderKind.allCases) { provider in
+                    ForEach(TranslationProviderKind.freeProviders) { provider in
+                        Text(provider.title).tag(provider)
+                    }
+                    Divider()
+                    ForEach(TranslationProviderKind.apiProviders) { provider in
                         Text(provider.title).tag(provider)
                     }
                 }
                 .settingsAnchor(.translationProvider)
 
-                if config.provider == .openAI {
+                providerConfigurationRows
+
+                if let consoleURL = config.provider.consoleURL {
                     SettingsCardDivider()
-                    SettingsRow(symbol: "link", title: L("接口地址")) {
-                        TextField("https://api.openai.com/v1", text: $config.openAIBaseURL)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 240)
-                    }
-                    SettingsCardDivider()
-                    SettingsRow(symbol: "cpu", title: L("模型名称")) {
-                        TextField("gpt-4o-mini", text: $config.openAIModel)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 240)
-                    }
-                    SettingsCardDivider()
-                    SettingsRow(symbol: "key", title: "API Key") {
-                        SecureField("sk-...", text: $config.openAIAPIKey)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 240)
-                    }
+                    consoleLinkRow(url: consoleURL)
                 }
 
-                if config.provider == .deepL {
-                    SettingsCardDivider()
-                    SettingsRow(symbol: "key", title: "DeepL API Key") {
-                        SecureField("...", text: $config.deepLAPIKey)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 240)
-                    }
-                    SettingsCardDivider()
-                    SettingsToggleRow(
-                        title: L("使用 DeepL 免费版接口"),
-                        subtitle: L("开启时访问 api-free.deepl.com，关闭时访问 Pro 端点 api.deepl.com"),
-                        isOn: $config.deepLUseFreeAPI
-                    )
-                }
+                SettingsCardDivider()
+                testConnectionRow
             }
             .disabled(!config.enabled)
+            .onChange(of: config.provider) {
+                testModel.reset()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var providerConfigurationRows: some View {
+        switch config.provider {
+        case .builtIn, .bing, .google:
+            EmptyView()
+
+        case .baidu:
+            SettingsCardDivider()
+            textFieldRow(symbol: "person.text.rectangle", title: "APP ID", placeholder: "2024...", text: $config.baiduAppID)
+            SettingsCardDivider()
+            secureFieldRow(symbol: "key", title: L("密钥"), placeholder: "...", text: $config.baiduSecretKey)
+
+        case .tencent:
+            SettingsCardDivider()
+            textFieldRow(symbol: "person.text.rectangle", title: "SecretId", placeholder: "AKID...", text: $config.tencentSecretId)
+            SettingsCardDivider()
+            secureFieldRow(symbol: "key", title: "SecretKey", placeholder: "...", text: $config.tencentSecretKey)
+            SettingsCardDivider()
+            SettingsPickerRow(
+                symbol: "mappin.and.ellipse",
+                title: L("服务地域"),
+                subtitle: L("就近选择腾讯云 TMT 接入地域，默认北京"),
+                selection: $config.tencentRegion
+            ) {
+                ForEach(TencentTranslationRegion.allCases) { region in
+                    Text(region.title).tag(region.rawValue)
+                }
+            }
+
+        case .youdao:
+            SettingsCardDivider()
+            textFieldRow(symbol: "person.text.rectangle", title: L("应用 ID"), placeholder: "appKey...", text: $config.youdaoAppKey)
+            SettingsCardDivider()
+            secureFieldRow(symbol: "key", title: L("应用密钥"), placeholder: "...", text: $config.youdaoAppSecret)
+
+        case .aliyun:
+            SettingsCardDivider()
+            textFieldRow(symbol: "person.text.rectangle", title: "AccessKey ID", placeholder: "LTAI...", text: $config.aliyunAccessKeyId)
+            SettingsCardDivider()
+            secureFieldRow(symbol: "key", title: "AccessKey Secret", placeholder: "...", text: $config.aliyunAccessKeySecret)
+
+        case .caiyun:
+            SettingsCardDivider()
+            secureFieldRow(symbol: "key", title: "API Token", placeholder: "...", text: $config.caiyunToken)
+
+        case .deepL:
+            SettingsCardDivider()
+            secureFieldRow(symbol: "key", title: "DeepL API Key", placeholder: "...", text: $config.deepLAPIKey)
+            SettingsCardDivider()
+            SettingsToggleRow(
+                title: L("使用 DeepL 免费版接口"),
+                subtitle: L("开启时访问 api-free.deepl.com，关闭时访问 Pro 端点 api.deepl.com"),
+                isOn: $config.deepLUseFreeAPI
+            )
+            SettingsCardDivider()
+            textFieldRow(
+                symbol: "link",
+                title: L("自定义接口地址"),
+                subtitle: L("可选。支持 DeepLX（/translate）或兼容代理地址，留空则使用官方接口"),
+                placeholder: "https://...",
+                text: $config.deepLCustomURL
+            )
+
+        case .openAI:
+            SettingsCardDivider()
+            openAIPresetsRow
+            SettingsCardDivider()
+            textFieldRow(symbol: "link", title: L("接口地址"), placeholder: "https://api.openai.com/v1", text: $config.openAIBaseURL)
+            SettingsCardDivider()
+            textFieldRow(symbol: "cpu", title: L("模型名称"), placeholder: "gpt-4o-mini", text: $config.openAIModel)
+            SettingsCardDivider()
+            secureFieldRow(symbol: "key", title: "API Key", placeholder: "sk-...", text: $config.openAIAPIKey)
+        }
+    }
+
+    private func textFieldRow(
+        symbol: String,
+        title: String,
+        subtitle: String? = nil,
+        placeholder: String,
+        text: Binding<String>
+    ) -> some View {
+        SettingsRow(symbol: symbol, title: title, subtitle: subtitle) {
+            TextField(placeholder, text: text)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 240)
+        }
+    }
+
+    private func secureFieldRow(
+        symbol: String,
+        title: String,
+        placeholder: String,
+        text: Binding<String>
+    ) -> some View {
+        SettingsRow(symbol: symbol, title: title) {
+            SecureField(placeholder, text: text)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 240)
+        }
+    }
+
+    private var openAIPresetsRow: some View {
+        SettingsRow(symbol: "sparkles", title: L("常用接口预设"), subtitle: L("一键填入接口地址与推荐模型（保留已有密钥）")) {
+            HStack(spacing: 6) {
+                ForEach(Self.openAIPresets) { preset in
+                    Button(preset.name) {
+                        config.openAIBaseURL = preset.baseURL
+                        config.openAIModel = preset.model
+                    }
+                    .controlSize(.small)
+                    .nativeButtonHover()
+                }
+            }
+        }
+    }
+
+    private func consoleLinkRow(url: URL) -> some View {
+        SettingsRow(
+            symbol: "arrow.up.forward.app",
+            title: L("开放平台控制台"),
+            subtitle: L("前往服务商控制台创建应用并获取密钥")
+        ) {
+            Button(L("前往申请")) {
+                NSWorkspace.shared.open(url)
+            }
+            .controlSize(.small)
+            .nativeButtonHover()
+        }
+    }
+
+    private var testConnectionRow: some View {
+        let isTesting: Bool = {
+            if case .testing = testModel.status { return true }
+            return false
+        }()
+        return HStack(alignment: .center, spacing: 12) {
+            testStatusIcon
+                .frame(width: 20)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L("测试连接"))
+                    .font(.system(size: 13))
+                testStatusDetail
+                    .font(.system(size: 11.5))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 12)
+            Button {
+                testModel.runTest(config: config)
+            } label: {
+                if isTesting {
+                    HStack(spacing: 5) {
+                        ProgressView().controlSize(.mini)
+                        Text(L("测试中…"))
+                    }
+                } else {
+                    Text(L("立即测试"))
+                }
+            }
+            .controlSize(.small)
+            .nativeButtonHover()
+            .disabled(isTesting)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(minHeight: 42)
+    }
+
+    @ViewBuilder
+    private var testStatusIcon: some View {
+        switch testModel.status {
+        case .idle, .testing:
+            Image(systemName: "bolt.horizontal.circle")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(.secondary)
+        case .success:
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(.green)
+        case .failure:
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(.orange)
+        }
+    }
+
+    @ViewBuilder
+    private var testStatusDetail: some View {
+        switch testModel.status {
+        case .idle:
+            Text(L("发送测试词组“Hello world”验证当前翻译引擎是否可用"))
+                .foregroundStyle(.secondary)
+        case .testing:
+            Text(L("正在请求翻译服务…"))
+                .foregroundStyle(.secondary)
+        case .success(let summary):
+            Text(summary)
+                .foregroundStyle(.green)
+                .textSelection(.enabled)
+        case .failure(let message):
+            Text(message)
+                .foregroundStyle(.orange)
+                .textSelection(.enabled)
         }
     }
 

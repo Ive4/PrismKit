@@ -90,7 +90,7 @@ struct SettingsSearchTests {
     @Test func groupsCoverAllSettingsTabs() {
         let grouped = SettingsGroup.allCases.flatMap(\.tabs)
         #expect(SettingsGroup.allCases.count == 3)
-        #expect(SettingsTab.settings.count == 13)
+        #expect(SettingsTab.settings.count == 15)
         #expect(grouped == SettingsTab.settings)
         #expect(Set(grouped) == Set(SettingsTab.settings))
     }
@@ -126,31 +126,65 @@ struct SettingsSearchTests {
     @Test func otherGlobalShortcutsExcludesRequestedSlot() {
         var config = AppConfig()
         let capture = WinShortcut(keyCode: KeyCode.a, modifiers: [.ctrl, .alt])
+        let scroll = WinShortcut(keyCode: KeyCode.l, modifiers: [.ctrl, .alt])
+        let colorPicker = WinShortcut(keyCode: KeyCode.k, modifiers: [.ctrl, .alt])
+        let recording = WinShortcut(keyCode: KeyCode.r, modifiers: [.ctrl, .alt])
         let micMute = WinShortcut(keyCode: KeyCode.m, modifiers: [.ctrl, .alt])
         let settings = WinShortcut(keyCode: KeyCode.comma, modifiers: [.ctrl, .alt])
         let cleaner = WinShortcut(keyCode: KeyCode.f, modifiers: [.ctrl, .alt])
         config.keyboard.captureShortcut = capture
+        config.capture.scrollCaptureShortcut = scroll
+        config.capture.colorPickerShortcut = colorPicker
+        config.recording.shortcut = recording
         config.enhancements.toggleMicMuteShortcut = micMute
         config.general.openSettingsShortcut = settings
         config.cleaner.openShortcut = cleaner
 
         let excludingOpenSettings = config.otherGlobalShortcuts(excluding: .openSettings)
         #expect(excludingOpenSettings.contains(capture))
+        #expect(excludingOpenSettings.contains(scroll))
+        #expect(excludingOpenSettings.contains(colorPicker))
+        #expect(excludingOpenSettings.contains(recording))
         #expect(excludingOpenSettings.contains(micMute))
         #expect(excludingOpenSettings.contains(cleaner))
         #expect(!excludingOpenSettings.contains(settings))
 
         let excludingMicMute = config.otherGlobalShortcuts(excluding: .toggleMicMute)
         #expect(excludingMicMute.contains(capture))
+        #expect(excludingMicMute.contains(scroll))
+        #expect(excludingMicMute.contains(colorPicker))
+        #expect(excludingMicMute.contains(recording))
         #expect(excludingMicMute.contains(settings))
         #expect(excludingMicMute.contains(cleaner))
         #expect(!excludingMicMute.contains(micMute))
 
         let excludingOpenCleaner = config.otherGlobalShortcuts(excluding: .openCleaner)
         #expect(excludingOpenCleaner.contains(capture))
+        #expect(excludingOpenCleaner.contains(scroll))
+        #expect(excludingOpenCleaner.contains(colorPicker))
+        #expect(excludingOpenCleaner.contains(recording))
         #expect(excludingOpenCleaner.contains(micMute))
         #expect(excludingOpenCleaner.contains(settings))
         #expect(!excludingOpenCleaner.contains(cleaner))
+
+        let excludingRecording = config.otherGlobalShortcuts(excluding: .startRecording)
+        #expect(excludingRecording.contains(capture))
+        #expect(excludingRecording.contains(scroll))
+        #expect(excludingRecording.contains(colorPicker))
+        #expect(excludingRecording.contains(settings))
+        #expect(!excludingRecording.contains(recording))
+
+        let excludingScroll = config.otherGlobalShortcuts(excluding: .captureScroll)
+        #expect(excludingScroll.contains(capture))
+        #expect(excludingScroll.contains(colorPicker))
+        #expect(excludingScroll.contains(recording))
+        #expect(!excludingScroll.contains(scroll))
+
+        let excludingColorPicker = config.otherGlobalShortcuts(excluding: .captureColorPicker)
+        #expect(excludingColorPicker.contains(capture))
+        #expect(excludingColorPicker.contains(scroll))
+        #expect(excludingColorPicker.contains(recording))
+        #expect(!excludingColorPicker.contains(colorPicker))
     }
 
     @Test func clipboardSectionMapping() {
@@ -175,11 +209,19 @@ struct SettingsSearchTests {
         #expect(SettingsItem.search("悬停预览").contains { $0.id == .clipboardHoverPreview && $0.tab == .clipboard })
         #expect(SettingsItem.search("一键抠图").contains { $0.tab == .capture })
         #expect(SettingsItem.search("长截图").contains { $0.tab == .capture })
-        #expect(SettingsItem.search("选区录屏").contains { $0.tab == .capture })
+        #expect(SettingsItem.search("滚动长截图快捷键").contains { $0.id == .captureScrollShortcut && $0.tab == .capture })
+        #expect(SettingsItem.search("屏幕取色快捷键").contains { $0.id == .captureColorShortcut && $0.tab == .capture })
+        #expect(SettingsItem.search("选区录屏").contains { $0.id == .recordingEnabled && $0.tab == .recording })
+        #expect(SettingsItem.search("录屏").contains { $0.id == .recordingEnabled && $0.tab == .recording })
         #expect(SettingsItem.search("辅助打码").contains { $0.tab == .capture })
         #expect(SettingsItem.search("对话框").contains { $0.tab == .fileSearch })
         #expect(SettingsItem.search("快捷动作").contains { $0.tab == .fileSearch })
         #expect(SettingsItem.search("监听端口").contains { $0.tab == .performance })
+        #expect(SettingsItem.search("Status Trio").contains { $0.tab == .statusTrio })
+        #expect(SettingsItem.search("状态三合一").contains { $0.id == .statusTrioEnabled && $0.tab == .statusTrio })
+        #expect(SettingsItem.search("融入监控").contains { $0.id == .statusTrioPlacement && $0.tab == .statusTrio })
+        #expect(SettingsItem.search("控制浮窗").contains { $0.id == .statusTrioPopoverEnabled && $0.tab == .statusTrio })
+        #expect(SettingsItem.search("滚轮调节音量").contains { $0.id == .statusTrioScrollVolume && $0.tab == .statusTrio })
     }
 
     @Test func selectionMoveAndOpenSwitchesSection() {

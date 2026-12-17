@@ -14,7 +14,7 @@ struct CaptureSettingsView: View {
     var body: some View {
         SettingsScrollPage(
             tab: .capture,
-            subtitle: L("区域截图、屏幕取字、桌面贴图与保存美化设置"),
+            subtitle: L("区域截图、屏幕工具、桌面贴图与保存美化设置"),
             heroAnchor: .captureEnabled
         ) {
             Toggle("", isOn: $capture.enabled)
@@ -23,48 +23,63 @@ struct CaptureSettingsView: View {
                 .accessibilityLabel(L("启用截图与贴图"))
         } content: {
             SettingsCard(title: L("快捷入口与快捷键")) {
-                SettingsRow(
-                    symbol: "camera.viewfinder",
-                    title: L("立即开始"),
-                    subtitle: L("快速触发区域截图、屏幕取字或 3 秒延时截图")
-                ) {
-                    HStack(spacing: 6) {
-                        Button(L("开始截图")) {
-                            NotificationCenter.default.post(
-                                name: .startCapture,
-                                object: nil,
-                                userInfo: ["mode": CaptureMode.image]
-                            )
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .center, spacing: 12) {
+                        Image(systemName: "camera.viewfinder")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 20)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(L("立即开始"))
+                                .font(.system(size: 13))
+                            Text(L("快速触发区域截图、屏幕工具或 3 秒延时截图"))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
-                        .controlSize(.small)
-                        .nativeButtonHover()
-
-                        Button(L("屏幕取字")) {
-                            NotificationCenter.default.post(
-                                name: .startCapture,
-                                object: nil,
-                                userInfo: ["mode": CaptureMode.text]
-                            )
-                        }
-                        .controlSize(.small)
-                        .nativeButtonHover()
-
-                        Button(L("3 秒延时")) {
-                            NotificationCenter.default.post(
-                                name: .startCapture,
-                                object: nil,
-                                userInfo: ["mode": CaptureMode.image, "delay": 3]
-                            )
-                        }
-                        .controlSize(.small)
-                        .nativeButtonHover()
+                        Spacer(minLength: 0)
                     }
+
+                    CaptureActionFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                        quickStartButton(L("开始截图"), mode: .image)
+                        quickStartButton(L("长截图"), mode: .scroll)
+                            .disabled(!capture.enableScrollingCapture)
+                        quickStartButton(L("屏幕取字"), mode: .text)
+                        quickStartButton(L("屏幕取色"), mode: .colorPicker)
+                        quickStartButton(L("像素标尺"), mode: .ruler)
+                        quickStartButton(L("3 秒延时"), mode: .image, delay: 3)
+                    }
+                    .padding(.leading, 32)
                 }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+
                 SettingsCardDivider()
                 captureRow(.image, $keyboard.captureShortcut, other: keyboard.captureTextShortcut, slot: .captureImage)
                     .settingsAnchor(.captureShortcuts)
                 SettingsCardDivider()
                 captureRow(.text, $keyboard.captureTextShortcut, other: keyboard.captureShortcut, slot: .captureText)
+                SettingsCardDivider()
+                SettingsShortcutRow(
+                    symbol: "arrow.up.and.down.text.horizontal",
+                    title: L("滚动长截图"),
+                    subtitle: L("可选。框选区域后向下滚动自动拼接长截图"),
+                    shortcut: $capture.scrollCaptureShortcut
+                ) { value in
+                    validateCaptureShortcut(value, slot: .captureScroll)
+                }
+                .disabled(!capture.enableScrollingCapture)
+                .settingsAnchor(.captureScrollShortcut)
+                SettingsCardDivider()
+                SettingsShortcutRow(
+                    symbol: "eyedropper",
+                    title: L("屏幕取色"),
+                    subtitle: L("可选。打开放大镜直接吸取并复制当前屏幕颜色"),
+                    shortcut: $capture.colorPickerShortcut
+                ) { value in
+                    validateCaptureShortcut(value, slot: .captureColorPicker)
+                }
+                .settingsAnchor(.captureColorShortcut)
                 SettingsCardDivider()
                 if translationEnabled {
                     SettingsShortcutRow(
@@ -176,13 +191,17 @@ struct CaptureSettingsView: View {
                 )
                 .settingsAnchor(.captureScrolling)
                 SettingsCardDivider()
-                SettingsToggleRow(
+                SettingsRow(
                     symbol: "record.circle",
-                    title: L("选区录屏 / GIF"),
-                    subtitle: L("在截图工具栏录制选定屏幕区域的 MP4 视频或 GIF 动图"),
-                    isOn: $capture.enableAreaRecording
-                )
-                .settingsAnchor(.captureRecording)
+                    title: L("录屏与 GIF"),
+                    subtitle: L("已拆分为独立功能页，支持区域与全屏录制 MP4 / GIF")
+                ) {
+                    Button(L("前往设置")) {
+                        selection.reveal(.recordingEnabled, in: .recording)
+                    }
+                    .controlSize(.small)
+                    .nativeButtonHover()
+                }
                 SettingsCardDivider()
                 SettingsToggleRow(
                     symbol: "checkmark.shield",
@@ -250,8 +269,14 @@ struct CaptureSettingsView: View {
             SettingsDisclosureCard(
                 symbol: "keyboard",
                 title: L("常用操作速查"),
-                subtitle: L("保存、取字、测量、历史选区与贴图快捷键")
+                subtitle: L("分组工具栏、更多工具抽屉、保存、取字、测量与贴图快捷键")
             ) {
+                SettingsInfoRow(
+                    symbol: "square.grid.2x2",
+                    title: L("分组标注栏与“更多工具”抽屉"),
+                    detail: L("主工具栏将形状、线条/箭头、画笔、遮挡打码归类合并；再次点击当前工具可收起二级参数条，点击网格按钮可展开取字、翻译、扫码、长截图、抠图、美化、标尺与锚点。")
+                )
+                SettingsCardDivider()
                 SettingsRow(
                     symbol: "square.and.arrow.down",
                     title: L("保存截图"),
@@ -376,6 +401,26 @@ struct CaptureSettingsView: View {
         }
     }
 
+    private func quickStartButton(_ title: String, mode: CaptureMode, delay: Int? = nil) -> some View {
+        Button(title) {
+            var info: [AnyHashable: Any] = ["mode": mode]
+            if let delay { info["delay"] = delay }
+            NotificationCenter.default.post(name: .startCapture, object: nil, userInfo: info)
+        }
+        .controlSize(.small)
+        .nativeButtonHover()
+    }
+
+    private func validateCaptureShortcut(_ value: WinShortcut, slot: GlobalShortcutSlot) -> String? {
+        if otherShortcuts(slot).contains(value) {
+            return L("该快捷键已被其他功能占用，请换一组快捷键。")
+        }
+        if !value.canStartCapture(layout: FrontAppTracker.shared.keyboardLayout.get()) {
+            return L("请使用带修饰键的组合或功能键，并避开系统和聊天截图快捷键。")
+        }
+        return nil
+    }
+
     private func captureRow(
         _ mode: CaptureMode,
         _ shortcut: Binding<WinShortcut?>,
@@ -389,13 +434,57 @@ struct CaptureSettingsView: View {
             shortcut: shortcut
         ) { value in
             if value == other { return L("两种截图操作需要不同的快捷键。") }
-            if otherShortcuts(slot).contains(value) {
-                return L("该快捷键已被其他功能占用，请换一组快捷键。")
+            return validateCaptureShortcut(value, slot: slot)
+        }
+    }
+}
+
+private struct CaptureActionFlowLayout: Layout {
+    var horizontalSpacing: CGFloat = 6
+    var verticalSpacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var totalWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > 0 && currentX + size.width > maxWidth {
+                totalWidth = max(totalWidth, currentX - horizontalSpacing)
+                currentX = 0
+                currentY += rowHeight + verticalSpacing
+                rowHeight = 0
             }
-            if !value.canStartCapture(layout: FrontAppTracker.shared.keyboardLayout.get()) {
-                return L("请使用带修饰键的组合或功能键，并避开系统和聊天截图快捷键。")
+            currentX += size.width + horizontalSpacing
+            rowHeight = max(rowHeight, size.height)
+        }
+        if currentX > 0 {
+            totalWidth = max(totalWidth, currentX - horizontalSpacing)
+        }
+        return CGSize(
+            width: proposal.width ?? totalWidth,
+            height: subviews.isEmpty ? 0 : currentY + rowHeight
+        )
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var currentX = bounds.minX
+        var currentY = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > bounds.minX && currentX + size.width > bounds.maxX {
+                currentX = bounds.minX
+                currentY += rowHeight + verticalSpacing
+                rowHeight = 0
             }
-            return nil
+            subview.place(at: CGPoint(x: currentX, y: currentY), proposal: ProposedViewSize(size))
+            currentX += size.width + horizontalSpacing
+            rowHeight = max(rowHeight, size.height)
         }
     }
 }

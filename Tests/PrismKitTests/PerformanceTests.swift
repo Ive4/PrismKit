@@ -206,7 +206,7 @@ struct PerformanceTests {
     @Test @MainActor func barKeepsWidthWhenValuesChange() {
         let loaded = PerformanceSnapshot(cpu: 100, gpu: 0, memory: MemoryUsage(used: 100, total: 100), temperature: 110)
         let variants: [(PerformanceMenuBarStyle, Bool, CGFloat)] = [
-            (.text, true, 145), (.icons, true, 74), (.icons, false, 93), (.trend, true, 151), (.trend, false, 163),
+            (.text, true, 141), (.icons, true, 74), (.icons, false, 93), (.trend, true, 151), (.trend, false, 163),
         ]
         for (style, combined, width) in variants {
             let config = Self.allMetricsConfig(style: style, combineProcessors: combined)
@@ -221,7 +221,7 @@ struct PerformanceTests {
             network: NetworkUsage(downloadBytesPerSecond: 104_857_600, uploadBytesPerSecond: 52_428_800)
         )
         let networkVariants: [(PerformanceMenuBarStyle, Bool, Bool, CGFloat)] = [
-            (.text, true, false, 187), (.text, true, true, 168),
+            (.text, true, false, 183), (.text, true, true, 164),
             (.icons, true, false, 93), (.icons, true, true, 74),
             (.icons, false, false, 112), (.icons, false, true, 93),
             (.trend, true, false, 218), (.trend, true, true, 199),
@@ -238,8 +238,8 @@ struct PerformanceTests {
             #expect(pending.size == full.size)
             #expect(full.isTemplate)
         }
-        // 默认只开 CPU + 内存且隐藏品牌图标时宽度更紧凑（30 + 1 + 30 = 61）。
-        #expect(PerformanceMenuBarImage.width(for: PerformanceConfig()) == 61)
+        // 默认只开 CPU + 内存且隐藏品牌图标时宽度更紧凑（29 + 1 + 29 = 59）。
+        #expect(PerformanceMenuBarImage.width(for: PerformanceConfig()) == 59)
         #expect(loaded.text(.gpu, compact: true) == "0%")
         #expect(PerformanceSnapshot().text(.gpu, compact: true) == "—")
     }
@@ -371,7 +371,7 @@ struct PerformanceTests {
         #expect(PerformanceMenuBarImage.visualKey(snapshot: iconA, configuration: iconConfig, needsAttention: false, scale: 2)
                 != PerformanceMenuBarImage.visualKey(snapshot: iconJump, configuration: iconConfig, needsAttention: false, scale: 2))
         #expect(PerformanceMenuBarImage.width(for: iconConfig) == 74)
-        #expect(PerformanceMenuBarImage.width(for: textConfig) == 145)
+        #expect(PerformanceMenuBarImage.width(for: textConfig) == 141)
     }
 
     @Test func networkCountersCalculateDeltasAndHandleResetsAndHotplug() throws {
@@ -450,9 +450,9 @@ struct PerformanceTests {
     @Test @MainActor func hideBrandIconFallsBackWhenNoMetricsAreActive() {
         var active = PerformanceConfig()
         active.hideBrandIcon = true
-        #expect(PerformanceMenuBarImage.width(for: active) == 61)
+        #expect(PerformanceMenuBarImage.width(for: active) == 59)
         let activeImage = PerformanceMenuBarImage.make(snapshot: PerformanceSnapshot(cpu: 10), configuration: active, needsAttention: false)
-        #expect(activeImage.size == NSSize(width: 61, height: 22))
+        #expect(activeImage.size == NSSize(width: 59, height: 22))
 
         var visibleBrand = active
         visibleBrand.hideBrandIcon = false
@@ -1370,6 +1370,7 @@ struct PerformanceTests {
         #expect(!processorPlan.detailScope.contains(.memoryPressure))
         #expect(!processorPlan.detailScope.contains(.detailedSensors))
         #expect(!processorPlan.detailScope.contains(.listeningPorts))
+        #expect(!processorPlan.detailScope.contains(.appNetworkTraffic))
 
         let memoryPlan = PerformanceMonitor.samplingPlan(
             enabled: true,
@@ -1388,6 +1389,7 @@ struct PerformanceTests {
         #expect(memoryPlan.detailScope.contains(.memorySwap))
         #expect(!memoryPlan.detailScope.contains(.gpus))
         #expect(!memoryPlan.detailScope.contains(.perCoreCPU))
+        #expect(!memoryPlan.detailScope.contains(.appNetworkTraffic))
 
         let overviewMemSort = PerformanceMonitor.samplingPlan(
             enabled: true,
@@ -1400,6 +1402,20 @@ struct PerformanceTests {
         )
         #expect(overviewMemSort.processMode == .memoryOnly)
         #expect(overviewMemSort.readsFans)
+        #expect(!overviewMemSort.detailScope.contains(.appNetworkTraffic))
+
+        let overviewNetSort = PerformanceMonitor.samplingPlan(
+            enabled: true,
+            barMetrics: [],
+            menuVisible: true,
+            tab: .overview,
+            processSort: .network,
+            showBluetoothBattery: false,
+            listeningPortsExpanded: false
+        )
+        #expect(overviewNetSort.processMode == .none)
+        #expect(overviewNetSort.detailScope.contains(.appNetworkTraffic))
+        #expect(overviewNetSort.needsRunningApps)
 
         let netCollapsed = PerformanceMonitor.samplingPlan(
             enabled: true,
@@ -1411,7 +1427,8 @@ struct PerformanceTests {
             listeningPortsExpanded: false
         )
         #expect(!netCollapsed.detailScope.contains(.listeningPorts))
-        #expect(!netCollapsed.needsRunningApps)
+        #expect(netCollapsed.detailScope.contains(.appNetworkTraffic))
+        #expect(netCollapsed.needsRunningApps)
         #expect(netCollapsed.processMode == .none)
 
         let netExpanded = PerformanceMonitor.samplingPlan(
@@ -1424,6 +1441,7 @@ struct PerformanceTests {
             listeningPortsExpanded: true
         )
         #expect(netExpanded.detailScope.contains(.listeningPorts))
+        #expect(netExpanded.detailScope.contains(.appNetworkTraffic))
         #expect(netExpanded.needsRunningApps)
 
         let hardwarePlan = PerformanceMonitor.samplingPlan(
@@ -1437,6 +1455,7 @@ struct PerformanceTests {
         )
         #expect(hardwarePlan.keepsSMCAlive)
         #expect(!hardwarePlan.needsRunningApps)
+        #expect(!hardwarePlan.detailScope.contains(.appNetworkTraffic))
         #expect(hardwarePlan.detailScope.contains([.detailedSensors, .fans, .smcPower, .allVolumes, .diskIO, .battery, .bluetooth]))
     }
 
@@ -1470,6 +1489,21 @@ struct PerformanceTests {
         detail.listeningPorts = [
             ListeningPortEntry(id: "80", port: 80, bindAddress: "*", pid: 1, processName: "httpd", bundleID: nil, isIPv6: false),
         ]
+        detail.appNetworkTraffic = [
+            AppNetworkTrafficUsage(
+                id: "app:/Applications/Safari.app",
+                name: "Safari",
+                bundleIdentifier: "com.apple.Safari",
+                bundlePath: "/Applications/Safari.app",
+                executablePath: "/Applications/Safari.app/Contents/MacOS/Safari",
+                primaryPID: 42,
+                pids: [42],
+                processCount: 1,
+                downloadBytesPerSecond: 1024,
+                uploadBytesPerSecond: 256
+            ),
+        ]
+        detail.appNetworkTrafficPending = true
         detail.sensors = [ThermalSensorReading(id: "s1", category: .cpu, label: "CPU", celsius: 50)]
         detail.fans = [FanReading(id: 0, currentRPM: 1200, minRPM: 1000, maxRPM: 4000)]
         detail.volumes = [
@@ -1498,6 +1532,8 @@ struct PerformanceTests {
         #expect(detail.networkSessionDownloadBytes == 0)
         #expect(detail.networkSessionUploadBytes == 0)
         #expect(detail.listeningPorts.isEmpty)
+        #expect(detail.appNetworkTraffic.isEmpty)
+        #expect(!detail.appNetworkTrafficPending)
         #expect(detail.sensors.isEmpty)
         #expect(detail.fans == nil)
         #expect(detail.volumes.map(\.id) == ["/"])
@@ -1776,13 +1812,14 @@ struct PerformanceTests {
             let staticLayer = try #require(update.staticLayer)
             #expect(staticLayer.size == NSSize(width: 41, height: 22))
             let slot = try #require(staticLayer.slots.first)
-            #expect(slot.frame.width == 34)
+            #expect(slot.frame.width == 41)
             let patch = try #require(update.patches.first)
             let surface = try #require(patch.contents as? IOSurface)
 
             #expect(surface.lock(options: .readOnly, seed: nil) == KERN_SUCCESS)
             var hasInk = false
             var leftEdgeClean = true
+            var rightEdgeClean = true
             do {
                 let bytes = surface.baseAddress.assumingMemoryBound(to: UInt8.self)
                 let stride = surface.bytesPerRow
@@ -1790,6 +1827,9 @@ struct PerformanceTests {
                     let row = py * stride
                     if bytes[row + 3] != 0 {
                         leftEdgeClean = false
+                    }
+                    if bytes[row + (surface.width - 1) * 4 + 3] != 0 {
+                        rightEdgeClean = false
                     }
                     for px in 0..<surface.width where bytes[row + px * 4 + 3] != 0 {
                         hasInk = true
@@ -1799,6 +1839,7 @@ struct PerformanceTests {
             }
             #expect(hasInk)
             #expect(leftEdgeClean)
+            #expect(rightEdgeClean)
 
             let full = try #require(PerformanceMenuBarImage.makeCGImage(
                 snapshot: snapshot,
@@ -1812,7 +1853,7 @@ struct PerformanceTests {
             #expect(full.size == NSSize(width: 41, height: 22))
             let data = try #require(full.image.dataProvider?.data as Data?)
             let fullStride = full.image.bytesPerRow
-            let gapPx = 13
+            let gapPx = 15
             var gapClean = true
             for py in 0..<full.image.height {
                 let alpha = data[py * fullStride + gapPx * 4 + 3]
@@ -1823,5 +1864,314 @@ struct PerformanceTests {
             }
             #expect(gapClean)
         }
+
+        // 常见与空闲网速下，箭头紧贴速率文字且居中分布，不出现旧版左挂空隙。
+        for (upload, download) in [(17.0 * 1024, 25.0 * 1024), (0.0, 0.0)] {
+            let snap = PerformanceSnapshot(
+                network: NetworkUsage(downloadBytesPerSecond: download, uploadBytesPerSecond: upload)
+            )
+            let rendered = try #require(PerformanceMenuBarImage.makeCGImage(
+                snapshot: snap,
+                configuration: config,
+                needsAttention: false,
+                tint: .darkMenuBar,
+                scale: 2,
+                brandCG: nil,
+                renderer: cgRenderer
+            ))
+            let data = try #require(rendered.image.dataProvider?.data as Data?)
+            let stride = rendered.image.bytesPerRow
+            var runs: [(minX: Int, maxX: Int)] = []
+            var runStart: Int?
+            for px in 0..<rendered.image.width {
+                let colHasInk = (0..<rendered.image.height).contains { py in
+                    data[py * stride + px * 4 + 3] != 0
+                }
+                if colHasInk && runStart == nil {
+                    runStart = px
+                } else if !colHasInk, let start = runStart {
+                    runs.append((start, px - 1))
+                    runStart = nil
+                }
+            }
+            if let start = runStart {
+                runs.append((start, rendered.image.width - 1))
+            }
+            #expect(runs.count >= 2)
+            if runs.count >= 2 {
+                let arrowToSpeedGap = runs[1].minX - runs[0].maxX - 1
+                #expect(arrowToSpeedGap <= 8)
+            }
+        }
+
+        // 文字标签与双行网速保持同一垂直视觉中心（2x 下偏差 <= 3px 即 <= 1.5pt）。
+        var combinedConfig = config
+        combinedConfig.cpu = true
+        let alignedSnap = PerformanceSnapshot(
+            cpu: 8,
+            network: NetworkUsage(downloadBytesPerSecond: 25 * 1024, uploadBytesPerSecond: 17 * 1024)
+        )
+        let alignedImage = try #require(PerformanceMenuBarImage.makeCGImage(
+            snapshot: alignedSnap,
+            configuration: combinedConfig,
+            needsAttention: false,
+            tint: .darkMenuBar,
+            scale: 2,
+            brandCG: nil,
+            renderer: cgRenderer
+        ))
+        let alignedData = try #require(alignedImage.image.dataProvider?.data as Data?)
+        let alignedStride = alignedImage.image.bytesPerRow
+        func verticalCenter(xRange: Range<Int>) -> Double? {
+            var minY = Int.max
+            var maxY = Int.min
+            for py in 0..<alignedImage.image.height {
+                for px in xRange where alignedData[py * alignedStride + px * 4 + 3] != 0 {
+                    minY = min(minY, py)
+                    maxY = max(maxY, py)
+                }
+            }
+            guard minY <= maxY else { return nil }
+            return Double(minY + maxY) / 2.0
+        }
+        let cpuCenterY = try #require(verticalCenter(xRange: 0..<58))
+        let netCenterY = try #require(verticalCenter(xRange: 60..<142))
+        #expect(abs(cpuCenterY - netCenterY) <= 3.0)
+    }
+
+    @Test func appNetworkTrafficParserHandlesNettopCSVAndDeltaFraming() throws {
+        #expect(AppNetworkTrafficStreamParser.isHeaderLine(",bytes_in,bytes_out,"))
+        #expect(!AppNetworkTrafficStreamParser.isHeaderLine("WeChat.979,10,20,"))
+
+        let withCommaAndDot = try #require(
+            AppNetworkTrafficStreamParser.parseNettopLine("Foo, Bar.Helper.456,300,400,\r")
+        )
+        #expect(withCommaAndDot == .init(pid: 456, fallbackName: "Foo, Bar.Helper", bytesIn: 300, bytesOut: 400))
+
+        let withoutTrailingComma = try #require(
+            AppNetworkTrafficStreamParser.parseNettopLine("Safari.123,2048,100")
+        )
+        #expect(withoutTrailingComma == .init(pid: 123, fallbackName: "Safari", bytesIn: 2048, bytesOut: 100))
+
+        #expect(AppNetworkTrafficStreamParser.parseNettopLine("idle.1,0,0,") == nil)
+
+        var parser = AppNetworkTrafficStreamParser(nominalInterval: 1.0)
+        // Sample 1 为累计基准，不应发射且不产生待 flush 样本。
+        let firstCompleted = parser.append(
+            chunk: ",bytes_in,bytes_out,\r\nWeChat.979,999999,888888,\r\n",
+            at: 10.0
+        )
+        #expect(firstCompleted.isEmpty)
+        #expect(!parser.hasPendingUnflushedSample)
+        #expect(parser.flushCurrentSample() == nil)
+
+        // Sample 2 拆成两段（含 \r 与 \n 跨块切分）后 flush。
+        let part1 = parser.append(chunk: ",bytes_in,bytes_out,\r\nWeChat.97", at: 11.25)
+        #expect(part1.isEmpty)
+        let part2 = parser.append(chunk: "9,1250,250,\r", at: 11.25)
+        #expect(part2.isEmpty)
+        let part3 = parser.append(chunk: "\nidle.1,0,0,\r\n", at: 11.25)
+        #expect(part3.isEmpty)
+        #expect(parser.hasPendingUnflushedSample)
+
+        let flushedSecond = parser.flushCurrentSample()
+        let secondSample = try #require(flushedSecond)
+        #expect(abs(secondSample.elapsed - 1.25) < 0.001)
+        #expect(secondSample.rows == [
+            .init(pid: 979, fallbackName: "WeChat", bytesIn: 1250, bytesOut: 250),
+        ])
+        #expect(!parser.hasPendingUnflushedSample)
+
+        // Sample 3 全为 0 流量时仍应发射空列表以清空旧速率。
+        let beforeThird = parser.append(chunk: ",bytes_in,bytes_out,\r\nWeChat.979,0,0,\r\n", at: 12.25)
+        #expect(beforeThird.isEmpty)
+        let flushedThird = parser.flushCurrentSample()
+        let thirdSample = try #require(flushedThird)
+        #expect(thirdSample.rows.isEmpty)
+        #expect(abs(thirdSample.elapsed - 1.0) < 0.001)
+    }
+
+    @Test func appNetworkTrafficAggregatorMergesHelpersSortsAndCaps() {
+        let runningApps: [pid_t: RunningAppMeta] = [
+            100: RunningAppMeta(
+                pid: 100,
+                localizedName: "Google Chrome",
+                bundleIdentifier: "com.google.Chrome",
+                bundlePath: "/Applications/Google Chrome.app",
+                isRegularOrAccessory: true
+            ),
+        ]
+
+        let samples: [AppNetworkTrafficAggregator.RawProcessTrafficSample] = [
+            .init(
+                pid: 101,
+                fallbackName: "Google Chrome H",
+                executablePath: "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper",
+                downloadBytesPerSecond: 1_500,
+                uploadBytesPerSecond: 300
+            ),
+            .init(
+                pid: 100,
+                fallbackName: "Google Chrome",
+                executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                downloadBytesPerSecond: 500,
+                uploadBytesPerSecond: 200
+            ),
+            .init(
+                pid: 200,
+                fallbackName: "cloudflared",
+                executablePath: nil,
+                downloadBytesPerSecond: 4_000,
+                uploadBytesPerSecond: 1_000
+            ),
+            .init(
+                pid: 300,
+                fallbackName: "tiny",
+                executablePath: nil,
+                downloadBytesPerSecond: 0.4,
+                uploadBytesPerSecond: 0.4
+            ),
+            .init(
+                pid: 400,
+                fallbackName: "aria2c",
+                executablePath: "/opt/homebrew/bin/aria2c",
+                downloadBytesPerSecond: 800,
+                uploadBytesPerSecond: 100
+            ),
+        ]
+
+        let aggregated = AppNetworkTrafficAggregator.aggregate(
+            samples: samples,
+            runningApps: runningApps,
+            limit: 2
+        )
+
+        #expect(aggregated.count == 2)
+        #expect(aggregated[0].name == "cloudflared")
+        #expect(aggregated[0].downloadBytesPerSecond == 4_000)
+        #expect(aggregated[0].uploadBytesPerSecond == 1_000)
+        #expect(aggregated[0].processCount == 1)
+
+        #expect(aggregated[1].name == "Google Chrome")
+        #expect(aggregated[1].bundleIdentifier == "com.google.Chrome")
+        #expect(aggregated[1].bundlePath == "/Applications/Google Chrome.app")
+        #expect(aggregated[1].primaryPID == 100)
+        #expect(aggregated[1].pids == [101, 100])
+        #expect(aggregated[1].processCount == 2)
+        #expect(aggregated[1].downloadBytesPerSecond == 2_000)
+        #expect(aggregated[1].uploadBytesPerSecond == 500)
+    }
+
+    @Test func appNetworkTrafficWindowAccumulatorSumsDeltasAndResetsOnConsume() throws {
+        var accumulator = AppNetworkTrafficWindowAccumulator()
+        #expect(!accumulator.hasSamples)
+        #expect(accumulator.consume() == nil)
+
+        accumulator.add(.init(
+            rows: [.init(pid: 100, fallbackName: "", bytesIn: 1_000, bytesOut: 200)],
+            elapsed: 1.0
+        ))
+        accumulator.add(.init(
+            rows: [.init(pid: 100, fallbackName: "Safari", bytesIn: 2_500, bytesOut: 800)],
+            elapsed: 1.5
+        ))
+        // 空闲采样帧仍应计入总窗口耗时，保证平均速率准确反映整段刷新周期。
+        accumulator.add(.init(rows: [], elapsed: 2.5))
+        #expect(accumulator.hasSamples)
+
+        let consumed = accumulator.consume()
+        let window = try #require(consumed)
+        #expect(abs(window.elapsed - 5.0) < 0.001)
+        #expect(window.rows == [
+            .init(pid: 100, fallbackName: "Safari", bytesIn: 3_500, bytesOut: 1_000),
+        ])
+        #expect(!accumulator.hasSamples)
+        #expect(accumulator.consume() == nil)
+    }
+
+    @Test func chipTemperatureAveragesActiveCoreSensorsAndExcludesHotspotPeaks() throws {
+        #expect(ChipTemperatureReader.isPeakOrAggregateKey("TCMz"))
+        #expect(ChipTemperatureReader.isPeakOrAggregateKey("TCMb"))
+        #expect(ChipTemperatureReader.isPeakOrAggregateKey("Tpx9"))
+        #expect(ChipTemperatureReader.isPeakOrAggregateKey("Tex1"))
+        #expect(!ChipTemperatureReader.isPeakOrAggregateKey("Tp01"))
+        #expect(!ChipTemperatureReader.isPeakOrAggregateKey("Te05"))
+
+        #expect(ChipTemperatureReader.isAverageableCPUKey("Tp01"))
+        #expect(ChipTemperatureReader.isAverageableCPUKey("Te05"))
+        #expect(ChipTemperatureReader.isAverageableCPUKey("TC0c"))
+        #expect(!ChipTemperatureReader.isAverageableCPUKey("TCMz"))
+        #expect(!ChipTemperatureReader.isAverageableCPUKey("Tg1l"))
+        #expect(!ChipTemperatureReader.isAverageableCPUKey("Tf14"))
+
+        #expect(ChipTemperatureReader.isGPUKey("Tg1l"))
+        #expect(ChipTemperatureReader.isGPUKey("TG0D"))
+        #expect(ChipTemperatureReader.isGPUKey("Tf14"))
+        #expect(!ChipTemperatureReader.isGPUKey("Tp0Y"))
+
+        // 过滤休眠（< 10°C）与异常（> 125°C）值后按算术平均计算。
+        let avg = try #require(ChipTemperatureReader.averageCelsius([0, 4.5, 60, 70, 80, 140, .nan]))
+        #expect(abs(avg - 70.0) < 0.001)
+        #expect(ChipTemperatureReader.averageCelsius([0, 5, 130]) == nil)
+    }
+
+    @Test func fanControlPresetCycleTargetRPMAndCommandParsing() throws {
+        #expect(FanSpeedPreset.auto.next == .low)
+        #expect(FanSpeedPreset.low.next == .medium)
+        #expect(FanSpeedPreset.medium.next == .high)
+        #expect(FanSpeedPreset.high.next == .auto)
+
+        #expect(FanSpeedPreset.targetRPM(for: .auto, minRPM: 1350, maxRPM: 5777) == nil)
+        #expect(FanSpeedPreset.targetRPM(for: .low, minRPM: 1350, maxRPM: 5777) == 2899)
+        #expect(FanSpeedPreset.targetRPM(for: .medium, minRPM: 1350, maxRPM: 5777) == 4228)
+        #expect(FanSpeedPreset.targetRPM(for: .high, minRPM: 1350, maxRPM: 5777) == 5777)
+        #expect(FanSpeedPreset.targetRPM(for: .low, minRPM: 3000, maxRPM: 2000) == nil)
+
+        #expect(FanControlCommand.parse("PING\n") == .ping)
+        #expect(FanControlCommand.parse("STATUS\n") == .status)
+        #expect(FanControlCommand.status.wireLine == "STATUS\n")
+        #expect(FanControlCommand.parse("LEVEL 1\n") == .setPreset(.low))
+        #expect(FanControlCommand.parse("LEVEL 2") == .setPreset(.medium))
+        #expect(FanControlCommand.parse("LEVEL 3\r\n") == .setPreset(.high))
+        #expect(FanControlCommand.parse("AUTO\n") == .setPreset(.auto))
+        #expect(FanControlCommand.parse("QUIT\n") == .quit)
+        #expect(FanControlCommand.parse("LEVEL 4\n") == nil)
+        #expect(FanControlCommand.parse("rm -rf /\n") == nil)
+
+        #expect(FanControlManager.parseStatusReply("UNLOCKING") == .unlocking)
+        #expect(FanControlManager.parseStatusReply("APPLIED 0") == .applied(.auto))
+        #expect(FanControlManager.parseStatusReply("APPLIED 2") == .applied(.medium))
+        #expect(FanControlManager.parseStatusReply("FAILED") == .failed)
+        #expect(FanControlManager.parseStatusReply("UNKNOWN") == nil)
+        #expect(FanControlManager.parseStatusReply(nil) == nil)
+
+        #expect(FanControlDaemon.isDaemonInvocation(["PrismKit", "--fan-daemon"]))
+        #expect(!FanControlDaemon.isDaemonInvocation(["PrismKit", "--help"]))
+
+        let execPath = "/Applications/PrismKit.app/Contents/MacOS/PrismKit"
+        let plistXML = FanControlDaemon.renderLaunchdPlist(executablePath: execPath)
+        let plistData = try #require(plistXML.data(using: .utf8))
+        let parsedPlist = try #require(
+            try PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any]
+        )
+        #expect(parsedPlist["Label"] as? String == FanControlDaemon.label)
+        #expect(parsedPlist["ProgramArguments"] as? [String] == [execPath, FanControlDaemon.argument])
+        #expect(parsedPlist["RunAtLoad"] as? Bool == false)
+        #expect(parsedPlist["KeepAlive"] as? Bool == false)
+        #expect(parsedPlist["ThrottleInterval"] as? Int == 1)
+        let sockets = try #require(parsedPlist["Sockets"] as? [String: Any])
+        let listener = try #require(sockets[FanControlDaemon.socketKey] as? [String: Any])
+        #expect(listener["SockPathName"] as? String == FanControlDaemon.socketPath)
+        #expect(listener["SockPathMode"] as? Int == 438)
+        #expect(FanControlDaemon.isPlistDataMatching(plistData, executablePath: execPath))
+        #expect(!FanControlDaemon.isPlistDataMatching(plistData, executablePath: "/tmp/Other.app/Contents/MacOS/PrismKit"))
+
+        let specialPath = "/tmp/A&B's \"App\" <Test>/PrismKit"
+        let specialData = try #require(FanControlDaemon.renderLaunchdPlist(executablePath: specialPath).data(using: .utf8))
+        #expect(FanControlDaemon.isPlistDataMatching(specialData, executablePath: specialPath))
+
+        #expect(FanControlManager.classifyOsascriptFailure(stderr: "0:17: execution error: 用户已取消。 (-128)") == .cancelled)
+        #expect(FanControlManager.classifyOsascriptFailure(stderr: "execution error: User canceled. (-128)") == .cancelled)
+        #expect(FanControlManager.classifyOsascriptFailure(stderr: "launchctl failed: 5") == .installFailed)
     }
 }

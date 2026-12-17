@@ -474,16 +474,18 @@ struct PerformanceConfig: Codable, Equatable {
         )
     }
 
-    var metrics: [PerformanceMetric] {
-        Self.normalizedOrder(order).filter { metric in
-            switch metric {
-            case .cpu: cpu
-            case .gpu: gpu
-            case .memory: memory
-            case .temperature: temperature
-            case .network: network
-            }
+    func isMetricEnabled(_ metric: PerformanceMetric) -> Bool {
+        switch metric {
+        case .cpu: cpu
+        case .gpu: gpu
+        case .memory: memory
+        case .temperature: temperature
+        case .network: network
         }
+    }
+
+    var metrics: [PerformanceMetric] {
+        Self.normalizedOrder(order).filter(isMetricEnabled)
     }
 
     var isActive: Bool { enabled && !metrics.isEmpty }
@@ -547,8 +549,12 @@ struct CaptureConfig: Codable, Equatable {
     var enableCutout = true
     /// 启用截图与剪贴板中的二维码/条码识别功能。
     var enableBarcodeScan = true
-    /// 启用截图渐变背景美化功能。
+    /// 启用渐变背景美化功能。
     var enableBeautifier = true
+    /// 可选。直接开始滚动长截图的全局快捷键。
+    var scrollCaptureShortcut: WinShortcut?
+    /// 可选。直接进入屏幕取色放大镜的全局快捷键。
+    var colorPickerShortcut: WinShortcut?
 
     init() {}
 
@@ -571,6 +577,61 @@ struct CaptureConfig: Codable, Equatable {
         enableCutout = c.value(.enableCutout, default: d.enableCutout)
         enableBarcodeScan = c.value(.enableBarcodeScan, default: d.enableBarcodeScan)
         enableBeautifier = c.value(.enableBeautifier, default: d.enableBeautifier)
+        scrollCaptureShortcut = try? c.decodeIfPresent(WinShortcut.self, forKey: .scrollCaptureShortcut)
+        colorPickerShortcut = try? c.decodeIfPresent(WinShortcut.self, forKey: .colorPickerShortcut)
+    }
+}
+
+enum RecordingFormatOption: String, Codable, CaseIterable, Identifiable {
+    case mp4
+    case gif
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .mp4: "MP4"
+        case .gif: "GIF"
+        }
+    }
+}
+
+struct RecordingConfig: Codable, Equatable {
+    var enabled = true
+    var shortcut: WinShortcut?
+    var defaultFormat: RecordingFormatOption = .mp4
+    var saveDirectory = ""
+    var showsCursor = true
+    var mp4FPS = 30
+    var gifFPS = 12
+    var gifMaxDuration = 60
+
+    static let supportedMP4FPS = [30, 60]
+    static let supportedGIFFPS = [10, 12, 15]
+    static let supportedGIFMaxDurations = [30, 60, 120]
+
+    static func normalizedOption(_ raw: Int, among allowed: [Int], fallback: Int) -> Int {
+        if allowed.contains(raw) { return raw }
+        return allowed.min { abs($0 - raw) < abs($1 - raw) } ?? fallback
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = RecordingConfig()
+        enabled = c.value(.enabled, default: d.enabled)
+        shortcut = try? c.decodeIfPresent(WinShortcut.self, forKey: .shortcut)
+        defaultFormat = c.value(.defaultFormat, default: d.defaultFormat)
+        saveDirectory = c.value(.saveDirectory, default: d.saveDirectory)
+        showsCursor = c.value(.showsCursor, default: d.showsCursor)
+        mp4FPS = Self.normalizedOption(c.value(.mp4FPS, default: d.mp4FPS), among: Self.supportedMP4FPS, fallback: d.mp4FPS)
+        gifFPS = Self.normalizedOption(c.value(.gifFPS, default: d.gifFPS), among: Self.supportedGIFFPS, fallback: d.gifFPS)
+        gifMaxDuration = Self.normalizedOption(
+            c.value(.gifMaxDuration, default: d.gifMaxDuration),
+            among: Self.supportedGIFMaxDurations,
+            fallback: d.gifMaxDuration
+        )
     }
 }
 
@@ -789,14 +850,382 @@ struct CleanerConfig: Codable, Equatable {
     }
 }
 
+enum StatusTrioIconStyle: String, Codable, CaseIterable, Identifiable {
+    case ring
+    case capsule
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .ring: L("圆环三合一")
+        case .capsule: L("紧凑胶囊")
+        }
+    }
+}
+
+enum StatusTrioIconSize: String, Codable, CaseIterable, Identifiable {
+    case small
+    case medium
+    case large
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .small: L("紧凑")
+        case .medium: L("标准")
+        case .large: L("大号")
+        }
+    }
+}
+
+enum StatusTrioColorMode: String, Codable, CaseIterable, Identifiable {
+    case semantic
+    case monochrome
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .semantic: L("彩色状态")
+        case .monochrome: L("单色自适应")
+        }
+    }
+}
+
+enum StatusTrioPlacement: String, Codable, CaseIterable, Identifiable {
+    case standalone
+    case integratedWithMonitor
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .standalone: L("独立图标")
+        case .integratedWithMonitor: L("融入监控栏")
+        }
+    }
+}
+
+enum MonitorMenuBarEntry: Hashable, Identifiable {
+    case metric(PerformanceMetric)
+    case statusTrio
+
+    var id: String {
+        switch self {
+        case .metric(let metric): "metric.\(metric.rawValue)"
+        case .statusTrio: "statusTrio"
+        }
+    }
+}
+
+enum StatusTrioSection: String, Codable, CaseIterable, Identifiable {
+    case audio
+    case wifi
+    case bluetooth
+    case battery
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .audio: L("音频")
+        case .wifi: L("Wi-Fi")
+        case .bluetooth: L("蓝牙")
+        case .battery: L("电池")
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .audio: "speaker.wave.2.fill"
+        case .wifi: "wifi"
+        case .bluetooth: "dot.radiowaves.left.and.right"
+        case .battery: "battery.100percent"
+        }
+    }
+}
+
+struct StatusTrioConfig: Codable, Equatable {
+    struct VisualSignature: Equatable {
+        let enabled: Bool
+        let placement: StatusTrioPlacement
+        let monitorBarIndex: Int
+        let iconStyle: StatusTrioIconStyle
+        let iconSize: StatusTrioIconSize
+        let colorMode: StatusTrioColorMode
+        let prioritizeBluetoothAudio: Bool
+    }
+
+    var enabled = true
+    var placement: StatusTrioPlacement = .standalone
+    var popoverEnabled = true
+    var monitorBarIndex: Int = 0
+    var iconStyle: StatusTrioIconStyle = .ring
+    var iconSize: StatusTrioIconSize = .medium
+    var colorMode: StatusTrioColorMode = .semantic
+    var prioritizeBluetoothAudio = true
+    var scrollToAdjustVolume = true
+    var volumeScrollStep: Int = 5
+    var showVolumeHUD = true
+    var showAudioSection = true
+    var showWiFiSection = true
+    var showBluetoothSection = true
+    var showBatterySection = true
+    var sectionOrder: [StatusTrioSection] = StatusTrioSection.allCases
+
+    static let supportedVolumeSteps = [2, 5, 10]
+
+    static func normalizedVolumeStep(_ raw: Int) -> Int {
+        if supportedVolumeSteps.contains(raw) { return raw }
+        return supportedVolumeSteps.min { abs($0 - raw) < abs($1 - raw) } ?? 5
+    }
+
+    static func normalizedMonitorBarIndex(_ raw: Int) -> Int {
+        min(max(0, raw), PerformanceMetric.allCases.count)
+    }
+
+    static func combinedMonitorOrder(
+        performanceOrder: [PerformanceMetric],
+        trioIndex: Int
+    ) -> [MonitorMenuBarEntry] {
+        var entries = PerformanceConfig.normalizedOrder(performanceOrder).map(MonitorMenuBarEntry.metric)
+        let insertion = min(max(0, normalizedMonitorBarIndex(trioIndex)), entries.count)
+        entries.insert(.statusTrio, at: insertion)
+        return entries
+    }
+
+    static func splitCombinedMonitorOrder(
+        _ entries: [MonitorMenuBarEntry]
+    ) -> (performanceOrder: [PerformanceMetric], trioIndex: Int) {
+        var metrics: [PerformanceMetric] = []
+        var trioIndex: Int?
+        for entry in entries {
+            switch entry {
+            case .metric(let metric):
+                if !metrics.contains(metric) {
+                    metrics.append(metric)
+                }
+            case .statusTrio:
+                if trioIndex == nil {
+                    trioIndex = metrics.count
+                }
+            }
+        }
+        return (
+            performanceOrder: PerformanceConfig.normalizedOrder(metrics),
+            trioIndex: normalizedMonitorBarIndex(trioIndex ?? 0)
+        )
+    }
+
+    static func moveCombinedMonitorEntry(
+        _ entry: MonitorMenuBarEntry,
+        offset: Int,
+        performance: inout PerformanceConfig,
+        statusTrio: inout StatusTrioConfig
+    ) {
+        var entries = combinedMonitorOrder(
+            performanceOrder: performance.order,
+            trioIndex: statusTrio.monitorBarIndex
+        )
+        guard let index = entries.firstIndex(of: entry) else { return }
+        let target = index + offset
+        guard entries.indices.contains(target) else { return }
+        entries.swapAt(index, target)
+        let split = splitCombinedMonitorOrder(entries)
+        performance.order = split.performanceOrder
+        statusTrio.monitorBarIndex = split.trioIndex
+    }
+
+    static func moveCombinedMonitorEntries(
+        from source: IndexSet,
+        to destination: Int,
+        performance: inout PerformanceConfig,
+        statusTrio: inout StatusTrioConfig
+    ) {
+        var entries = combinedMonitorOrder(
+            performanceOrder: performance.order,
+            trioIndex: statusTrio.monitorBarIndex
+        )
+        let moving = source.sorted().compactMap { entries.indices.contains($0) ? entries[$0] : nil }
+        guard !moving.isEmpty else { return }
+        for index in source.sorted(by: >) where entries.indices.contains(index) {
+            entries.remove(at: index)
+        }
+        let adjusted = destination - source.filter { $0 < destination }.count
+        let insertion = min(max(0, adjusted), entries.count)
+        entries.insert(contentsOf: moving, at: insertion)
+        let split = splitCombinedMonitorOrder(entries)
+        performance.order = split.performanceOrder
+        statusTrio.monitorBarIndex = split.trioIndex
+    }
+
+    static func visualActiveMetricIndices(in performance: PerformanceConfig) -> [Int] {
+        let normalized = PerformanceConfig.normalizedOrder(performance.order)
+        let combineProcessors = performance.canCombineProcessors && performance.combineProcessors
+        var addedProcessor = false
+        var indices: [Int] = []
+        for (index, metric) in normalized.enumerated() where performance.isMetricEnabled(metric) {
+            if combineProcessors && (metric == .cpu || metric == .gpu) {
+                if addedProcessor { continue }
+                addedProcessor = true
+            }
+            indices.append(index)
+        }
+        return indices
+    }
+
+    static func visibleMonitorSlotCount(in performance: PerformanceConfig) -> Int {
+        visualActiveMetricIndices(in: performance).count
+    }
+
+    func activeInsertIndex(in performance: PerformanceConfig) -> Int {
+        let normalized = PerformanceConfig.normalizedOrder(performance.order)
+        let limit = min(Self.normalizedMonitorBarIndex(monitorBarIndex), normalized.count)
+        return normalized.prefix(limit).filter(performance.isMetricEnabled).count
+    }
+
+    func visibleMonitorPosition(in performance: PerformanceConfig) -> Int {
+        let clamped = Self.normalizedMonitorBarIndex(monitorBarIndex)
+        return Self.visualActiveMetricIndices(in: performance).filter { $0 < clamped }.count
+    }
+
+    mutating func stepVisibleMonitorPosition(offset: Int, in performance: PerformanceConfig) {
+        guard offset != 0 else { return }
+        let normalized = PerformanceConfig.normalizedOrder(performance.order)
+        let activeIndices = Self.visualActiveMetricIndices(in: performance)
+        guard !activeIndices.isEmpty else { return }
+        let currentVisible = visibleMonitorPosition(in: performance)
+        let targetVisible = min(max(0, currentVisible + offset), activeIndices.count)
+        guard targetVisible != currentVisible else { return }
+        if targetVisible == 0 {
+            monitorBarIndex = 0
+        } else if targetVisible == activeIndices.count {
+            monitorBarIndex = normalized.count
+        } else if offset < 0 {
+            monitorBarIndex = activeIndices[targetVisible]
+        } else {
+            monitorBarIndex = activeIndices[targetVisible - 1] + 1
+        }
+    }
+
+    static func normalizedSectionOrder(_ raw: [StatusTrioSection]) -> [StatusTrioSection] {
+        var result: [StatusTrioSection] = []
+        result.reserveCapacity(StatusTrioSection.allCases.count)
+        for section in raw where !result.contains(section) {
+            result.append(section)
+        }
+        for section in StatusTrioSection.allCases where !result.contains(section) {
+            result.append(section)
+        }
+        return result
+    }
+
+    var visualSignature: VisualSignature {
+        VisualSignature(
+            enabled: enabled,
+            placement: placement,
+            monitorBarIndex: Self.normalizedMonitorBarIndex(monitorBarIndex),
+            iconStyle: iconStyle,
+            iconSize: iconSize,
+            colorMode: colorMode,
+            prioritizeBluetoothAudio: prioritizeBluetoothAudio
+        )
+    }
+
+    var isIntegratedWithMonitor: Bool {
+        enabled && placement == .integratedWithMonitor
+    }
+
+    var isStandaloneVisible: Bool {
+        enabled && placement == .standalone
+    }
+
+    var showsPopoverOnClick: Bool {
+        enabled && placement == .standalone && popoverEnabled
+    }
+
+    var visibleSections: [StatusTrioSection] {
+        Self.normalizedSectionOrder(sectionOrder).filter { isSectionEnabled($0) }
+    }
+
+    func isSectionEnabled(_ section: StatusTrioSection) -> Bool {
+        switch section {
+        case .audio: showAudioSection
+        case .wifi: showWiFiSection
+        case .bluetooth: showBluetoothSection
+        case .battery: showBatterySection
+        }
+    }
+
+    mutating func setSectionEnabled(_ section: StatusTrioSection, _ value: Bool) {
+        switch section {
+        case .audio: showAudioSection = value
+        case .wifi: showWiFiSection = value
+        case .bluetooth: showBluetoothSection = value
+        case .battery: showBatterySection = value
+        }
+    }
+
+    mutating func moveSection(_ section: StatusTrioSection, offset: Int) {
+        var current = Self.normalizedSectionOrder(sectionOrder)
+        guard let index = current.firstIndex(of: section) else { return }
+        let target = index + offset
+        guard current.indices.contains(target) else { return }
+        current.swapAt(index, target)
+        sectionOrder = current
+    }
+
+    mutating func moveSections(from source: IndexSet, to destination: Int) {
+        var current = Self.normalizedSectionOrder(sectionOrder)
+        let moving = source.sorted().compactMap { current.indices.contains($0) ? current[$0] : nil }
+        guard !moving.isEmpty else { return }
+        for index in source.sorted(by: >) where current.indices.contains(index) {
+            current.remove(at: index)
+        }
+        let adjusted = destination - source.filter { $0 < destination }.count
+        let insertion = min(max(0, adjusted), current.count)
+        current.insert(contentsOf: moving, at: insertion)
+        sectionOrder = current
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = StatusTrioConfig()
+        enabled = c.value(.enabled, default: d.enabled)
+        placement = c.value(.placement, default: d.placement)
+        popoverEnabled = c.value(.popoverEnabled, default: d.popoverEnabled)
+        monitorBarIndex = Self.normalizedMonitorBarIndex(c.value(.monitorBarIndex, default: d.monitorBarIndex))
+        iconStyle = c.value(.iconStyle, default: d.iconStyle)
+        iconSize = c.value(.iconSize, default: d.iconSize)
+        colorMode = c.value(.colorMode, default: d.colorMode)
+        prioritizeBluetoothAudio = c.value(.prioritizeBluetoothAudio, default: d.prioritizeBluetoothAudio)
+        scrollToAdjustVolume = c.value(.scrollToAdjustVolume, default: d.scrollToAdjustVolume)
+        volumeScrollStep = Self.normalizedVolumeStep(c.value(.volumeScrollStep, default: d.volumeScrollStep))
+        showVolumeHUD = c.value(.showVolumeHUD, default: d.showVolumeHUD)
+        showAudioSection = c.value(.showAudioSection, default: d.showAudioSection)
+        showWiFiSection = c.value(.showWiFiSection, default: d.showWiFiSection)
+        showBluetoothSection = c.value(.showBluetoothSection, default: d.showBluetoothSection)
+        showBatterySection = c.value(.showBatterySection, default: d.showBatterySection)
+        let rawOrder = c.value(.sectionOrder, default: d.sectionOrder.map(\.rawValue))
+            .compactMap(StatusTrioSection.init(rawValue:))
+        sectionOrder = Self.normalizedSectionOrder(rawOrder)
+    }
+}
+
 struct AppConfig: Codable, Equatable {
     var keyboard = KeyboardConfig()
     var clipboard = ClipboardConfig()
     var fileSearch = FileSearchConfig()
     var translation = TranslationConfig()
     var capture = CaptureConfig()
+    var recording = RecordingConfig()
     var update = UpdateConfig()
     var performance = PerformanceConfig()
+    var statusTrio = StatusTrioConfig()
     var enhancements = SystemEnhancementsConfig()
     var cleaner = CleanerConfig()
     var display = DisplayConfig()
@@ -811,8 +1240,13 @@ struct AppConfig: Codable, Equatable {
         fileSearch = c.value(.fileSearch, default: FileSearchConfig())
         translation = c.value(.translation, default: TranslationConfig())
         capture = c.value(.capture, default: CaptureConfig())
+        recording = c.value(.recording, default: RecordingConfig())
+        if !c.contains(.recording) {
+            recording.enabled = capture.enableAreaRecording
+        }
         update = c.value(.update, default: UpdateConfig())
         performance = c.value(.performance, default: PerformanceConfig())
+        statusTrio = c.value(.statusTrio, default: StatusTrioConfig())
         enhancements = c.value(.enhancements, default: SystemEnhancementsConfig())
         cleaner = c.value(.cleaner, default: CleanerConfig())
         display = c.value(.display, default: DisplayConfig())

@@ -220,7 +220,7 @@ struct FileSearchSettingsView: View {
             ) {
                 SettingsRow(symbol: "doc.text.magnifyingglass", title: L("已收录")) {
                     HStack(spacing: 10) {
-                        if index.isIndexing || index.isScanningDrives {
+                        if (index.isIndexing && !index.isRestoringMainCache) || index.isScanningDrives {
                             ProgressView().controlSize(.small)
                         }
                         Text(indexSummary)
@@ -268,7 +268,7 @@ struct FileSearchSettingsView: View {
                 SettingsInfoRow(
                     symbol: "folder",
                     title: L("个人文件夹和应用程序"),
-                    detail: L("点号开头的文件和文件夹只搜名称。外接硬盘索引会缓存到本地以免重启重扫，跳过个人资源库和应用包内部。")
+                    detail: L("点号开头的文件和文件夹只搜名称。文件名索引会缓存到本地以免重启或闲置后重扫，跳过个人资源库和应用包内部。")
                 )
             }
             .disabled(!config.enabled)
@@ -354,7 +354,7 @@ struct FileSearchSettingsView: View {
     }
 
     private var indexSummary: String {
-        if index.isIndexing { return L("正在建立索引…") }
+        if index.isIndexing && !index.isRestoringMainCache { return L("正在建立索引…") }
         if !config.activated { return L("第一次呼出时开始建立") }
         if index.lastIndexed == nil { return L("按需加载（呼出搜索时自动建立）") }
         let count = L("%ld 个文件和文件夹", index.fileCount)

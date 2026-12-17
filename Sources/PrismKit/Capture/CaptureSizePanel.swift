@@ -58,9 +58,9 @@ final class CaptureSizePopoverView: NSView, NSTextFieldDelegate {
     private let widthField = NSTextField()
     private let timesLabel = NSTextField(labelWithString: "×")
     private let heightField = NSTextField()
-    private let lockButton = NSButton()
-    private let addButton = NSButton()
-    private let closeButton = NSButton()
+    private let lockButton = CaptureHoverButton()
+    private let addButton = CaptureHoverButton()
+    private let closeButton = CaptureHoverButton()
     private let presetsContainer = NSView()
     private var presetRows: [NSView] = []
 
@@ -78,6 +78,14 @@ final class CaptureSizePopoverView: NSView, NSTextFieldDelegate {
     var onClose: (() -> Void)?
 
     override var isFlipped: Bool { true }
+
+    override var isHidden: Bool {
+        didSet {
+            if isHidden, let window {
+                CaptureTooltipHost.existing(for: window)?.hideIfDescendant(of: self, allowInstantSwitch: false)
+            }
+        }
+    }
 
     init() {
         super.init(frame: .zero)
@@ -108,9 +116,9 @@ final class CaptureSizePopoverView: NSView, NSTextFieldDelegate {
         timesLabel.alignment = .center
         addSubview(timesLabel)
 
-        configureButton(lockButton, symbol: "lock.open", tip: L("锁定宽高比"), action: #selector(toggleLock))
-        configureButton(addButton, symbol: "plus", tip: L("保存为预设尺寸"), action: #selector(saveCurrentPreset))
-        configureButton(closeButton, symbol: "xmark", tip: L("关闭（Esc）"), action: #selector(closeTapped))
+        configureButton(lockButton, symbol: "lock.open", title: L("锁定宽高比"), action: #selector(toggleLock))
+        configureButton(addButton, symbol: "plus", title: L("保存为预设尺寸"), action: #selector(saveCurrentPreset))
+        configureButton(closeButton, symbol: "xmark", title: L("关闭"), shortcut: "Esc", accessibilityTitle: L("关闭（Esc）"), action: #selector(closeTapped))
 
         addSubview(presetsContainer)
         isHidden = true
@@ -119,13 +127,21 @@ final class CaptureSizePopoverView: NSView, NSTextFieldDelegate {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
-    private func configureButton(_ button: NSButton, symbol: String, tip: String, action: Selector) {
+    private func configureButton(
+        _ button: CaptureHoverButton,
+        symbol: String,
+        title: String,
+        shortcut: String? = nil,
+        accessibilityTitle: String? = nil,
+        action: Selector
+    ) {
+        let label = accessibilityTitle ?? title
         button.bezelStyle = .accessoryBarAction
         button.isBordered = false
-        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tip)?
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)?
             .withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
-        button.toolTip = tip
-        button.setAccessibilityLabel(tip)
+        button.tooltipInfo = CaptureTooltipInfo(title: title, shortcut: shortcut)
+        button.setAccessibilityLabel(label)
         button.target = self
         button.action = action
         button.wantsLayer = true
@@ -166,6 +182,10 @@ final class CaptureSizePopoverView: NSView, NSTextFieldDelegate {
         lockButton.layer?.backgroundColor = ratioLocked
             ? NSColor.controlAccentColor.withAlphaComponent(0.16).cgColor
             : NSColor.clear.cgColor
+        lockButton.tooltipInfo = CaptureTooltipInfo(
+            title: L("锁定宽高比"),
+            subtitle: ratioLocked ? L("已锁定 · 点击解除") : nil
+        )
     }
 
     private func rebuildPresetRows() {
@@ -188,11 +208,13 @@ final class CaptureSizePopoverView: NSView, NSTextFieldDelegate {
             pick.action = #selector(pickPreset(_:))
             row.addSubview(pick)
 
-            let del = NSButton(frame: CGRect(x: width - 24, y: 2, width: 22, height: 22))
+            let del = CaptureHoverButton(frame: CGRect(x: width - 24, y: 2, width: 22, height: 22))
             del.isBordered = false
             del.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: L("删除预设"))?
                 .withSymbolConfiguration(.init(pointSize: 10, weight: .medium))
             del.contentTintColor = .secondaryLabelColor
+            del.tooltipInfo = CaptureTooltipInfo(title: L("删除预设"))
+            del.setAccessibilityLabel(L("删除预设"))
             del.tag = idx
             del.target = self
             del.action = #selector(removePreset(_:))
@@ -230,9 +252,20 @@ final class CaptureSizePopoverView: NSView, NSTextFieldDelegate {
     private func updateAddButtonState() {
         if let w = parsedInt(widthField), let h = parsedInt(heightField) {
             let candidate = CaptureSizePreset(width: w, height: h, isRatio: false)
-            addButton.isEnabled = presets.count < CaptureSizePreset.limit && !presets.contains(candidate)
+            let canAdd = presets.count < CaptureSizePreset.limit && !presets.contains(candidate)
+            addButton.isEnabled = canAdd
+            let reason: String?
+            if presets.count >= CaptureSizePreset.limit {
+                reason = L("预设数量已达上限")
+            } else if presets.contains(candidate) {
+                reason = L("已存在相同预设")
+            } else {
+                reason = nil
+            }
+            addButton.tooltipInfo = CaptureTooltipInfo(title: L("保存为预设尺寸"), subtitle: reason)
         } else {
             addButton.isEnabled = false
+            addButton.tooltipInfo = CaptureTooltipInfo(title: L("保存为预设尺寸"), subtitle: L("请输入有效尺寸"))
         }
     }
 

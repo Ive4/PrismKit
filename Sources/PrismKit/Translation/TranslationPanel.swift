@@ -30,11 +30,16 @@ final class TranslationViewModel: ObservableObject {
     @Published var isTranslating = false
     @Published var isPinned = false
     @Published var copiedFeedback = false
-    @Published var providerTitle = TranslationProviderKind.builtIn.shortTitle
+    @Published var currentConfig = TranslationConfig()
+    @Published var isConfigurationError = false
+
+    var activeProvider: TranslationProviderKind { currentConfig.provider }
 
     var configProvider: () -> TranslationConfig = { ConfigStore.shared.config.translation }
     var onClose: () -> Void = {}
     var onPinnedChanged: (Bool) -> Void = { _ in }
+    var onSelectProvider: (TranslationProviderKind) -> Void = { _ in }
+    var onOpenSettings: () -> Void = {}
 
     private var debounceTask: Task<Void, Never>?
     private var translateTask: Task<Void, Never>?
@@ -43,7 +48,7 @@ final class TranslationViewModel: ObservableObject {
     private var suppressAutoTranslate = false
 
     func applyConfig(_ config: TranslationConfig) {
-        providerTitle = config.provider.shortTitle
+        currentConfig = config
         if sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             suppressAutoTranslate = true
             targetLanguage = config.defaultTargetLanguage == .auto ? .zhCN : config.defaultTargetLanguage
@@ -53,7 +58,7 @@ final class TranslationViewModel: ObservableObject {
 
     func prepare(text: String, target: TranslationLanguage? = nil, prefilledResult: TranslationResult? = nil) {
         let cfg = configProvider()
-        providerTitle = cfg.provider.shortTitle
+        currentConfig = cfg
         debounceTask?.cancel()
         translateTask?.cancel()
 
@@ -64,6 +69,7 @@ final class TranslationViewModel: ObservableObject {
             targetLanguage = prefilledResult.targetLanguage
             result = prefilledResult
             errorMessage = nil
+            isConfigurationError = false
             isTranslating = false
             suppressAutoTranslate = false
             return
@@ -81,6 +87,7 @@ final class TranslationViewModel: ObservableObject {
         }
         result = nil
         errorMessage = nil
+        isConfigurationError = false
         suppressAutoTranslate = false
 
         if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -122,6 +129,7 @@ final class TranslationViewModel: ObservableObject {
         sourceText = ""
         result = nil
         errorMessage = nil
+        isConfigurationError = false
         isTranslating = false
         suppressAutoTranslate = false
     }
@@ -200,9 +208,10 @@ final class TranslationViewModel: ObservableObject {
         let src = sourceLanguage
         let dst = targetLanguage
         let cfg = configProvider()
-        providerTitle = cfg.provider.shortTitle
+        currentConfig = cfg
         isTranslating = true
         errorMessage = nil
+        isConfigurationError = false
 
         translateTask = Task { @MainActor [weak self] in
             do {
@@ -215,12 +224,14 @@ final class TranslationViewModel: ObservableObject {
                 guard !Task.isCancelled, let self else { return }
                 self.result = translated
                 self.errorMessage = nil
+                self.isConfigurationError = false
                 self.isTranslating = false
             } catch is CancellationError {
                 return
             } catch {
                 guard !Task.isCancelled, let self else { return }
                 self.errorMessage = error.localizedDescription
+                self.isConfigurationError = (error as? TranslationError)?.isConfigurationError == true
                 self.isTranslating = false
             }
         }
@@ -282,6 +293,7 @@ final class TranslationController {
     private let rightClickBubble = TranslationRightClickBubble()
 
     var isVisible: Bool { panel?.isVisible == true }
+    var onOpenSettings: () -> Void = {}
 
     init(configStore: ConfigStore) {
         self.configStore = configStore
@@ -292,8 +304,25 @@ final class TranslationController {
         model.onPinnedChanged = { [weak self] pinned in
             self?.panel?.level = pinned ? .floating : .popUpMenu
         }
+        model.onSelectProvider = { [weak self] provider in
+            self?.switchProvider(to: provider)
+        }
+        model.onOpenSettings = { [weak self] in self?.onOpenSettings() }
         rightClickBubble.onTranslate = { [weak self] text in
             self?.show(text: text)
+        }
+    }
+
+    private func switchProvider(to provider: TranslationProviderKind) {
+        configStore.config.translation.provider = provider
+        let cfg = configStore.config.translation
+        model.applyConfig(cfg)
+        if provider.isConfigured(in: cfg) {
+            if !model.sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                model.triggerTranslationNow()
+            }
+        } else {
+            onOpenSettings()
         }
     }
 
@@ -458,15 +487,32 @@ private struct TranslationView: View {
 
             Spacer(minLength: 4)
 
-            Text(model.providerTitle)
+            Menu {
+                ForEach(TranslationProviderKind.freeProviders) { provider in
+                    providerMenuItem(provider)
+                }
+                Divider()
+                ForEach(TranslationProviderKind.apiProviders) { provider in
+                    providerMenuItem(provider)
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Text(model.activeProvider.shortTitle)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                }
                 .font(.system(size: 10.5, weight: .medium))
                 .foregroundStyle(.secondary)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2.5)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
                 .background(
                     Capsule(style: .continuous)
                         .fill(Color.primary.opacity(0.06))
                 )
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help(L("切换翻译引擎"))
 
             Button {
                 model.togglePinned()
@@ -561,13 +607,28 @@ private struct TranslationView: View {
                         }
                         .padding(.top, 4)
                     } else if let error = model.errorMessage {
-                        HStack(spacing: 8) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
-                            Text(error)
-                                .font(.system(size: 13))
-                                .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.orange)
+                                    .padding(.top, 2)
+                                Text(error)
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                            HStack(spacing: 8) {
+                                Button {
+                                    model.triggerTranslationNow()
+                                } label: {
+                                    Label(L("重试"), systemImage: "arrow.clockwise")
+                                        .font(.system(size: 11.5))
+                                }
+                                .controlSize(.small)
+                                .buttonStyle(.bordered)
+
+                                settingsErrorActionButton
+                            }
                         }
                         .padding(.top, 4)
                     } else if let result = model.result {
@@ -620,7 +681,7 @@ private struct TranslationView: View {
                     ProgressView().controlSize(.mini)
                 }
                 if let result = model.result {
-                    Text(result.languageSummary)
+                    Text("\(result.languageSummary) · \(result.providerName)")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
@@ -650,6 +711,39 @@ private struct TranslationView: View {
             .padding(.vertical, 8)
         }
         .background(Color.primary.opacity(colorScheme == .dark ? 0.04 : 0.025))
+    }
+
+    @ViewBuilder
+    private func providerMenuItem(_ provider: TranslationProviderKind) -> some View {
+        let selected = model.activeProvider == provider
+        let configured = provider.isConfigured(in: model.currentConfig)
+        Button {
+            model.onSelectProvider(provider)
+        } label: {
+            HStack {
+                Text(configured ? provider.title : "\(provider.title) · \(L("未配置"))")
+                if selected {
+                    Image(systemName: "checkmark")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var settingsErrorActionButton: some View {
+        let button = Button {
+            model.onOpenSettings()
+        } label: {
+            Label(L("引擎设置"), systemImage: "gearshape")
+                .font(.system(size: 11.5))
+        }
+        .controlSize(.small)
+
+        if model.isConfigurationError {
+            button.buttonStyle(.borderedProminent)
+        } else {
+            button.buttonStyle(.bordered)
+        }
     }
 }
 

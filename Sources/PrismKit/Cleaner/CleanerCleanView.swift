@@ -8,15 +8,11 @@ struct CleanerCleanView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let palette = SettingsPalette(colorScheme)
         VStack(spacing: 0) {
             mainContent
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             if shouldShowBottomBar {
-                Rectangle()
-                    .fill(palette.sidebarSeparator)
-                    .frame(height: 0.5)
                 bottomActionBar
             }
         }
@@ -26,216 +22,280 @@ struct CleanerCleanView: View {
     private var mainContent: some View {
         switch controller.phase {
         case .idle, .installing:
-            idleView
+            CleanerHeroStage(
+                symbol: CleanerModule.clean.symbol,
+                tint: .mint,
+                title: L("系统垃圾"),
+                subtitle: L("仅读取体积，不自动删文件；默认仅选中安全缓存并先移入废纸篓。"),
+                highlights: [
+                    CleanerHeroHighlight(symbol: "shippingbox.fill", text: L("系统缓存")),
+                    CleanerHeroHighlight(symbol: "safari.fill", text: L("浏览器缓存")),
+                    CleanerHeroHighlight(symbol: "hammer.fill", text: L("开发构建缓存")),
+                ],
+                primaryTitle: L("开始扫描"),
+                primarySymbol: "sparkle.magnifyingglass",
+                primaryAction: { controller.startMoleDryRun() }
+            ) {
+                Text(CleanerFormatters.lastCleanedSummary(config: configStore.config.cleaner))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 2)
+            }
         case .scanning:
-            scanningView
+            CleanerScanningStage(
+                symbol: CleanerModule.clean.symbol,
+                tint: .mint,
+                title: L("正在扫描系统垃圾…"),
+                detail: controller.scanProgressDetail,
+                subtitle: L("仅计算大小，不修改文件"),
+                discoveredBytes: controller.scanDiscoveredBytes,
+                onStop: { controller.cancel(slot: .clean) }
+            )
         case .cleaning(let target, let completed, let total, let freed):
-            cleaningView(target: target, completed: completed, total: total, freedBytes: freed)
+            CleanerCleaningStage(
+                title: configStore.config.cleaner.deletionMode == .trash
+                    ? L("正在高速移入废纸篓…")
+                    : L("正在永久删除已选项目…"),
+                tint: .mint,
+                target: target,
+                completed: completed,
+                total: total,
+                freedBytes: freed,
+                onCancel: { controller.cancel(slot: .clean) }
+            )
         case .completed(let report):
-            completedView(report)
+            CleanerCompletionStage(
+                report: report,
+                tint: .mint,
+                primaryTitle: controller.sections.isEmpty ? L("完成") : L("返回列表"),
+                primaryAction: { controller.returnToCategoryList() },
+                secondaryTitle: L("重新扫描"),
+                secondaryAction: { controller.startMoleDryRun() }
+            )
         case .ready:
             if controller.sections.isEmpty {
-                emptyPreviewView
-            } else {
-                readyListView
-            }
-        }
-    }
-
-    private var idleView: some View {
-        ScrollView(.vertical) {
-            VStack(alignment: .leading, spacing: 18) {
-                CleanerModuleHeader(module: .clean, tint: .mint)
-                CleanerDiskSummaryCard(controller: controller, config: configStore.config.cleaner)
-
-                SettingsCard {
-                    VStack(alignment: .leading, spacing: 14) {
-                        HStack(spacing: 14) {
-                            IconBadge(symbol: "sparkles", tint: .mint, size: 42)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(L("扫描并清理缓存"))
-                                    .font(.headline)
-                                Text(L("仅读取体积，不自动删文件；默认仅选中安全缓存并先移入废纸篓。"))
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-
-                        HStack(spacing: 10) {
-                            Button(L("开始扫描")) {
-                                controller.startMoleDryRun()
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .nativeButtonHover()
-
-                            Text(CleanerFormatters.lastCleanedSummary(config: configStore.config.cleaner))
-                                .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(16)
-                }
-            }
-            .padding(.horizontal, 24)
-            .padding(.top, 22)
-            .padding(.bottom, 24)
-        }
-    }
-
-    private var emptyPreviewView: some View {
-        ScrollView(.vertical) {
-            VStack(alignment: .leading, spacing: 16) {
-                CleanerModuleHeader(module: .clean, tint: .mint)
-                SettingsBanner(
-                    tone: .success,
+                CleanerHeroStage(
                     symbol: "checkmark.circle.fill",
+                    tint: .green,
                     title: L("未发现可清理项目"),
-                    detail: L("系统很干净，可随时重新扫描。"),
+                    subtitle: L("系统很干净，可随时重新扫描。"),
                     primaryTitle: L("重新扫描"),
+                    primarySymbol: "arrow.clockwise",
                     primaryAction: { controller.startMoleDryRun() }
                 )
+            } else {
+                masterDetailReadyView
             }
-            .padding(.horizontal, 24)
-            .padding(.top, 22)
         }
     }
 
-    private var scanningView: some View {
-        VStack(spacing: 14) {
-            Spacer()
-            ProgressView()
-                .controlSize(.large)
-            Text(L("正在扫描…"))
-                .font(.headline)
-            if !controller.scanProgressDetail.isEmpty {
-                Text(controller.scanProgressDetail)
-                    .font(.system(size: 12).monospacedDigit())
-                    .foregroundStyle(.mint)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            Text(L("仅计算大小，不修改文件"))
-                .font(.callout)
-                .foregroundStyle(.secondary)
-            Button(L("停止")) {
-                controller.cancelAll()
-            }
-            .nativeButtonHover()
-            Spacer()
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(24)
-    }
+    // MARK: - CleanMyMac 双栏 Master-Detail 视图
 
-    private func cleaningView(target: String, completed: Int, total: Int, freedBytes: Int64) -> some View {
-        VStack(spacing: 14) {
-            Spacer()
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text(configStore.config.cleaner.deletionMode == .trash ? L("正在移入废纸篓…") : L("正在永久删除已选项目…"))
-                        .font(.headline)
-                    Spacer()
-                    Text("\(completed) / \(max(1, total))")
-                        .font(.system(size: 12.5).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                ProgressView(value: Double(completed), total: Double(max(1, total)))
-                    .progressViewStyle(.linear)
-                    .tint(.mint)
-                HStack {
-                    Text(target)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer()
-                    Text(L("已释放 %@", CleanerByteFormatter.format(freedBytes)))
-                        .font(.system(size: 12).monospacedDigit())
-                        .foregroundStyle(.mint)
-                }
-            }
-            .frame(maxWidth: 440)
+    private var masterDetailReadyView: some View {
+        let palette = SettingsPalette(colorScheme)
+        return HStack(spacing: 0) {
+            categoryMasterColumn
+                .frame(width: 222)
 
-            Button(L("停止")) {
-                controller.cancelAll()
-            }
-            .nativeButtonHover()
-            Spacer()
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(24)
-    }
+            Rectangle()
+                .fill(palette.sidebarSeparator)
+                .frame(width: 0.5)
 
-    private func completedView(_ report: CleanerRunReport) -> some View {
-        let modeHint = report.deletionMode == .trash
-            ? L("已移入废纸篓（废纸篓内条目已永久清空）")
-            : L("已永久删除")
-        return ScrollView(.vertical) {
-            VStack(alignment: .leading, spacing: 16) {
-                CleanerModuleHeader(module: .clean, tint: .mint)
-                SettingsBanner(
-                    tone: report.failedItems.isEmpty ? .success : .warning,
-                    symbol: report.failedItems.isEmpty ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
-                    title: report.wasCancelled
-                        ? L("已停止清理 · 已处理 %@", CleanerByteFormatter.format(report.freedBytes))
-                        : L("清理完成 · 已处理 %@", CleanerByteFormatter.format(report.freedBytes)),
-                    detail: L("已处理 %ld 项（%@），跳过 %ld 项。", report.removedItems, modeHint, report.failedItems.count),
-                    primaryTitle: L("重新扫描"),
-                    primaryAction: { controller.startMoleDryRun() },
-                    secondaryTitle: controller.sections.isEmpty ? nil : L("返回列表"),
-                    secondaryAction: controller.sections.isEmpty ? nil : { controller.returnToCategoryList() }
-                )
-
-                if !report.failedItems.isEmpty {
-                    SettingsCard(title: L("未能清理或已跳过的条目（已保留在列表中）")) {
-                        ForEach(Array(report.failedItems.prefix(60).enumerated()), id: \.offset) { idx, line in
-                            if idx > 0 { SettingsCardDivider() }
-                            Text(line)
-                                .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, 24)
-            .padding(.top, 22)
-            .padding(.bottom, 24)
+            itemsDetailColumn
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
-    // MARK: - 分组明细列表
-
-    private var readyListView: some View {
-        let groups = controller.filteredCleanGroups
-        let coveredIDs = controller.selectedCoveredIDs
+    private var categoryMasterColumn: some View {
+        let palette = SettingsPalette(colorScheme)
+        let totalBytes = controller.molePreview?.estimatedTotalBytes ?? 0
+        let allSelected = controller.cleanCategoryFilter == nil
 
         return VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .center, spacing: 10) {
-                    CleanerModuleHeader(module: .clean, tint: .mint)
+            Button {
+                controller.cleanCategoryFilter = nil
+            } label: {
+                HoverReader { hovering in
+                    HStack(spacing: 8) {
+                        Image(systemName: "square.grid.2x2.fill")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(allSelected ? Color.white : Color.mint)
+                            .frame(width: 16)
+                        Text(L("全部分类"))
+                            .font(.system(size: 12.5, weight: .semibold))
+                        Spacer(minLength: 4)
+                        Text(CleanerByteFormatter.format(totalBytes))
+                            .font(.system(size: 11, weight: .medium).monospacedDigit())
+                            .foregroundStyle(allSelected ? Color.white.opacity(0.9) : Color.secondary)
+                    }
+                    .foregroundStyle(allSelected ? Color.white : Color.primary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(allSelected ? Color.accentColor : Color.primary.opacity(hovering ? 0.05 : 0))
+                    )
+                    .contentShape(Rectangle())
+                }
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 10)
+            .padding(.top, 14)
+            .padding(.bottom, 6)
+
+            Rectangle()
+                .fill(palette.sidebarSeparator)
+                .frame(height: 0.5)
+                .padding(.horizontal, 12)
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(controller.sections) { section in
+                        categoryMasterRow(section)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+            }
+
+            if let preview = controller.molePreview, preview.skippedSystemCount > 0 {
+                Rectangle()
+                    .fill(palette.sidebarSeparator)
+                    .frame(height: 0.5)
+                    .padding(.horizontal, 12)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "lock.shield.fill")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.orange)
+                        Text(L("跳过 %ld 项系统缓存", preview.skippedSystemCount))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .lineLimit(1)
+                    }
+
+                    Button {
+                        controller.requestPrivilegedSystemClean(configStore: configStore)
+                    } label: {
+                        HStack(spacing: 5) {
+                            if controller.cleanSystemRunning {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                Text(L("正在清理系统缓存…"))
+                            } else {
+                                Text(L("授权清理系统缓存"))
+                            }
+                        }
+                        .font(.system(size: 11.5, weight: .medium))
+                        .frame(maxWidth: .infinity)
+                    }
+                    .controlSize(.small)
+                    .nativeButtonHover()
+                    .disabled(controller.cleanSystemRunning)
+                }
+                .padding(12)
+            }
+        }
+    }
+
+    private func categoryMasterRow(_ section: MolePreviewSection) -> some View {
+        let isFocused = controller.cleanCategoryFilter == section.title
+        let selectable = section.selectableItems.count
+        let selectedInSection = controller.selectedCount(in: section)
+        let checkSymbol: String = {
+            if selectable == 0 { return "circle" }
+            if selectedInSection >= selectable { return "checkmark.circle.fill" }
+            if selectedInSection > 0 { return "minus.circle.fill" }
+            return "circle"
+        }()
+
+        return HoverReader { hovering in
+            HStack(spacing: 7) {
+                Button {
+                    controller.toggleSectionSelection(section)
+                } label: {
+                    Image(systemName: checkSymbol)
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(isFocused
+                            ? Color.white
+                            : (selectedInSection > 0 ? Color.accentColor : Color.secondary))
+                }
+                .buttonStyle(.plain)
+                .disabled(selectable == 0 || controller.isCleanBusy)
+
+                Button {
+                    controller.cleanCategoryFilter = section.title
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: section.symbol)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(isFocused ? Color.white : recommendationTint(section.recommendation))
+                            .frame(width: 14)
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(section.displayTitle)
+                                .font(.system(size: 12, weight: isFocused ? .semibold : .medium))
+                                .lineLimit(1)
+                            Text(section.recommendation.badgeTitle)
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(isFocused ? Color.white.opacity(0.8) : Color.secondary)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        Text(CleanerByteFormatter.format(section.totalBytes))
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(isFocused ? Color.white.opacity(0.9) : Color.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .foregroundStyle(isFocused ? Color.white : Color.primary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isFocused ? Color.accentColor : Color.primary.opacity(hovering ? 0.05 : 0))
+            )
+        }
+    }
+
+    private var itemsDetailColumn: some View {
+        let groups = controller.cachedFilteredGroups
+        let coveredIDs = controller.selectedCoveredIDs
+        let activeSection = controller.cleanCategoryFilter.flatMap { title in
+            controller.sections.first { $0.title == title }
+        }
+
+        return VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(activeSection?.displayTitle ?? L("全部可清理项目"))
+                            .font(.headline)
+                        Text(activeSection?.subtitle ?? L("按分组聚合零散缓存，支持勾选与加入白名单。"))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 8)
+
                     Button {
                         controller.startMoleDryRun()
                     } label: {
                         Label(L("重新扫描"), systemImage: "arrow.clockwise")
-                            .font(.system(size: 12))
+                            .font(.system(size: 11.5))
                     }
                     .controlSize(.small)
                     .nativeButtonHover()
-                    .disabled(controller.isBusy)
+                    .disabled(controller.isCleanBusy)
                 }
-
-                if let preview = controller.molePreview, preview.skippedSystemCount > 0 {
-                    systemCacheBanner(count: preview.skippedSystemCount)
-                }
-
-                categoryChipStrip
 
                 HStack(spacing: 8) {
                     CleanerSearchBar(text: $controller.cleanSearchText, placeholder: L("搜索缓存名称或路径…"))
-                        .frame(maxWidth: 260)
+                        .frame(maxWidth: 250)
 
                     Picker(L("排序"), selection: $controller.cleanSortOrder) {
                         ForEach(CleanerCleanSortOrder.allCases) { order in
@@ -265,8 +325,8 @@ struct CleanerCleanView: View {
                     .nativeButtonHover()
                 }
             }
-            .padding(.horizontal, 24)
-            .padding(.top, 18)
+            .padding(.horizontal, 18)
+            .padding(.top, 14)
             .padding(.bottom, 10)
 
             ScrollView(.vertical) {
@@ -282,11 +342,11 @@ struct CleanerCleanView: View {
                                     .font(.system(size: 13))
                                     .foregroundStyle(.secondary)
                             }
-                            .padding(.vertical, 28)
+                            .padding(.vertical, 32)
                             Spacer()
                         }
                     }
-                    .padding(.horizontal, 24)
+                    .padding(.horizontal, 18)
                     .padding(.bottom, 20)
                 } else {
                     SettingsCard {
@@ -301,75 +361,11 @@ struct CleanerCleanView: View {
                             }
                         }
                     }
-                    .padding(.horizontal, 24)
+                    .padding(.horizontal, 18)
                     .padding(.bottom, 20)
                 }
             }
         }
-    }
-
-    private func systemCacheBanner(count: Int) -> some View {
-        SettingsBanner(
-            tone: .info,
-            symbol: "lock.rotation",
-            title: L("已跳过 %ld 项系统级缓存", count),
-            detail: L("需要管理员密码才能清理。"),
-            primaryTitle: controller.cleanSystemRunning
-                ? L("正在清理系统缓存…")
-                : (controller.pendingSystemCleanConfirm ? L("确认授权清理") : L("授权清理系统缓存")),
-            primaryAction: controller.cleanSystemRunning
-                ? nil
-                : { controller.requestPrivilegedSystemClean(configStore: configStore) }
-        )
-    }
-
-    private var categoryChipStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                categoryChip(
-                    id: nil,
-                    title: L("全部分类"),
-                    bytes: controller.molePreview?.estimatedTotalBytes ?? 0,
-                    tint: .mint
-                )
-                ForEach(controller.sections) { section in
-                    categoryChip(
-                        id: section.id,
-                        title: section.displayTitle,
-                        bytes: section.totalBytes,
-                        tint: recommendationTint(section.recommendation)
-                    )
-                }
-            }
-            .padding(.vertical, 2)
-        }
-    }
-
-    private func categoryChip(id: String?, title: String, bytes: Int64, tint: Color) -> some View {
-        let isSelected = controller.cleanCategoryFilter == id
-        let palette = SettingsPalette(colorScheme)
-        return Button {
-            controller.cleanCategoryFilter = id
-        } label: {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(isSelected ? Color.white : tint)
-                    .frame(width: 6, height: 6)
-                Text(title)
-                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
-                Text(CleanerByteFormatter.format(bytes))
-                    .font(.system(size: 10.5).monospacedDigit())
-                    .opacity(isSelected ? 0.9 : 0.7)
-            }
-            .foregroundStyle(isSelected ? Color.white : Color.primary)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(
-                Capsule()
-                    .fill(isSelected ? Color.accentColor : palette.subSurfaceFill)
-            )
-        }
-        .buttonStyle(.plain)
     }
 
     private func expandableGroupView(_ group: CleanerItemGroup, coveredIDs: Set<String>) -> some View {
@@ -384,7 +380,7 @@ struct CleanerCleanView: View {
         }()
 
         return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 9) {
+            CleanerHoverRow(verticalPadding: 8) {
                 Button {
                     controller.toggleGroupSelection(group)
                 } label: {
@@ -393,18 +389,18 @@ struct CleanerCleanView: View {
                         .foregroundStyle(selectedCount > 0 ? Color.accentColor : Color.secondary)
                 }
                 .buttonStyle(.plain)
-                .disabled(selectableCount == 0 || controller.isBusy)
+                .disabled(selectableCount == 0 || controller.isCleanBusy)
 
                 Button {
                     controller.toggleGroupExpanded(group.id)
                 } label: {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 7) {
                         Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.secondary)
                             .frame(width: 12)
 
-                        VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: 1.5) {
                             HStack(spacing: 6) {
                                 Text(group.title)
                                     .font(.system(size: 12.5, weight: .semibold))
@@ -419,40 +415,78 @@ struct CleanerCleanView: View {
                                     .truncationMode(.middle)
                             }
                         }
-                        Spacer(minLength: 8)
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+            } hoverActions: {
+                if let rootPath = group.rootPath {
+                    HStack(spacing: 2) {
+                        Button {
+                            controller.inspectPath(
+                                title: group.title,
+                                path: rootPath,
+                                sizeText: CleanerByteFormatter.format(group.totalBytes),
+                                categoryHint: group.subtitle,
+                                contextSummary: L("系统垃圾扫描分组（包含 %ld 项）", group.items.count)
+                            )
+                        } label: {
+                            Image(systemName: "questionmark.circle")
+                                .font(.system(size: 11.5))
+                                .frame(width: 22, height: 22)
+                        }
+                        .buttonStyle(HoverIconStyle(color: .blue))
+                        .help(L("查询用途与清理建议"))
 
+                        Button {
+                            controller.revealInFinder(rootPath)
+                        } label: {
+                            Image(systemName: "folder")
+                                .font(.system(size: 11.5))
+                                .frame(width: 22, height: 22)
+                        }
+                        .buttonStyle(HoverIconStyle())
+                        .help(L("在访达中显示"))
+
+                        Button {
+                            controller.addToWhitelist(rootPath)
+                        } label: {
+                            Image(systemName: "shield")
+                                .font(.system(size: 11.5))
+                                .frame(width: 22, height: 22)
+                        }
+                        .buttonStyle(HoverIconStyle(color: .mint))
+                        .help(L("将整个分组加入白名单"))
+                    }
+                }
+            } trailing: {
                 Text(CleanerByteFormatter.format(group.totalBytes))
                     .font(.system(size: 12, weight: .medium).monospacedDigit())
                     .foregroundStyle(.secondary)
-
+                    .frame(minWidth: 64, alignment: .trailing)
+            }
+            .contextMenu {
+                Button(selectedCount == selectableCount ? L("取消勾选分组") : L("勾选分组")) {
+                    controller.toggleGroupSelection(group)
+                }
                 if let rootPath = group.rootPath {
-                    Button {
+                    Button(L("查询用途与清理建议")) {
+                        controller.inspectPath(
+                            title: group.title,
+                            path: rootPath,
+                            sizeText: CleanerByteFormatter.format(group.totalBytes),
+                            categoryHint: group.subtitle,
+                            contextSummary: L("系统垃圾扫描分组（包含 %ld 项）", group.items.count)
+                        )
+                    }
+                    Button(L("在访达中显示")) {
                         controller.revealInFinder(rootPath)
-                    } label: {
-                        Image(systemName: "folder")
-                            .font(.system(size: 12))
-                            .frame(width: 22, height: 22)
                     }
-                    .buttonStyle(HoverIconStyle())
-                    .help(L("在访达中显示"))
-
-                    Button {
+                    Button(L("将整个分组加入白名单")) {
                         controller.addToWhitelist(rootPath)
-                    } label: {
-                        Image(systemName: "shield")
-                            .font(.system(size: 12))
-                            .frame(width: 22, height: 22)
                     }
-                    .buttonStyle(HoverIconStyle(color: .mint))
-                    .help(L("将整个分组加入白名单"))
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8.5)
 
             if isExpanded {
                 ForEach(group.items) { item in
@@ -468,7 +502,7 @@ struct CleanerCleanView: View {
         let isCovered = coveredIDs.contains(item.id) || (item.isDuplicateUnderAncestor && !isSelected)
         let displaySubtitle = item.path.map { MoleModuleParsers.abbreviateHomePath($0) }
 
-        return HStack(spacing: 10) {
+        return CleanerHoverRow(verticalPadding: indent ? 6 : 7.5) {
             if indent {
                 Spacer().frame(width: 18)
             }
@@ -481,9 +515,9 @@ struct CleanerCleanView: View {
                     .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
             }
             .buttonStyle(.plain)
-            .disabled(item.path == nil || controller.isBusy)
+            .disabled(item.path == nil || controller.isCleanBusy)
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 1.5) {
                 HStack(spacing: 6) {
                     Text(item.title)
                         .font(.system(size: indent ? 12 : 12.5, weight: .medium))
@@ -500,43 +534,82 @@ struct CleanerCleanView: View {
                         .truncationMode(.middle)
                 }
             }
+        } hoverActions: {
+            if let path = item.path {
+                HStack(spacing: 2) {
+                    Button {
+                        controller.inspectPath(
+                            title: item.title,
+                            path: path,
+                            sizeText: item.sizeText,
+                            categoryHint: item.section,
+                            contextSummary: L("系统垃圾扫描命中项目（所属分类：%@）", item.section)
+                        )
+                    } label: {
+                        Image(systemName: "questionmark.circle")
+                            .font(.system(size: 11.5))
+                            .frame(width: 22, height: 22)
+                    }
+                    .buttonStyle(HoverIconStyle(color: .blue))
+                    .help(L("查询用途与清理建议"))
 
-            Spacer(minLength: 8)
+                    Button {
+                        controller.revealInFinder(path)
+                    } label: {
+                        Image(systemName: "folder")
+                            .font(.system(size: 11.5))
+                            .frame(width: 22, height: 22)
+                    }
+                    .buttonStyle(HoverIconStyle())
+                    .help(L("在访达中显示"))
 
+                    Button {
+                        controller.addToWhitelist(path)
+                    } label: {
+                        Image(systemName: "shield")
+                            .font(.system(size: 11.5))
+                            .frame(width: 22, height: 22)
+                    }
+                    .buttonStyle(HoverIconStyle(color: .mint))
+                    .help(L("加入白名单"))
+                }
+            }
+        } trailing: {
             Text(item.sizeText)
                 .font(.system(size: 12).monospacedDigit())
                 .foregroundStyle(.secondary)
-
+                .frame(minWidth: 64, alignment: .trailing)
+        }
+        .contextMenu {
+            if item.path != nil {
+                Button(isSelected ? L("取消勾选") : L("勾选此项")) {
+                    controller.toggleItem(item)
+                }
+            }
             if let path = item.path {
-                Button {
+                Button(L("查询用途与清理建议")) {
+                    controller.inspectPath(
+                        title: item.title,
+                        path: path,
+                        sizeText: item.sizeText,
+                        categoryHint: item.section,
+                        contextSummary: L("系统垃圾扫描命中项目（所属分类：%@）", item.section)
+                    )
+                }
+                Button(L("在访达中显示")) {
                     controller.revealInFinder(path)
-                } label: {
-                    Image(systemName: "folder")
-                        .font(.system(size: 12))
-                        .frame(width: 22, height: 22)
                 }
-                .buttonStyle(HoverIconStyle())
-                .help(L("在访达中显示"))
-
-                Button {
+                Button(L("加入白名单")) {
                     controller.addToWhitelist(path)
-                } label: {
-                    Image(systemName: "shield")
-                        .font(.system(size: 12))
-                        .frame(width: 22, height: 22)
                 }
-                .buttonStyle(HoverIconStyle(color: .mint))
-                .help(L("加入白名单"))
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, indent ? 6.5 : 8)
     }
 
     // MARK: - 底部操作栏
 
     private var shouldShowBottomBar: Bool {
-        if controller.isBusy { return false }
+        if controller.isCleanBusy { return false }
         if case .ready = controller.phase {
             return !controller.sections.isEmpty
         }
@@ -549,8 +622,8 @@ struct CleanerCleanView: View {
         let mode = configStore.config.cleaner.deletionMode
         let bytesText = CleanerByteFormatter.format(controller.selectedNonDuplicateBytes)
 
-        return HStack(spacing: 10) {
-            HStack(spacing: 5) {
+        return CleanerActionBar {
+            HStack(spacing: 4) {
                 ForEach(CleanerSelectionPreset.allCases) { preset in
                     let isActive = activePreset == preset
                     Button(preset.title) {
@@ -558,8 +631,8 @@ struct CleanerCleanView: View {
                     }
                     .font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
                     .foregroundStyle(isActive ? Color.accentColor : Color.primary)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4.5)
+                    .padding(.horizontal, 8.5)
+                    .padding(.vertical, 4)
                     .background(
                         Capsule()
                             .fill(isActive ? Color.accentColor.opacity(0.14) : palette.subSurfaceFill)
@@ -568,7 +641,7 @@ struct CleanerCleanView: View {
                 }
             }
 
-            CleanerDeletionModeMenu(configStore: configStore, disabled: controller.isBusy)
+            CleanerDeletionModeMenu(configStore: configStore, disabled: controller.isCleanBusy)
 
             Text(controller.selectedCount > 0
                 ? L("已选 %ld 项 · %@", controller.selectedCount, bytesText)
@@ -593,13 +666,11 @@ struct CleanerCleanView: View {
                     controller.requestCleanSelected(configStore: configStore)
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(mode == .permanent ? .orange : .mint)
                 .nativeButtonHover()
                 .disabled(controller.selectedCount == 0)
             }
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 11)
-        .background(.bar)
     }
 
     private func recommendationTint(_ level: CleanerRecommendationLevel) -> Color {

@@ -134,7 +134,7 @@ enum MachOFatThinner {
 
         let writeHandle = try FileHandle(forWritingTo: tempURL)
         do {
-            let chunkSize = 1_048_576
+            let chunkSize = 4_194_304
             var remaining = slice.size
             while remaining > 0 {
                 let toRead = Int(min(UInt64(chunkSize), remaining))
@@ -146,7 +146,6 @@ enum MachOFatThinner {
                 try writeHandle.write(contentsOf: chunk)
                 remaining -= UInt64(chunk.count)
             }
-            try writeHandle.synchronize()
             try writeHandle.close()
         } catch {
             try? writeHandle.close()
@@ -200,7 +199,9 @@ enum CodeResourcesInspector {
                 guard let entries = plist[key] as? [String: Any] else { continue }
                 for (relativePath, rawEntry) in entries {
                     if isPlainFileSignatureEntry(rawEntry) {
-                        let resolved = bundleBase.appendingPathComponent(relativePath).standardizedFileURL.path
+                        let resolved = bundleBase.resolvingSymlinksInPath()
+                            .appendingPathComponent(relativePath)
+                            .standardizedFileURL.path
                         sealedPaths.insert(resolved)
                     }
                 }
@@ -257,43 +258,104 @@ enum AppSlimmer {
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         onProgress: @escaping @Sendable (String, String, Int, Int, Int64) -> Void = { _, _, _, _, _ in }
     ) async -> AppSlimBatchReport {
-        var slimmedCount = 0
-        var totalSaved: Int64 = 0
-        var succeededPaths: Set<String> = []
-        var failures: [String] = []
-        var wasCancelled = false
+        final class SlimBatchState: @unchecked Sendable {
+            private let lock = NSLock()
+            var completedCount = 0
+            var slimmedCount = 0
+            var totalSaved: Int64 = 0
+            var succeededPaths: Set<String> = []
+            var failures: [String] = []
+            var lastEmit: CFAbsoluteTime = 0
 
-        for (index, app) in apps.enumerated() {
-            if Task.isCancelled {
-                wasCancelled = true
-                break
+            func emit(appName: String, stage: String, total: Int, force: Bool = false, handler: @Sendable (String, String, Int, Int, Int64) -> Void) {
+                lock.lock()
+                let now = CFAbsoluteTimeGetCurrent()
+                if !force && (now - lastEmit < 0.06) {
+                    lock.unlock()
+                    return
+                }
+                lastEmit = now
+                let done = completedCount
+                let saved = totalSaved
+                lock.unlock()
+                handler(appName, stage, done, total, saved)
             }
 
-            let savedSoFar = totalSaved
-            onProgress(app.name, L("准备中…"), index, apps.count, savedSoFar)
-            let outcome = slimApp(at: app.appPath, appName: app.name, homeDirectory: homeDirectory) { stage in
-                onProgress(app.name, stage, index, apps.count, savedSoFar)
+            func record(_ outcome: AppSlimOutcome) {
+                lock.lock()
+                completedCount += 1
+                if outcome.succeeded {
+                    slimmedCount += 1
+                    totalSaved += max(0, outcome.savedBytes)
+                    succeededPaths.insert(outcome.appPath)
+                } else {
+                    let reason = outcome.errorMessage ?? L("未知错误")
+                    failures.append("\(outcome.appName): \(reason)")
+                }
+                lock.unlock()
             }
 
-            if outcome.succeeded {
-                slimmedCount += 1
-                totalSaved += max(0, outcome.savedBytes)
-                succeededPaths.insert(app.appPath)
-            } else {
-                let reason = outcome.errorMessage ?? L("未知错误")
-                failures.append("\(app.name): \(reason)")
+            func snapshot(wasCancelled: Bool) -> AppSlimBatchReport {
+                lock.lock()
+                defer { lock.unlock() }
+                return AppSlimBatchReport(
+                    finishedAt: Date(),
+                    slimmedApps: slimmedCount,
+                    savedBytes: totalSaved,
+                    succeededAppPaths: succeededPaths,
+                    failures: failures,
+                    wasCancelled: wasCancelled
+                )
             }
         }
 
-        onProgress("", "", apps.count, apps.count, totalSaved)
-        return AppSlimBatchReport(
-            finishedAt: Date(),
-            slimmedApps: slimmedCount,
-            savedBytes: totalSaved,
-            succeededAppPaths: succeededPaths,
-            failures: failures,
-            wasCancelled: wasCancelled
-        )
+        let state = SlimBatchState()
+        let total = apps.count
+        let concurrency = min(3, max(1, total))
+        var wasCancelled = false
+
+        await withTaskGroup(of: Void.self) { group in
+            var nextIdx = 0
+
+            func enqueue(_ app: MoleSlimApp) {
+                group.addTask(priority: .userInitiated) {
+                    if Task.isCancelled { return }
+                    state.emit(appName: app.name, stage: L("准备中…"), total: total, handler: onProgress)
+                    let outcome = slimApp(at: app.appPath, appName: app.name, homeDirectory: homeDirectory) { stage in
+                        state.emit(appName: app.name, stage: stage, total: total, handler: onProgress)
+                    }
+                    state.record(outcome)
+                    state.emit(appName: app.name, stage: outcome.succeeded ? L("已完成") : (outcome.errorMessage ?? L("已跳过")), total: total, force: true, handler: onProgress)
+                }
+            }
+
+            while nextIdx < min(concurrency, total) {
+                if Task.isCancelled {
+                    wasCancelled = true
+                    break
+                }
+                enqueue(apps[nextIdx])
+                nextIdx += 1
+            }
+
+            while await group.next() != nil {
+                if Task.isCancelled {
+                    wasCancelled = true
+                    group.cancelAll()
+                    break
+                }
+                if nextIdx < total {
+                    enqueue(apps[nextIdx])
+                    nextIdx += 1
+                }
+            }
+        }
+
+        if Task.isCancelled {
+            wasCancelled = true
+        }
+        state.emit(appName: "", stage: "", total: total, force: true, handler: onProgress)
+        return state.snapshot(wasCancelled: wasCancelled)
     }
 
     static func slimApp(
@@ -370,7 +432,11 @@ enum AppSlimmer {
                     if !ext.isEmpty && skippedAssetExtensions.contains(ext) {
                         continue
                     }
-                    if sealedPlainPaths.contains(itemURL.standardizedFileURL.path) {
+                    let canonicalItemPath = itemURL.deletingLastPathComponent()
+                        .resolvingSymlinksInPath()
+                        .appendingPathComponent(itemURL.lastPathComponent)
+                        .standardizedFileURL.path
+                    if sealedPlainPaths.contains(canonicalItemPath) {
                         continue
                     }
 

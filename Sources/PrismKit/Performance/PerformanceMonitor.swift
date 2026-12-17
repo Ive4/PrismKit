@@ -18,6 +18,7 @@ final class PerformanceMonitor: ObservableObject {
         let tint: PerformanceMenuBarImage.Tint
         let scale: CGFloat
         let brandCG: CGImage?
+        var trioSlot: PerformanceMenuBarImage.MenuBarTrioSlot? = nil
     }
 
     struct MenuBarFrame {
@@ -88,7 +89,7 @@ final class PerformanceMonitor: ObservableObject {
         var detailScope: DetailSamplingScope = []
         var processMode: DetailProcessMode = .none
         var needsRunningApps: Bool {
-            readsDetails && (processMode != .none || detailScope.contains(.listeningPorts))
+            readsDetails && (processMode != .none || detailScope.contains(.listeningPorts) || detailScope.contains(.appNetworkTraffic))
         }
     }
 
@@ -116,13 +117,24 @@ final class PerformanceMonitor: ObservableObject {
 
         switch tab {
         case .overview:
+            var scope: DetailSamplingScope = [.loadAverage, .gpus, .memoryPressure, .networkInterfaces, .fans, .smcPower, .primaryVolume, .battery, .trendHistory]
+            let processMode: DetailProcessMode
+            switch processSort {
+            case .cpu:
+                processMode = .cpuOnly
+            case .memory:
+                processMode = .memoryOnly
+            case .network:
+                processMode = .none
+                scope.insert(.appNetworkTraffic)
+            }
             return SamplingPlan(
                 metrics: mergedMetrics(PerformanceMetric.allCases),
                 readsFans: true,
                 keepsSMCAlive: true,
                 readsDetails: true,
-                detailScope: [.loadAverage, .gpus, .memoryPressure, .networkInterfaces, .fans, .smcPower, .primaryVolume, .battery, .trendHistory],
-                processMode: processSort == .cpu ? .cpuOnly : .memoryOnly
+                detailScope: scope,
+                processMode: processMode
             )
         case .processor:
             return SamplingPlan(
@@ -143,7 +155,7 @@ final class PerformanceMonitor: ObservableObject {
                 processMode: .memoryOnly
             )
         case .network:
-            var scope: DetailSamplingScope = [.networkInterfaces, .trendHistory]
+            var scope: DetailSamplingScope = [.networkInterfaces, .appNetworkTraffic, .trendHistory]
             if listeningPortsExpanded { scope.insert(.listeningPorts) }
             return SamplingPlan(
                 metrics: mergedMetrics([.network]),
@@ -210,10 +222,15 @@ final class PerformanceMonitor: ObservableObject {
     private let hasMenuBarFrameHandler = Locked(false)
     private let workerGeneration = Locked(0)
     private let alertConfig = Locked(PerformanceConfig())
+    private let activeAppNetworkPID = Locked<pid_t>(0)
 
     private var timer: DispatchSourceTimer?
     private var sampler: SystemMetricsSampler? // 只在 worker 访问
     private var detailSampler: SystemDetailSampler? // 只在 worker 访问
+    private var appNetworkTrafficStream: AppNetworkTrafficStream? // 只在 worker 访问
+    private var workerAppNetworkAccumulator = AppNetworkTrafficWindowAccumulator() // 只在 worker 访问
+    private var workerAppNetworkTraffic: [AppNetworkTrafficUsage] = [] // 只在 worker 访问
+    private var workerAppNetworkTrafficPending = false // 只在 worker 访问
     private var workerHistory = PerformanceHistory() // 只在 worker 访问
     private var workerDetailHistory = PerformanceDetailHistory() // 只在 worker 访问
     private var workerLayerRenderer: PerformanceMenuBarLayerRenderer? // 只在 worker 访问
@@ -227,6 +244,8 @@ final class PerformanceMonitor: ObservableObject {
     private var detailTab: PerformancePopoverTab = .overview
     private var processSort: ProcessSortMode = .cpu
     private var listeningPortsExpanded = false
+    private var appNetworkTrafficStreamActive = false
+    private var appNetworkTrafficStreamEpoch = 0
     private var settingsVisibleMain = false
     private var menuBarOccluded = false
     private var menuBarHidden = false
@@ -250,6 +269,9 @@ final class PerformanceMonitor: ObservableObject {
             menuVisible: menuVisible
         )
     }
+    private var wantsAppNetworkTrafficStream: Bool {
+        enabled && menuVisible && !paused && (detailTab == .network || (detailTab == .overview && processSort == .network))
+    }
     private var observers: [NSObjectProtocol] = []
     private var appWorkspaceObservers: [NSObjectProtocol] = []
     private var distributedObservers: [NSObjectProtocol] = []
@@ -266,6 +288,7 @@ final class PerformanceMonitor: ObservableObject {
     deinit {
         timer?.cancel()
         powerSourceObserver?.stop()
+        AppNetworkTrafficStream.terminateTrackedProcess(activeAppNetworkPID)
         for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         for observer in appWorkspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         for observer in distributedObservers { DistributedNotificationCenter.default().removeObserver(observer) }
@@ -463,6 +486,7 @@ final class PerformanceMonitor: ObservableObject {
             }
             syncRunningAppsTracking(needed: plan.needsRunningApps)
         }
+        syncAppNetworkTrafficStream()
         if menuVisible && !paused {
             refreshSampling(intervalChanged: false)
         }
@@ -506,15 +530,119 @@ final class PerformanceMonitor: ObservableObject {
             removeAppWorkspaceObservers()
             runningApps.set([:])
             listeningPortsExpanded = false
+            if processSort == .network {
+                processSort = .cpu
+            }
             objectWillChange.send()
             detailSnapshot = PerformanceDetailSnapshot()
             detailHistory = PerformanceDetailHistory()
         }
+        syncAppNetworkTrafficStream()
         if paused {
             tearDown(resetData: false)
             return
         }
         refreshSampling(intervalChanged: false, pausedChanged: wasPaused != paused)
+    }
+
+    private func aggregateAppNetworkWindow(
+        _ window: AppNetworkTrafficWindowAccumulator.Window
+    ) -> [AppNetworkTrafficUsage] {
+        let rawSamples = window.rows.map { row in
+            AppNetworkTrafficAggregator.RawProcessTrafficSample(
+                pid: row.pid,
+                fallbackName: row.fallbackName,
+                executablePath: AppNetworkTrafficAggregator.executablePath(forPID: row.pid),
+                downloadBytesPerSecond: Double(row.bytesIn) / window.elapsed,
+                uploadBytesPerSecond: Double(row.bytesOut) / window.elapsed
+            )
+        }
+        return AppNetworkTrafficAggregator.aggregate(
+            samples: rawSamples,
+            runningApps: runningApps.get()
+        )
+    }
+
+    private func syncAppNetworkTrafficStream() {
+        precondition(Thread.isMainThread)
+        if wantsAppNetworkTrafficStream {
+            guard !appNetworkTrafficStreamActive else { return }
+            appNetworkTrafficStreamActive = true
+            appNetworkTrafficStreamEpoch += 1
+            let epoch = appNetworkTrafficStreamEpoch
+            objectWillChange.send()
+            detailSnapshot.appNetworkTraffic.removeAll()
+            detailSnapshot.appNetworkTrafficPending = true
+
+            worker.async { [weak self] in
+                guard let self else { return }
+                self.appNetworkTrafficStream?.stop()
+                self.workerAppNetworkAccumulator.reset()
+                self.workerAppNetworkTraffic = []
+                self.workerAppNetworkTrafficPending = true
+
+                let stream = AppNetworkTrafficStream(
+                    queue: self.worker,
+                    intervalSeconds: 1,
+                    pidTracker: self.activeAppNetworkPID,
+                    onSample: { [weak self] completed in
+                        guard let self else { return }
+                        self.workerAppNetworkAccumulator.add(completed)
+                        // 仅首次冷启动尚处于等待态时立即推送首帧，之后严格跟随全局刷新间隔在 sampleOnce 中统一刷新。
+                        guard self.workerAppNetworkTrafficPending,
+                              let initialWindow = self.workerAppNetworkAccumulator.consume() else {
+                            return
+                        }
+                        let aggregated = self.aggregateAppNetworkWindow(initialWindow)
+                        self.workerAppNetworkTraffic = aggregated
+                        self.workerAppNetworkTrafficPending = false
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self,
+                                  self.appNetworkTrafficStreamEpoch == epoch,
+                                  self.wantsAppNetworkTrafficStream else { return }
+                            self.objectWillChange.send()
+                            self.detailSnapshot.appNetworkTraffic = aggregated
+                            self.detailSnapshot.appNetworkTrafficPending = false
+                        }
+                    },
+                    onFailure: { [weak self] in
+                        guard let self else { return }
+                        self.workerAppNetworkAccumulator.reset()
+                        self.workerAppNetworkTraffic = []
+                        self.workerAppNetworkTrafficPending = false
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self, self.appNetworkTrafficStreamEpoch == epoch else { return }
+                            self.objectWillChange.send()
+                            self.detailSnapshot.appNetworkTraffic = []
+                            self.detailSnapshot.appNetworkTrafficPending = false
+                        }
+                    }
+                )
+                self.appNetworkTrafficStream = stream
+                stream.start()
+            }
+        } else if appNetworkTrafficStreamActive {
+            stopAppNetworkTrafficStream(clearSnapshot: true)
+        }
+    }
+
+    private func stopAppNetworkTrafficStream(clearSnapshot: Bool) {
+        precondition(Thread.isMainThread)
+        appNetworkTrafficStreamActive = false
+        appNetworkTrafficStreamEpoch += 1
+        if clearSnapshot && (!detailSnapshot.appNetworkTraffic.isEmpty || detailSnapshot.appNetworkTrafficPending) {
+            objectWillChange.send()
+            detailSnapshot.appNetworkTraffic.removeAll()
+            detailSnapshot.appNetworkTrafficPending = false
+        }
+        worker.async { [weak self] in
+            guard let self else { return }
+            self.appNetworkTrafficStream?.stop()
+            self.appNetworkTrafficStream = nil
+            self.workerAppNetworkAccumulator.reset()
+            self.workerAppNetworkTraffic = []
+            self.workerAppNetworkTrafficPending = false
+        }
     }
 
     func resetNetworkSessionTotals() {
@@ -546,6 +674,20 @@ final class PerformanceMonitor: ObservableObject {
             guard let self, self.workerGeneration.get() == currentGen else { return }
             self.detailSampler?.invalidateListeningPortsCache()
             self.sampleOnce(generation: currentGen)
+        }
+    }
+
+    func refreshAfterFanChange() {
+        precondition(Thread.isMainThread)
+        guard menuVisible, !paused else { return }
+        let currentGen = generation
+        for delay in [1.2, 3.2] {
+            worker.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self,
+                      self.workerGeneration.get() == currentGen,
+                      self.activeRequest.get().readsDetails else { return }
+                self.sampleOnce(generation: currentGen, forceTemperatureAndFans: true)
+            }
         }
     }
 
@@ -677,6 +819,7 @@ final class PerformanceMonitor: ObservableObject {
             tearDown(resetData: false)
             return
         }
+        syncAppNetworkTrafficStream()
         // 复用同一个采样器与 CPU 基线。菜单收起后按原间隔继续采集菜单栏勾选的项目。
         let closingMenu = previous.readsDetails && !request.readsDetails
         startTimer(immediate: timer == nil || (requestChanged && !closingMenu))
@@ -687,6 +830,11 @@ final class PerformanceMonitor: ObservableObject {
         enabled = false
         menuVisible = false
         listeningPortsExpanded = false
+        if processSort == .network {
+            processSort = .cpu
+        }
+        stopAppNetworkTrafficStream(clearSnapshot: false)
+        AppNetworkTrafficStream.terminateTrackedProcess(activeAppNetworkPID)
         removeLifecycleObservers()
         removeAppWorkspaceObservers()
         runningApps.set([:])
@@ -741,6 +889,7 @@ final class PerformanceMonitor: ObservableObject {
         if nowPaused {
             tearDown(resetData: false)
         } else if !activeRequest.get().metrics.isEmpty {
+            syncAppNetworkTrafficStream()
             startTimer()
         }
     }
@@ -760,6 +909,7 @@ final class PerformanceMonitor: ObservableObject {
     }
 
     private func tearDown(resetData: Bool) {
+        stopAppNetworkTrafficStream(clearSnapshot: false)
         generation += 1
         workerGeneration.set(generation)
         timer?.cancel()
@@ -820,7 +970,7 @@ final class PerformanceMonitor: ObservableObject {
         source.resume()
     }
 
-    private func sampleOnce(generation currentGeneration: Int) {
+    private func sampleOnce(generation currentGeneration: Int, forceTemperatureAndFans: Bool = false) {
         guard workerGeneration.get() == currentGeneration else { return }
         let request = activeRequest.get()
         guard !request.metrics.isEmpty else { return }
@@ -828,7 +978,7 @@ final class PerformanceMonitor: ObservableObject {
         guard let activeSampler = sampler else { return }
         let sample = activeSampler.sample(
             metrics: request.metrics,
-            temperatureMinInterval: temperatureMinInterval.get(),
+            temperatureMinInterval: forceTemperatureAndFans ? 0 : temperatureMinInterval.get(),
             readsFans: request.readsFans,
             keepsSMCAlive: request.keepsSMCAlive,
             sampledForMenu: request.readsDetails
@@ -852,6 +1002,14 @@ final class PerformanceMonitor: ObservableObject {
                 )
                 guard workerGeneration.get() == currentGeneration else { return }
                 detailSample = sampledDetail
+                if request.detailScope.contains(.appNetworkTraffic) {
+                    if let window = workerAppNetworkAccumulator.consume() {
+                        workerAppNetworkTraffic = aggregateAppNetworkWindow(window)
+                        workerAppNetworkTrafficPending = false
+                    }
+                    detailSample?.appNetworkTraffic = workerAppNetworkTraffic
+                    detailSample?.appNetworkTrafficPending = workerAppNetworkTrafficPending
+                }
                 if request.detailScope.contains(.trendHistory) {
                     workerDetailHistory.append(PerformanceDetailTrendPoint(
                         cpuTotal: sampledDetail.cpuBreakdown?.total ?? sample.cpu,
@@ -920,7 +1078,8 @@ final class PerformanceMonitor: ObservableObject {
                 history: workerHistory,
                 configuration: target.config,
                 needsAttention: target.needsAttention,
-                scale: target.scale
+                scale: target.scale,
+                trioSlot: target.trioSlot
             )
             let candidate = DeliveredVisual(key: visualKey, tint: target.tint)
             if !renderSnapshot.staticDelivered || renderSnapshot.lastDelivered != candidate {
@@ -934,6 +1093,7 @@ final class PerformanceMonitor: ObservableObject {
                     scale: target.scale,
                     brandCG: target.brandCG,
                     emitStatic: !renderSnapshot.staticDelivered,
+                    trioSlot: target.trioSlot,
                     previousVisual: renderSnapshot.lastDelivered?.key,
                     previousTint: renderSnapshot.lastDelivered?.tint,
                     previousSlotKeys: renderSnapshot.lastSlotKeys

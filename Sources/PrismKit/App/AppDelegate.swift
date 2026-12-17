@@ -12,10 +12,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor private var _fileSearch: FileSearchController?
     @MainActor private var _translation: TranslationController?
     @MainActor private var _screenCapture: ScreenCaptureController?
+    @MainActor private var _screenRecorder: ScreenRecorderController?
     @MainActor private let memoryPressureResponder = MemoryPressureResponder()
     @MainActor private var activeMenus: ActiveMenuTracker!
     private var eventTaps: EventTapService!
     private var statusMenu: StatusMenu!
+    private var statusTrioItem: StatusTrioStatusItem!
     private var settingsWindow: SettingsWindowController!
 
     private var permissionTimer: Timer?
@@ -103,6 +105,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             openCleaner: { [weak self] in
                 guard self?.configStore.config.cleaner.enabled == true else { return }
                 CleanerWindowController.shared.show()
+            },
+            startScrollCapture: { [weak self] in
+                guard let self,
+                      self.configStore.config.capture.enabled,
+                      self.configStore.config.capture.enableScrollingCapture else { return }
+                self.ensureScreenCapture().start(.scroll)
+            },
+            startColorPicker: { [weak self] in
+                guard let self, self.configStore.config.capture.enabled else { return }
+                self.ensureScreenCapture().start(.colorPicker)
+            },
+            startRecording: { [weak self] in
+                guard let self, self.configStore.config.recording.enabled else { return }
+                self.ensureScreenRecorder().startAreaRecording()
             }
         )
         SystemActionExecutor.execute(action, dependencies: deps)
@@ -111,6 +127,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor private func ensureTranslation() -> TranslationController {
         if let existing = _translation { return existing }
         let controller = TranslationController(configStore: configStore)
+        controller.onOpenSettings = { [weak self] in
+            self?.refreshPermissionsNow()
+            self?.settingsWindow.show(tab: .translation, reveal: .translationProvider)
+        }
         controller.applyConfig()
         _translation = controller
         return controller
@@ -152,13 +172,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.copyAtLogical1x = { [weak self] in self?.configStore.config.capture.copyAtLogical1x ?? false }
         controller.beautifierPreset = { [weak self] in self?.configStore.config.capture.beautifierPreset ?? "macOS" }
         controller.translationConfig = { [weak self] in self?.configStore.config.translation ?? TranslationConfig() }
+        controller.recordingConfig = { [weak self] in self?.configStore.config.recording ?? RecordingConfig() }
         controller.onOpenTranslation = { [weak self] text, target, prefilled in
             self?.ensureTranslation().show(text: text, target: target, prefilledResult: prefilled)
+        }
+        controller.onRecordRegionPicked = { [weak self] region in
+            self?.ensureScreenRecorder().present(region: region)
         }
         controller.applyConfig(configStore.config.capture)
         configureScreenPins()
         _screenCapture = controller
         return controller
+    }
+
+    @MainActor private func ensureScreenRecorder() -> ScreenRecorderController {
+        if let existing = _screenRecorder { return existing }
+        let controller = ScreenRecorderController()
+        controller.recordingConfig = { [weak self] in self?.configStore.config.recording ?? RecordingConfig() }
+        controller.onStartAreaSelection = { [weak self] in
+            self?.ensureScreenCapture().start(.record)
+        }
+        controller.releaseMenuInput = { [weak self] in
+            await self?.activeMenus?.releaseInputForCapture() ?? false
+        }
+        controller.applyConfig(configStore.config.recording)
+        _screenRecorder = controller
+        return controller
+    }
+
+    @MainActor private func isCaptureModeEnabled(_ mode: CaptureMode) -> Bool {
+        let config = configStore.config
+        switch mode {
+        case .record:
+            return config.recording.enabled
+        case .translate:
+            return config.capture.enabled && config.translation.enabled
+        case .scroll:
+            return config.capture.enabled && config.capture.enableScrollingCapture
+        case .barcode:
+            return config.capture.enabled && config.capture.enableBarcodeScan
+        case .image, .text, .colorPicker, .ruler:
+            return config.capture.enabled
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -250,10 +305,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             },
             capture: { [weak self] mode in
-                MainActor.assumeIsolated { self?.ensureScreenCapture().start(mode) }
+                MainActor.assumeIsolated {
+                    guard let self, self.isCaptureModeEnabled(mode) else { return }
+                    if mode == .record {
+                        self.ensureScreenRecorder().startAreaRecording(fromMenu: true)
+                    } else {
+                        self.ensureScreenCapture().start(mode)
+                    }
+                }
             },
             captureDelayed: { [weak self] mode, seconds in
-                MainActor.assumeIsolated { self?.ensureScreenCapture().startDelayed(mode, seconds: seconds) }
+                MainActor.assumeIsolated {
+                    guard let self, self.isCaptureModeEnabled(mode) else { return }
+                    self.ensureScreenCapture().startDelayed(mode, seconds: seconds)
+                }
+            },
+            startRecording: { [weak self] fullscreen in
+                MainActor.assumeIsolated {
+                    let rec = self?.ensureScreenRecorder()
+                    if fullscreen {
+                        rec?.startFullscreenRecording(fromMenu: true)
+                    } else {
+                        rec?.startAreaRecording(fromMenu: true)
+                    }
+                }
+            },
+            pinClipboard: { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self,
+                          self.configStore.config.capture.enabled,
+                          self.configStore.config.capture.enableScreenPins else { return }
+                    self.configureScreenPins()
+                    ScreenPins.shared.showClipboard()
+                }
+            }
+        )
+        statusTrioItem = StatusTrioStatusItem(
+            configStore: configStore,
+            activeMenus: activeMenus,
+            openSettings: { [weak self] tab in
+                self?.refreshPermissionsNow()
+                self?.settingsWindow.show(tab: tab)
             }
         )
 
@@ -289,13 +381,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         })
         appObservers.append(NotificationCenter.default.addObserver(forName: .startCapture, object: nil, queue: .main) { [weak self] note in
             MainActor.assumeIsolated {
-                guard let self, self.configStore.config.capture.enabled,
-                      let mode = note.userInfo?["mode"] as? CaptureMode else { return }
-                if mode == .translate && !self.configStore.config.translation.enabled { return }
+                guard let self,
+                      let mode = note.userInfo?["mode"] as? CaptureMode,
+                      self.isCaptureModeEnabled(mode) else { return }
                 if let delay = note.userInfo?["delay"] as? Int, delay > 0 {
                     self.ensureScreenCapture().startDelayed(mode, seconds: delay)
+                } else if mode == .record {
+                    self.ensureScreenRecorder().startAreaRecording()
                 } else {
                     self.ensureScreenCapture().start(mode)
+                }
+            }
+        })
+        appObservers.append(NotificationCenter.default.addObserver(forName: .startRecording, object: nil, queue: .main) { [weak self] note in
+            MainActor.assumeIsolated {
+                guard let self, self.configStore.config.recording.enabled else { return }
+                let fullscreen = (note.userInfo?["fullscreen"] as? Bool) ?? false
+                if fullscreen {
+                    self.ensureScreenRecorder().startFullscreenRecording()
+                } else {
+                    self.ensureScreenRecorder().startAreaRecording()
                 }
             }
         })
@@ -370,6 +475,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appObservers.removeAll()
         eventTaps?.stop()
         PerformanceMonitor.shared.stop()
+        if StatusTrioService.isInstantiated { StatusTrioService.shared.stop() }
+        if FanControlManager.isInstantiated {
+            FanControlManager.shared.shutdown()
+        }
         if PresentationModeManager.isInstantiated {
             PresentationModeManager.shared.deactivateIfNeeded(synchronous: true)
         }
@@ -442,9 +551,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .cancelScrollingCapture:
             _screenCapture?.cancelScrolling()
         case .capture(let mode):
-            guard configStore.config.capture.enabled else { return }
-            if mode == .translate && !configStore.config.translation.enabled { return }
-            ensureScreenCapture().start(mode)
+            guard isCaptureModeEnabled(mode) else { return }
+            if mode == .record {
+                ensureScreenRecorder().startAreaRecording()
+            } else {
+                ensureScreenCapture().start(mode)
+            }
+        case .startRecording:
+            guard configStore.config.recording.enabled else { return }
+            ensureScreenRecorder().startAreaRecording()
         case .toggleMicrophoneMute:
             MicrophoneLocker.shared.toggleMute()
         case .togglePresentationMode:
@@ -483,6 +598,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             PhoneSharePresenter.stopAll()
         }
         _screenCapture?.applyConfig(config.capture)
+        _screenRecorder?.applyConfig(config.recording)
         if !config.enhancements.presentationModeEnabled,
            PresentationModeManager.isInstantiated,
            PresentationModeManager.shared.isActive {
@@ -556,6 +672,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         PerformanceMonitor.shared.releaseIdleMemory()
         statusMenu?.releaseIdleMemory()
+        statusTrioItem?.releaseIdleMemory()
         AppInfo.clearIconCache()
         malloc_zone_pressure_relief(nil, 0)
     }
@@ -569,6 +686,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?._clipboard?.handleWillSleep()
                 self?._screenCapture?.releaseIdleMemory()
                 self?.statusMenu?.releaseIdleMemory()
+                self?.statusTrioItem?.releaseIdleMemory()
                 AppInfo.clearIconCache()
             }
         })
@@ -617,6 +735,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func updateBackgroundTimers() {
+        MainActor.assumeIsolated {
+            if StatusTrioService.isInstantiated {
+                StatusTrioService.shared.setPaused(timersPaused)
+            }
+        }
         if timersPaused {
             permissionTimer?.invalidate()
             permissionTimer = nil

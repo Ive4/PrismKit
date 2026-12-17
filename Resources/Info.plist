@@ -41,6 +41,12 @@
 	<string>开启跨设备剪贴板共享后，用于在局域网内发现并加密连接你的其他 PrismKit 和 Win顺 电脑。</string>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>用于读取你在打开或存储面板中选择的访达窗口所在的文件夹。</string>
+	<key>NSLocationUsageDescription</key>
+	<string>仅在你主动开启后，用于读取当前连接的 Wi-Fi 网络名称（SSID），不会收集或上传位置信息。</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>仅在你主动开启后，用于读取当前连接的 Wi-Fi 网络名称（SSID），不会收集或上传位置信息。</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>开启“状态三合一”后，用于查看已配对蓝牙设备列表并快捷连接或断开设备。</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_shunsync._tcp</string>

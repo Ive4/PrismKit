@@ -13,5 +13,7 @@ enum Log {
     static let capture = Logger(subsystem: subsystem, category: "capture")
     static let sync = Logger(subsystem: subsystem, category: "sync")
     static let cleaner = Logger(subsystem: subsystem, category: "cleaner")
+    static let performance = Logger(subsystem: subsystem, category: "performance")
     static let translation = Logger(subsystem: subsystem, category: "translation")
+    static let statusTrio = Logger(subsystem: subsystem, category: "statusTrio")
 }

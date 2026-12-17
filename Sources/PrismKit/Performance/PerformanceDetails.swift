@@ -367,6 +367,7 @@ struct DetailSamplingScope: OptionSet, Equatable {
     static let battery           = DetailSamplingScope(rawValue: 1 << 14)
     static let bluetooth         = DetailSamplingScope(rawValue: 1 << 15)
     static let trendHistory      = DetailSamplingScope(rawValue: 1 << 16)
+    static let appNetworkTraffic = DetailSamplingScope(rawValue: 1 << 17)
 }
 
 struct PerformanceDetailSnapshot: Equatable {
@@ -382,6 +383,8 @@ struct PerformanceDetailSnapshot: Equatable {
     var networkSessionDownloadBytes: UInt64 = 0
     var networkSessionUploadBytes: UInt64 = 0
     var listeningPorts: [ListeningPortEntry] = []
+    var appNetworkTraffic: [AppNetworkTrafficUsage] = []
+    var appNetworkTrafficPending = false
     var sensors: [ThermalSensorReading] = []
     var fans: [FanReading]?
     var volumes: [DiskVolumeInfo] = []
@@ -415,6 +418,10 @@ struct PerformanceDetailSnapshot: Equatable {
         }
         if !scope.contains(.listeningPorts) {
             listeningPorts.removeAll()
+        }
+        if !scope.contains(.appNetworkTraffic) {
+            appNetworkTraffic.removeAll()
+            appNetworkTrafficPending = false
         }
         if !scope.contains(.detailedSensors) {
             sensors.removeAll()
@@ -488,6 +495,10 @@ struct PerformanceDetailSnapshot: Equatable {
         }
         if !scope.contains(.listeningPorts) {
             merged.listeningPorts = previous.listeningPorts
+        }
+        if !scope.contains(.appNetworkTraffic) {
+            merged.appNetworkTraffic = previous.appNetworkTraffic
+            merged.appNetworkTrafficPending = previous.appNetworkTrafficPending
         }
         if !scope.contains(.detailedSensors) {
             merged.sensors = previous.sensors

@@ -73,6 +73,9 @@ enum SystemQuickAction: String, CaseIterable, Hashable, Sendable {
     case toggleMicMute
     case togglePins
     case startScreenshot
+    case startScrollCapture
+    case startColorPicker
+    case startRecording
     case startCaptureTranslate
     case openPhoneShare
     case openCleaner
@@ -88,6 +91,9 @@ struct SystemActionDependencies {
     var startCaptureTranslate: () -> Void
     var openPhoneShare: () -> Void
     var openCleaner: () -> Void
+    var startScrollCapture: () -> Void = {}
+    var startColorPicker: () -> Void = {}
+    var startRecording: () -> Void = {}
 }
 
 @MainActor
@@ -137,6 +143,15 @@ enum SystemActionExecutor {
         case .startScreenshot:
             beforeModal?()
             dependencies?.startScreenshot()
+        case .startScrollCapture:
+            beforeModal?()
+            dependencies?.startScrollCapture()
+        case .startColorPicker:
+            beforeModal?()
+            dependencies?.startColorPicker()
+        case .startRecording:
+            beforeModal?()
+            dependencies?.startRecording()
         case .startCaptureTranslate:
             beforeModal?()
             dependencies?.startCaptureTranslate()

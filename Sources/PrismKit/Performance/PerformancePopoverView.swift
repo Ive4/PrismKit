@@ -37,6 +37,7 @@ enum PerformancePopoverTab: String, CaseIterable, Identifiable {
 enum ProcessSortMode: String, CaseIterable, Identifiable {
     case cpu
     case memory
+    case network
 
     var id: Self { self }
 
@@ -44,6 +45,7 @@ enum ProcessSortMode: String, CaseIterable, Identifiable {
         switch self {
         case .cpu: "CPU"
         case .memory: L("内存")
+        case .network: L("流量")
         }
     }
 }
@@ -216,7 +218,15 @@ final class AppIconCache {
     }
 
     func icon(for process: ProcessGroupUsage) -> NSImage {
-        let keyPath = process.bundlePath ?? process.executablePath ?? ""
+        icon(bundlePath: process.bundlePath, executablePath: process.executablePath)
+    }
+
+    func icon(for app: AppNetworkTrafficUsage) -> NSImage {
+        icon(bundlePath: app.bundlePath, executablePath: app.executablePath)
+    }
+
+    private func icon(bundlePath: String?, executablePath: String?) -> NSImage {
+        let keyPath = bundlePath ?? executablePath ?? ""
         let cacheKey = (keyPath.isEmpty ? "__default__" : keyPath) as NSString
         if let existing = cache.object(forKey: cacheKey) {
             return existing
@@ -697,6 +707,7 @@ private struct PopoverTabScrollPage<Content: View>: View {
 private struct OverviewTabView: View {
     @ObservedObject var monitor: PerformanceMonitor
     @ObservedObject var model: PerformancePopoverModel
+    @ObservedObject private var fanControl = FanControlManager.shared
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.performanceEffectLevel) private var effectLevel
 
@@ -941,37 +952,59 @@ private struct OverviewTabView: View {
             return "—"
         }()
 
+        let hasFans: Bool = {
+            if let fans = detail.fans { return !fans.isEmpty }
+            if let legacyFans = snapshot.fanSpeeds { return !legacyFans.isEmpty }
+            return false
+        }()
+
         let tempText = snapshot.temperature.map { String(format: "%.0f°C", $0) } ?? "—"
         let primaryDisk = detail.volumes.first
         let diskText = primaryDisk.map { PopoverFormat.diskBytes($0.availableBytes) } ?? "—"
 
-        return Button {
-            model.selectTab(.hardware, effectLevel: effectLevel)
-        } label: {
-            HStack(spacing: 0) {
-                HStack(spacing: 6) {
-                    Image(systemName: "thermometer.medium")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.orange)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(tempText)
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(palette.primaryText)
-                            .monospacedDigit()
-                            .modifier(PopoverNumericTextModifier(value: tempText))
-                        Text(fanText)
-                            .font(.system(size: 10))
-                            .foregroundStyle(palette.secondaryText)
-                            .monospacedDigit()
+        return HStack(spacing: 0) {
+            HStack(spacing: 4) {
+                Button {
+                    model.selectTab(.hardware, effectLevel: effectLevel)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "thermometer.medium")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(tempText)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(palette.primaryText)
+                                .monospacedDigit()
+                                .modifier(PopoverNumericTextModifier(value: tempText))
+                            Text(fanText)
+                                .font(.system(size: 10))
+                                .foregroundStyle(palette.secondaryText)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.9)
+                        }
                     }
+                    .contentShape(Rectangle())
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .buttonStyle(.plain)
 
-                Rectangle()
-                    .fill(palette.dividerColor)
-                    .frame(width: 0.75, height: 24)
-                    .padding(.horizontal, 6)
+                Spacer(minLength: 2)
 
+                if hasFans {
+                    fanSpeedCycleButton
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Rectangle()
+                .fill(palette.dividerColor)
+                .frame(width: 0.75, height: 24)
+                .padding(.horizontal, 5)
+
+            Button {
+                model.selectTab(.hardware, effectLevel: effectLevel)
+            } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "internaldrive")
                         .font(.system(size: 11))
@@ -987,12 +1020,19 @@ private struct OverviewTabView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
 
-                if let battery = detail.battery {
-                    Rectangle()
-                        .fill(palette.dividerColor)
-                        .frame(width: 0.75, height: 24)
-                        .padding(.horizontal, 6)
+            if let battery = detail.battery {
+                Rectangle()
+                    .fill(palette.dividerColor)
+                    .frame(width: 0.75, height: 24)
+                    .padding(.horizontal, 5)
+
+                Button {
+                    model.selectTab(.hardware, effectLevel: effectLevel)
+                } label: {
                     HStack(spacing: 6) {
                         Image(systemName: batterySymbol(battery))
                             .font(.system(size: 11))
@@ -1010,13 +1050,77 @@ private struct OverviewTabView: View {
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .modifier(PopoverCardModifier(interactive: true))
+    }
+
+    private var fanSpeedCycleButton: some View {
+        let preset = fanControl.preset
+        let tintColor: Color = {
+            switch preset {
+            case .auto: palette.secondaryText
+            case .low: .cyan
+            case .medium: .blue
+            case .high: .orange
+            }
+        }()
+        let helpText: String = {
+            if fanControl.isSyncing && preset != .auto {
+                return L("风扇：%ld 档（系统释放控制中，可继续点击切换）", preset.rawValue)
+            }
+            switch preset {
+            case .auto: return L("风扇：自动（点击切至 1 档）")
+            case .low: return L("风扇：1 档（点击切至 2 档）")
+            case .medium: return L("风扇：2 档（点击切至 3 档）")
+            case .high: return L("风扇：3 档（点击恢复自动）")
+            }
+        }()
+
+        return Button {
+            fanControl.cyclePreset { notice in
+                model.showNotice(notice)
+            }
+        } label: {
+            HStack(spacing: 2.5) {
+                if fanControl.isAuthorizing {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .frame(width: 11, height: 11)
+                } else {
+                    Image(systemName: preset == .auto ? "fan" : "fan.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(tintColor)
+                        .symbolEffect(.pulse, isActive: fanControl.isSyncing)
+                }
+                if preset != .auto {
+                    Text("\(preset.rawValue)")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .monospacedDigit()
+                        .foregroundStyle(tintColor)
                 }
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 9)
-            .modifier(PopoverCardModifier(interactive: true))
+            .padding(.horizontal, preset == .auto ? 5 : 6)
+            .frame(height: 21)
+            .background(
+                Capsule()
+                    .fill(preset == .auto ? palette.subTileFill : tintColor.opacity(palette.isDark ? 0.22 : 0.14))
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(preset == .auto ? palette.dividerColor : tintColor.opacity(0.45), lineWidth: 0.6)
+            )
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .disabled(fanControl.isAuthorizing)
+        .help(helpText)
+        .accessibilityLabel(L("切换风扇转速档位"))
     }
 
     private func batterySymbol(_ battery: BatteryDetails) -> String {
@@ -1640,6 +1744,13 @@ private struct NetworkTabView: View {
             .padding(10)
             .modifier(PopoverCardModifier())
 
+            ProcessRankingCard(
+                monitor: monitor,
+                model: model,
+                fixedMode: .network,
+                rowCount: PerformancePopoverView.detailProcessLimit
+            )
+
             if monitor.showListeningPorts {
                 listeningPortsCard(ports: detail.listeningPorts)
             }
@@ -1947,7 +2058,16 @@ private struct HardwareTabView: View {
     private func thermalAndFanCard(detail: PerformanceDetailSnapshot) -> some View {
         let grouped = Dictionary(grouping: detail.sensors, by: \.category)
         let activeCategories: [(category: ThermalSensorCategory, peak: Double)] = ThermalSensorCategory.allCases.compactMap { category in
-            grouped[category]?.map(\.celsius).max().map { (category, $0) }
+            guard let list = grouped[category], !list.isEmpty else { return nil }
+            let values: [Double]
+            if category == .cpu {
+                let coreValues = list.filter { !ChipTemperatureReader.isPeakOrAggregateKey($0.id) }.map(\.celsius)
+                values = coreValues.isEmpty ? list.map(\.celsius) : coreValues
+            } else {
+                values = list.map(\.celsius)
+            }
+            let avg = values.reduce(0, +) / Double(values.count)
+            return (category, avg)
         }
 
         return VStack(alignment: .leading, spacing: 7) {
@@ -1959,12 +2079,14 @@ private struct HardwareTabView: View {
                     allSensorsHeaderButton(count: detail.sensors.count)
                 }
                 Spacer()
-                if let maxTemp = detail.sensors.map(\.celsius).max() ?? monitor.snapshot.temperature {
-                    Text(String(format: "%.0f°C", maxTemp))
+                if let displayTemp = monitor.snapshot.temperature
+                    ?? activeCategories.first(where: { $0.category == .cpu })?.peak
+                    ?? activeCategories.first?.peak {
+                    Text(String(format: "%.0f°C", displayTemp))
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(palette.primaryText)
                         .monospacedDigit()
-                        .modifier(PopoverNumericTextModifier(value: Int(maxTemp.rounded())))
+                        .modifier(PopoverNumericTextModifier(value: Int(displayTemp.rounded())))
                 }
             }
 
@@ -2708,15 +2830,23 @@ private struct ProcessRankingCard: View {
         fixedMode ?? model.processSort
     }
 
+    private var cardTitle: String {
+        switch fixedMode {
+        case nil: L("资源占用排行")
+        case .cpu: L("CPU 占用排行")
+        case .memory: L("内存占用排行")
+        case .network: L("流量占用排行")
+        }
+    }
+
     var body: some View {
         let detail = monitor.detailSnapshot
-        let allProcesses = activeMode == .cpu ? detail.topCPUProcesses : detail.topMemoryProcesses
-        let processes = Array(allProcesses.prefix(rowCount))
         let listMinHeight = Self.listMinHeight(for: rowCount)
+        let reservedMinHeight: CGFloat = fixedMode == .network ? 0 : listMinHeight
 
         VStack(alignment: .leading, spacing: 7) {
             HStack {
-                Text(fixedMode == nil ? L("资源占用排行") : (fixedMode == .cpu ? L("CPU 占用排行") : L("内存占用排行")))
+                Text(cardTitle)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(palette.primaryText)
                 Spacer()
@@ -2743,7 +2873,7 @@ private struct ProcessRankingCard: View {
                                             .font(.system(size: 10.5, weight: selected ? .semibold : .medium))
                                             .foregroundStyle(selected ? palette.selectedTabText : (hovering ? palette.primaryText : palette.unselectedTabText))
                                             .transaction { $0.animation = nil }
-                                            .padding(.horizontal, 8)
+                                            .padding(.horizontal, 7)
                                             .frame(height: 19)
                                             .contentShape(Capsule())
                                     }
@@ -2770,30 +2900,157 @@ private struct ProcessRankingCard: View {
                 }
             }
 
-            if processes.isEmpty {
-                let pending = activeMode == .cpu && (detail.sampledAt == nil || detail.processCPUPending)
-                Text(pending ? L("正在读取…") : L("暂无显著占用进程"))
-                    .font(.system(size: 11))
-                    .foregroundStyle(palette.secondaryText)
-                    .padding(.vertical, 4)
-                    .frame(maxWidth: .infinity, minHeight: listMinHeight, alignment: .topLeading)
-            } else {
-                VStack(spacing: 3) {
-                    let peakMetric: Double = {
-                        switch activeMode {
-                        case .cpu: return max(1, processes.first?.cpuPercent ?? 100)
-                        case .memory: return Double(max(1, processes.first?.memoryBytes ?? 1))
+            if activeMode == .network {
+                let apps = Array(detail.appNetworkTraffic.prefix(rowCount))
+                if apps.isEmpty {
+                    let pending = detail.sampledAt == nil || detail.appNetworkTrafficPending
+                    Text(pending ? L("正在读取…") : L("暂无活跃流量应用"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.secondaryText)
+                        .padding(.vertical, 4)
+                        .frame(maxWidth: .infinity, minHeight: reservedMinHeight, alignment: .topLeading)
+                } else {
+                    let peakRate = max(1, apps.first?.totalBytesPerSecond ?? 1)
+                    VStack(spacing: 3) {
+                        ForEach(apps) { app in
+                            AppNetworkTrafficRowView(app: app, maxRate: peakRate)
                         }
-                    }()
-                    ForEach(processes) { group in
-                        ProcessRowView(group: group, mode: activeMode, maxMetric: peakMetric, model: model)
                     }
+                    .frame(maxWidth: .infinity, minHeight: reservedMinHeight, alignment: .topLeading)
                 }
-                .frame(maxWidth: .infinity, minHeight: listMinHeight, alignment: .topLeading)
+            } else {
+                let allProcesses = activeMode == .cpu ? detail.topCPUProcesses : detail.topMemoryProcesses
+                let processes = Array(allProcesses.prefix(rowCount))
+                if processes.isEmpty {
+                    let pending = activeMode == .cpu && (detail.sampledAt == nil || detail.processCPUPending)
+                    Text(pending ? L("正在读取…") : L("暂无显著占用进程"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.secondaryText)
+                        .padding(.vertical, 4)
+                        .frame(maxWidth: .infinity, minHeight: reservedMinHeight, alignment: .topLeading)
+                } else {
+                    VStack(spacing: 3) {
+                        let peakMetric: Double = {
+                            switch activeMode {
+                            case .cpu: return max(1, processes.first?.cpuPercent ?? 100)
+                            case .memory: return Double(max(1, processes.first?.memoryBytes ?? 1))
+                            case .network: return 1
+                            }
+                        }()
+                        ForEach(processes) { group in
+                            ProcessRowView(group: group, mode: activeMode, maxMetric: peakMetric, model: model)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: reservedMinHeight, alignment: .topLeading)
+                }
             }
         }
         .padding(10)
         .modifier(PopoverCardModifier())
+    }
+}
+
+private struct AppNetworkTrafficRowView: View {
+    let app: AppNetworkTrafficUsage
+    let maxRate: Double
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.performanceEffectLevel) private var effectLevel
+
+    private var palette: PopoverPalette { PopoverPalette(colorScheme) }
+
+    var body: some View {
+        let total = max(0, app.totalBytesPerSecond)
+        let ratio = maxRate > 0 ? min(1, max(0, total / maxRate)) : 0
+        let downloadShare = total > 0 ? min(1, max(0, app.downloadBytesPerSecond / total)) : 0
+        let showDownload = app.downloadBytesPerSecond >= 1
+        let showUpload = app.uploadBytesPerSecond >= 1
+
+        HoverReader { hovering in
+            VStack(spacing: 3) {
+                HStack(spacing: 7) {
+                    Image(nsImage: AppIconCache.shared.icon(for: app))
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 16, height: 16)
+
+                    HStack(spacing: 4) {
+                        Text(app.name)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(palette.primaryText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if app.processCount > 1 {
+                            Text("×\(app.processCount)")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(palette.secondaryText)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(palette.subTileFill, in: Capsule())
+                        }
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if hovering, let path = app.bundlePath ?? app.executablePath {
+                        Button {
+                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+                        } label: {
+                            Image(systemName: "folder")
+                                .font(.system(size: 10.5))
+                                .frame(width: 18, height: 18)
+                        }
+                        .buttonStyle(PopoverHoverIconStyle())
+                        .help(L("在访达中显示"))
+                        .accessibilityLabel(L("在访达中显示"))
+                        .transition(.opacity)
+                    }
+
+                    HStack(spacing: 6) {
+                        Text("↓\(NetworkUsage.formatCompact(app.downloadBytesPerSecond))")
+                            .foregroundStyle(showDownload ? AnyShapeStyle(.cyan) : AnyShapeStyle(palette.tertiaryText))
+                        Text("↑\(NetworkUsage.formatCompact(app.uploadBytesPerSecond))")
+                            .foregroundStyle(showUpload ? AnyShapeStyle(.indigo) : AnyShapeStyle(palette.tertiaryText))
+                    }
+                    .font(.system(size: 10.5, weight: .medium))
+                    .monospacedDigit()
+                    .fixedSize()
+                }
+                .frame(height: 20)
+
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(palette.trackFill.opacity(0.55))
+                        if ratio > 0 && (showDownload || showUpload) {
+                            let activeWidth = max(3, geo.size.width * ratio)
+                            HStack(spacing: 0) {
+                                if showDownload && showUpload {
+                                    Color.cyan
+                                        .frame(width: activeWidth * downloadShare)
+                                    Color.indigo
+                                        .frame(maxWidth: .infinity)
+                                } else if showDownload {
+                                    Color.cyan
+                                } else {
+                                    Color.indigo
+                                }
+                            }
+                            .frame(width: activeWidth)
+                            .opacity(hovering ? 0.85 : 0.65)
+                            .clipShape(Capsule())
+                            .animation(effectLevel == .vivid ? .easeOut(duration: 0.28) : nil, value: ratio)
+                        }
+                    }
+                }
+                .frame(height: 2)
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(hovering ? palette.rowHoverFill : Color.clear)
+            )
+        }
     }
 }
 
@@ -2923,6 +3180,8 @@ private struct ProcessRowView: View {
             return String(format: "%.1f%%", group.cpuPercent)
         case .memory:
             return MemoryUsage.formatBytes(Double(group.memoryBytes))
+        case .network:
+            return ""
         }
     }
 

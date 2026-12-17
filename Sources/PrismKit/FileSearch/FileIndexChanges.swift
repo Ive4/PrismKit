@@ -9,20 +9,32 @@ struct FileIndexChanges {
 
     private(set) var directories: [String: Bool] = [:]
     private(set) var files: [String: FileChange] = [:]
+    private(set) var historyDone = false
+    private(set) var eventIDsWrapped = false
 
     var isEmpty: Bool { directories.isEmpty && files.isEmpty }
 
     mutating func merge(_ other: Self) {
         directories.merge(other.directories) { $0 || $1 }
         files.merge(other.files) { $0 == .checkName ? $0 : $1 }
+        historyDone = historyDone || other.historyDone
+        eventIDsWrapped = eventIDsWrapped || other.eventIDsWrapped
     }
 
     mutating func record(_ rawPath: String, flags: FSEventStreamEventFlags) {
         guard !rawPath.isEmpty else { return }
         // 卷卸载由挂载通知单独处理，不能记成目录删除以免清掉外接盘已收录的正文索引。
         if flags & UInt32(kFSEventStreamEventFlagUnmount) != 0 { return }
-        // 历史事件重放结束哨兵不是真实文件变动。
-        if flags & UInt32(kFSEventStreamEventFlagHistoryDone) != 0 { return }
+        // 历史事件回绕时无法保证增量完整，交由上层静默全量对账。
+        if flags & UInt32(kFSEventStreamEventFlagEventIdsWrapped) != 0 {
+            eventIDsWrapped = true
+            return
+        }
+        // 历史事件重放结束哨兵不是真实文件变动，但表示可以立即冲刷并收口断点头。
+        if flags & UInt32(kFSEventStreamEventFlagHistoryDone) != 0 {
+            historyDone = true
+            return
+        }
         let path = rawPath.hasSuffix("/") && rawPath != "/" ? String(rawPath.dropLast()) : rawPath
         let file = UInt32(kFSEventStreamEventFlagItemIsFile)
         let directory = UInt32(kFSEventStreamEventFlagItemIsDir)

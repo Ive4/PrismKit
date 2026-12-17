@@ -388,7 +388,7 @@ enum CaptureTranslationCoordinator {
             secondary: config.secondaryTargetLanguage
         )
         var results = Array<TranslatedTextBlock?>(repeating: nil, count: blocks.count)
-        let maxConcurrency = 4
+        let maxConcurrency = config.provider.maxConcurrentBlocks
         var nextIndex = 0
 
         try await withThrowingTaskGroup(of: (Int, TranslatedTextBlock).self) { group in

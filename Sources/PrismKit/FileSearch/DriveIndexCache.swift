@@ -64,214 +64,127 @@ struct DriveIdentity: Equatable {
     /// 如果上次缓存记录的 FSEvents 状态仍与当前卷连续，则返回可用于历史重放的起始 eventID。
     func resumableEventID(from cached: DriveIndexCache.Header, currentEventID: FSEventStreamEventId) -> FSEventStreamEventId? {
         guard cached.eventID > 0, cached.eventID <= currentEventID else { return nil }
-        if let saved = cached.fseventsUUID, let current = fseventsUUID, saved == current {
-            return cached.eventID
+        if let saved = cached.fseventsUUID, let current = fseventsUUID {
+            return saved == current ? cached.eventID : nil
         }
-        if fseventsUUID == nil, let saved = cached.bootUUID, let current = bootUUID, saved == current {
+        if cached.fseventsUUID == nil, let saved = cached.bootUUID, let current = bootUUID, saved == current {
             return cached.eventID
         }
         return nil
     }
 }
 
-/// 外接硬盘文件名索引的本地持久化缓存。
-/// 采用紧凑二进制 + 分块 LZ4 压缩存储 `FolderEntries`（保留已算好的小写字节、拼音与位图），
-/// 启动或重新挂载时可在秒级恢复数百万文件，避免反复全盘扫描外接硬盘。
-final class DriveIndexCache {
-    struct Header: Codable, Equatable {
-        let volumeID: String
+/// 本机主盘（个人目录、应用程序等）持久化身份，用于在重启或闲置卸载后校验快照连续性。
+struct LocalIndexIdentity: Equatable {
+    let fseventsUUID: String?
+    let bootUUID: String?
+    let osBuild: String
+    let preferredLanguage: String
+
+    static func current(for anchorPath: String = FileIndex.home) -> LocalIndexIdentity {
+        var st = stat()
         let fseventsUUID: String?
-        let bootUUID: String?
-        let eventID: UInt64
-        let savedAt: TimeInterval
-        let folderCount: Int
-        let fileCount: Int
-    }
-
-    struct Snapshot {
-        let header: Header
-        let folders: [String: FolderEntries]
-    }
-
-    private static let magic: [UInt8] = [0x4D, 0x53, 0x44, 0x58] // "MSDX"
-    /// 缓存格式与外接盘扫描规则版本。调整编码或外接盘过滤规则时递增即可让旧缓存自动失效。
-    private static let formatVersion: UInt32 = 1
-    private static let maxHeaderBytes = 64 * 1024
-    private static let chunkSize = 2 * 1024 * 1024
-    private static let maxChunkBytes = 16 * 1024 * 1024
-    private static let encodedItemSize = 21
-
-    let directory: URL
-
-    static var defaultDirectory: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
-        return base.appendingPathComponent("PrismKit/DriveIndex", isDirectory: true)
-    }
-
-    init(directory: URL = DriveIndexCache.defaultDirectory) {
-        self.directory = directory
-    }
-
-    func cacheURL(for volumeID: String) -> URL {
-        let digest = SHA256.hash(data: Data(volumeID.utf8))
-        let hex = digest.map { String(format: "%02x", $0) }.joined()
-        return directory.appendingPathComponent(hex + ".msidx", isDirectory: false)
-    }
-
-    /// 原子保存单个外接卷的目录快照。路径按相对于 `root` 的形式写入，挂载名变化后仍可复用。
-    @discardableResult
-    func save(
-        root: String,
-        identity: DriveIdentity,
-        eventID: UInt64,
-        folders: [String: FolderEntries],
-        isCancelled: () -> Bool = { false }
-    ) -> Bool {
-        guard !isCancelled() else { return false }
-        let fm = FileManager.default
-        do {
-            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
-        } catch {
-            Log.app.error("外接盘缓存：无法创建目录：\(error.localizedDescription, privacy: .public)")
-            return false
+        if stat(anchorPath, &st) == 0, let cfUUID = FSEventsCopyUUIDForDevice(st.st_dev) {
+            fseventsUUID = CFUUIDCreateString(nil, cfUUID) as String
+        } else {
+            fseventsUUID = nil
         }
-
-        let targetURL = cacheURL(for: identity.volumeID)
-        let tempURL = directory.appendingPathComponent(".\(targetURL.lastPathComponent).tmp.\(UUID().uuidString)", isDirectory: false)
-        guard fm.createFile(atPath: tempURL.path, contents: nil, attributes: [.posixPermissions: 0o600]),
-              let handle = try? FileHandle(forWritingTo: tempURL) else {
-            return false
-        }
-
-        var succeeded = false
-        defer {
-            try? handle.close()
-            if !succeeded { try? fm.removeItem(at: tempURL) }
-        }
-
-        let fileCount = folders.values.reduce(0) { $0 + $1.count }
-        let header = Header(
-            volumeID: identity.volumeID,
-            fseventsUUID: identity.fseventsUUID,
-            bootUUID: identity.bootUUID,
-            eventID: eventID,
-            savedAt: Date().timeIntervalSince1970,
-            folderCount: folders.count,
-            fileCount: fileCount
+        return LocalIndexIdentity(
+            fseventsUUID: fseventsUUID,
+            bootUUID: DriveIdentity.currentBootUUID,
+            osBuild: ProcessInfo.processInfo.operatingSystemVersionString,
+            preferredLanguage: Locale.preferredLanguages.first ?? ""
         )
-        guard let headerData = try? JSONEncoder().encode(header), headerData.count <= Self.maxHeaderBytes else {
-            return false
-        }
-
-        var preamble = Data()
-        preamble.append(contentsOf: Self.magic)
-        preamble.appendLittleEndian(Self.formatVersion)
-        preamble.appendLittleEndian(UInt32(headerData.count))
-        preamble.append(headerData)
-
-        do {
-            try handle.write(contentsOf: preamble)
-            var writer = ChunkedWriter(handle: handle, chunkSize: Self.chunkSize)
-            let prefix = root == "/" ? "/" : root + "/"
-
-            var processed = 0
-            for (path, entries) in folders {
-                if processed.isMultiple(of: 256), isCancelled() { return false }
-                processed += 1
-
-                let relative: Substring
-                if path == root {
-                    relative = ""
-                } else if path.hasPrefix(prefix) {
-                    relative = path.dropFirst(prefix.count)
-                } else {
-                    continue
-                }
-
-                let fields = entries.serializedFields()
-                let relBytes = Array(relative.utf8)
-                let recordSize = 4 + relBytes.count + 4 + 8 + 1 + 4 + fields.bytes.count + 4 + fields.items.count * Self.encodedItemSize
-                try writer.ensureSpace(for: recordSize)
-
-                writer.appendUInt32(UInt32(relBytes.count))
-                writer.appendBytes(relBytes)
-                writer.appendUInt32(UInt32(fields.count))
-                writer.appendUInt64(fields.namePairs)
-                writer.appendUInt8(fields.hasPronunciations ? 1 : 0)
-                writer.appendUInt32(UInt32(fields.bytes.count))
-                writer.appendBytes(fields.bytes)
-                writer.appendUInt32(UInt32(fields.items.count))
-                for item in fields.items {
-                    writer.appendUInt32(item.nameStart)
-                    writer.appendUInt32(item.lowerStart)
-                    writer.appendUInt32(item.pinyinStart)
-                    writer.appendUInt16(item.nameLength)
-                    writer.appendUInt16(item.lowerLength)
-                    writer.appendUInt16(item.stemLength)
-                    writer.appendUInt16(item.pinyinLength)
-                    writer.appendUInt8(item.flags)
-                }
-            }
-            guard !isCancelled() else { return false }
-            try writer.finish()
-            try handle.close()
-
-            if fm.fileExists(atPath: targetURL.path) {
-                _ = try fm.replaceItemAt(targetURL, withItemAt: tempURL)
-            } else {
-                try fm.moveItem(at: tempURL, to: targetURL)
-            }
-            succeeded = true
-            return true
-        } catch {
-            Log.app.error("外接盘缓存：写入失败：\(error.localizedDescription, privacy: .public)")
-            return false
-        }
     }
 
-    /// 读取并校验指定卷的缓存快照。损坏、版本不匹配或被取消时返回 nil（损坏文件会自动清理）。
-    func load(root: String, identity: DriveIdentity, isCancelled: () -> Bool = { false }) -> Snapshot? {
-        let url = cacheURL(for: identity.volumeID)
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? handle.close() }
-
-        func removeCorrupted() -> Snapshot? {
-            try? FileManager.default.removeItem(at: url)
-            return nil
+    func resumableEventID(from cached: LocalIndexCache.Header, currentEventID: FSEventStreamEventId) -> FSEventStreamEventId? {
+        guard cached.eventID > 0, cached.eventID <= currentEventID else { return nil }
+        if let saved = cached.fseventsUUID, let current = fseventsUUID {
+            return saved == current ? cached.eventID : nil
         }
-
-        guard let fixed = try? handle.read(upToCount: 12), fixed.count == 12 else { return removeCorrupted() }
-        guard fixed.prefix(4).elementsEqual(Self.magic) else { return removeCorrupted() }
-        let version = fixed.readUInt32LE(at: 4)
-        guard version == Self.formatVersion else { return removeCorrupted() }
-        let headerLength = Int(fixed.readUInt32LE(at: 8))
-        guard headerLength > 0, headerLength <= Self.maxHeaderBytes,
-              let headerData = try? handle.read(upToCount: headerLength), headerData.count == headerLength,
-              let header = try? JSONDecoder().decode(Header.self, from: headerData),
-              header.volumeID == identity.volumeID, header.folderCount >= 0 else {
-            return removeCorrupted()
+        if cached.fseventsUUID == nil, let saved = cached.bootUUID, let current = bootUUID, saved == current {
+            return cached.eventID
         }
+        return nil
+    }
+}
 
+/// 共享的目录快照分块 LZ4 编解码器（外接盘与本机主盘共用）。
+private enum SnapshotCodec {
+    static let chunkSize = 2 * 1024 * 1024
+    static let maxChunkBytes = 16 * 1024 * 1024
+    static let encodedItemSize = 21
+
+    enum ReadFailure: Error {
+        case cancelled
+        case corrupted
+    }
+
+    static func writeFolders(
+        _ folders: [String: FolderEntries],
+        to handle: FileHandle,
+        pathTransform: (String) -> Substring?,
+        isCancelled: () -> Bool
+    ) throws -> Bool {
+        var writer = ChunkedWriter(handle: handle, chunkSize: chunkSize)
+        var processed = 0
+        for (path, entries) in folders {
+            if processed.isMultiple(of: 256), isCancelled() { return false }
+            processed += 1
+
+            guard let transformed = pathTransform(path) else { continue }
+            let fields = entries.serializedFields()
+            let pathBytes = Array(transformed.utf8)
+            let recordSize = 4 + pathBytes.count + 4 + 8 + 1 + 4 + fields.bytes.count + 4 + fields.items.count * encodedItemSize
+            try writer.ensureSpace(for: recordSize)
+
+            writer.appendUInt32(UInt32(pathBytes.count))
+            writer.appendBytes(pathBytes)
+            writer.appendUInt32(UInt32(fields.count))
+            writer.appendUInt64(fields.namePairs)
+            writer.appendUInt8(fields.hasPronunciations ? 1 : 0)
+            writer.appendUInt32(UInt32(fields.bytes.count))
+            writer.appendBytes(fields.bytes)
+            writer.appendUInt32(UInt32(fields.items.count))
+            for item in fields.items {
+                writer.appendUInt32(item.nameStart)
+                writer.appendUInt32(item.lowerStart)
+                writer.appendUInt32(item.pinyinStart)
+                writer.appendUInt16(item.nameLength)
+                writer.appendUInt16(item.lowerLength)
+                writer.appendUInt16(item.stemLength)
+                writer.appendUInt16(item.pinyinLength)
+                writer.appendUInt8(item.flags)
+            }
+        }
+        guard !isCancelled() else { return false }
+        try writer.finish()
+        return true
+    }
+
+    static func readFolders(
+        count: Int,
+        from handle: FileHandle,
+        pathRestore: (String) -> String,
+        isCancelled: () -> Bool
+    ) -> Result<[String: FolderEntries], ReadFailure> {
         var folders: [String: FolderEntries] = [:]
-        folders.reserveCapacity(header.folderCount)
-        let prefix = root == "/" ? "/" : root + "/"
+        folders.reserveCapacity(count)
 
-        var reader = ChunkedReader(handle: handle, maxChunkBytes: Self.maxChunkBytes)
+        var reader = ChunkedReader(handle: handle, maxChunkBytes: maxChunkBytes)
         do {
-            for i in 0 ..< header.folderCount {
-                if i.isMultiple(of: 256), isCancelled() { return nil }
-                guard let relLen = try reader.readUInt32(),
-                      let relBytes = try reader.readBytes(Int(relLen)),
-                      let count = try reader.readUInt32(),
+            for i in 0 ..< count {
+                if i.isMultiple(of: 256), isCancelled() { return .failure(.cancelled) }
+                guard let pathLen = try reader.readUInt32(),
+                      let pathBytes = try reader.readBytes(Int(pathLen)),
+                      let itemFileCount = try reader.readUInt32(),
                       let namePairs = try reader.readUInt64(),
                       let hasPronByte = try reader.readUInt8(),
                       let bytesLen = try reader.readUInt32(),
                       let rawBytes = try reader.readBytes(Int(bytesLen)),
                       let itemsLen = try reader.readUInt32(),
-                      let rawItems = try reader.readBytes(Int(itemsLen) * Self.encodedItemSize) else {
-                    return removeCorrupted()
+                      let rawItems = try reader.readBytes(Int(itemsLen) * encodedItemSize) else {
+                    return .failure(.corrupted)
                 }
                 let itemCount = Int(itemsLen)
                 var items: [FolderEntries.Item] = []
@@ -286,13 +199,13 @@ final class DriveIndexCache {
                     let stemLength = rawItems.readUInt16LE(at: offset + 16)
                     let pinyinLength = rawItems.readUInt16LE(at: offset + 18)
                     let flags = rawItems[offset + 20]
-                    offset += Self.encodedItemSize
+                    offset += encodedItemSize
 
                     // 严格验证字节偏移，防止损坏缓存引发越界。
                     guard Int(nameStart) + Int(nameLength) <= rawBytes.count,
                           Int(lowerStart) + Int(lowerLength) <= rawBytes.count,
                           Int(pinyinStart) + Int(pinyinLength) <= rawBytes.count else {
-                        return removeCorrupted()
+                        return .failure(.corrupted)
                     }
                     items.append(FolderEntries.Item(
                         nameStart: nameStart, lowerStart: lowerStart, pinyinStart: pinyinStart,
@@ -300,35 +213,24 @@ final class DriveIndexCache {
                         pinyinLength: pinyinLength, flags: flags
                     ))
                 }
-                let relPath = String(decoding: relBytes, as: UTF8.self)
-                let fullPath = relPath.isEmpty ? root : prefix + relPath
-                let entries = FolderEntries(
+                let decodedPath = String(decoding: pathBytes, as: UTF8.self)
+                let fullPath = pathRestore(decodedPath)
+                folders[fullPath] = FolderEntries(
                     restoring: .init(
                         bytes: rawBytes,
                         items: items,
-                        count: Int(count),
+                        count: Int(itemFileCount),
                         namePairs: namePairs,
                         hasPronunciations: hasPronByte != 0
                     )
                 )
-                folders[fullPath] = entries
             }
-            guard !isCancelled() else { return nil }
-            return Snapshot(header: header, folders: folders)
+            guard !isCancelled() else { return .failure(.cancelled) }
+            return .success(folders)
         } catch {
-            return removeCorrupted()
+            return .failure(.corrupted)
         }
     }
-
-    func remove(for volumeID: String) {
-        try? FileManager.default.removeItem(at: cacheURL(for: volumeID))
-    }
-
-    func clearAll() {
-        try? FileManager.default.removeItem(at: directory)
-    }
-
-    // MARK: - 分块 LZ4 读写
 
     private struct ChunkedWriter {
         let handle: FileHandle
@@ -496,6 +398,330 @@ final class DriveIndexCache {
             position += count
             return slice
         }
+    }
+}
+
+/// 本机主盘文件名索引的本地持久化快照缓存。
+/// 与外接盘缓存共用紧凑二进制 + 分块 LZ4 编码，重启或闲置卸载后可毫秒级恢复全量文件名索引并由 FSEvents 续追增量。
+final class LocalIndexCache {
+    struct Header: Codable, Equatable {
+        let roots: [String]
+        let fseventsUUID: String?
+        let bootUUID: String?
+        let osBuild: String
+        let preferredLanguage: String
+        let eventID: UInt64
+        let savedAt: TimeInterval
+        let folderCount: Int
+        let fileCount: Int
+        let deniedFolders: [String]
+        let deniedPaths: [String]
+    }
+
+    struct Snapshot {
+        let header: Header
+        let folders: [String: FolderEntries]
+    }
+
+    private static let magic: [UInt8] = [0x4D, 0x53, 0x4C, 0x58] // "MSLX"
+    private static let formatVersion: UInt32 = 1
+    private static let maxHeaderBytes = 64 * 1024
+
+    let directory: URL
+
+    static var defaultDirectory: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        return base.appendingPathComponent("PrismKit/IndexCache", isDirectory: true)
+    }
+
+    init(directory: URL = LocalIndexCache.defaultDirectory) {
+        self.directory = directory
+    }
+
+    var snapshotURL: URL {
+        directory.appendingPathComponent("local.msidx", isDirectory: false)
+    }
+
+    func hasSnapshot() -> Bool {
+        FileManager.default.fileExists(atPath: snapshotURL.path)
+    }
+
+    @discardableResult
+    func save(
+        roots: [String],
+        identity: LocalIndexIdentity,
+        eventID: UInt64,
+        folders: [String: FolderEntries],
+        deniedFolders: [String] = [],
+        deniedPaths: [String] = [],
+        isCancelled: () -> Bool = { false }
+    ) -> Bool {
+        guard !isCancelled() else { return false }
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        } catch {
+            Log.app.error("主盘索引缓存：无法创建目录：\(error.localizedDescription, privacy: .public)")
+            return false
+        }
+
+        let targetURL = snapshotURL
+        let tempURL = directory.appendingPathComponent(".\(targetURL.lastPathComponent).tmp.\(UUID().uuidString)", isDirectory: false)
+        guard fm.createFile(atPath: tempURL.path, contents: nil, attributes: [.posixPermissions: 0o600]),
+              let handle = try? FileHandle(forWritingTo: tempURL) else {
+            return false
+        }
+
+        var succeeded = false
+        defer {
+            try? handle.close()
+            if !succeeded { try? fm.removeItem(at: tempURL) }
+        }
+
+        let fileCount = folders.values.reduce(0) { $0 + $1.count }
+        let header = Header(
+            roots: roots.sorted(),
+            fseventsUUID: identity.fseventsUUID,
+            bootUUID: identity.bootUUID,
+            osBuild: identity.osBuild,
+            preferredLanguage: identity.preferredLanguage,
+            eventID: eventID,
+            savedAt: Date().timeIntervalSince1970,
+            folderCount: folders.count,
+            fileCount: fileCount,
+            deniedFolders: deniedFolders,
+            deniedPaths: deniedPaths
+        )
+        guard let headerData = try? JSONEncoder().encode(header), headerData.count <= Self.maxHeaderBytes else {
+            return false
+        }
+
+        var preamble = Data()
+        preamble.append(contentsOf: Self.magic)
+        preamble.appendLittleEndian(Self.formatVersion)
+        preamble.appendLittleEndian(UInt32(headerData.count))
+        preamble.append(headerData)
+
+        do {
+            try handle.write(contentsOf: preamble)
+            guard try SnapshotCodec.writeFolders(folders, to: handle, pathTransform: { Substring($0) }, isCancelled: isCancelled) else {
+                return false
+            }
+            try handle.close()
+
+            if fm.fileExists(atPath: targetURL.path) {
+                _ = try fm.replaceItemAt(targetURL, withItemAt: tempURL)
+            } else {
+                try fm.moveItem(at: tempURL, to: targetURL)
+            }
+            succeeded = true
+            return true
+        } catch {
+            Log.app.error("主盘索引缓存：写入失败：\(error.localizedDescription, privacy: .public)")
+            return false
+        }
+    }
+
+    func load(expectedRoots: [String], isCancelled: () -> Bool = { false }) -> Snapshot? {
+        let url = snapshotURL
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+
+        func removeCorrupted() -> Snapshot? {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+
+        guard let fixed = try? handle.read(upToCount: 12), fixed.count == 12 else { return removeCorrupted() }
+        guard fixed.prefix(4).elementsEqual(Self.magic) else { return removeCorrupted() }
+        let version = fixed.readUInt32LE(at: 4)
+        guard version == Self.formatVersion else { return removeCorrupted() }
+        let headerLength = Int(fixed.readUInt32LE(at: 8))
+        guard headerLength > 0, headerLength <= Self.maxHeaderBytes,
+              let headerData = try? handle.read(upToCount: headerLength), headerData.count == headerLength,
+              let header = try? JSONDecoder().decode(Header.self, from: headerData),
+              header.folderCount >= 0 else {
+            return removeCorrupted()
+        }
+        guard header.roots == expectedRoots.sorted() else { return nil }
+
+        switch SnapshotCodec.readFolders(count: header.folderCount, from: handle, pathRestore: { $0 }, isCancelled: isCancelled) {
+        case .success(let folders):
+            return Snapshot(header: header, folders: folders)
+        case .failure(.cancelled):
+            return nil
+        case .failure(.corrupted):
+            return removeCorrupted()
+        }
+    }
+
+    func clear() {
+        try? FileManager.default.removeItem(at: snapshotURL)
+    }
+}
+
+/// 外接硬盘文件名索引的本地持久化缓存。
+/// 采用紧凑二进制 + 分块 LZ4 压缩存储 `FolderEntries`（保留已算好的小写字节、拼音与位图），
+/// 启动或重新挂载时可在秒级恢复数百万文件，避免反复全盘扫描外接硬盘。
+final class DriveIndexCache {
+    struct Header: Codable, Equatable {
+        let volumeID: String
+        let fseventsUUID: String?
+        let bootUUID: String?
+        let eventID: UInt64
+        let savedAt: TimeInterval
+        let folderCount: Int
+        let fileCount: Int
+    }
+
+    struct Snapshot {
+        let header: Header
+        let folders: [String: FolderEntries]
+    }
+
+    private static let magic: [UInt8] = [0x4D, 0x53, 0x44, 0x58] // "MSDX"
+    /// 缓存格式与外接盘扫描规则版本。调整编码或外接盘过滤规则时递增即可让旧缓存自动失效。
+    private static let formatVersion: UInt32 = 1
+    private static let maxHeaderBytes = 64 * 1024
+
+    let directory: URL
+
+    static var defaultDirectory: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        return base.appendingPathComponent("PrismKit/DriveIndex", isDirectory: true)
+    }
+
+    init(directory: URL = DriveIndexCache.defaultDirectory) {
+        self.directory = directory
+    }
+
+    func cacheURL(for volumeID: String) -> URL {
+        let digest = SHA256.hash(data: Data(volumeID.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return directory.appendingPathComponent(hex + ".msidx", isDirectory: false)
+    }
+
+    /// 原子保存单个外接卷的目录快照。路径按相对于 `root` 的形式写入，挂载名变化后仍可复用。
+    @discardableResult
+    func save(
+        root: String,
+        identity: DriveIdentity,
+        eventID: UInt64,
+        folders: [String: FolderEntries],
+        isCancelled: () -> Bool = { false }
+    ) -> Bool {
+        guard !isCancelled() else { return false }
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        } catch {
+            Log.app.error("外接盘缓存：无法创建目录：\(error.localizedDescription, privacy: .public)")
+            return false
+        }
+
+        let targetURL = cacheURL(for: identity.volumeID)
+        let tempURL = directory.appendingPathComponent(".\(targetURL.lastPathComponent).tmp.\(UUID().uuidString)", isDirectory: false)
+        guard fm.createFile(atPath: tempURL.path, contents: nil, attributes: [.posixPermissions: 0o600]),
+              let handle = try? FileHandle(forWritingTo: tempURL) else {
+            return false
+        }
+
+        var succeeded = false
+        defer {
+            try? handle.close()
+            if !succeeded { try? fm.removeItem(at: tempURL) }
+        }
+
+        let fileCount = folders.values.reduce(0) { $0 + $1.count }
+        let header = Header(
+            volumeID: identity.volumeID,
+            fseventsUUID: identity.fseventsUUID,
+            bootUUID: identity.bootUUID,
+            eventID: eventID,
+            savedAt: Date().timeIntervalSince1970,
+            folderCount: folders.count,
+            fileCount: fileCount
+        )
+        guard let headerData = try? JSONEncoder().encode(header), headerData.count <= Self.maxHeaderBytes else {
+            return false
+        }
+
+        var preamble = Data()
+        preamble.append(contentsOf: Self.magic)
+        preamble.appendLittleEndian(Self.formatVersion)
+        preamble.appendLittleEndian(UInt32(headerData.count))
+        preamble.append(headerData)
+
+        do {
+            try handle.write(contentsOf: preamble)
+            let prefix = root == "/" ? "/" : root + "/"
+            let wrote = try SnapshotCodec.writeFolders(folders, to: handle, pathTransform: { path in
+                if path == root { return "" }
+                if path.hasPrefix(prefix) { return path.dropFirst(prefix.count) }
+                return nil
+            }, isCancelled: isCancelled)
+            guard wrote else { return false }
+            try handle.close()
+
+            if fm.fileExists(atPath: targetURL.path) {
+                _ = try fm.replaceItemAt(targetURL, withItemAt: tempURL)
+            } else {
+                try fm.moveItem(at: tempURL, to: targetURL)
+            }
+            succeeded = true
+            return true
+        } catch {
+            Log.app.error("外接盘缓存：写入失败：\(error.localizedDescription, privacy: .public)")
+            return false
+        }
+    }
+
+    /// 读取并校验指定卷的缓存快照。损坏、版本不匹配或被取消时返回 nil（损坏文件会自动清理）。
+    func load(root: String, identity: DriveIdentity, isCancelled: () -> Bool = { false }) -> Snapshot? {
+        let url = cacheURL(for: identity.volumeID)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+
+        func removeCorrupted() -> Snapshot? {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+
+        guard let fixed = try? handle.read(upToCount: 12), fixed.count == 12 else { return removeCorrupted() }
+        guard fixed.prefix(4).elementsEqual(Self.magic) else { return removeCorrupted() }
+        let version = fixed.readUInt32LE(at: 4)
+        guard version == Self.formatVersion else { return removeCorrupted() }
+        let headerLength = Int(fixed.readUInt32LE(at: 8))
+        guard headerLength > 0, headerLength <= Self.maxHeaderBytes,
+              let headerData = try? handle.read(upToCount: headerLength), headerData.count == headerLength,
+              let header = try? JSONDecoder().decode(Header.self, from: headerData),
+              header.volumeID == identity.volumeID, header.folderCount >= 0 else {
+            return removeCorrupted()
+        }
+
+        let prefix = root == "/" ? "/" : root + "/"
+        switch SnapshotCodec.readFolders(count: header.folderCount, from: handle, pathRestore: { relPath in
+            relPath.isEmpty ? root : prefix + relPath
+        }, isCancelled: isCancelled) {
+        case .success(let folders):
+            return Snapshot(header: header, folders: folders)
+        case .failure(.cancelled):
+            return nil
+        case .failure(.corrupted):
+            return removeCorrupted()
+        }
+    }
+
+    func remove(for volumeID: String) {
+        try? FileManager.default.removeItem(at: cacheURL(for: volumeID))
+    }
+
+    func clearAll() {
+        try? FileManager.default.removeItem(at: directory)
     }
 }
 

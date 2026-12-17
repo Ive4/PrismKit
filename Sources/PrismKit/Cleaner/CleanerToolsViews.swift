@@ -7,51 +7,57 @@ import SwiftUI
 struct CleanerInstallerView: View {
     @ObservedObject var configStore: ConfigStore
     @ObservedObject var controller: CleanerController
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let palette = SettingsPalette(colorScheme)
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 12) {
-                    CleanerModuleHeader(module: .installer, tint: .orange)
-                    Button {
-                        controller.scanInstallers()
-                    } label: {
-                        Label(controller.installerHasScanned ? L("重新扫描") : L("开始扫描"), systemImage: "arrow.clockwise")
-                            .font(.system(size: 12))
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .nativeButtonHover()
-                    .disabled(controller.isBusy)
-                }
+            if controller.installerHasScanned || controller.installerScanning || controller.installerCleaning {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 12) {
+                        CleanerModuleHeader(module: .installer, tint: .orange)
 
-                if controller.installerHasScanned && !controller.installerItems.isEmpty {
-                    HStack(spacing: 8) {
-                        CleanerSearchBar(text: $controller.installerSearchText, placeholder: L("搜索安装包文件名或目录…"))
-                            .frame(maxWidth: 280)
-                        Spacer()
-                        Button(L("全选")) { controller.selectAllInstallers() }
-                            .controlSize(.small)
-                            .nativeButtonHover()
-                        Button(L("取消全选")) { controller.deselectAllInstallers() }
-                            .controlSize(.small)
-                            .nativeButtonHover()
+                        if controller.installerScanning && !controller.installerItems.isEmpty {
+                            HStack(spacing: 5) {
+                                ProgressView().controlSize(.mini)
+                                Text(L("正在深度校验…"))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        Button {
+                            controller.scanInstallers()
+                        } label: {
+                            Label(controller.installerHasScanned ? L("重新扫描") : L("开始扫描"), systemImage: "arrow.clockwise")
+                                .font(.system(size: 12))
+                        }
+                        .controlSize(.small)
+                        .nativeButtonHover()
+                        .disabled(controller.installerCleaning)
+                    }
+
+                    if controller.installerHasScanned && !controller.installerItems.isEmpty {
+                        HStack(spacing: 8) {
+                            CleanerSearchBar(text: $controller.installerSearchText, placeholder: L("搜索安装包文件名或目录…"))
+                                .frame(maxWidth: 280)
+                            Spacer()
+                            Button(L("全选")) { controller.selectAllInstallers() }
+                                .controlSize(.small)
+                                .nativeButtonHover()
+                            Button(L("取消全选")) { controller.deselectAllInstallers() }
+                                .controlSize(.small)
+                                .nativeButtonHover()
+                        }
                     }
                 }
+                .padding(.horizontal, 22)
+                .padding(.top, 16)
+                .padding(.bottom, 10)
             }
-            .padding(.horizontal, 24)
-            .padding(.top, 18)
-            .padding(.bottom, 10)
 
             installerBody
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            if controller.installerHasScanned && !controller.installerItems.isEmpty && !controller.isBusy {
-                Rectangle()
-                    .fill(palette.sidebarSeparator)
-                    .frame(height: 0.5)
+            if controller.installerHasScanned && !controller.installerItems.isEmpty && !controller.installerCleaning {
                 bottomBar
             }
         }
@@ -59,55 +65,84 @@ struct CleanerInstallerView: View {
 
     @ViewBuilder
     private var installerBody: some View {
-        if controller.installerScanning {
-            VStack(spacing: 12) {
-                Spacer()
-                ProgressView().controlSize(.large)
-                Text(L("正在扫描旧安装包…")).font(.headline)
-                Button(L("停止")) { controller.cancelAll() }.nativeButtonHover()
-                Spacer()
+        if controller.installerCleaning {
+            CleanerCleaningStage(
+                title: L("正在清理已选安装包…"),
+                tint: .orange,
+                target: "",
+                completed: 0,
+                total: max(1, controller.selectedInstallers.count),
+                freedBytes: 0,
+                onCancel: { controller.cancel(slot: .installer) }
+            )
+        } else if controller.installerScanning && controller.installerItems.isEmpty {
+            CleanerScanningStage(
+                symbol: CleanerModule.installer.symbol,
+                tint: .orange,
+                title: L("正在扫描旧安装包…"),
+                subtitle: L("正在查找下载、桌面等处的安装包"),
+                onStop: { controller.cancel(slot: .installer) }
+            )
+        } else if !controller.installerHasScanned {
+            if let report = controller.lastInstallerReport {
+                CleanerCompletionStage(
+                    report: report,
+                    tint: .orange,
+                    primaryTitle: L("完成"),
+                    primaryAction: { controller.lastInstallerReport = nil },
+                    secondaryTitle: L("重新扫描"),
+                    secondaryAction: { controller.scanInstallers() }
+                )
+            } else {
+                CleanerHeroStage(
+                    symbol: CleanerModule.installer.symbol,
+                    tint: .orange,
+                    title: L("旧安装包"),
+                    subtitle: L("扫描下载、桌面等处的 .dmg / .pkg / .iso / .xip / .zip 安装包。"),
+                    highlights: [
+                        CleanerHeroHighlight(symbol: "arrow.down.doc.fill", text: ".dmg / .pkg"),
+                        CleanerHeroHighlight(symbol: "opticaldisc.fill", text: ".iso / .xip"),
+                    ],
+                    primaryTitle: L("扫描旧安装包"),
+                    primarySymbol: "sparkle.magnifyingglass",
+                    primaryAction: { controller.scanInstallers() }
+                )
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if controller.installerCleaning {
-            VStack(spacing: 12) {
-                Spacer()
-                ProgressView().controlSize(.large)
-                Text(L("正在清理已选安装包…")).font(.headline)
-                Spacer()
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             let items = controller.filteredInstallerItems
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 14) {
-                    if let report = controller.lastInstallerReport {
-                        SettingsBanner(
-                            tone: report.failedItems.isEmpty ? .success : .warning,
-                            symbol: report.failedItems.isEmpty ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
-                            title: L("旧安装包清理完成 · 已处理 %@", CleanerByteFormatter.format(report.freedBytes)),
-                            detail: L("共处理 %ld 个文件，失败或跳过 %ld 项", report.removedItems, report.failedItems.count)
-                        )
-                    }
-
-                    if !controller.installerHasScanned {
-                        SettingsCard {
-                            VStack(alignment: .leading, spacing: 12) {
-                                Text(L("扫描下载、桌面等处的 .dmg / .pkg / .iso / .xip / .zip 安装包。"))
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
-                                Button(L("扫描旧安装包")) { controller.scanInstallers() }
-                                    .buttonStyle(.borderedProminent)
-                                    .nativeButtonHover()
-                            }
-                            .padding(16)
+            if items.isEmpty {
+                if let report = controller.lastInstallerReport {
+                    CleanerCompletionStage(
+                        report: report,
+                        tint: .orange,
+                        primaryTitle: L("完成"),
+                        primaryAction: { controller.lastInstallerReport = nil },
+                        secondaryTitle: L("重新扫描"),
+                        secondaryAction: { controller.scanInstallers() }
+                    )
+                } else {
+                    CleanerHeroStage(
+                        symbol: "checkmark.circle.fill",
+                        tint: .green,
+                        title: controller.installerItems.isEmpty ? L("未发现旧安装包") : L("没有匹配项"),
+                        subtitle: L("已扫描下载、桌面等常见目录。"),
+                        primaryTitle: L("重新扫描"),
+                        primarySymbol: "arrow.clockwise",
+                        primaryAction: { controller.scanInstallers() }
+                    )
+                }
+            } else {
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        if let report = controller.lastInstallerReport {
+                            SettingsBanner(
+                                tone: report.failedItems.isEmpty ? .success : .warning,
+                                symbol: report.failedItems.isEmpty ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
+                                title: L("旧安装包清理完成 · 已处理 %@", CleanerByteFormatter.format(report.freedBytes)),
+                                detail: L("共处理 %ld 个文件，失败或跳过 %ld 项", report.removedItems, report.failedItems.count)
+                            )
                         }
-                    } else if items.isEmpty {
-                        SettingsBanner(
-                            tone: .success,
-                            symbol: "checkmark.circle.fill",
-                            title: controller.installerItems.isEmpty ? L("未发现旧安装包") : L("没有匹配项")
-                        )
-                    } else {
+
                         SettingsCard {
                             LazyVStack(alignment: .leading, spacing: 0) {
                                 ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
@@ -117,17 +152,17 @@ struct CleanerInstallerView: View {
                             }
                         }
                     }
+                    .padding(.horizontal, 22)
+                    .padding(.top, 4)
+                    .padding(.bottom, 24)
                 }
-                .padding(.horizontal, 24)
-                .padding(.top, 4)
-                .padding(.bottom, 24)
             }
         }
     }
 
     private func installerRow(_ item: MoleInstallerItem) -> some View {
         let isSelected = controller.selectedInstallerIDs.contains(item.id)
-        return HStack(spacing: 10) {
+        return CleanerHoverRow(verticalPadding: 7.5) {
             Button {
                 controller.toggleInstallerItem(item)
             } label: {
@@ -137,14 +172,14 @@ struct CleanerInstallerView: View {
             }
             .buttonStyle(.plain)
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 1.5) {
                 HStack(spacing: 6) {
                     Text(item.name)
                         .font(.system(size: 12.5, weight: .medium))
                         .lineLimit(1)
                     SettingsStatusPill(text: item.sourceLabel, tint: .orange)
                 }
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Text(MoleModuleParsers.abbreviateHomePath(item.path))
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -155,25 +190,57 @@ struct CleanerInstallerView: View {
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
             }
+        } hoverActions: {
+            HStack(spacing: 2) {
+                Button {
+                    controller.inspectPath(
+                        title: item.name,
+                        path: item.path,
+                        sizeText: item.sizeText,
+                        categoryHint: "\(L("安装包")) · \(item.sourceLabel)",
+                        contextSummary: L("已发现的磁盘镜像或安装包，完成安装后可安全删除")
+                    )
+                } label: {
+                    Image(systemName: "questionmark.circle")
+                        .font(.system(size: 11.5))
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(HoverIconStyle(color: .blue))
+                .help(L("查询用途与清理建议"))
 
-            Spacer(minLength: 8)
-
+                Button {
+                    controller.revealInFinder(item.path)
+                } label: {
+                    Image(systemName: "folder")
+                        .font(.system(size: 11.5))
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(HoverIconStyle())
+                .help(L("在访达中显示"))
+            }
+        } trailing: {
             Text(item.sizeText)
                 .font(.system(size: 12).monospacedDigit())
                 .foregroundStyle(.secondary)
-
-            Button {
-                controller.revealInFinder(item.path)
-            } label: {
-                Image(systemName: "folder")
-                    .font(.system(size: 12))
-                    .frame(width: 22, height: 22)
-            }
-            .buttonStyle(HoverIconStyle())
-            .help(L("在访达中显示"))
+                .frame(minWidth: 64, alignment: .trailing)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .contextMenu {
+            Button(isSelected ? L("取消勾选") : L("勾选此项")) {
+                controller.toggleInstallerItem(item)
+            }
+            Button(L("查询用途与清理建议")) {
+                controller.inspectPath(
+                    title: item.name,
+                    path: item.path,
+                    sizeText: item.sizeText,
+                    categoryHint: "\(L("安装包")) · \(item.sourceLabel)",
+                    contextSummary: L("已发现的磁盘镜像或安装包，完成安装后可安全删除")
+                )
+            }
+            Button(L("在访达中显示")) {
+                controller.revealInFinder(item.path)
+            }
+        }
     }
 
     private var bottomBar: some View {
@@ -181,8 +248,8 @@ struct CleanerInstallerView: View {
         let selected = controller.selectedInstallers
         let bytesText = CleanerByteFormatter.format(controller.selectedInstallerBytes)
 
-        return HStack(spacing: 10) {
-            CleanerDeletionModeMenu(configStore: configStore, disabled: controller.isBusy)
+        return CleanerActionBar {
+            CleanerDeletionModeMenu(configStore: configStore, disabled: controller.installerCleaning)
 
             Text(selected.isEmpty
                 ? L("未选择任何安装包")
@@ -204,13 +271,11 @@ struct CleanerInstallerView: View {
                     controller.requestCleanInstallers(configStore: configStore)
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(.orange)
                 .nativeButtonHover()
                 .disabled(selected.isEmpty)
             }
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 11)
-        .background(.bar)
     }
 }
 
@@ -226,7 +291,20 @@ struct CleanerPurgeView: View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 12) {
-                    CleanerModuleHeader(module: .purge, tint: .indigo)
+                    CleanerModuleHeader(module: .purge, tint: controller.purgeTab == .worktrees ? .purple : .indigo)
+
+                    Picker("", selection: Binding(
+                        get: { controller.purgeTab },
+                        set: { controller.setPurgeTab($0) }
+                    )) {
+                        ForEach(CleanerPurgeTab.allCases) { tab in
+                            Text(tab.title).tag(tab)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 220)
+                    .disabled(controller.isPurgeBusy || controller.isWorktreeBusy)
 
                     Button {
                         controller.purgePathsExpanded.toggle()
@@ -237,68 +315,183 @@ struct CleanerPurgeView: View {
                     .controlSize(.small)
                     .nativeButtonHover()
 
-                    Button {
-                        controller.scanPurge()
-                    } label: {
-                        Label(controller.purgeHasScanned ? L("重新扫描") : L("开始扫描"), systemImage: "arrow.clockwise")
-                            .font(.system(size: 12))
+                    if controller.purgeTab == .artifacts {
+                        Button {
+                            controller.scanPurge()
+                        } label: {
+                            Label(controller.purgeHasScanned ? L("重新扫描") : L("开始扫描"), systemImage: "arrow.clockwise")
+                                .font(.system(size: 12))
+                        }
+                        .controlSize(.small)
+                        .nativeButtonHover()
+                        .disabled(controller.isPurgeBusy)
+                    } else {
+                        Button {
+                            controller.scanWorktrees()
+                        } label: {
+                            Label(controller.worktreeHasScanned ? L("重新扫描") : L("开始扫描"), systemImage: "arrow.clockwise")
+                                .font(.system(size: 12))
+                        }
+                        .controlSize(.small)
+                        .nativeButtonHover()
+                        .disabled(controller.isWorktreeBusy)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .nativeButtonHover()
-                    .disabled(controller.isBusy)
                 }
 
-                if controller.purgeHasScanned && !controller.purgeItems.isEmpty {
+                if controller.purgeTab == .artifacts && controller.purgeHasScanned && !controller.purgeItems.isEmpty {
+                    purgeEcosystemBar
+
                     HStack(spacing: 8) {
-                        CleanerSearchBar(text: $controller.purgeSearchText, placeholder: L("搜索项目名或产物类型（如 node_modules / .build）…"))
-                            .frame(maxWidth: 310)
+                        CleanerSearchBar(text: $controller.purgeSearchText, placeholder: L("搜索项目名、语言或产物类型（如 target / node_modules）…"))
+                            .frame(maxWidth: 320)
+
+                        Toggle(L("仅看已选"), isOn: $controller.purgeOnlySelected)
+                            .toggleStyle(.checkbox)
+                            .font(.system(size: 11.5))
+
                         Spacer()
-                        Button(L("全选")) { controller.selectAllPurge() }
+                        Button(L("全选当前")) { controller.selectAllPurge() }
                             .controlSize(.small)
                             .nativeButtonHover()
-                        Button(L("取消全选")) { controller.deselectAllPurge() }
+                        Button(L("取消当前")) { controller.deselectAllPurge() }
+                            .controlSize(.small)
+                            .nativeButtonHover()
+                    }
+                } else if controller.purgeTab == .worktrees && controller.worktreeHasScanned && !controller.worktreeItems.isEmpty {
+                    HStack(spacing: 8) {
+                        CleanerSearchBar(text: $controller.worktreeSearchText, placeholder: L("搜索仓库名、分支名或 Worktree 路径…"))
+                            .frame(maxWidth: 320)
+
+                        Text(L("共 %ld 个 · 占 %@", controller.worktreeItems.count, CleanerByteFormatter.format(controller.worktreeTotalBytes)))
+                            .font(.system(size: 11.5).monospacedDigit())
+                            .foregroundStyle(.secondary)
+
+                        Spacer()
+
+                        Button(L("全选当前")) { controller.selectAllWorktrees() }
+                            .controlSize(.small)
+                            .nativeButtonHover()
+                        Button(L("取消当前")) { controller.deselectAllWorktrees() }
                             .controlSize(.small)
                             .nativeButtonHover()
                     }
                 }
             }
-            .padding(.horizontal, 24)
-            .padding(.top, 18)
+            .padding(.horizontal, 22)
+            .padding(.top, 16)
             .padding(.bottom, 10)
 
-            purgeBody
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            Rectangle()
+                .fill(palette.sidebarSeparator)
+                .frame(height: 0.5)
 
-            if controller.purgeHasScanned && !controller.purgeItems.isEmpty && !controller.isBusy {
-                Rectangle()
-                    .fill(palette.sidebarSeparator)
-                    .frame(height: 0.5)
-                bottomBar
+            if controller.purgeTab == .worktrees {
+                worktreeBody
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if controller.worktreeHasScanned && !controller.worktreeItems.isEmpty && !controller.isWorktreeBusy {
+                    worktreeBottomBar
+                }
+            } else {
+                purgeBody
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if controller.purgeHasScanned && !controller.purgeItems.isEmpty && !controller.isPurgeBusy {
+                    bottomBar
+                }
             }
+        }
+    }
+
+    private var purgeEcosystemBar: some View {
+        let palette = SettingsPalette(colorScheme)
+        let counts = controller.purgeEcosystemCounts
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                let allActive = controller.purgeEcosystemFilter == nil
+                Button {
+                    controller.purgeEcosystemFilter = nil
+                } label: {
+                    Text(L("全部 · %@", CleanerByteFormatter.format(controller.purgeTotalBytes)))
+                        .font(.system(size: 11, weight: allActive ? .semibold : .medium).monospacedDigit())
+                        .foregroundStyle(allActive ? Color.white : Color.primary)
+                        .padding(.horizontal, 9.5)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule()
+                                .fill(allActive ? Color.indigo : palette.subSurfaceFill)
+                        )
+                }
+                .buttonStyle(.plain)
+
+                ForEach(counts, id: \.ecosystem) { entry in
+                    let isSelected = controller.purgeEcosystemFilter == entry.ecosystem
+                    Button {
+                        controller.purgeEcosystemFilter = isSelected ? nil : entry.ecosystem
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: entry.ecosystem.symbol)
+                                .font(.system(size: 10))
+                                .foregroundStyle(isSelected ? Color.white : entry.ecosystem.tint)
+                            Text("\(entry.ecosystem.title) · \(CleanerByteFormatter.format(entry.bytes))")
+                                .font(.system(size: 11, weight: isSelected ? .semibold : .medium).monospacedDigit())
+                        }
+                        .foregroundStyle(isSelected ? Color.white : Color.primary)
+                        .padding(.horizontal, 9.5)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule()
+                                .fill(isSelected ? entry.ecosystem.tint : palette.subSurfaceFill)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.vertical, 1)
         }
     }
 
     @ViewBuilder
     private var purgeBody: some View {
         if controller.purgeScanning {
-            VStack(spacing: 12) {
-                Spacer()
-                ProgressView().controlSize(.large)
-                Text(L("正在扫描项目构建产物…")).font(.headline)
-                Text(L("仅统计缓存，不改源码")).font(.callout).foregroundStyle(.secondary)
-                Button(L("停止")) { controller.cancelAll() }.nativeButtonHover()
-                Spacer()
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            CleanerScanningStage(
+                symbol: CleanerModule.purge.symbol,
+                tint: .indigo,
+                title: L("正在扫描项目构建产物…"),
+                detail: controller.purgeProgressDetail,
+                subtitle: L("识别 Rust target、Worktree、Swift .build 与前端产物，不改源码"),
+                discoveredBytes: controller.purgeDiscoveredBytes,
+                onStop: { controller.cancel(slot: .purge) }
+            )
         } else if controller.purgeCleaning {
-            VStack(spacing: 12) {
-                Spacer()
-                ProgressView().controlSize(.large)
-                Text(L("正在清理所选构建产物…")).font(.headline)
-                Spacer()
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            CleanerCleaningStage(
+                title: configStore.config.cleaner.deletionMode == .trash
+                    ? L("正在高速移入废纸篓…")
+                    : L("正在永久删除所选构建产物…"),
+                tint: .indigo,
+                target: controller.purgeCleanTarget,
+                completed: controller.purgeCleanCompleted,
+                total: max(1, controller.purgeCleanTotal),
+                freedBytes: controller.purgeCleanFreedBytes,
+                onCancel: { controller.cancel(slot: .purge) }
+            )
+        } else if !controller.purgeHasScanned && !controller.purgePathsExpanded {
+            CleanerHeroStage(
+                symbol: CleanerModule.purge.symbol,
+                tint: .indigo,
+                title: L("构建产物"),
+                subtitle: L("扫描 Rust target、Worktree、.build、node_modules 等项目产物（默认不勾选）。"),
+                highlights: [
+                    CleanerHeroHighlight(symbol: "gearshape.2.fill", text: "Rust target / Worktree"),
+                    CleanerHeroHighlight(symbol: "swift", text: ".build / DerivedData"),
+                    CleanerHeroHighlight(symbol: "shippingbox", text: "node_modules / dist"),
+                ],
+                primaryTitle: L("扫描项目构建产物"),
+                primarySymbol: "sparkle.magnifyingglass",
+                primaryAction: { controller.scanPurge() },
+                secondaryTitle: L("扫描目录"),
+                secondaryAction: { controller.purgePathsExpanded = true }
+            )
         } else {
             let items = controller.filteredPurgeItems
             ScrollView(.vertical) {
@@ -317,17 +510,7 @@ struct CleanerPurgeView: View {
                     }
 
                     if !controller.purgeHasScanned {
-                        SettingsCard {
-                            VStack(alignment: .leading, spacing: 12) {
-                                Text(L("扫描 node_modules、target、.build、dist 等产物（默认不勾选）。"))
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
-                                Button(L("扫描项目构建产物")) { controller.scanPurge() }
-                                    .buttonStyle(.borderedProminent)
-                                    .nativeButtonHover()
-                            }
-                            .padding(16)
-                        }
+                        EmptyView()
                     } else if items.isEmpty {
                         SettingsBanner(
                             tone: .success,
@@ -346,7 +529,7 @@ struct CleanerPurgeView: View {
                         }
                     }
                 }
-                .padding(.horizontal, 24)
+                .padding(.horizontal, 22)
                 .padding(.top, 4)
                 .padding(.bottom, 24)
             }
@@ -403,7 +586,7 @@ struct CleanerPurgeView: View {
 
     private func purgeRow(_ item: MolePurgeItem) -> some View {
         let isSelected = controller.selectedPurgeIDs.contains(item.id)
-        return HStack(spacing: 10) {
+        return CleanerHoverRow(verticalPadding: 7.5) {
             Button {
                 controller.togglePurgeItem(item)
             } label: {
@@ -418,53 +601,147 @@ struct CleanerPurgeView: View {
                     Text(item.projectName)
                         .font(.system(size: 12.5, weight: .semibold))
                         .lineLimit(1)
+                    SettingsStatusPill(text: item.ecosystem.title, tint: item.ecosystem.tint)
                     SettingsStatusPill(text: item.artifactKind, tint: .indigo)
-                }
-                HStack(spacing: 8) {
-                    Text(item.displayPath)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if let modified = item.modifiedAt {
-                        Text("· \(CleanerFormatters.shortDate(modified))")
+                    if item.isWorktree {
+                        SettingsStatusPill(text: "Worktree", tint: .purple)
                     }
                 }
-                .font(.system(size: 10.5))
+                HStack(spacing: 6) {
+                    Text(item.displayPath)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let days = item.ageDays {
+                        Text(days == 0 ? L("· 今天") : L("· %ld 天前", days))
+                            .font(.system(size: 10.5).monospacedDigit())
+                    }
+                }
                 .foregroundStyle(.secondary)
             }
+        } hoverActions: {
+            HStack(spacing: 2) {
+                Button {
+                    controller.inspectPath(
+                        title: "\(item.projectName) / \(item.artifactKind)",
+                        path: item.path,
+                        sizeText: item.sizeText,
+                        categoryHint: "\(item.ecosystem.title) · \(item.artifactKind)",
+                        contextSummary: item.isWorktree
+                            ? L("Git Worktree 隔离环境中的构建缓存或依赖目录")
+                            : L("项目本地构建产物或依赖目录，清理后可在项目内重新生成")
+                    )
+                } label: {
+                    Image(systemName: "questionmark.circle")
+                        .font(.system(size: 11.5))
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(HoverIconStyle(color: .blue))
+                .help(L("查询用途与清理建议"))
 
-            Spacer(minLength: 8)
+                Button {
+                    controller.revealInFinder(item.path)
+                } label: {
+                    Image(systemName: "folder")
+                        .font(.system(size: 11.5))
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(HoverIconStyle())
+                .help(L("在访达中显示"))
 
+                Button {
+                    controller.addToWhitelist(item.path)
+                } label: {
+                    Image(systemName: "shield")
+                        .font(.system(size: 11.5))
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(HoverIconStyle(color: .mint))
+                .help(L("加入白名单"))
+            }
+        } trailing: {
             Text(item.sizeText)
-                .font(.system(size: 12).monospacedDigit())
+                .font(.system(size: 12, weight: .medium).monospacedDigit())
                 .foregroundStyle(.secondary)
-
-            Button {
-                controller.revealInFinder(item.path)
-            } label: {
-                Image(systemName: "folder")
-                    .font(.system(size: 12))
-                    .frame(width: 22, height: 22)
-            }
-            .buttonStyle(HoverIconStyle())
-            .help(L("在访达中显示"))
+                .frame(minWidth: 64, alignment: .trailing)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .contextMenu {
+            Button(isSelected ? L("取消勾选") : L("勾选此项")) {
+                controller.togglePurgeItem(item)
+            }
+            Button(L("查询用途与清理建议")) {
+                controller.inspectPath(
+                    title: "\(item.projectName) / \(item.artifactKind)",
+                    path: item.path,
+                    sizeText: item.sizeText,
+                    categoryHint: "\(item.ecosystem.title) · \(item.artifactKind)",
+                    contextSummary: item.isWorktree
+                        ? L("Git Worktree 隔离环境中的构建缓存或依赖目录")
+                        : L("项目本地构建产物或依赖目录，清理后可在项目内重新生成")
+                )
+            }
+            Button(L("在访达中显示")) {
+                controller.revealInFinder(item.path)
+            }
+            Button(L("加入白名单")) {
+                controller.addToWhitelist(item.path)
+            }
+        }
     }
 
     private var bottomBar: some View {
+        let palette = SettingsPalette(colorScheme)
         let mode = configStore.config.cleaner.deletionMode
         let selected = controller.selectedPurgeTargets
         let bytesText = CleanerByteFormatter.format(controller.selectedPurgeBytes)
+        let staleIDs = controller.purgeStaleItemIDs
+        let worktreeIDs = controller.purgeWorktreeItemIDs
 
-        return HStack(spacing: 10) {
-            CleanerDeletionModeMenu(configStore: configStore, disabled: controller.isBusy)
+        return CleanerActionBar {
+            if !staleIDs.isEmpty || !worktreeIDs.isEmpty {
+                HStack(spacing: 4) {
+                    if !staleIDs.isEmpty {
+                        let isActive = controller.selectedPurgeIDs == staleIDs
+                        Button(L("闲置 ≥7 天")) {
+                            controller.selectStalePurgeItems()
+                        }
+                        .font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
+                        .foregroundStyle(isActive ? Color.accentColor : Color.primary)
+                        .padding(.horizontal, 8.5)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule()
+                                .fill(isActive ? Color.accentColor.opacity(0.14) : palette.subSurfaceFill)
+                        )
+                        .buttonStyle(.plain)
+                    }
+
+                    if !worktreeIDs.isEmpty {
+                        let isActive = controller.selectedPurgeIDs == worktreeIDs
+                        Button("Worktree") {
+                            controller.selectWorktreePurgeItems()
+                        }
+                        .font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
+                        .foregroundStyle(isActive ? Color.accentColor : Color.primary)
+                        .padding(.horizontal, 8.5)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule()
+                                .fill(isActive ? Color.accentColor.opacity(0.14) : palette.subSurfaceFill)
+                        )
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            CleanerDeletionModeMenu(configStore: configStore, disabled: controller.isPurgeBusy)
 
             Text(selected.isEmpty
                 ? L("未选择任何构建产物")
                 : L("已选 %ld 项 · %@", selected.count, bytesText))
                 .font(.system(size: 11.5).monospacedDigit())
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
 
             Spacer()
 
@@ -480,13 +757,251 @@ struct CleanerPurgeView: View {
                     controller.requestCleanPurge(configStore: configStore)
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(mode == .permanent ? .orange : .indigo)
                 .nativeButtonHover()
                 .disabled(selected.isEmpty)
             }
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 11)
-        .background(.bar)
+    }
+
+    // MARK: - Git Worktree 检查（worktrees）
+
+    @ViewBuilder
+    private var worktreeBody: some View {
+        if controller.worktreeScanning {
+            CleanerScanningStage(
+                symbol: "arrow.triangle.branch",
+                tint: .purple,
+                title: L("正在扫描 Git Worktree…"),
+                detail: controller.worktreeProgressDetail,
+                subtitle: L("正反向追踪仓库与工作树状态，通过 merge-base 与 git cherry 判断合并情况"),
+                discoveredBytes: controller.worktreeDiscoveredBytes,
+                onStop: { controller.cancel(slot: .worktree) }
+            )
+        } else if controller.worktreeCleaning {
+            CleanerCleaningStage(
+                title: configStore.config.cleaner.deletionMode == .trash
+                    ? L("正在高速移入废纸篓并 prune…")
+                    : L("正在移除所选 Worktree 并 prune…"),
+                tint: .purple,
+                target: controller.worktreeCleanTarget,
+                completed: controller.worktreeCleanCompleted,
+                total: max(1, controller.worktreeCleanTotal),
+                freedBytes: controller.worktreeCleanFreedBytes,
+                onCancel: { controller.cancel(slot: .worktree) }
+            )
+        } else if !controller.worktreeHasScanned && !controller.purgePathsExpanded {
+            CleanerHeroStage(
+                symbol: "arrow.triangle.branch",
+                tint: .purple,
+                title: "Git Worktree",
+                subtitle: L("扫描代码已合并回主分支且无未提交改动的冗余 Worktree，或主仓库已清理后的失效登记。"),
+                highlights: [
+                    CleanerHeroHighlight(symbol: "checkmark.seal.fill", text: L("识别 Merge 与 Squash 合并")),
+                    CleanerHeroHighlight(symbol: "exclamationmark.triangle", text: L("未提交改动与未合并默认不勾选")),
+                    CleanerHeroHighlight(symbol: "arrow.triangle.2.circlepath", text: L("清理后自动 git worktree prune")),
+                ],
+                primaryTitle: L("扫描 Git Worktree"),
+                primarySymbol: "sparkle.magnifyingglass",
+                primaryAction: { controller.scanWorktrees() },
+                secondaryTitle: L("扫描目录"),
+                secondaryAction: { controller.purgePathsExpanded = true }
+            )
+        } else {
+            let items = controller.filteredWorktreeItems
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 14) {
+                    if controller.purgePathsExpanded {
+                        purgePathsEditorCard
+                    }
+
+                    if let report = controller.lastWorktreeReport {
+                        SettingsBanner(
+                            tone: report.failedItems.isEmpty ? .success : .warning,
+                            symbol: report.failedItems.isEmpty ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
+                            title: L("Worktree 清理完成 · 已释放 %@", CleanerByteFormatter.format(report.freedBytes)),
+                            detail: L("共处理 %ld 个 Worktree，失败或跳过 %ld 项", report.removedItems, report.failedItems.count)
+                        )
+                    }
+
+                    if !controller.worktreeHasScanned {
+                        EmptyView()
+                    } else if items.isEmpty {
+                        SettingsBanner(
+                            tone: .success,
+                            symbol: "checkmark.circle.fill",
+                            title: controller.worktreeItems.isEmpty ? L("未发现冗余 Git Worktree") : L("没有匹配的 Worktree"),
+                            detail: L("可在「扫描目录」调整代码路径后重新扫描。")
+                        )
+                    } else {
+                        SettingsCard {
+                            LazyVStack(alignment: .leading, spacing: 0) {
+                                ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                                    if idx > 0 { SettingsCardDivider() }
+                                    worktreeRow(item)
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 22)
+                .padding(.top, 12)
+                .padding(.bottom, 24)
+            }
+        }
+    }
+
+    private func worktreeRow(_ item: GitWorktreeItem) -> some View {
+        let isSelected = controller.selectedWorktreeIDs.contains(item.id)
+        let ageDays = item.modifiedAt.map { Int(max(0, Date().timeIntervalSince($0)) / 86_400) }
+
+        return CleanerHoverRow(verticalPadding: 8) {
+            Button {
+                controller.toggleWorktreeItem(item)
+            } label: {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 15))
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+            }
+            .buttonStyle(.plain)
+            .disabled(controller.isWorktreeBusy)
+
+            VStack(alignment: .leading, spacing: 2.5) {
+                HStack(spacing: 6) {
+                    Text("\(item.repoName) / \(item.worktreeName)")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .lineLimit(1)
+                    SettingsStatusPill(text: item.status.title, tint: item.status.tint)
+                    SettingsStatusPill(text: "\(item.branchName) → \(item.baseBranchName)", tint: .indigo)
+                    if item.dirtyFileCount > 0 {
+                        SettingsStatusPill(text: L("%ld 处未提交改动", item.dirtyFileCount), tint: .orange)
+                    }
+                    if item.aheadCommitCount > 0 {
+                        SettingsStatusPill(text: L("%ld 个领先提交", item.aheadCommitCount), tint: .blue)
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    Text(item.displayPath)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if !item.headShortSHA.isEmpty {
+                        Text("· \(item.headShortSHA)")
+                            .font(.system(size: 10.5, design: .monospaced))
+                    }
+                    if let days = ageDays {
+                        Text(days == 0 ? L("· 今天") : L("· %ld 天前", days))
+                            .font(.system(size: 10.5).monospacedDigit())
+                    }
+                }
+                .foregroundStyle(.secondary)
+            }
+        } hoverActions: {
+            HStack(spacing: 2) {
+                Button {
+                    controller.inspectPath(
+                        title: "\(item.repoName) / \(item.worktreeName)",
+                        path: item.worktreePath,
+                        sizeText: item.sizeText,
+                        categoryHint: "Git Worktree · \(item.status.title)",
+                        contextSummary: L("所属仓库：%@ · 分支：%@（相对基线 %@）", item.repoName, item.branchName, item.baseBranchName)
+                    )
+                } label: {
+                    Image(systemName: "questionmark.circle")
+                        .font(.system(size: 11.5))
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(HoverIconStyle(color: .blue))
+                .help(L("查询用途与清理建议"))
+
+                Button {
+                    controller.revealInFinder(item.worktreePath)
+                } label: {
+                    Image(systemName: "folder")
+                        .font(.system(size: 11.5))
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(HoverIconStyle())
+                .help(L("在访达中显示"))
+            }
+        } trailing: {
+            Text(item.sizeText)
+                .font(.system(size: 12, weight: .medium).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(minWidth: 64, alignment: .trailing)
+        }
+        .contextMenu {
+            Button(isSelected ? L("取消勾选") : L("勾选此项")) {
+                controller.toggleWorktreeItem(item)
+            }
+            Button(L("查询用途与清理建议")) {
+                controller.inspectPath(
+                    title: "\(item.repoName) / \(item.worktreeName)",
+                    path: item.worktreePath,
+                    sizeText: item.sizeText,
+                    categoryHint: "Git Worktree · \(item.status.title)",
+                    contextSummary: L("所属仓库：%@ · 分支：%@（相对基线 %@）", item.repoName, item.branchName, item.baseBranchName)
+                )
+            }
+            Button(L("在访达中显示")) {
+                controller.revealInFinder(item.worktreePath)
+            }
+        }
+    }
+
+    private var worktreeBottomBar: some View {
+        let palette = SettingsPalette(colorScheme)
+        let mode = configStore.config.cleaner.deletionMode
+        let selected = controller.selectedWorktreeTargets
+        let bytesText = CleanerByteFormatter.format(controller.selectedWorktreeBytes)
+        let safeIDs = controller.worktreeSafeItemIDs
+
+        return CleanerActionBar {
+            if !safeIDs.isEmpty {
+                let isActive = controller.selectedWorktreeIDs == safeIDs
+                Button(L("可安全清理 · %@", CleanerByteFormatter.format(controller.worktreeSafeTotalBytes))) {
+                    controller.selectSafeWorktrees()
+                }
+                .font(.system(size: 11.5, weight: isActive ? .semibold : .medium).monospacedDigit())
+                .foregroundStyle(isActive ? Color.accentColor : Color.primary)
+                .padding(.horizontal, 8.5)
+                .padding(.vertical, 4)
+                .background(
+                    Capsule()
+                        .fill(isActive ? Color.accentColor.opacity(0.14) : palette.subSurfaceFill)
+                )
+                .buttonStyle(.plain)
+            }
+
+            CleanerDeletionModeMenu(configStore: configStore, disabled: controller.isWorktreeBusy)
+
+            Text(selected.isEmpty
+                ? L("未选择任何 Worktree")
+                : L("已选 %ld 项 · %@", selected.count, bytesText))
+                .font(.system(size: 11.5).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+
+            Spacer()
+
+            if controller.pendingWorktreeConfirm {
+                Button(CleanerFormatters.confirmVerbTitle(for: mode, count: selected.count, bytesText: bytesText), role: .destructive) {
+                    controller.confirmCleanWorktrees(configStore: configStore)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .nativeButtonHover()
+            } else {
+                Button(selected.isEmpty ? L("清理已选") : CleanerFormatters.actionVerbTitle(for: mode, bytesText: bytesText)) {
+                    controller.requestCleanWorktrees(configStore: configStore)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(mode == .permanent ? .orange : .purple)
+                .nativeButtonHover()
+                .disabled(selected.isEmpty)
+            }
+        }
     }
 }
 
@@ -497,127 +1012,127 @@ struct CleanerOptimizeView: View {
     @ObservedObject var controller: CleanerController
 
     var body: some View {
-        ScrollView(.vertical) {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack(spacing: 12) {
-                    CleanerModuleHeader(module: .optimize, tint: .teal)
-                    Button {
-                        controller.scanOptimize()
-                    } label: {
-                        Label(controller.optimizePreview == nil ? L("预览优化项") : L("刷新预览"), systemImage: "arrow.clockwise")
-                            .font(.system(size: 12))
-                    }
-                    .controlSize(.small)
-                    .nativeButtonHover()
-                    .disabled(controller.isBusy)
-                }
-
-                if controller.optimizeScanning {
-                    SettingsCard {
-                        HStack(spacing: 12) {
-                            ProgressView().controlSize(.small)
-                            Text(L("正在生成优化预览…"))
-                                .font(.system(size: 13))
-                            Spacer()
-                            Button(L("停止")) { controller.cancelAll() }.nativeButtonHover()
-                        }
-                        .padding(16)
-                    }
-                } else if controller.optimizeRunning {
-                    SettingsCard {
-                        HStack(spacing: 12) {
-                            ProgressView().controlSize(.small)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(L("正在执行系统优化…"))
-                                    .font(.system(size: 13, weight: .medium))
-                                if !controller.optimizeProgressDetail.isEmpty {
-                                    Text(controller.optimizeProgressDetail)
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                            }
-                            Spacer()
-                        }
-                        .padding(16)
-                    }
-                } else if let preview = controller.optimizePreview {
-                    if let finished = controller.optimizeFinishedMessage {
-                        SettingsBanner(
-                            tone: .success,
-                            symbol: "checkmark.circle.fill",
-                            title: finished,
-                            detail: L("详情可在「终端日志」查看。")
-                        )
-                    }
-
-                    if !preview.systemSummary.isEmpty || !preview.diagnosisLines.isEmpty {
-                        SettingsCard(title: L("系统体检摘要")) {
-                            VStack(alignment: .leading, spacing: 6) {
-                                if !preview.systemSummary.isEmpty {
-                                    Text(preview.systemSummary)
-                                        .font(.system(size: 12.5, weight: .medium))
-                                }
-                                ForEach(preview.diagnosisLines, id: \.self) { line in
-                                    Text(line)
+        VStack(spacing: 0) {
+            if controller.optimizeScanning {
+                CleanerScanningStage(
+                    symbol: CleanerModule.optimize.symbol,
+                    tint: .teal,
+                    title: L("正在生成优化预览…"),
+                    subtitle: L("检查系统状态与可维护项目"),
+                    onStop: { controller.cancel(slot: .optimize) }
+                )
+            } else if controller.optimizeRunning {
+                CleanerScanningStage(
+                    symbol: CleanerModule.optimize.symbol,
+                    tint: .teal,
+                    title: L("正在执行系统优化…"),
+                    detail: controller.optimizeProgressDetail,
+                    subtitle: L("正在刷新系统缓存与服务状态"),
+                    onStop: { controller.cancel(slot: .optimize) }
+                )
+            } else if let preview = controller.optimizePreview {
+                VStack(spacing: 0) {
+                    ScrollView(.vertical) {
+                        VStack(alignment: .leading, spacing: 14) {
+                            HStack(spacing: 12) {
+                                CleanerModuleHeader(module: .optimize, tint: .teal)
+                                Button {
+                                    controller.scanOptimize()
+                                } label: {
+                                    Label(L("刷新预览"), systemImage: "arrow.clockwise")
                                         .font(.system(size: 12))
-                                        .foregroundStyle(.secondary)
                                 }
-                            }
-                            .padding(14)
-                        }
-                    }
-
-                    SettingsCard(title: L("将执行的维护项目（%ld 组）", preview.sections.count)) {
-                        ForEach(Array(preview.sections.enumerated()), id: \.element.id) { idx, section in
-                            if idx > 0 { SettingsCardDivider() }
-                            HStack(alignment: .top, spacing: 10) {
-                                Image(systemName: "wrench.and.screwdriver.fill")
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(.teal)
-                                    .frame(width: 18)
-                                    .padding(.top, 2)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(section.title)
-                                        .font(.system(size: 12.5, weight: .semibold))
-                                    ForEach(section.items, id: \.self) { item in
-                                        Text("• \(item)")
-                                            .font(.system(size: 11.5))
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                Spacer(minLength: 0)
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 9)
-                        }
-                    }
-
-                    SettingsBanner(
-                        tone: .info,
-                        symbol: "lock.shield.fill",
-                        title: L("需要管理员授权"),
-                        detail: L("执行时会弹出系统密码框，不会保存密码。"),
-                        primaryTitle: controller.pendingOptimizeConfirm ? L("确认授权并执行") : L("授权并执行优化"),
-                        primaryAction: { controller.requestRunOptimize(configStore: configStore) }
-                    )
-                } else {
-                    SettingsCard {
-                        VStack(alignment: .leading, spacing: 12) {
-                            Text(L("刷新缩略图、图标与 DNS 缓存，优化应用状态。"))
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                            Button(L("预览系统优化项")) { controller.scanOptimize() }
-                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
                                 .nativeButtonHover()
+                            }
+
+                            if let finished = controller.optimizeFinishedMessage {
+                                SettingsBanner(
+                                    tone: .success,
+                                    symbol: "checkmark.circle.fill",
+                                    title: finished,
+                                    detail: L("详情可在运行日志查看。")
+                                )
+                            }
+
+                            if !preview.systemSummary.isEmpty || !preview.diagnosisLines.isEmpty {
+                                SettingsCard(title: L("系统体检摘要")) {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        if !preview.systemSummary.isEmpty {
+                                            Text(preview.systemSummary)
+                                                .font(.system(size: 12.5, weight: .medium))
+                                        }
+                                        ForEach(preview.diagnosisLines, id: \.self) { line in
+                                            Text(line)
+                                                .font(.system(size: 12))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    .padding(14)
+                                }
+                            }
+
+                            SettingsCard(title: L("将执行的维护项目（%ld 组）", preview.sections.count)) {
+                                ForEach(Array(preview.sections.enumerated()), id: \.element.id) { idx, section in
+                                    if idx > 0 { SettingsCardDivider() }
+                                    HStack(alignment: .top, spacing: 10) {
+                                        Image(systemName: "wrench.and.screwdriver.fill")
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(.teal)
+                                            .frame(width: 18)
+                                            .padding(.top, 2)
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(section.title)
+                                                .font(.system(size: 12.5, weight: .semibold))
+                                            ForEach(section.items, id: \.self) { item in
+                                                Text("• \(item)")
+                                                    .font(.system(size: 11.5))
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        Spacer(minLength: 0)
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 9)
+                                }
+                            }
                         }
-                        .padding(16)
+                        .padding(.horizontal, 22)
+                        .padding(.top, 16)
+                        .padding(.bottom, 24)
+                    }
+
+                    CleanerActionBar {
+                        Image(systemName: "lock.shield.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.teal)
+                        Text(L("执行时会弹出系统密码框，不会保存密码。"))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button(L("授权并执行优化")) {
+                            controller.requestRunOptimize(configStore: configStore)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.teal)
+                        .nativeButtonHover()
                     }
                 }
+            } else {
+                CleanerHeroStage(
+                    symbol: CleanerModule.optimize.symbol,
+                    tint: .teal,
+                    title: L("系统维护"),
+                    subtitle: L("刷新缩略图、图标与 DNS 缓存，优化应用状态。"),
+                    highlights: [
+                        CleanerHeroHighlight(symbol: "network", text: L("DNS 与网络缓存")),
+                        CleanerHeroHighlight(symbol: "photo.on.rectangle", text: L("缩略图与图标")),
+                    ],
+                    primaryTitle: L("预览系统优化项"),
+                    primarySymbol: "wand.and.stars",
+                    primaryAction: { controller.scanOptimize() }
+                )
             }
-            .padding(.horizontal, 24)
-            .padding(.top, 18)
-            .padding(.bottom, 24)
         }
     }
 }
@@ -627,52 +1142,48 @@ struct CleanerOptimizeView: View {
 struct CleanerSlimView: View {
     @ObservedObject var configStore: ConfigStore
     @ObservedObject var controller: CleanerController
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let palette = SettingsPalette(colorScheme)
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 12) {
-                    CleanerModuleHeader(module: .slim, tint: .purple)
-                    if CleanerPlatform.isAppleSilicon {
+            if CleanerPlatform.isAppleSilicon && (controller.slimHasScanned || controller.slimScanning || controller.slimRunning) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 12) {
+                        CleanerModuleHeader(module: .slim, tint: .purple)
                         Button {
                             controller.scanSlim()
                         } label: {
                             Label(controller.slimHasScanned ? L("重新扫描") : L("开始扫描"), systemImage: "arrow.clockwise")
                                 .font(.system(size: 12))
                         }
-                        .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                         .nativeButtonHover()
-                        .disabled(controller.isBusy)
+                        .disabled(controller.isSlimBusy)
                     }
-                }
 
-                if CleanerPlatform.isAppleSilicon,
-                   let preview = controller.slimPreview,
-                   !preview.apps.isEmpty,
-                   !controller.slimRunning,
-                   !controller.slimScanning
-                {
-                    HStack(spacing: 8) {
-                        SettingsStatusPill(
-                            text: L("共 %ld 个可瘦身 · 可省 %@", preview.apps.count, CleanerByteFormatter.format(preview.totalBytes)),
-                            tint: .purple
-                        )
-                        Spacer()
-                        Button(L("全选")) { controller.selectAllSlimApps() }
-                            .controlSize(.small)
-                            .nativeButtonHover()
-                        Button(L("取消全选")) { controller.deselectAllSlimApps() }
-                            .controlSize(.small)
-                            .nativeButtonHover()
+                    if let preview = controller.slimPreview,
+                       !preview.apps.isEmpty,
+                       !controller.slimRunning,
+                       !controller.slimScanning
+                    {
+                        HStack(spacing: 8) {
+                            SettingsStatusPill(
+                                text: L("共 %ld 个可瘦身 · 可省 %@", preview.apps.count, CleanerByteFormatter.format(preview.totalBytes)),
+                                tint: .purple
+                            )
+                            Spacer()
+                            Button(L("全选")) { controller.selectAllSlimApps() }
+                                .controlSize(.small)
+                                .nativeButtonHover()
+                            Button(L("取消全选")) { controller.deselectAllSlimApps() }
+                                .controlSize(.small)
+                                .nativeButtonHover()
+                        }
                     }
                 }
+                .padding(.horizontal, 22)
+                .padding(.top, 16)
+                .padding(.bottom, 10)
             }
-            .padding(.horizontal, 24)
-            .padding(.top, 18)
-            .padding(.bottom, 10)
 
             slimBody
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -680,11 +1191,8 @@ struct CleanerSlimView: View {
             if CleanerPlatform.isAppleSilicon,
                let preview = controller.slimPreview,
                !preview.apps.isEmpty,
-               !controller.isBusy
+               !controller.isSlimBusy
             {
-                Rectangle()
-                    .fill(palette.sidebarSeparator)
-                    .frame(height: 0.5)
                 bottomBar
             }
         }
@@ -693,58 +1201,47 @@ struct CleanerSlimView: View {
     @ViewBuilder
     private var slimBody: some View {
         if !CleanerPlatform.isAppleSilicon {
-            ScrollView(.vertical) {
-                SettingsBanner(
-                    tone: .info,
-                    symbol: "cpu",
-                    title: L("仅支持 Apple Silicon Mac"),
-                    detail: L("Intel Mac 需要运行其中的 Intel 代码。")
-                )
-                .padding(.horizontal, 24)
-                .padding(.top, 4)
-            }
+            CleanerHeroStage(
+                symbol: "cpu",
+                tint: .purple,
+                title: L("仅支持 Apple Silicon Mac"),
+                subtitle: L("Intel Mac 需要运行其中的 Intel 代码。"),
+                primaryTitle: L("返回智能扫描"),
+                primarySymbol: "sparkles",
+                primaryAction: { controller.selectSidebar(.smartScan) }
+            )
         } else if controller.slimScanning {
-            VStack(spacing: 12) {
-                Spacer()
-                ProgressView().controlSize(.large)
-                Text(L("正在扫描通用应用…")).font(.headline)
-                Button(L("停止")) { controller.cancelAll() }.nativeButtonHover()
-                Spacer()
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            CleanerScanningStage(
+                symbol: CleanerModule.slim.symbol,
+                tint: .purple,
+                title: L("正在扫描通用应用…"),
+                subtitle: L("检查内含冗余 Intel 架构切片的通用应用"),
+                onStop: { controller.cancel(slot: .slim) }
+            )
         } else if controller.slimRunning {
-            VStack(spacing: 14) {
-                Spacer()
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Text(L("正在为 %@ 瘦身…", controller.slimProgressTarget))
-                            .font(.headline)
-                            .lineLimit(1)
-                        Spacer()
-                        Text("\(controller.slimCompletedCount) / \(max(1, controller.slimTotalCount))")
-                            .font(.system(size: 12.5).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                    ProgressView(
-                        value: Double(controller.slimCompletedCount),
-                        total: Double(max(1, controller.slimTotalCount))
-                    )
-                    .progressViewStyle(.linear)
-                    .tint(.purple)
-                    if !controller.slimProgressStage.isEmpty {
-                        Text(controller.slimProgressStage)
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .frame(maxWidth: 420)
-
-                Button(L("停止")) { controller.cancelAll() }
-                    .nativeButtonHover()
-                Spacer()
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .padding(24)
+            CleanerCleaningStage(
+                title: L("正在为 %@ 瘦身…", controller.slimProgressTarget),
+                tint: .purple,
+                target: controller.slimProgressStage,
+                completed: controller.slimCompletedCount,
+                total: max(1, controller.slimTotalCount),
+                freedBytes: 0,
+                onCancel: { controller.cancel(slot: .slim) }
+            )
+        } else if controller.slimPreview == nil && controller.lastSlimReport == nil {
+            CleanerHeroStage(
+                symbol: CleanerModule.slim.symbol,
+                tint: .purple,
+                title: L("应用瘦身"),
+                subtitle: L("移除通用应用中的 Intel 代码，校验签名后将原应用保留至废纸篓。"),
+                highlights: [
+                    CleanerHeroHighlight(symbol: "cpu", text: L("仅保留 arm64")),
+                    CleanerHeroHighlight(symbol: "checkmark.shield", text: L("签名与安全性校验")),
+                ],
+                primaryTitle: L("扫描通用应用"),
+                primarySymbol: "sparkle.magnifyingglass",
+                primaryAction: { controller.scanSlim() }
+            )
         } else {
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 14) {
@@ -822,21 +1319,9 @@ struct CleanerSlimView: View {
                                 }
                             }
                         }
-                    } else {
-                        SettingsCard {
-                            VStack(alignment: .leading, spacing: 12) {
-                                Text(L("移除通用应用中的 Intel 代码，校验签名后将原应用保留至废纸篓。"))
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
-                                Button(L("扫描通用应用")) { controller.scanSlim() }
-                                    .buttonStyle(.borderedProminent)
-                                    .nativeButtonHover()
-                            }
-                            .padding(16)
-                        }
                     }
                 }
-                .padding(.horizontal, 24)
+                .padding(.horizontal, 22)
                 .padding(.top, 4)
                 .padding(.bottom, 24)
             }
@@ -847,7 +1332,7 @@ struct CleanerSlimView: View {
         let isSelected = controller.selectedSlimAppIDs.contains(app.id)
         let isRunning = controller.isSlimAppRunning(app)
 
-        return HStack(spacing: 10) {
+        return CleanerHoverRow(verticalPadding: 7.5) {
             Button {
                 controller.toggleSlimApp(app)
             } label: {
@@ -859,7 +1344,7 @@ struct CleanerSlimView: View {
 
             CleanerAppIconView(appPath: app.appPath, size: 24)
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 1.5) {
                 HStack(spacing: 6) {
                     Text(app.name)
                         .font(.system(size: 12.5, weight: .medium))
@@ -874,40 +1359,51 @@ struct CleanerSlimView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
-
-            Spacer(minLength: 8)
-
-            if isRunning {
-                Button(L("退出")) {
-                    controller.quitSlimApp(app)
+        } hoverActions: {
+            HStack(spacing: 3) {
+                if isRunning {
+                    Button(L("退出")) {
+                        controller.quitSlimApp(app)
+                    }
+                    .controlSize(.small)
+                    .nativeButtonHover()
                 }
-                .controlSize(.small)
-                .nativeButtonHover()
+                Button {
+                    controller.whitelistSlimApp(app)
+                } label: {
+                    Image(systemName: "shield")
+                        .font(.system(size: 11.5))
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(HoverIconStyle(color: .mint))
+                .help(L("加入白名单"))
             }
-
+        } trailing: {
             Text(app.sizeText)
                 .font(.system(size: 12, weight: .medium).monospacedDigit())
                 .foregroundStyle(.purple)
-
-            Button {
-                controller.whitelistSlimApp(app)
-            } label: {
-                Image(systemName: "shield")
-                    .font(.system(size: 12))
-                    .frame(width: 22, height: 22)
-            }
-            .buttonStyle(HoverIconStyle(color: .mint))
-            .help(L("加入白名单"))
+                .frame(minWidth: 64, alignment: .trailing)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .contextMenu {
+            Button(isSelected ? L("取消勾选") : L("勾选此项")) {
+                controller.toggleSlimApp(app)
+            }
+            if isRunning {
+                Button(L("退出应用")) {
+                    controller.quitSlimApp(app)
+                }
+            }
+            Button(L("加入白名单")) {
+                controller.whitelistSlimApp(app)
+            }
+        }
     }
 
     private var bottomBar: some View {
         let selected = controller.selectedSlimApps
         let bytesText = CleanerByteFormatter.format(controller.selectedSlimBytes)
 
-        return HStack(spacing: 10) {
+        return CleanerActionBar {
             Text(selected.isEmpty
                 ? L("未选择应用")
                 : L("已选 %ld 个 · 预计可省 %@", selected.count, bytesText))
@@ -933,9 +1429,6 @@ struct CleanerSlimView: View {
                 .disabled(selected.isEmpty)
             }
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 11)
-        .background(.bar)
     }
 }
 
@@ -954,8 +1447,8 @@ struct CleanerHistoryView: View {
         ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(spacing: 12) {
-                    IconBadge(symbol: "clock.arrow.circlepath", tint: .blue, size: 36)
-                    VStack(alignment: .leading, spacing: 2) {
+                    IconBadge(symbol: "clock.arrow.circlepath", tint: .blue, size: 34)
+                    VStack(alignment: .leading, spacing: 1.5) {
                         Text(L("清理记录"))
                             .font(.title3.weight(.semibold))
                         Text(CleanerFormatters.lastCleanedSummary(config: configStore.config.cleaner))
@@ -1054,7 +1547,7 @@ struct CleanerHistoryView: View {
                     }
                 }
             }
-            .padding(24)
+            .padding(22)
         }
     }
 }
@@ -1070,17 +1563,21 @@ struct CleanerSettingsView: View {
     var body: some View {
         ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 18) {
-                HStack {
-                    Text(L("白名单与设置"))
-                        .font(.title3.weight(.semibold))
-                    Spacer()
-                    if !controller.sections.isEmpty {
-                        Button(L("返回清理列表")) {
-                            controller.returnToCategoryList()
-                        }
-                        .controlSize(.small)
-                        .nativeButtonHover()
+                HStack(spacing: 12) {
+                    IconBadge(symbol: "shield.lefthalf.filled", tint: .mint, size: 34)
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text(L("白名单与设置"))
+                            .font(.title3.weight(.semibold))
+                        Text(L("管理 Mole 引擎路径、安全删除策略与受保护白名单"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
                     }
+                    Spacer()
+                    Button(L("查看运行日志")) {
+                        controller.isLogSheetPresented = true
+                    }
+                    .controlSize(.small)
+                    .nativeButtonHover()
                 }
 
                 SettingsCard(title: L("Mole 工具状态")) {
@@ -1098,7 +1595,7 @@ struct CleanerSettingsView: View {
                                 }
                                 .controlSize(.small)
                                 .nativeButtonHover()
-                                .disabled(controller.isBusy)
+                                .disabled(controller.updatingMole)
 
                                 Button(L("重新检测")) {
                                     controller.probeMole(customPath: config.customMolePath)
@@ -1287,57 +1784,7 @@ struct CleanerSettingsView: View {
                     }
                 }
             }
-            .padding(24)
-        }
-    }
-}
-
-// MARK: - 终端日志
-
-struct CleanerTerminalLogView: View {
-    @ObservedObject var controller: CleanerController
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text(L("Mole 终端日志"))
-                    .font(.title3.weight(.semibold))
-                Spacer()
-                Button(L("复制日志")) {
-                    controller.copyTerminalLog()
-                }
-                .controlSize(.small)
-                .nativeButtonHover()
-
-                Button(L("清空")) {
-                    controller.clearTerminalLog()
-                    controller.selectSidebar(.module(.clean))
-                }
-                .controlSize(.small)
-                .nativeButtonHover()
-
-                if !controller.sections.isEmpty {
-                    Button(L("返回清理列表")) {
-                        controller.returnToCategoryList()
-                    }
-                    .controlSize(.small)
-                    .nativeButtonHover()
-                }
-            }
-            .padding(.horizontal, 24)
-            .padding(.top, 22)
-
-            SettingsCard {
-                ScrollView {
-                    Text(verbatim: controller.moleLiveLog)
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
-                        .padding(14)
-                }
-            }
-            .padding(.horizontal, 24)
-            .padding(.bottom, 24)
+            .padding(22)
         }
     }
 }

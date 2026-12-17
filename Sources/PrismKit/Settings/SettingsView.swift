@@ -186,6 +186,11 @@ struct SettingsView: View {
                 translationCaptureShortcut: $configStore.config.translation.captureShortcut,
                 otherShortcuts: { configStore.config.otherGlobalShortcuts(excluding: $0) }
             )
+        case .recording:
+            RecordingSettingsView(
+                recording: $configStore.config.recording,
+                otherShortcuts: { configStore.config.otherGlobalShortcuts(excluding: $0) }
+            )
         case .clipboard:
             let clipboard = clipboardProvider()
             ClipboardSettingsView(
@@ -229,7 +234,18 @@ struct SettingsView: View {
                 monitor: PerformanceMonitor.shared,
                 menuBarIconHidden: $configStore.config.general.hideMenuBarIcon,
                 cleanerEnabled: configStore.config.cleaner.enabled,
+                statusTrioConfig: $configStore.config.statusTrio,
                 onOpenCleanerSettings: { selection.reveal(.cleanerEnabled, in: .cleaner) },
+                onOpenStatusTrioSettings: { selection.tab = .statusTrio },
+                windowVisible: selection.windowVisible
+            )
+        case .statusTrio:
+            StatusTrioSettingsView(
+                config: $configStore.config.statusTrio,
+                service: StatusTrioService.shared,
+                menuBarIconHidden: $configStore.config.general.hideMenuBarIcon,
+                performanceConfig: configStore.config.performance,
+                onOpenPerformanceSettings: { selection.tab = .performance },
                 windowVisible: selection.windowVisible
             )
         case .cleaner:

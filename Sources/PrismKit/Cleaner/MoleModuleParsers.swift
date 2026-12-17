@@ -39,6 +39,55 @@ enum MoleModuleParsers {
         return std
     }
 
+    /// 过滤终端纯旋转动画帧，避免扫描时刷屏重绘。
+    static func isSpinnerOnlyChunk(_ chunk: String) -> Bool {
+        let spinnerChars = CharacterSet(charactersIn: "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⠖⠲⠴⠦")
+        let cleaned = MoleOutputParser.stripANSI(chunk)
+        let lines = cleaned.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return true }
+        for line in lines {
+            guard let firstScalar = line.unicodeScalars.first, spinnerChars.contains(firstScalar) else {
+                return false
+            }
+            let lower = line.lowercased()
+            if !(lower.contains("scanning") || lower.contains("calculating") || lower.contains("analyzing")) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// 从 `mo clean --dry-run` 流式输出中提取实时扫描提示与累计发现字节数增量。
+    static func parseCleanStreamUpdate(_ chunk: String) -> (sectionHint: String?, discoveredBytesDelta: Int64) {
+        let cleaned = MoleOutputParser.stripANSI(chunk)
+        var hint: String?
+        var delta: Int64 = 0
+
+        for rawLine in cleaned.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+
+            if line.hasPrefix("➤") {
+                let text = line.dropFirst(1).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty {
+                    hint = String(text.prefix(80))
+                }
+                continue
+            }
+            if line.hasPrefix("○") && line.lowercased().contains("dry") {
+                if let bytes = MoleOutputParser.parseFirstByteSize(line), bytes > 0 {
+                    delta += bytes
+                }
+            }
+        }
+        if hint == nil {
+            hint = parseCleanProgressHint(chunk)
+        }
+        return (hint, delta)
+    }
+
     /// 从 `mo clean --dry-run` 流式输出中提取实时扫描提示。
     static func parseCleanProgressHint(_ chunk: String) -> String? {
         let cleaned = MoleOutputParser.stripANSI(chunk)

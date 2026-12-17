@@ -34,6 +34,13 @@ final class LongCaptureEditor: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            canvas.toolbar.dismissHoverTooltip()
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
     override func layout() {
         super.layout()
         canvas.toolbar.fit(within: bounds.width - 12)
@@ -45,9 +52,14 @@ final class LongCaptureEditor: NSView {
         scroller.frame = CGRect(x: 0, y: bottom, width: bounds.width, height: max(1, canvas.toolbar.frame.minY - 8 - bottom))
     }
 
-    private func goBack() { if !rendering { onBack() } }
+    private func goBack() {
+        guard !rendering else { return }
+        canvas.toolbar.dismissHoverTooltip()
+        onBack()
+    }
     private func applyMarks() {
         guard !rendering, !canvas.isPlacingPolygonMark, canvas.finishText(commit: true) else { return }
+        canvas.toolbar.dismissHoverTooltip()
         canvas.finishPolyline()
         onDone(canvas.annotations)
     }
@@ -55,8 +67,11 @@ final class LongCaptureEditor: NSView {
     func setRendering(_ busy: Bool) {
         rendering = busy
         footer.rootView.rendering = busy
-        if busy, window?.firstResponder === canvas {
-            window?.makeFirstResponder(nil)
+        if busy {
+            canvas.toolbar.dismissHoverTooltip()
+            if window?.firstResponder === canvas {
+                window?.makeFirstResponder(nil)
+            }
         }
         canvas.isHidden = busy
         canvas.toolbar.isHidden = busy

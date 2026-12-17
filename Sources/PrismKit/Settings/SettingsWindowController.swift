@@ -45,6 +45,11 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         show(tab: .clipboard, at: pointer)
     }
 
+    func show(tab: SettingsTab, reveal item: SettingsItem.ID, at pointer: CGPoint = NSEvent.mouseLocation) {
+        show(tab: tab, at: pointer)
+        selection.reveal(item, in: tab)
+    }
+
     func show(tab: SettingsTab? = nil, at pointer: CGPoint = NSEvent.mouseLocation) {
         state.refreshLoginItem()
         if let tab { selection.tab = tab }

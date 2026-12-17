@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+import AppKit
 import Foundation
 
 enum CleanerPlatform {
@@ -17,52 +18,197 @@ enum CleanerPlatform {
     }
 }
 
-enum CleanerModule: String, CaseIterable, Identifiable, Hashable, Sendable {
-    case clean
-    case uninstall
-    case installer
-    case purge
-    case analyze
-    case optimize
-    case slim
+enum CleanerModuleGroup: String, CaseIterable, Identifiable, Sendable {
+    case cleanup
+    case apps
+    case utilities
 
     var id: Self { self }
 
     var title: String {
         switch self {
-        case .clean: L("垃圾与缓存清理")
-        case .uninstall: L("应用彻底卸载")
-        case .installer: L("旧安装包清理")
-        case .purge: L("项目构建产物")
-        case .analyze: L("磁盘空间分析")
-        case .optimize: L("系统维护优化")
-        case .slim: L("通用应用瘦身")
+        case .cleanup: L("清理")
+        case .apps: L("应用")
+        case .utilities: L("工具")
+        }
+    }
+
+    var modules: [CleanerModule] {
+        switch self {
+        case .cleanup: [.clean, .devCache, .chat, .largeFiles, .purge, .installer]
+        case .apps: [.uninstall, .slim]
+        case .utilities: [.analyze, .optimize]
+        }
+    }
+}
+
+enum CleanerModule: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case clean
+    case devCache
+    case chat
+    case largeFiles
+    case purge
+    case installer
+    case uninstall
+    case slim
+    case analyze
+    case optimize
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .clean: L("系统垃圾")
+        case .devCache: L("语言缓存")
+        case .chat: L("聊天清理")
+        case .largeFiles: L("大文件")
+        case .purge: L("构建产物")
+        case .installer: L("旧安装包")
+        case .uninstall: L("应用卸载")
+        case .slim: L("应用瘦身")
+        case .analyze: L("空间透镜")
+        case .optimize: L("系统维护")
         }
     }
 
     var subtitle: String {
         switch self {
         case .clean: L("清理系统缓存、应用日志与浏览器缓存")
-        case .uninstall: L("卸载应用及关联缓存与配置")
-        case .installer: L("清理下载或桌面遗留的安装包")
+        case .devCache: L("清理 Rust、Go、Node.js、Python、Swift、Java 等编程语言缓存")
+        case .chat: L("清理微信、企业微信、QQ、钉钉、飞书与 Telegram 缓存与媒体（不动聊天数据库）")
+        case .largeFiles: L("按体积与类型定位主目录下长期占空间的大文件")
         case .purge: L("清理代码项目构建缓存（node_modules、.build 等）")
+        case .installer: L("清理下载或桌面遗留的安装包")
+        case .uninstall: L("卸载应用及关联缓存与配置")
+        case .slim: L("移除通用应用中的 Intel 代码以节省空间")
         case .analyze: L("查看磁盘占用排行，定位大文件")
         case .optimize: L("刷新系统缓存、DNS 与修复偏好配置")
-        case .slim: L("移除通用应用中的 Intel 代码以节省空间")
         }
     }
 
     var symbol: String {
         switch self {
         case .clean: "bubbles.and.sparkles.fill"
-        case .uninstall: "trash.square.fill"
-        case .installer: "shippingbox.and.arrow.backward.fill"
+        case .devCache: "chevron.left.forwardslash.chevron.right"
+        case .chat: "bubble.left.and.bubble.right.fill"
+        case .largeFiles: "doc.zipper"
         case .purge: "hammer.fill"
+        case .installer: "shippingbox.and.arrow.backward.fill"
+        case .uninstall: "trash.square.fill"
+        case .slim: "arrow.down.right.and.arrow.up.left"
         case .analyze: "chart.pie.fill"
         case .optimize: "wand.and.stars"
-        case .slim: "arrow.down.right.and.arrow.up.left"
         }
     }
+}
+
+enum CleanerTaskSlot: String, Hashable, Sendable {
+    case installMole
+    case updateMole
+    case clean
+    case cleanSystem
+    case devCache
+    case chat
+    case largeFiles
+    case worktree
+    case leftover
+    case uninstallList
+    case uninstallPlan
+    case uninstallClean
+    case installer
+    case purge
+    case analyze
+    case optimize
+    case slim
+    case history
+    case smartClean
+}
+
+enum CleanerUninstallTab: String, CaseIterable, Identifiable, Sendable {
+    case installed
+    case leftovers
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .installed: L("已安装应用")
+        case .leftovers: L("卸载残留")
+        }
+    }
+}
+
+enum CleanerPurgeTab: String, CaseIterable, Identifiable, Sendable {
+    case artifacts
+    case worktrees
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .artifacts: L("构建产物")
+        case .worktrees: "Git Worktree"
+        }
+    }
+}
+
+enum CleanerChatPhase: Equatable {
+    case idle
+    case scanning
+    case ready
+    case cleaning(currentTarget: String, completed: Int, total: Int, freedBytes: Int64)
+    case completed(CleanerRunReport)
+}
+
+enum CleanerLargeFilesPhase: Equatable {
+    case idle
+    case scanning
+    case ready
+    case cleaning(currentTarget: String, completed: Int, total: Int, freedBytes: Int64)
+    case completed(CleanerRunReport)
+}
+
+enum CleanerDevCachePhase: Equatable {
+    case idle
+    case scanning
+    case ready
+    case cleaning(currentTarget: String, completed: Int, total: Int, freedBytes: Int64)
+    case completed(CleanerRunReport)
+}
+
+enum CleanerSmartScanPhase: Equatable {
+    case idle
+    case scanning
+    case ready
+    case cleaning(currentTarget: String, completed: Int, total: Int, freedBytes: Int64)
+    case completed(CleanerRunReport)
+}
+
+enum CleanerSubScanState: Equatable, Sendable {
+    case idle
+    case scanning
+    case done
+    case failed(String)
+}
+
+struct CleanerCleanSelectionStats: Equatable, Sendable {
+    let selectedCount: Int
+    let selectedNetBytes: Int64
+    let coveredIDs: Set<String>
+    let activePreset: CleanerSelectionPreset?
+    let sectionSelectedCount: [String: Int]
+    let sectionSelectedBytes: [String: Int64]
+    let includesTrashItems: Bool
+
+    static let empty = CleanerCleanSelectionStats(
+        selectedCount: 0,
+        selectedNetBytes: 0,
+        coveredIDs: [],
+        activePreset: nil,
+        sectionSelectedCount: [:],
+        sectionSelectedBytes: [:],
+        includesTrashItems: false
+    )
 }
 
 enum CleanerCleanSortOrder: String, CaseIterable, Identifiable, Sendable {
@@ -229,7 +375,18 @@ struct MolePreviewItem: Identifiable, Equatable, Sendable {
 
 enum CleanerByteCalculator {
     static func standardizedPath(_ path: String) -> String {
-        var result = URL(fileURLWithPath: path).standardizedFileURL.path
+        var result: String
+        if path.hasPrefix("/"),
+           !path.contains("/./"),
+           !path.contains("/../"),
+           !path.hasSuffix("/."),
+           !path.hasSuffix("/.."),
+           !path.contains("//")
+        {
+            result = path
+        } else {
+            result = URL(fileURLWithPath: path).standardizedFileURL.path
+        }
         while result.count > 1, result.hasSuffix("/") {
             result.removeLast()
         }
@@ -247,25 +404,35 @@ enum CleanerByteCalculator {
     }
 
     static func coveredItemIDs(in items: [MolePreviewItem]) -> Set<String> {
-        let withPaths: [(item: MolePreviewItem, path: String)] = items
-            .compactMap { item in
-                guard let path = item.path else { return nil }
-                return (item, standardizedPath(path))
-            }
-            .sorted { lhs, rhs in
-                if lhs.path.count != rhs.path.count {
-                    return lhs.path.count < rhs.path.count
+        var entries: [(id: String, components: [Substring], pathCount: Int)] = []
+        entries.reserveCapacity(items.count)
+        for item in items {
+            guard let path = item.path else { continue }
+            let std = standardizedPath(path)
+            entries.append((item.id, std.split(separator: "/"), std.count))
+        }
+        guard entries.count > 1 else { return [] }
+
+        entries.sort { lhs, rhs in
+            let common = min(lhs.components.count, rhs.components.count)
+            for i in 0..<common {
+                if lhs.components[i] != rhs.components[i] {
+                    return lhs.components[i] < rhs.components[i]
                 }
-                return lhs.path < rhs.path
             }
+            if lhs.components.count != rhs.components.count {
+                return lhs.components.count < rhs.components.count
+            }
+            return lhs.id < rhs.id
+        }
 
         var covered: Set<String> = []
-        var ancestors: [String] = []
-        for entry in withPaths {
-            if ancestors.contains(where: { entry.path == $0 || entry.path.hasPrefix($0 + "/") }) {
-                covered.insert(entry.item.id)
+        var activeRoot: [Substring]?
+        for entry in entries {
+            if let root = activeRoot, entry.components.starts(with: root) {
+                covered.insert(entry.id)
             } else {
-                ancestors.append(entry.path)
+                activeRoot = entry.components
             }
         }
         return covered
@@ -476,8 +643,22 @@ struct MolePreviewResult: Equatable, Sendable {
     let estimatedTotalBytes: Int64
     let rawOutput: String
     let skippedSystemCount: Int
+    let sections: [MolePreviewSection]
 
-    var sections: [MolePreviewSection] {
+    init(
+        items: [MolePreviewItem],
+        estimatedTotalBytes: Int64,
+        rawOutput: String,
+        skippedSystemCount: Int
+    ) {
+        self.items = items
+        self.estimatedTotalBytes = estimatedTotalBytes
+        self.rawOutput = rawOutput
+        self.skippedSystemCount = skippedSystemCount
+        self.sections = Self.buildSections(from: items)
+    }
+
+    private static func buildSections(from items: [MolePreviewItem]) -> [MolePreviewSection] {
         var order: [String] = []
         var grouped: [String: [MolePreviewItem]] = [:]
         for item in items {
@@ -560,6 +741,63 @@ struct MoleInstallerItem: Identifiable, Equatable, Sendable {
     let modifiedAt: Date?
 }
 
+enum ProjectArtifactEcosystem: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case rust
+    case swift
+    case nodejs
+    case python
+    case jvm
+    case flutter
+    case cpp
+    case zig
+    case dotnet
+    case php
+    case elixir
+    case haskell
+    case game
+    case other
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .rust: "Rust"
+        case .swift: "Swift / Apple"
+        case .nodejs: "Node.js"
+        case .python: "Python"
+        case .jvm: "Java / JVM"
+        case .flutter: "Flutter / Dart"
+        case .cpp: "C / C++"
+        case .zig: "Zig"
+        case .dotnet: ".NET"
+        case .php: "PHP"
+        case .elixir: "Elixir"
+        case .haskell: "Haskell"
+        case .game: "Unity / Godot"
+        case .other: L("其他")
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .rust: "gearshape.2.fill"
+        case .swift: "hammer.fill"
+        case .nodejs: "cube.box.fill"
+        case .python: "terminal.fill"
+        case .jvm: "cup.and.saucer.fill"
+        case .flutter: "sparkles.rectangle.stack.fill"
+        case .cpp: "cpu.fill"
+        case .zig: "bolt.fill"
+        case .dotnet: "shippingbox.fill"
+        case .php: "globe"
+        case .elixir: "flame.fill"
+        case .haskell: "function"
+        case .game: "gamecontroller.fill"
+        case .other: "folder.fill"
+        }
+    }
+}
+
 struct MolePurgeItem: Identifiable, Equatable, Sendable {
     let id: String
     let projectName: String
@@ -569,6 +807,37 @@ struct MolePurgeItem: Identifiable, Equatable, Sendable {
     let sizeText: String
     let estimatedBytes: Int64
     let modifiedAt: Date?
+    let ecosystem: ProjectArtifactEcosystem
+    let isWorktree: Bool
+
+    init(
+        id: String,
+        projectName: String,
+        artifactKind: String,
+        displayPath: String,
+        path: String,
+        sizeText: String,
+        estimatedBytes: Int64,
+        modifiedAt: Date?,
+        ecosystem: ProjectArtifactEcosystem = .other,
+        isWorktree: Bool = false
+    ) {
+        self.id = id
+        self.projectName = projectName
+        self.artifactKind = artifactKind
+        self.displayPath = displayPath
+        self.path = path
+        self.sizeText = sizeText
+        self.estimatedBytes = estimatedBytes
+        self.modifiedAt = modifiedAt
+        self.ecosystem = ecosystem
+        self.isWorktree = isWorktree
+    }
+
+    var ageDays: Int? {
+        guard let modifiedAt else { return nil }
+        return Int(max(0, Date().timeIntervalSince(modifiedAt)) / 86_400)
+    }
 }
 
 struct MoleAnalyzeEntry: Identifiable, Codable, Equatable, Sendable {
@@ -708,5 +977,112 @@ enum CleanerByteFormatter {
     static func format(_ bytes: Int64) -> String {
         guard bytes >= 0 else { return "—" }
         return formatter.withLock { $0.string(fromByteCount: bytes) }
+    }
+}
+
+@MainActor
+final class CleanerAppIconCache {
+    static let shared = CleanerAppIconCache()
+
+    private let cache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 160
+        return c
+    }()
+
+    private init() {}
+
+    func icon(forPath path: String) -> NSImage {
+        let key = path as NSString
+        if let cached = cache.object(forKey: key) {
+            return cached
+        }
+        let raw = NSWorkspace.shared.icon(forFile: path)
+        let copy = (raw.copy() as? NSImage) ?? raw
+        copy.size = NSSize(width: 64, height: 64)
+        cache.setObject(copy, forKey: key)
+        return copy
+    }
+
+    func clear() {
+        cache.removeAllObjects()
+    }
+}
+
+enum FastAppEnumerator {
+    static func defaultDirectories(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [URL] {
+        [
+            URL(fileURLWithPath: "/Applications", isDirectory: true),
+            homeDirectory.appendingPathComponent("Applications", isDirectory: true),
+            URL(fileURLWithPath: "/Library/Input Methods", isDirectory: true),
+        ]
+    }
+
+    static func scan(
+        appDirectories: [URL]? = nil,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [MoleInstalledApp] {
+        let dirs = appDirectories ?? defaultDirectories(homeDirectory: homeDirectory)
+        let fm = FileManager.default
+        var seenPaths: Set<String> = []
+        var apps: [MoleInstalledApp] = []
+
+        for dir in dirs {
+            guard let contents = try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+
+            for url in contents where url.pathExtension.lowercased() == "app" {
+                let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                guard values?.isDirectory == true, values?.isSymbolicLink != true else { continue }
+
+                let stdPath = CleanerByteCalculator.standardizedPath(url.path)
+                let lowerLeaf = url.lastPathComponent.lowercased()
+                if ["prismkit.app", "macshun.app", "winshun.app"].contains(lowerLeaf) {
+                    continue
+                }
+
+                let stem = url.deletingPathExtension().lastPathComponent
+                let infoURL = url.appendingPathComponent("Contents/Info.plist", isDirectory: false)
+                var displayName = stem
+                var bundleID = "unknown"
+
+                if let data = try? Data(contentsOf: infoURL),
+                   let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any]
+                {
+                    if let id = plist["CFBundleIdentifier"] as? String, !id.isEmpty {
+                        bundleID = id
+                    }
+                    if let display = plist["CFBundleDisplayName"] as? String, !display.isEmpty {
+                        displayName = display
+                    } else if let name = plist["CFBundleName"] as? String, !name.isEmpty {
+                        displayName = name
+                    }
+                }
+
+                let lowerBundle = bundleID.lowercased()
+                if lowerBundle == "io.github.lingcore.winshun" || lowerBundle.hasPrefix("com.apple.") {
+                    continue
+                }
+                guard seenPaths.insert(stdPath).inserted else { continue }
+
+                apps.append(MoleInstalledApp(
+                    name: displayName,
+                    bundleID: bundleID,
+                    source: "App",
+                    uninstallName: stem,
+                    path: stdPath,
+                    sizeText: "--"
+                ))
+            }
+        }
+
+        return apps.sorted { lhs, rhs in
+            lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }
     }
 }

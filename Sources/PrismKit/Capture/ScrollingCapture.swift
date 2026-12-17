@@ -216,6 +216,7 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
         panel.contentMinSize = CGSize(width: min(size.width, 460), height: min(size.height, 220))
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
+        panel.allowsToolTipsWhenApplicationIsInactive = true
         panel.level = .floating
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         panel.delegate = self

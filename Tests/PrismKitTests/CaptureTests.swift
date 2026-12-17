@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 import AppKit
+import CoreImage
 import Testing
 @testable import PrismKit
 
@@ -17,6 +18,20 @@ func captureTestPhoto(width: Int, height: Int, points: CGSize) throws -> Capture
 
 @Suite("截图")
 struct CaptureTests {
+    @MainActor
+    private func toolbarButtons(_ toolbar: CaptureToolbar) -> [NSButton] {
+        toolbar.subviews.compactMap { $0 as? NSButton }
+    }
+
+    @MainActor
+    private func visibleToolbarButtons(_ toolbar: CaptureToolbar) -> [NSButton] {
+        toolbarButtons(toolbar).filter { !$0.isHidden }
+    }
+
+    @MainActor
+    private func toolbarButton(_ toolbar: CaptureToolbar, label: String) throws -> NSButton {
+        try #require(toolbarButtons(toolbar).first { $0.accessibilityLabel() == label })
+    }
     @Test func windowsOnLeftAndAbovePrimary() throws {
         let window = CGRect(x: -500, y: -100, width: 520, height: 160)
         let leftScreen = CGRect(x: -800, y: -180, width: 800, height: 500)
@@ -158,11 +173,19 @@ struct CaptureTests {
             #expect(canvas.selection?.width == 340 && canvas.selection?.height == 230)
             let toolbar = try #require(canvas.subviews.compactMap { $0 as? CaptureToolbar }.first)
             toolbar.layoutSubtreeIfNeeded()
-            let buttons = toolbar.subviews.compactMap { $0 as? NSButton }.filter { !$0.isHidden }
-            #expect(buttons.count == CaptureMark.Kind.allCases.count + 17 && canvas.bounds.contains(toolbar.frame))
-            #expect(buttons.contains { $0.accessibilityLabel() == CaptureMark.Kind.ellipse.title })
-            for button in buttons { #expect(button.frame.width >= 26 && button.accessibilityLabel() != nil) }
-            let redact = try #require(buttons.first { $0.accessibilityLabel() == CaptureMark.Kind.cover.title })
+            let buttons = visibleToolbarButtons(toolbar)
+            #expect(toolbar.visibleCardFrames.count == 1 && canvas.bounds.contains(toolbar.frame))
+            #expect(buttons.count == 13 && Set(buttons.map(\.frame.minY)).count == 1)
+            #expect(!buttons.contains { $0.accessibilityLabel() == CaptureMark.Kind.ellipse.title })
+            #expect(!buttons.contains { $0.accessibilityLabel() == CaptureMode.record.title })
+            for button in buttons {
+                #expect(button.frame.width >= 26 && button.accessibilityLabel() != nil && button.toolTip == nil)
+            }
+            let privacyGroup = try toolbarButton(toolbar, label: L("遮挡与打码"))
+            privacyGroup.performClick(nil)
+            toolbar.layoutSubtreeIfNeeded()
+            #expect(toolbar.visibleCardFrames.count == 2)
+            let redact = try #require(visibleToolbarButtons(toolbar).first { $0.accessibilityLabel() == CaptureMark.Kind.cover.title })
             redact.performClick(nil)
             try drag(middle, CGPoint(x: middle.x + 30, y: middle.y + 20))
             #expect(canvas.marks.count == 1)
@@ -171,7 +194,7 @@ struct CaptureTests {
             try key(KeyCode.s, .command)
             // 阶梯回退：第 1 下 Esc 退出当前工具，第 2 下放弃选区回悬停，第 3 下退出截图。
             try key(KeyCode.escape)
-            #expect(cancellations == 0 && canvas.selection != nil)
+            #expect(cancellations == 0 && canvas.selection != nil && toolbar.visibleCardFrames.count == 1)
             try key(KeyCode.returnKey)
             #expect(copies == 1)
             try key(KeyCode.escape)
@@ -204,38 +227,173 @@ struct CaptureTests {
 
     @MainActor @Test func toolbarFeedbackAndCompactLayout() throws {
         _ = NSApplication.shared
-        let panel = NSPanel(contentRect: CGRect(x: -16000, y: -16000, width: 640, height: 160),
+        let panel = NSPanel(contentRect: CGRect(x: -16000, y: -16000, width: 640, height: 200),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        defer { panel.close() }
         let toolbar = CaptureToolbar()
         panel.contentView?.addSubview(toolbar)
-        let buttons = toolbar.subviews.compactMap { $0 as? NSButton }.filter { !$0.isHidden }
+
+        var activeTool: CaptureMark.Kind?
+        var activeStyle: AnnotationStyle?
+        func syncToolbar(canUndo: Bool = false, canRedo: Bool = false, canScroll: Bool = true, hasMarks: Bool = false) {
+            let lineStyle: AnnotationLineStyle? = activeTool?.isLine == true
+                ? AnnotationLineStyle(ends: activeTool == .arrow ? .end : .none)
+                : nil
+            let lineMode: AnnotationLineMode? = activeTool?.isLine == true ? .straight : nil
+            toolbar.update(
+                tool: activeTool,
+                canUndo: canUndo,
+                canRedo: canRedo,
+                canScroll: canScroll,
+                hasMarks: hasMarks,
+                style: activeStyle,
+                lineStyle: lineStyle,
+                lineMode: lineMode,
+                allowsPolyline: activeTool == .line
+            )
+            toolbar.layoutSubtreeIfNeeded()
+        }
+        toolbar.perform = { action in
+            switch action {
+            case .select:
+                activeTool = nil
+                activeStyle = nil
+            case .tool(let kind):
+                activeTool = activeTool == kind ? nil : kind
+                if let activeTool {
+                    switch activeTool {
+                    case .mosaic: activeStyle = .mosaic(AnnotationMosaicStyle())
+                    case .spotlight: activeStyle = .spotlight(AnnotationSpotlightStyle())
+                    case .cover: activeStyle = .fill(.black)
+                    case .text: activeStyle = .lettering(AnnotationLettering(color: .black), text: AnnotationTextFormat())
+                    case .number: activeStyle = .lettering(AnnotationLettering(color: .red), text: nil)
+                    default: activeStyle = .stroke(AnnotationStroke())
+                    }
+                } else {
+                    activeStyle = nil
+                }
+            default:
+                break
+            }
+            syncToolbar()
+        }
+        toolbar.changeStyle = { updated in
+            activeStyle = updated
+            syncToolbar()
+        }
+
+        // 默认主工具条为紧凑单行，二级栏默认隐藏且无录屏按钮。
+        toolbar.fit(within: 640)
+        toolbar.layoutSubtreeIfNeeded()
+        let initialButtons = visibleToolbarButtons(toolbar)
         let fullWidth = toolbar.frame.size
-        #expect(Set(buttons.map { $0.frame.minY }).count == 2)
-        let line = try #require(buttons.first { $0.accessibilityLabel() == CaptureMark.Kind.line.title })
-        let copy = try #require(buttons.first { $0.accessibilityLabel() == L("复制图片（Enter）") })
-        #expect(copy.frame.maxY < line.frame.minY)
-        let betweenRows = toolbar.convert(CGPoint(x: copy.frame.midX, y: (copy.frame.maxY + line.frame.minY) / 2), to: toolbar.superview)
-        #expect(toolbar.hitTest(betweenRows) == nil)
-        toolbar.setPrimaryRowOnTop(false)
-        #expect(line.frame.maxY < copy.frame.minY)
-        toolbar.setPrimaryRowOnTop(true)
-        toolbar.fit(within: 560)
-        #expect(toolbar.frame.width <= 560 && Set(buttons.map { $0.frame.minY }).count == 2)
-        #expect(copy.frame.maxY < line.frame.minY)
-        toolbar.fit(within: 492)
-        #expect(toolbar.frame.width <= 492 && copy.frame.maxY < line.frame.minY)
+        #expect(toolbar.visibleCardFrames.count == 1)
+        #expect(!toolbar.isToolsDrawerOpen)
+        #expect(initialButtons.count == 13 && Set(initialButtons.map(\.frame.minY)).count == 1)
+        #expect(!initialButtons.contains { $0.accessibilityLabel() == CaptureMode.record.title })
+        for (index, button) in initialButtons.enumerated() {
+            #expect(toolbar.bounds.contains(button.frame))
+            #expect(button.toolTip == nil)
+            #expect(initialButtons.dropFirst(index + 1).allSatisfy { !$0.frame.intersects(button.frame) })
+            let center = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: toolbar.superview)
+            #expect(toolbar.hitTest(center) === button)
+        }
         toolbar.fit(within: 340)
         #expect(toolbar.frame.width <= 340 && toolbar.frame.height > fullWidth.height)
-        for (index, button) in buttons.enumerated() {
+        let wrappedPrimary = visibleToolbarButtons(toolbar)
+        for (index, button) in wrappedPrimary.enumerated() {
             #expect(toolbar.bounds.contains(button.frame))
-            #expect(buttons.dropFirst(index + 1).allSatisfy { !$0.frame.intersects(button.frame) })
-            #expect(toolbar.hitTest(button.convert(NSPoint(x: 16, y: 16), to: toolbar.superview)) === button)
+            #expect(wrappedPrimary.dropFirst(index + 1).allSatisfy { !$0.frame.intersects(button.frame) })
         }
         toolbar.fit(within: 640)
         #expect(toolbar.frame.size == fullWidth)
 
-        let arrow = try #require(buttons.first { $0.accessibilityLabel() == CaptureMark.Kind.arrow.title })
-        let undo = try #require(buttons.first { $0.accessibilityLabel() == L("撤销标注") })
+        // 点击未激活的形状组按钮：激活工具并展开二级栏；再次点击则退出标注并收起二级栏。
+        let shapeGroup = try toolbarButton(toolbar, label: L("形状标注"))
+        let copy = try toolbarButton(toolbar, label: L("复制图片"))
+        shapeGroup.performClick(nil)
+        #expect(activeTool == .rectangle && shapeGroup.state == .on)
+        #expect(toolbar.visibleCardFrames.count == 2)
+        let rectSub = try toolbarButton(toolbar, label: CaptureMark.Kind.rectangle.title)
+        let ellipseSub = try toolbarButton(toolbar, label: CaptureMark.Kind.ellipse.title)
+        #expect(!rectSub.isHidden && rectSub.state == .on && !ellipseSub.isHidden)
+        #expect(copy.frame.maxY < rectSub.frame.minY)
+        let defaultCards = toolbar.visibleCardFrames
+        #expect(defaultCards.count == 2 && defaultCards[1].maxY < defaultCards[0].minY)
+        let cardGapPoint = toolbar.convert(CGPoint(x: copy.frame.midX, y: (copy.frame.maxY + rectSub.frame.minY) / 2), to: toolbar.superview)
+        #expect(toolbar.hitTest(cardGapPoint) == nil)
+
+        toolbar.setPrimaryRowOnTop(false)
+        #expect(rectSub.frame.maxY < copy.frame.minY)
+        let flippedCards = toolbar.visibleCardFrames
+        #expect(flippedCards.count == 2 && flippedCards[0].maxY < flippedCards[1].minY)
+        toolbar.setPrimaryRowOnTop(true)
+
+        for width in [CGFloat(560), 492, 340] {
+            toolbar.fit(within: width)
+            #expect(toolbar.frame.width <= width)
+            let visible = visibleToolbarButtons(toolbar)
+            for (index, button) in visible.enumerated() {
+                #expect(toolbar.bounds.contains(button.frame))
+                #expect(visible.dropFirst(index + 1).allSatisfy { !$0.frame.intersects(button.frame) })
+                let center = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: toolbar.superview)
+                #expect(toolbar.hitTest(center) === button)
+            }
+        }
+        toolbar.fit(within: 640)
+
+        shapeGroup.performClick(nil)
+        #expect(activeTool == nil && shapeGroup.state == .off)
+        #expect(toolbar.visibleCardFrames.count == 1 && rectSub.isHidden)
+
+        // 点击遮挡与打码组：打开二级栏显示马赛克/模糊/实心遮挡/辅助打码；再次点击收起。
+        let privacyGroup = try toolbarButton(toolbar, label: L("遮挡与打码"))
+        privacyGroup.performClick(nil)
+        #expect(activeTool == .mosaic && privacyGroup.state == .on && toolbar.visibleCardFrames.count == 2)
+        for label in [L("像素马赛克"), L("高斯模糊"), L("实心遮挡"), L("辅助打码")] {
+            #expect(!(try toolbarButton(toolbar, label: label).isHidden))
+        }
+        privacyGroup.performClick(nil)
+        #expect(activeTool == nil && toolbar.visibleCardFrames.count == 1)
+
+        // 点击更多工具抽屉：在 cards[1] 展示功能胶囊并遵循 CaptureToolCapabilities；切回标注组原地切换二级栏。
+        let drawer = try toolbarButton(toolbar, label: L("更多工具"))
+        drawer.performClick(nil)
+        #expect(toolbar.isToolsDrawerOpen && drawer.state == .on && toolbar.visibleCardFrames.count == 2)
+        let fullDrawerLabels = [
+            L("识别选区文字"), L("截图翻译"), L("识别二维码"), L("长截图"),
+            L("一键抠图（去背景）"), L("美化并复制"), L("像素测量"), L("锚点选区"),
+        ]
+        for label in fullDrawerLabels {
+            #expect(!(try toolbarButton(toolbar, label: label).isHidden))
+        }
+
+        toolbar.capabilities = CaptureToolCapabilities(
+            pin: false, translate: false, barcode: false, redact: false, scroll: false, beautify: true, cutout: false
+        )
+        #expect((try toolbarButton(toolbar, label: L("贴到屏幕"))).isHidden)
+        #expect((try toolbarButton(toolbar, label: L("截图翻译"))).isHidden)
+        #expect((try toolbarButton(toolbar, label: L("识别二维码"))).isHidden)
+        #expect((try toolbarButton(toolbar, label: L("长截图"))).isHidden)
+        #expect((try toolbarButton(toolbar, label: L("一键抠图（去背景）"))).isHidden)
+        #expect(!(try toolbarButton(toolbar, label: L("识别选区文字"))).isHidden)
+        #expect(!(try toolbarButton(toolbar, label: L("美化并复制"))).isHidden)
+        #expect(!(try toolbarButton(toolbar, label: L("像素测量"))).isHidden)
+        #expect(!(try toolbarButton(toolbar, label: L("锚点选区"))).isHidden)
+        toolbar.capabilities = CaptureToolCapabilities()
+
+        let lineGroup = try toolbarButton(toolbar, label: L("线条标注"))
+        lineGroup.performClick(nil)
+        #expect(!toolbar.isToolsDrawerOpen && drawer.state == .off)
+        #expect(activeTool == .arrow && toolbar.visibleCardFrames.count == 2)
+        #expect(!(try toolbarButton(toolbar, label: CaptureMark.Kind.arrow.title).isHidden))
+        #expect(!(try toolbarButton(toolbar, label: CaptureMark.Kind.line.title).isHidden))
+        #expect((try toolbarButton(toolbar, label: L("识别选区文字"))).isHidden)
+
+        // 浅色/深色外观下的悬停、按下、激活与禁用态像素反馈。
+        let arrow = try toolbarButton(toolbar, label: CaptureMark.Kind.arrow.title)
+        let undo = try toolbarButton(toolbar, label: L("撤销标注"))
         func pixels(_ button: NSButton, hover: Bool) throws -> Data {
             let event = try #require(NSEvent.enterExitEvent(with: hover ? .mouseEntered : .mouseExited, location: .zero,
                 modifierFlags: [], timestamp: 1, windowNumber: panel.windowNumber, context: nil, eventNumber: 1,
@@ -247,20 +405,280 @@ struct CaptureTests {
         }
         for look in [NSAppearance.Name.aqua, .darkAqua] {
             panel.appearance = NSAppearance(named: look)
-            toolbar.update(tool: nil, canUndo: false, canRedo: false, canScroll: true, hasMarks: false)
-            let idle = try pixels(arrow, hover: false)
-            let hover = try pixels(arrow, hover: true)
+            activeTool = nil
+            activeStyle = nil
+            syncToolbar()
+            let idle = try pixels(lineGroup, hover: false)
+            let hover = try pixels(lineGroup, hover: true)
             #expect(hover != idle)
-            arrow.highlight(true)
-            #expect(try pixels(arrow, hover: true) != hover)
-            arrow.highlight(false)
-            #expect(try pixels(arrow, hover: false) == idle)
-            toolbar.update(tool: .arrow, canUndo: false, canRedo: false, canScroll: true, hasMarks: false)
-            #expect(try pixels(arrow, hover: false) != idle && arrow.state == .on)
+            lineGroup.highlight(true)
+            #expect(try pixels(lineGroup, hover: true) != hover)
+            lineGroup.highlight(false)
+            #expect(try pixels(lineGroup, hover: false) == idle)
+
+            activeTool = .arrow
+            activeStyle = .stroke(AnnotationStroke())
+            syncToolbar()
+            #expect(try pixels(lineGroup, hover: false) != idle && lineGroup.state == .on)
+            #expect(!arrow.isHidden && arrow.state == .on)
             let disabled = try pixels(undo, hover: false)
             #expect(!undo.isEnabled)
             #expect(try pixels(undo, hover: true) == disabled)
         }
+    }
+
+    @MainActor @Test func customTooltipBubbleHostsOnNonActivatingPanelAndSupportsDisabledAndInstantSwitch() async throws {
+        _ = NSApplication.shared
+        let panel = NSPanel(
+            contentRect: CGRect(x: -16000, y: -16000, width: 640, height: 220),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isReleasedWhenClosed = false
+        defer { panel.close() }
+
+        let toolbar = CaptureToolbar()
+        let contentView = try #require(panel.contentView)
+        contentView.addSubview(toolbar)
+        toolbar.update(tool: nil, canUndo: false, canRedo: false, canScroll: false, hasMarks: true)
+        toolbar.fit(within: 640)
+        toolbar.setFrameOrigin(CGPoint(x: 16, y: 20))
+        contentView.layoutSubtreeIfNeeded()
+
+        for button in visibleToolbarButtons(toolbar) {
+            #expect(button.toolTip == nil)
+            if let hoverButton = button as? CaptureHoverButton, hoverButton.tooltipInfo != nil {
+                hoverButton.toolTip = "native-tooltip-should-be-ignored"
+                #expect(hoverButton.toolTip == nil)
+            }
+        }
+
+        func sendEnterExit(_ type: NSEvent.EventType, to button: NSButton) throws {
+            let event = try #require(NSEvent.enterExitEvent(
+                with: type, location: .zero, modifierFlags: [], timestamp: 1,
+                windowNumber: panel.windowNumber, context: nil, eventNumber: 1, trackingNumber: 0, userData: nil
+            ))
+            if type == .mouseEntered { button.mouseEntered(with: event) } else { button.mouseExited(with: event) }
+        }
+
+        let saveButton = try toolbarButton(toolbar, label: L("保存 PNG…"))
+        let undoButton = try toolbarButton(toolbar, label: L("撤销标注"))
+        #expect(!undoButton.isEnabled)
+
+        try sendEnterExit(.mouseEntered, to: saveButton)
+        let host = try #require(CaptureTooltipHost.existing(for: panel))
+        for _ in 0..<50 where !host.isBubbleVisible {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(host.isBubbleVisible)
+        #expect(host.displayedInfo == CaptureTooltipInfo(title: L("保存 PNG…"), shortcut: "⌘S", subtitle: L("⇧⌘S 另存为")))
+        let bubble = try #require(contentView.subviews.compactMap { $0 as? CaptureTooltipBubbleView }.first)
+        #expect(!bubble.isHidden && contentView.bounds.contains(bubble.frame))
+        #expect(bubble.hitTest(CGPoint(x: bubble.bounds.midX, y: bubble.bounds.midY)) == nil)
+
+        // 切到相邻禁用按钮应触发即时切换，并继续展示禁用按钮气泡。
+        try sendEnterExit(.mouseExited, to: saveButton)
+        try sendEnterExit(.mouseEntered, to: undoButton)
+        #expect(host.isBubbleVisible)
+        #expect(host.displayedInfo == CaptureTooltipInfo(title: L("撤销标注"), shortcut: "⌘Z"))
+
+        try sendEnterExit(.mouseExited, to: undoButton)
+        #expect(!host.isBubbleVisible && host.displayedInfo == nil)
+
+        // 打开更多工具抽屉后悬停禁用的“长截图”胶囊，应展示不可用原因副标题；隐藏工具栏时自动收起。
+        let drawer = try toolbarButton(toolbar, label: L("更多工具"))
+        drawer.performClick(nil)
+        toolbar.layoutSubtreeIfNeeded()
+        let scrollPill = try toolbarButton(toolbar, label: L("长截图"))
+        #expect(!scrollPill.isHidden && !scrollPill.isEnabled)
+        try sendEnterExit(.mouseEntered, to: scrollPill)
+        for _ in 0..<50 where !host.isBubbleVisible {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(host.isBubbleVisible)
+        #expect(host.displayedInfo == CaptureTooltipInfo(title: L("长截图"), shortcut: "⌘L", subtitle: L("先撤销标注，再开始长截图")))
+
+        toolbar.isHidden = true
+        #expect(!host.isBubbleVisible && host.displayedInfo == nil)
+    }
+
+    @MainActor @Test func directCaptureModesFlowWithoutToolbar() async throws {
+        _ = NSApplication.shared
+        let size = CGSize(width: 600, height: 180)
+        let frame = CGRect(origin: CGPoint(x: -16800, y: -16000), size: size)
+        let target = CGRect(x: 40, y: 30, width: 220, height: 100)
+        let photo = try captureTestPhoto(width: 1200, height: 360, points: size)
+
+        func makeWindow(for canvas: CaptureCanvas) -> NSPanel {
+            let panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            panel.isReleasedWhenClosed = false
+            panel.contentView = canvas
+            return panel
+        }
+        func mouse(_ type: NSEvent.EventType, _ point: CGPoint, in window: NSWindow) throws -> NSEvent {
+            try #require(NSEvent.mouseEvent(
+                with: type, location: point, modifierFlags: [], timestamp: 1,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+            ))
+        }
+        func drag(_ canvas: CaptureCanvas, from start: CGPoint, to end: CGPoint, in window: NSWindow) throws {
+            canvas.mouseDown(with: try mouse(.leftMouseDown, start, in: window))
+            canvas.mouseDragged(with: try mouse(.leftMouseDragged, end, in: window))
+            canvas.mouseUp(with: try mouse(.leftMouseUp, end, in: window))
+        }
+        func key(_ code: CGKeyCode, _ char: String = "", on canvas: CaptureCanvas, in window: NSWindow) throws {
+            let event = try #require(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 1,
+                windowNumber: window.windowNumber, context: nil,
+                characters: char, charactersIgnoringModifiers: char, isARepeat: false, keyCode: code
+            ))
+            #expect(canvas.handleKey(event))
+        }
+        func hasToolbar(in canvas: CaptureCanvas) -> Bool {
+            canvas.subviews.contains { $0 is CaptureToolbar }
+        }
+
+        // 1. .scroll 直接选区进入长截图（过小选区退回重选，有效选区直接触发，不弹出标注工具栏）。
+        do {
+            let canvas = CaptureCanvas(photo: photo, mode: .scroll, windowRects: [target])
+            let window = makeWindow(for: canvas)
+            defer { window.close() }
+            var scrollStarts = 0, cancels = 0
+            canvas.onScrollCapture = { scrollStarts += 1 }
+            canvas.onCancel = { cancels += 1 }
+
+            try drag(canvas, from: CGPoint(x: 10, y: 10), to: CGPoint(x: 18, y: 18), in: window)
+            #expect(scrollStarts == 0 && canvas.selection == nil && !hasToolbar(in: canvas))
+
+            try drag(canvas, from: CGPoint(x: target.midX, y: target.midY), to: CGPoint(x: target.midX, y: target.midY), in: window)
+            #expect(scrollStarts == 1 && canvas.selection == target && !hasToolbar(in: canvas))
+            try key(KeyCode.escape, "\u{1b}", on: canvas, in: window)
+            #expect(cancels == 1)
+        }
+
+        // 2. .ruler 直接初始化全屏像素测量（不弹出工具栏），支持移动测量、点击固定、撤回与 Esc 退出。
+        do {
+            let canvas = CaptureCanvas(photo: photo, mode: .ruler, windowRects: [target])
+            let window = makeWindow(for: canvas)
+            defer { window.close() }
+            var cancels = 0
+            canvas.onCancel = { cancels += 1 }
+            #expect(canvas.selection == photo.bounds && !hasToolbar(in: canvas))
+            canvas.mouseMoved(with: try mouse(.mouseMoved, CGPoint(x: 120, y: 120), in: window))
+            canvas.mouseDown(with: try mouse(.leftMouseDown, CGPoint(x: 120, y: 120), in: window))
+            #expect(!hasToolbar(in: canvas))
+            try key(KeyCode.backspace, "\u{7f}", on: canvas, in: window)
+            try key(KeyCode.escape, "\u{1b}", on: canvas, in: window)
+            #expect(cancels == 1)
+        }
+
+        // 3. .colorPicker / .barcode / .record 经由 ScreenCaptureController 启动的完整闭环（无工具栏）。
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+        let clipboard = CaptureClipboard(pasteboard: pb)
+        let defaultsSuite = "PrismKitTests.directModes.\(UUID().uuidString)"
+        let colorDefaults = try #require(UserDefaults(suiteName: defaultsSuite))
+        defer { colorDefaults.removePersistentDomain(forName: defaultsSuite) }
+        var pointerLocation = CGPoint(x: frame.minX + 100, y: frame.maxY - 20)
+        var frozenPhoto = photo
+        var frozenTarget = target
+        var recordConfig = RecordingConfig()
+        var pickedRegions: [AreaRecordingRegion] = []
+
+        let controller = ScreenCaptureController(
+            clipboard: clipboard,
+            freeze: { [FrozenScreen(frame: frame, photo: frozenPhoto, windowRects: [frozenTarget])] },
+            mouseLocation: { pointerLocation },
+            colorDefaults: colorDefaults,
+            detectVisualRegions: { _, _ in [] }
+        )
+        controller.recordingConfig = { recordConfig }
+        controller.onRecordRegionPicked = { pickedRegions.append($0) }
+        defer { controller.cancel() }
+
+        func begin(_ mode: CaptureMode) async throws -> NSWindow {
+            controller.start(mode)
+            for _ in 0..<100 {
+                if let panel = NSApp.windows.first(where: {
+                    $0.isVisible && $0.frame == frame && ($0.contentView as? CaptureCanvas)?.mode == mode
+                }) {
+                    return panel
+                }
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            throw CocoaError(.coderValueNotFound)
+        }
+
+        // 3a. .colorPicker：点击立即复制像素色值并退出会话，全程不显示标注工具栏。
+        let pickerPanel = try await begin(.colorPicker)
+        let pickerCanvas = try #require(pickerPanel.contentView as? CaptureCanvas)
+        #expect(pickerCanvas.mode == .colorPicker && !hasToolbar(in: pickerCanvas))
+        let clickPoint = CGPoint(x: 100, y: size.height - 20)
+        pickerPanel.sendEvent(try mouse(.leftMouseDown, clickPoint, in: pickerPanel))
+        pickerPanel.sendEvent(try mouse(.leftMouseUp, clickPoint, in: pickerPanel))
+        #expect(!pickerPanel.isVisible && !hasToolbar(in: pickerCanvas))
+        #expect(pb.string(forType: .string) == "#0000FF")
+
+        // 3b. .barcode：框选二维码区域后自动识别并复制文本载荷，全程无工具栏。
+        let qrPayload = "PRISM-BARCODE-OK"
+        let qrFilter = try #require(CIFilter(name: "CIQRCodeGenerator"))
+        qrFilter.setValue(Data(qrPayload.utf8), forKey: "inputMessage")
+        qrFilter.setValue("M", forKey: "inputCorrectionLevel")
+        let qrRaw = try #require(qrFilter.outputImage).transformed(by: CGAffineTransform(scaleX: 4, y: 4))
+        let qrCG = try #require(CIContext().createCGImage(qrRaw, from: qrRaw.extent))
+        let sheetCtx = try #require(CGContext(
+            data: nil, width: 600, height: 180, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        sheetCtx.setFillColor(CGColor(gray: 1, alpha: 1))
+        sheetCtx.fill(CGRect(origin: .zero, size: size))
+        sheetCtx.interpolationQuality = .none
+        let qrRect = CGRect(x: 80, y: 36, width: CGFloat(qrCG.width), height: CGFloat(qrCG.height))
+        sheetCtx.draw(qrCG, in: qrRect)
+        frozenPhoto = CaptureImage(image: try #require(sheetCtx.makeImage()), size: size)
+        frozenTarget = qrRect.insetBy(dx: -24, dy: -24)
+
+        pb.clearContents()
+        let barcodePanel = try await begin(.barcode)
+        let barcodeCanvas = try #require(barcodePanel.contentView as? CaptureCanvas)
+        #expect(barcodeCanvas.mode == .barcode && !hasToolbar(in: barcodeCanvas))
+        barcodePanel.sendEvent(try mouse(.leftMouseDown, CGPoint(x: frozenTarget.minX, y: frozenTarget.minY), in: barcodePanel))
+        barcodePanel.sendEvent(try mouse(.leftMouseDragged, CGPoint(x: frozenTarget.maxX, y: frozenTarget.maxY), in: barcodePanel))
+        barcodePanel.sendEvent(try mouse(.leftMouseUp, CGPoint(x: frozenTarget.maxX, y: frozenTarget.maxY), in: barcodePanel))
+        #expect(!hasToolbar(in: barcodeCanvas))
+        for _ in 0..<200 where pb.string(forType: .string) == nil {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        #expect(pb.string(forType: .string) == qrPayload && !barcodePanel.isVisible)
+
+        // 3c. .record：空格全屏与选区提交均触发 onRecordRegionPicked 且无工具栏；禁用录屏时忽略启动。
+        frozenPhoto = photo
+        frozenTarget = target
+        pointerLocation = CGPoint(x: frame.midX, y: frame.midY)
+
+        let recordSpacePanel = try await begin(.record)
+        let recordSpaceCanvas = try #require(recordSpacePanel.contentView as? CaptureCanvas)
+        #expect(recordSpaceCanvas.mode == .record && !hasToolbar(in: recordSpaceCanvas))
+        try key(KeyCode.space, " ", on: recordSpaceCanvas, in: recordSpacePanel)
+        #expect(pickedRegions.count == 1 && !recordSpacePanel.isVisible && !hasToolbar(in: recordSpaceCanvas))
+        let fullRegion = try #require(pickedRegions.last)
+        #expect(fullRegion.area == frame && fullRegion.width == 1200 && fullRegion.height == 360)
+
+        let recordAreaPanel = try await begin(.record)
+        let recordAreaCanvas = try #require(recordAreaPanel.contentView as? CaptureCanvas)
+        let targetCenter = CGPoint(x: target.midX, y: target.midY)
+        recordAreaPanel.sendEvent(try mouse(.leftMouseDown, targetCenter, in: recordAreaPanel))
+        recordAreaPanel.sendEvent(try mouse(.leftMouseUp, targetCenter, in: recordAreaPanel))
+        #expect(pickedRegions.count == 2 && !recordAreaPanel.isVisible && !hasToolbar(in: recordAreaCanvas))
+        let areaRegion = try #require(pickedRegions.last)
+        #expect(areaRegion.area == target.offsetBy(dx: frame.minX, dy: frame.minY))
+        #expect(areaRegion.width == Int(target.width * 2) && areaRegion.height == Int(target.height * 2))
+
+        recordConfig.enabled = false
+        controller.start(.record)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(!NSApp.windows.contains { $0.isVisible && $0.frame == frame && ($0.contentView as? CaptureCanvas)?.mode == .record })
     }
 
     /// 通过和菜单相同的 start 入口走完整会话：用示例图和独立剪贴板，不碰用户的数据。
@@ -337,9 +755,7 @@ struct CaptureTests {
         try clickWindow(panel)
         let canvas = try #require(panel.contentView as? CaptureCanvas)
         let toolbar = try #require(canvas.subviews.compactMap { $0 as? CaptureToolbar }.first)
-        let checkmark = try #require(toolbar.subviews.compactMap { $0 as? NSButton }.first {
-            $0.toolTip == L("复制图片（Enter）")
-        })
+        let checkmark = try toolbarButton(toolbar, label: L("复制图片"))
         checkmark.performClick(nil)
         let data = try #require(pb.data(forType: .png))
         let rep = try #require(NSBitmapImageRep(data: data))
@@ -390,9 +806,10 @@ struct CaptureTests {
         let polygonCanvas = try #require(panel.contentView as? CaptureCanvas)
         let vertices = [CGPoint(x: 90, y: 30), CGPoint(x: 350, y: 40), CGPoint(x: 210, y: 140)]
         try clickWindow(panel)
-        let anchors = try #require(polygonCanvas.toolbar.subviews.compactMap { $0 as? NSButton }.first {
-            $0.accessibilityLabel() == L("锚点选区")
-        })
+        let drawerForAnchors = try toolbarButton(polygonCanvas.toolbar, label: L("更多工具"))
+        drawerForAnchors.performClick(nil)
+        let anchors = try toolbarButton(polygonCanvas.toolbar, label: L("锚点选区"))
+        #expect(!anchors.isHidden)
         anchors.performClick(nil)
         try clickWindow(panel, at: vertices[0])
         try press(KeyCode.escape, "\u{1b}", in: panel)
@@ -500,10 +917,15 @@ struct CaptureTests {
         try undoEdit()
         expectShape(edited)
 
-        let scrollButton = try #require(polygonCanvas.toolbar.subviews.compactMap { $0 as? NSButton }.first {
-            $0.toolTip == L("长截图需要矩形选区")
-        })
-        #expect(!scrollButton.isEnabled)
+        let drawerForScroll = try toolbarButton(polygonCanvas.toolbar, label: L("更多工具"))
+        drawerForScroll.performClick(nil)
+        let scrollButton = try toolbarButton(polygonCanvas.toolbar, label: L("长截图"))
+        #expect(!scrollButton.isHidden && !scrollButton.isEnabled)
+        #expect((scrollButton as? CaptureHoverButton)?.tooltipInfo == CaptureTooltipInfo(
+            title: L("长截图"),
+            shortcut: "⌘L",
+            subtitle: L("长截图需要矩形选区")
+        ))
         polygonCanvas.toolbar.perform?(.tool(.polygon))
         for point in [CGPoint(x: 170, y: 90), CGPoint(x: 235, y: 90), CGPoint(x: 214, y: 115)] {
             try clickWindow(panel, at: point)

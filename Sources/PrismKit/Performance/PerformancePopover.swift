@@ -341,6 +341,9 @@ final class PerformancePopoverController {
         model.isPresented = false
         model.expandedSensors = false
         model.expandedListeningPorts = false
+        if model.processSort == .network {
+            model.processSort = .cpu
+        }
         model.needsScrolling = false
         model.measuredContentHeight = 360
         model.resetTransientState()
@@ -368,6 +371,9 @@ final class PerformancePopoverController {
         model.isPresented = false
         model.expandedSensors = false
         model.expandedListeningPorts = false
+        if model.processSort == .network {
+            model.processSort = .cpu
+        }
         model.needsScrolling = false
         model.measuredContentHeight = 360
         model.collapsedBodyHeights.removeAll()

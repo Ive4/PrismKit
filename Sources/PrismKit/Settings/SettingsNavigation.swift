@@ -3,7 +3,7 @@
 import AppKit
 import SwiftUI
 
-/// 侧栏功能分组，按使用场景归纳 13 个设置页。
+/// 侧栏功能分组，按使用场景归纳 15 个设置页。
 enum SettingsGroup: String, CaseIterable, Identifiable {
     case efficiency
     case devices
@@ -21,8 +21,8 @@ enum SettingsGroup: String, CaseIterable, Identifiable {
 
     var tabs: [SettingsTab] {
         switch self {
-        case .efficiency: [.capture, .clipboard, .fileSearch, .translation, .inputSource]
-        case .devices: [.display, .microphone, .performance]
+        case .efficiency: [.capture, .recording, .clipboard, .fileSearch, .translation, .inputSource]
+        case .devices: [.display, .microphone, .performance, .statusTrio]
         case .system: [.cleaner, .keepAwake, .presentationMode, .quitGuard, .general]
         }
     }
@@ -44,23 +44,23 @@ enum ClipboardSettingsSection: String, CaseIterable, Identifiable {
 }
 
 enum SettingsTab: Hashable, CaseIterable, Identifiable {
-    case capture, clipboard, fileSearch, translation, inputSource
-    case display, microphone, performance
+    case capture, recording, clipboard, fileSearch, translation, inputSource
+    case display, microphone, performance, statusTrio
     case cleaner, keepAwake, presentationMode, quitGuard, general
 
     var id: Self { self }
 
     /// 侧栏中的设置页（与分组顺序一致）。
     static let settings: [SettingsTab] = [
-        .capture, .clipboard, .fileSearch, .translation, .inputSource,
-        .display, .microphone, .performance,
+        .capture, .recording, .clipboard, .fileSearch, .translation, .inputSource,
+        .display, .microphone, .performance, .statusTrio,
         .cleaner, .keepAwake, .presentationMode, .quitGuard, .general,
     ]
 
     var group: SettingsGroup {
         switch self {
-        case .capture, .clipboard, .fileSearch, .translation, .inputSource: .efficiency
-        case .display, .microphone, .performance: .devices
+        case .capture, .recording, .clipboard, .fileSearch, .translation, .inputSource: .efficiency
+        case .display, .microphone, .performance, .statusTrio: .devices
         case .cleaner, .keepAwake, .presentationMode, .quitGuard, .general: .system
         }
     }
@@ -69,6 +69,7 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .capture: L("截图")
+        case .recording: L("录屏")
         case .clipboard: L("剪贴板")
         case .fileSearch: L("文件搜索")
         case .translation: L("翻译")
@@ -76,6 +77,7 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
         case .display: L("显示器")
         case .microphone: L("麦克风")
         case .performance: L("监控")
+        case .statusTrio: L("状态三合一")
         case .cleaner: L("系统清理")
         case .keepAwake: L("防休眠")
         case .presentationMode: L("演示模式")
@@ -88,6 +90,7 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
     var headline: String {
         switch self {
         case .capture: L("截图")
+        case .recording: L("录屏与 GIF")
         case .clipboard: L("剪贴板历史")
         case .fileSearch: L("文件搜索")
         case .translation: L("翻译")
@@ -95,6 +98,7 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
         case .display: L("显示器")
         case .microphone: L("麦克风")
         case .performance: L("监控")
+        case .statusTrio: L("状态三合一")
         case .cleaner: L("系统清理")
         case .keepAwake: L("防休眠")
         case .presentationMode: L("演示/会议模式")
@@ -106,6 +110,7 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .capture: "viewfinder"
+        case .recording: "record.circle.fill"
         case .clipboard: "doc.on.clipboard.fill"
         case .fileSearch: "doc.text.magnifyingglass"
         case .translation: "character.book.closed.fill"
@@ -113,6 +118,7 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
         case .display: "display"
         case .microphone: "mic.fill"
         case .performance: "gauge.with.dots.needle.50percent"
+        case .statusTrio: "switch.2"
         case .cleaner: "bubbles.and.sparkles"
         case .keepAwake: "cup.and.saucer.fill"
         case .presentationMode: "person.wave.2.fill"
@@ -124,6 +130,7 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
     var tint: Color {
         switch self {
         case .capture: .blue
+        case .recording: .red
         case .clipboard: .orange
         case .fileSearch: .green
         case .translation: .indigo
@@ -131,6 +138,7 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
         case .display: .teal
         case .microphone: .red
         case .performance: .cyan
+        case .statusTrio: .blue
         case .cleaner: .mint
         case .keepAwake: .brown
         case .presentationMode: .indigo
@@ -144,6 +152,9 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
 enum GlobalShortcutSlot: Hashable {
     case captureImage
     case captureText
+    case captureScroll
+    case captureColorPicker
+    case startRecording
     case togglePins
     case clipboardOpen
     case clipboardPastePlain
@@ -162,6 +173,9 @@ extension AppConfig {
         let entries: [(GlobalShortcutSlot, WinShortcut?)] = [
             (.captureImage, keyboard.captureShortcut),
             (.captureText, keyboard.captureTextShortcut),
+            (.captureScroll, capture.scrollCaptureShortcut),
+            (.captureColorPicker, capture.colorPickerShortcut),
+            (.startRecording, recording.shortcut),
             (.togglePins, capture.togglePinsShortcut),
             (.clipboardOpen, clipboard.openShortcut),
             (.clipboardPastePlain, clipboard.pastePlainShortcut),
@@ -248,6 +262,8 @@ extension Notification.Name {
     static let openTranslation = Notification.Name("PrismKit.openTranslation")
     /// 设置里点击立即截图 / 屏幕取字 / 延时截图
     static let startCapture = Notification.Name("PrismKit.startCapture")
+    /// 设置里点击选择区域录制 / 录制全屏
+    static let startRecording = Notification.Name("PrismKit.startRecording")
     /// 设置里点击打开手机互传
     static let openPhoneShare = Notification.Name("PrismKit.openPhoneShare")
 }

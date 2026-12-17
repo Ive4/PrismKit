@@ -17,6 +17,7 @@ enum SystemCommand: Equatable {
     case clipboardHistory
     case pastePlainText
     case capture(CaptureMode)
+    case startRecording
     case finishScrollingCapture, cancelScrollingCapture
     /// 连按两下 Ctrl：文件搜索（F1）
     case fileSearch
@@ -72,6 +73,11 @@ struct KeyContext {
     var cleanerEnabled: Bool = true
     var openCleanerShortcut: WinShortcut? = nil
     var searchPanelActive = false
+    var recordingEnabled: Bool = true
+    var recordingShortcut: WinShortcut? = nil
+    var scrollCaptureEnabled: Bool = true
+    var scrollCaptureShortcut: WinShortcut? = nil
+    var colorPickerShortcut: WinShortcut? = nil
 }
 
 /// 热键规则。只做判断，不碰系统事件，方便测试。
@@ -100,6 +106,21 @@ struct KeyMapper {
            config.captureShortcut == shortcut || config.captureTextShortcut == shortcut,
            shortcut.canStartCapture(layout: config.layout) {
             return .command(.capture(config.captureShortcut == shortcut ? .image : .text))
+        }
+        if context.captureEnabled && context.scrollCaptureEnabled,
+           let scroll = context.scrollCaptureShortcut,
+           scroll == shortcut, shortcut.canStartCapture(layout: config.layout) {
+            return .command(.capture(.scroll))
+        }
+        if context.captureEnabled,
+           let picker = context.colorPickerShortcut,
+           picker == shortcut, shortcut.canStartCapture(layout: config.layout) {
+            return .command(.capture(.colorPicker))
+        }
+        if context.recordingEnabled,
+           let recording = context.recordingShortcut,
+           recording == shortcut, shortcut.canBeGlobalHotkey(layout: config.layout) {
+            return .command(.startRecording)
         }
         if context.clipboardEnabled {
             if let open = context.clipboardOpenShortcut {

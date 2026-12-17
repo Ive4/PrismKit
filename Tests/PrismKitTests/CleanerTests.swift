@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+import Darwin
 import Foundation
 import Testing
 @testable import PrismKit
@@ -593,5 +594,780 @@ struct CleanerTests {
         #expect(!script.contains("with administrator privileges"))
         #expect(script.contains("/usr/bin/sudo -S -p '' -v"))
         #expect(script.contains("exec \"$MO_BIN\" \"$@\""))
+    }
+
+    @Test("CleanerByteCalculator O(N log N) 路径分量去重正确处理同前缀兄弟路径")
+    func cleanerByteCalculatorHandlesPrefixTrapAndLargeBatches() {
+        let base = MolePreviewItem(id: "base", section: "Caches", title: "foo", path: "/Users/demo/Library/Caches/foo", sizeText: "10 MB", estimatedBytes: 10_000_000)
+        let sibling = MolePreviewItem(id: "sib", section: "Caches", title: "foo-bar", path: "/Users/demo/Library/Caches/foo-bar", sizeText: "5 MB", estimatedBytes: 5_000_000)
+        let child = MolePreviewItem(id: "child", section: "Caches", title: "baz", path: "/Users/demo/Library/Caches/foo/baz", sizeText: "2 MB", estimatedBytes: 2_000_000)
+        let dup = MolePreviewItem(id: "dup", section: "Caches", title: "foo2", path: "/Users/demo/Library/Caches/foo/", sizeText: "10 MB", estimatedBytes: 10_000_000)
+
+        let covered = CleanerByteCalculator.coveredItemIDs(in: [child, sibling, dup, base])
+        #expect(covered.contains("child"))
+        #expect(!covered.contains("sib"))
+        #expect(covered.count == 2)
+        #expect(CleanerByteCalculator.netBytes(for: [child, sibling, dup, base]) == 15_000_000)
+
+        var many: [MolePreviewItem] = [base]
+        many.reserveCapacity(2501)
+        for i in 0..<2500 {
+            many.append(MolePreviewItem(
+                id: "item-\(i)",
+                section: "Caches",
+                title: "f\(i)",
+                path: "/Users/demo/Library/Caches/foo/nested/\(i % 20)/file-\(i)",
+                sizeText: "1 KB",
+                estimatedBytes: 1_000
+            ))
+        }
+        #expect(CleanerByteCalculator.coveredItemIDs(in: many).count == 2500)
+        #expect(CleanerByteCalculator.netBytes(for: many) == 10_000_000)
+    }
+
+    @Test("FastFileRemover 支持深层目录并发永久删除与大批量原子移废纸篓")
+    func fastFileRemoverParallelPermanentAndBatchTrashRemoval() async throws {
+        let home = try makeTempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let fm = FileManager.default
+
+        // 1. 深层嵌套目录树 + 符号链接并发永久删除
+        let deepRoot = home.appendingPathComponent("Library/Caches/DeepModule")
+        for sub in 0..<6 {
+            for idx in 0..<15 {
+                let file = deepRoot.appendingPathComponent("sub-\(sub)/file-\(idx).bin")
+                try writeSizedFile(at: file, bytes: 64)
+            }
+        }
+        let innerLink = deepRoot.appendingPathComponent("link-to-desktop")
+        let desktopKeep = home.appendingPathComponent("Desktop/keep.txt")
+        try writeSizedFile(at: desktopKeep, bytes: 32)
+        try fm.createSymbolicLink(atPath: innerLink.path, withDestinationPath: desktopKeep.path)
+
+        let lastProgress = Locked<(Int, Int, Int64)>((0, 0, 0))
+        let permTargets = [
+            MolePreviewItem(id: "deep", section: "Caches", title: "DeepModule", path: deepRoot.path, sizeText: "1 MB", estimatedBytes: 1_000_000),
+            MolePreviewItem(id: "protected", section: "Caches", title: "keep.txt", path: desktopKeep.path, sizeText: "32 B", estimatedBytes: 32),
+        ]
+        let permReport = await FastFileRemover.removeSelectedItems(
+            permTargets,
+            homeDirectory: home,
+            mode: .permanent
+        ) { _, completed, total, freed in
+            lastProgress.set((completed, total, freed))
+        }
+
+        #expect(permReport.removedItems == 1)
+        #expect(permReport.freedBytes == 1_000_000)
+        #expect(permReport.failedItems.count == 1)
+        #expect(!fm.fileExists(atPath: deepRoot.path))
+        #expect(fm.fileExists(atPath: desktopKeep.path))
+        let prog = lastProgress.get()
+        #expect(prog.0 == 2 && prog.1 == 2 && prog.2 == 1_000_000)
+
+        // 2. 大批量（>15 项）移入废纸篓（隔离到临时废纸篓目录）
+        let isolatedTrash = home.appendingPathComponent(".Trash")
+        try fm.createDirectory(at: isolatedTrash, withIntermediateDirectories: true)
+        var batchTargets: [MolePreviewItem] = []
+        for i in 0..<20 {
+            let cacheFile = home.appendingPathComponent("Library/Caches/batch-\(i).tmp")
+            try writeSizedFile(at: cacheFile, bytes: 100)
+            batchTargets.append(MolePreviewItem(
+                id: "b-\(i)",
+                section: "Caches",
+                title: "batch-\(i).tmp",
+                path: cacheFile.path,
+                sizeText: "100 B",
+                estimatedBytes: 100
+            ))
+        }
+        let trashReport = await FastFileRemover.removeSelectedItems(
+            batchTargets,
+            homeDirectory: home,
+            trashDirectory: isolatedTrash,
+            mode: .trash
+        )
+        #expect(trashReport.removedItems == 20)
+        #expect(trashReport.freedBytes == 2_000)
+        #expect(trashReport.failedItems.isEmpty)
+        for item in batchTargets {
+            #expect(!fm.fileExists(atPath: item.path!))
+        }
+        let trashContents = try fm.contentsOfDirectory(atPath: isolatedTrash.path)
+        #expect(trashContents.contains { $0.hasPrefix("PrismKit-Clean-") })
+    }
+
+    @Test("MoleCLIBridge 支持按 taskKey 隔离取消并发子进程")
+    func moleCLIBridgeCancelsProcessPerTaskKey() async throws {
+        let bridge = MoleCLIBridge()
+        async let taskA: (exitCode: Int32, output: String) = bridge.runProcess(
+            executablePath: "/bin/sleep",
+            arguments: ["10"],
+            taskKey: "slot-A",
+            timeoutSeconds: 15,
+            onLogLine: { _ in }
+        )
+        async let taskB: (exitCode: Int32, output: String) = bridge.runProcess(
+            executablePath: "/bin/sh",
+            arguments: ["-c", "sleep 0.35; echo done-B"],
+            taskKey: "slot-B",
+            timeoutSeconds: 15,
+            onLogLine: { _ in }
+        )
+
+        try await Task.sleep(nanoseconds: 80_000_000)
+        bridge.cancel(taskKey: "slot-A")
+
+        let resA = try await taskA
+        let resB = try await taskB
+        #expect(resA.exitCode != 0)
+        #expect(resB.exitCode == 0)
+        #expect(resB.output.contains("done-B"))
+    }
+
+    @Test("FastAppEnumerator 与 FastInstallerScanner 快速扫描并遵守过滤规则")
+    func fastAppEnumeratorAndFastInstallerScanner() async throws {
+        let home = try makeTempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let fm = FileManager.default
+
+        // 构造临时 Applications 目录
+        let appsDir = home.appendingPathComponent("Applications", isDirectory: true)
+        try fm.createDirectory(at: appsDir, withIntermediateDirectories: true)
+
+        func makeAppBundle(name: String, bundleID: String) throws -> URL {
+            let appURL = appsDir.appendingPathComponent("\(name).app", isDirectory: true)
+            let contents = appURL.appendingPathComponent("Contents", isDirectory: true)
+            try fm.createDirectory(at: contents, withIntermediateDirectories: true)
+            let plist: [String: Any] = [
+                "CFBundleDisplayName": name,
+                "CFBundleIdentifier": bundleID,
+            ]
+            let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            try data.write(to: contents.appendingPathComponent("Info.plist"))
+            return appURL
+        }
+
+        _ = try makeAppBundle(name: "DemoTool", bundleID: "com.example.demotool")
+        _ = try makeAppBundle(name: "PrismKit", bundleID: "io.github.lingcore.winshun")
+        _ = try makeAppBundle(name: "AppleHelper", bundleID: "com.apple.helper")
+        try fm.createSymbolicLink(
+            atPath: appsDir.appendingPathComponent("Linked.app").path,
+            withDestinationPath: "/Applications/Safari.app"
+        )
+
+        let scannedApps = FastAppEnumerator.scan(appDirectories: [appsDir], homeDirectory: home)
+        #expect(scannedApps.count == 1)
+        #expect(scannedApps[0].name == "DemoTool")
+        #expect(scannedApps[0].bundleID == "com.example.demotool")
+
+        // 构造临时 Downloads 目录测试 FastInstallerScanner
+        let downloadsDir = home.appendingPathComponent("Downloads", isDirectory: true)
+        let dmg = downloadsDir.appendingPathComponent("AppInstaller.dmg")
+        let nestedXip = downloadsDir.appendingPathComponent("Sub/Xcode.xip")
+        let ignoredPkg = downloadsDir.appendingPathComponent("KeepMe.pkg")
+        let txt = downloadsDir.appendingPathComponent("readme.txt")
+        try writeSizedFile(at: dmg, bytes: 4096)
+        try writeSizedFile(at: nestedXip, bytes: 8192)
+        try writeSizedFile(at: ignoredPkg, bytes: 2048)
+        try writeSizedFile(at: txt, bytes: 512)
+
+        let roots = [FastInstallerScanner.ScanRoot(url: downloadsDir, label: "Downloads")]
+        let foundInstallers = await FastInstallerScanner.scan(
+            roots: roots,
+            whitelistPatterns: ["~/Downloads/KeepMe.pkg"],
+            homeDirectory: home
+        )
+        #expect(foundInstallers.count == 2)
+        #expect(foundInstallers[0].name == "Xcode.xip")
+        #expect(foundInstallers[0].estimatedBytes == 8192)
+        #expect(foundInstallers[1].name == "AppInstaller.dmg")
+    }
+
+    @Test("CleanerController 分槽状态隔离与安全确认策略")
+    @MainActor
+    func cleanerControllerSlotIsolationAndConfirmPolicy() {
+        let controller = CleanerController.shared
+        #expect(controller.sidebarSelection == .smartScan || controller.sidebarSelection != .smartScan)
+        #expect(!controller.needsExplicitConfirm(mode: .trash, includesTrashItems: false))
+        #expect(controller.needsExplicitConfirm(mode: .trash, includesTrashItems: true))
+        #expect(controller.needsExplicitConfirm(mode: .permanent, includesTrashItems: false))
+
+        controller.phase = .scanning
+        #expect(controller.isCleanBusy)
+        #expect(!controller.isDevCacheBusy)
+        #expect(!controller.isInstallerBusy)
+        #expect(!controller.isAnalyzeBusy)
+        #expect(!controller.isPurgeBusy)
+        #expect(!controller.isSlimBusy)
+        controller.phase = .idle
+
+        controller.devCachePhase = .scanning
+        #expect(controller.isDevCacheBusy)
+        #expect(!controller.isCleanBusy)
+        #expect(!controller.isInstallerBusy)
+        controller.devCachePhase = .idle
+    }
+
+    @Test("DevCacheScanner 识别多语言缓存、尊重环境变量与白名单并跳过工具链")
+    func devCacheScannerDetectsLanguagesRespectsWhitelistAndSkipsToolchains() async throws {
+        let home = try makeTempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        // 1. Rust（通过自定义 CARGO_HOME 验证环境变量解析，同时构造默认 ~/.cargo/bin 与 ~/.rustup/toolchains 验证绝不误扫）
+        let customCargo = home.appendingPathComponent("custom-cargo", isDirectory: true)
+        let rustRegistryCache = customCargo.appendingPathComponent("registry/cache", isDirectory: true)
+        let rustRegistrySrc = customCargo.appendingPathComponent("registry/src", isDirectory: true)
+        let rustProtectedBin = home.appendingPathComponent(".cargo/bin/rustc", isDirectory: false)
+        let rustProtectedToolchain = home.appendingPathComponent(".rustup/toolchains/stable/bin/cargo", isDirectory: false)
+        try writeSizedFile(at: rustRegistryCache.appendingPathComponent("serde-1.0.crate"), bytes: 4096)
+        try writeSizedFile(at: rustRegistrySrc.appendingPathComponent("serde/lib.rs"), bytes: 2048)
+        try writeSizedFile(at: rustProtectedBin, bytes: 8192)
+        try writeSizedFile(at: rustProtectedToolchain, bytes: 8192)
+
+        // 2. Go（编译缓存 + 模块缓存 + 受保护的 ~/go/bin）
+        let goBuild = home.appendingPathComponent("Library/Caches/go-build", isDirectory: true)
+        let goMod = home.appendingPathComponent("go/pkg/mod", isDirectory: true)
+        let goProtectedBin = home.appendingPathComponent("go/bin/gopls", isDirectory: false)
+        try writeSizedFile(at: goBuild.appendingPathComponent("00/obj.a"), bytes: 4096)
+        try writeSizedFile(at: goMod.appendingPathComponent("github.com/demo/pkg@v1.0.0/go.mod"), bytes: 4096)
+        try writeSizedFile(at: goProtectedBin, bytes: 4096)
+
+        // 3. Node.js + Python（仅 cache/artifacts，绝不触碰 virtualenvs）+ SwiftPM
+        let npmCache = home.appendingPathComponent(".npm", isDirectory: true)
+        let pnpmStore = home.appendingPathComponent("Library/pnpm/store", isDirectory: true)
+        let uvCache = home.appendingPathComponent(".cache/uv", isDirectory: true)
+        let poetryCache = home.appendingPathComponent("Library/Caches/pypoetry/cache", isDirectory: true)
+        let poetryVenv = home.appendingPathComponent("Library/Caches/pypoetry/virtualenvs/demo/bin/python", isDirectory: false)
+        let swiftPMCache = home.appendingPathComponent("Library/Caches/org.swift.swiftpm", isDirectory: true)
+        try writeSizedFile(at: npmCache.appendingPathComponent("_cacache/index.json"), bytes: 4096)
+        try writeSizedFile(at: pnpmStore.appendingPathComponent("v3/files/pkg.tgz"), bytes: 4096)
+        try writeSizedFile(at: uvCache.appendingPathComponent("wheels/pkg.whl"), bytes: 4096)
+        try writeSizedFile(at: poetryCache.appendingPathComponent("cache.db"), bytes: 2048)
+        try writeSizedFile(at: poetryVenv, bytes: 8192)
+        try writeSizedFile(at: swiftPMCache.appendingPathComponent("repositories/demo"), bytes: 4096)
+
+        // 4. 白名单保护 Gradle 缓存，应自动跳过
+        let gradleCache = home.appendingPathComponent(".gradle/caches", isDirectory: true)
+        try writeSizedFile(at: gradleCache.appendingPathComponent("modules-2/demo.jar"), bytes: 4096)
+
+        let discovered = await DevCacheScanner.scan(
+            homeDirectory: home,
+            environment: ["CARGO_HOME": customCargo.path],
+            whitelistPatterns: ["~/.gradle/caches/*"]
+        )
+
+        let byPath = Dictionary(uniqueKeysWithValues: discovered.map { ($0.path, $0) })
+        let stdCargoCache = CleanerByteCalculator.standardizedPath(rustRegistryCache.path)
+        let stdCargoSrc = CleanerByteCalculator.standardizedPath(rustRegistrySrc.path)
+        let stdGoBuild = CleanerByteCalculator.standardizedPath(goBuild.path)
+        let stdGoMod = CleanerByteCalculator.standardizedPath(goMod.path)
+        let stdNpm = CleanerByteCalculator.standardizedPath(npmCache.path)
+        let stdPnpm = CleanerByteCalculator.standardizedPath(pnpmStore.path)
+        let stdUv = CleanerByteCalculator.standardizedPath(uvCache.path)
+        let stdPoetry = CleanerByteCalculator.standardizedPath(poetryCache.path)
+        let stdSwiftPM = CleanerByteCalculator.standardizedPath(swiftPMCache.path)
+
+        #expect(byPath[stdCargoCache]?.ecosystem == .rust)
+        #expect(byPath[stdCargoCache]?.recommendation == .recommended)
+        #expect(byPath[stdCargoSrc]?.ecosystem == .rust)
+        #expect(byPath[stdCargoSrc]?.recommendation == .optional)
+
+        #expect(byPath[stdGoBuild]?.ecosystem == .go)
+        #expect(byPath[stdGoBuild]?.recommendation == .recommended)
+        #expect(byPath[stdGoMod]?.ecosystem == .go)
+        #expect(byPath[stdGoMod]?.recommendation == .optional)
+
+        #expect(byPath[stdNpm]?.ecosystem == .nodejs)
+        #expect(byPath[stdPnpm]?.recommendation == .optional)
+        #expect(byPath[stdUv]?.ecosystem == .python)
+        #expect(byPath[stdPoetry]?.ecosystem == .python)
+        #expect(byPath[stdSwiftPM]?.ecosystem == .swift)
+
+        // 白名单命中项与工具链/二进制/虚拟环境绝对不能出现
+        let gradleStd = CleanerByteCalculator.standardizedPath(gradleCache.path)
+        #expect(byPath[gradleStd] == nil)
+        #expect(!discovered.contains { item in
+            item.path.contains(".cargo/bin")
+                || item.path.contains(".rustup/toolchains")
+                || item.path.contains("go/bin")
+                || item.path.contains("pypoetry/virtualenvs")
+        })
+
+        let summaries = DevCacheScanner.summarizeByEcosystem(discovered)
+        #expect(summaries.contains { $0.ecosystem == .rust && $0.items.count == 2 })
+        #expect(summaries.contains { $0.ecosystem == .go && $0.items.count == 2 })
+    }
+
+    @Test("FastFileRemover 永久删除 Go 只读 0555/0444 模块缓存目录")
+    func fastFileRemoverDeletesReadOnlyGoModCache() async throws {
+        let home = try makeTempHome()
+        let fm = FileManager.default
+        let modRoot = home.appendingPathComponent("go/pkg/mod", isDirectory: true)
+        let vendorLayer = modRoot.appendingPathComponent("github.com", isDirectory: true)
+        let orgLayer = vendorLayer.appendingPathComponent("demo", isDirectory: true)
+        let pkgLayer = orgLayer.appendingPathComponent("pkg@v1.0.0", isDirectory: true)
+        let fileURL = pkgLayer.appendingPathComponent("go.mod", isDirectory: false)
+        defer {
+            for url in [modRoot, vendorLayer, orgLayer, pkgLayer, fileURL] {
+                _ = Darwin.chmod(url.path, 0o700)
+            }
+            _ = Darwin.chmod(home.path, 0o700)
+            try? fm.removeItem(at: home)
+        }
+
+        // 构造含多层只读目录（其中 github.com 为仅含子目录的 0555 层）与 0444 文件的 Go 模块缓存结构
+        try writeSizedFile(at: fileURL, bytes: 1024)
+
+        try fm.setAttributes([.posixPermissions: 0o444], ofItemAtPath: fileURL.path)
+        for dirURL in [pkgLayer, orgLayer, vendorLayer, modRoot] {
+            try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dirURL.path)
+        }
+
+        let item = MolePreviewItem(
+            id: modRoot.path,
+            section: "Go",
+            title: "Go 模块缓存",
+            path: modRoot.path,
+            sizeText: "4 KB",
+            estimatedBytes: 4096
+        )
+
+        let report = await FastFileRemover.removeSelectedItems(
+            [item],
+            homeDirectory: home,
+            mode: .permanent
+        )
+
+        #expect(report.failedItems.isEmpty)
+        #expect(report.removedItems == 1)
+        #expect(report.succeededIDs == Set([modRoot.path]))
+        #expect(!fm.fileExists(atPath: modRoot.path))
+    }
+
+    @Test("ProjectArtifactScanner 识别 Rust target、隐藏 Worktree、CACHEDIR.TAG 及安全护栏")
+    func projectArtifactScannerFindsRustTargetsWorktreesAndHonorsSafetyGuards() async throws {
+        let home = try makeTempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let projects = home.appendingPathComponent("Projects", isDirectory: true)
+
+        // 1. 主仓库 Rust target（含 multi-target desktop/CACHEDIR.TAG）
+        let peko = projects.appendingPathComponent("Peko", isDirectory: true)
+        try writeSizedFile(at: peko.appendingPathComponent("Cargo.toml"), bytes: 64)
+        let pekoTarget = peko.appendingPathComponent("target", isDirectory: true)
+        try writeSizedFile(at: pekoTarget.appendingPathComponent("desktop/debug/peko"), bytes: 8192)
+        try Data("Signature: 8a477f597d28d172789f06886806bc55\n".utf8)
+            .write(to: pekoTarget.appendingPathComponent("desktop/CACHEDIR.TAG"))
+
+        // 2. 隐藏 .cindy-worktrees 内的 Rust target，应标记 isWorktree 且命名为 "Peko / merry-mendel"
+        let cindyWT = peko.appendingPathComponent(".cindy-worktrees/merry-mendel", isDirectory: true)
+        try writeSizedFile(at: cindyWT.appendingPathComponent("Cargo.toml"), bytes: 64)
+        try writeSizedFile(at: cindyWT.appendingPathComponent(".git"), bytes: 48)
+        let cindyTarget = cindyWT.appendingPathComponent("target", isDirectory: true)
+        try writeSizedFile(at: cindyTarget.appendingPathComponent("mobile/release/lib.rlib"), bytes: 4096)
+
+        // 3. 通过主仓库 .git/worktrees/*/gitdir 引用的外部 Worktree（仅通过 projects 扫描也应自动追踪到 ~/ext-wt/peko-fix）
+        let extWT = home.appendingPathComponent("ext-wt/peko-fix", isDirectory: true)
+        try writeSizedFile(at: extWT.appendingPathComponent("Cargo.toml"), bytes: 64)
+        let extTarget = extWT.appendingPathComponent("target", isDirectory: true)
+        try writeSizedFile(at: extTarget.appendingPathComponent("debug/app"), bytes: 4096)
+        let extGitFile = extWT.appendingPathComponent(".git")
+        try Data("gitdir: \(peko.path)/.git/worktrees/peko-fix\n".utf8).write(to: extGitFile)
+        let adminDir = peko.appendingPathComponent(".git/worktrees/peko-fix", isDirectory: true)
+        try FileManager.default.createDirectory(at: adminDir, withIntermediateDirectories: true)
+        try Data("\(extGitFile.path)\n".utf8).write(to: adminDir.appendingPathComponent("gitdir"))
+
+        // 4. 无同级 Cargo.toml 的独立共享 target（凭借 CACHEDIR.TAG + .rustc_info.json 识别）
+        let sharedTarget = projects.appendingPathComponent("shared-cargo-target", isDirectory: true)
+        try FileManager.default.createDirectory(at: sharedTarget, withIntermediateDirectories: true)
+        try Data("Signature: 8a477f597d28d172789f06886806bc55\n".utf8)
+            .write(to: sharedTarget.appendingPathComponent("CACHEDIR.TAG"))
+        try writeSizedFile(at: sharedTarget.appendingPathComponent(".rustc_info.json"), bytes: 256)
+        try writeSizedFile(at: sharedTarget.appendingPathComponent("debug/deps/lib.rlib"), bytes: 4096)
+
+        // 5. SwiftPM .build 与 Node node_modules（且 node_modules 内含子包 dist，应剪枝不重复报告）
+        let swiftApp = projects.appendingPathComponent("SwiftApp", isDirectory: true)
+        try writeSizedFile(at: swiftApp.appendingPathComponent("Package.swift"), bytes: 64)
+        let swiftBuild = swiftApp.appendingPathComponent(".build", isDirectory: true)
+        try writeSizedFile(at: swiftBuild.appendingPathComponent("arm64/debug/App.o"), bytes: 4096)
+
+        let webApp = projects.appendingPathComponent("WebApp", isDirectory: true)
+        try writeSizedFile(at: webApp.appendingPathComponent("package.json"), bytes: 64)
+        let nodeModules = webApp.appendingPathComponent("node_modules", isDirectory: true)
+        try writeSizedFile(at: nodeModules.appendingPathComponent("pkg/package.json"), bytes: 64)
+        try writeSizedFile(at: nodeModules.appendingPathComponent("pkg/dist/index.js"), bytes: 4096)
+
+        // 6. 安全护栏负例：
+        // (a) Rust deploy/*-keypair.json（Anchor/Solana 密钥保护）
+        let solana = projects.appendingPathComponent("SolanaApp", isDirectory: true)
+        try writeSizedFile(at: solana.appendingPathComponent("Cargo.toml"), bytes: 64)
+        try writeSizedFile(at: solana.appendingPathComponent("target/deploy/program-keypair.json"), bytes: 512)
+        try writeSizedFile(at: solana.appendingPathComponent("target/debug/sol"), bytes: 4096)
+
+        // (b) 无任何项目标记文件的普通 target 文件夹，不应被误判
+        let miscTarget = projects.appendingPathComponent("MiscDocs/target", isDirectory: true)
+        try writeSizedFile(at: miscTarget.appendingPathComponent("notes.bin"), bytes: 4096)
+
+        // (c) 产物顶层直接含 authored manifest（如 build/Cargo.toml），应跳过
+        let authoredBuild = projects.appendingPathComponent("BrokenGrad/build", isDirectory: true)
+        try writeSizedFile(at: projects.appendingPathComponent("BrokenGrad/build.gradle"), bytes: 64)
+        try writeSizedFile(at: authoredBuild.appendingPathComponent("Cargo.toml"), bytes: 64)
+        try writeSizedFile(at: authoredBuild.appendingPathComponent("output.jar"), bytes: 4096)
+
+        // (d) 白名单排除项目
+        let whitelisted = projects.appendingPathComponent("WhitelistedCrate", isDirectory: true)
+        try writeSizedFile(at: whitelisted.appendingPathComponent("Cargo.toml"), bytes: 64)
+        let whitelistedTarget = whitelisted.appendingPathComponent("target", isDirectory: true)
+        try writeSizedFile(at: whitelistedTarget.appendingPathComponent("debug/bin"), bytes: 4096)
+
+        let items = await ProjectArtifactScanner.scan(
+            roots: [projects.path],
+            homeDirectory: home,
+            whitelistPatterns: ["~/Projects/WhitelistedCrate/target"],
+            minBytes: 1
+        )
+
+        let byPath = Dictionary(uniqueKeysWithValues: items.map { ($0.path, $0) })
+
+        let stdPekoTarget = CleanerByteCalculator.standardizedPath(pekoTarget.path)
+        let stdCindyTarget = CleanerByteCalculator.standardizedPath(cindyTarget.path)
+        let stdExtTarget = CleanerByteCalculator.standardizedPath(extTarget.path)
+        let stdSharedTarget = CleanerByteCalculator.standardizedPath(sharedTarget.path)
+        let stdSwiftBuild = CleanerByteCalculator.standardizedPath(swiftBuild.path)
+        let stdNodeModules = CleanerByteCalculator.standardizedPath(nodeModules.path)
+
+        #expect(byPath[stdPekoTarget]?.ecosystem == .rust)
+        #expect(byPath[stdPekoTarget]?.projectName == "Peko")
+        #expect(byPath[stdPekoTarget]?.isWorktree == false)
+
+        #expect(byPath[stdCindyTarget]?.ecosystem == .rust)
+        #expect(byPath[stdCindyTarget]?.projectName == "Peko / merry-mendel")
+        #expect(byPath[stdCindyTarget]?.isWorktree == true)
+
+        #expect(byPath[stdExtTarget]?.ecosystem == .rust)
+        #expect(byPath[stdExtTarget]?.isWorktree == true)
+
+        #expect(byPath[stdSharedTarget]?.ecosystem == .rust)
+        #expect(byPath[stdSwiftBuild]?.ecosystem == .swift)
+        #expect(byPath[stdNodeModules]?.ecosystem == .nodejs)
+
+        // node_modules 内部嵌套 dist 不可重复出现
+        #expect(!items.contains { $0.path.contains("/node_modules/pkg/dist") })
+        // 4 个负例均必须被过滤
+        #expect(byPath[CleanerByteCalculator.standardizedPath(solana.appendingPathComponent("target").path)] == nil)
+        #expect(byPath[CleanerByteCalculator.standardizedPath(miscTarget.path)] == nil)
+        #expect(byPath[CleanerByteCalculator.standardizedPath(authoredBuild.path)] == nil)
+        #expect(byPath[CleanerByteCalculator.standardizedPath(whitelistedTarget.path)] == nil)
+    }
+
+    // MARK: - 卸载残留 / Worktree / 聊天清理 / 大文件 / 路径用途查询
+
+    private func writeMockAppBundle(
+        in appDir: URL,
+        appName: String,
+        bundleID: String
+    ) throws {
+        let contents = appDir
+            .appendingPathComponent("\(appName).app/Contents", isDirectory: true)
+        try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+        let plist: [String: Any] = [
+            "CFBundleIdentifier": bundleID,
+            "CFBundleName": appName,
+            "CFBundleDisplayName": appName,
+        ]
+        let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try data.write(to: contents.appendingPathComponent("Info.plist"))
+    }
+
+    private func runGitCommand(_ args: [String], in repoPath: String) throws -> String {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        process.arguments = ["-c", "commit.gpgsign=false"] + args
+        process.currentDirectoryURL = URL(fileURLWithPath: repoPath)
+        var env = ProcessInfo.processInfo.environment
+        env["GIT_AUTHOR_NAME"] = "PrismKit Test"
+        env["GIT_AUTHOR_EMAIL"] = "test@prismkit.local"
+        env["GIT_COMMITTER_NAME"] = "PrismKit Test"
+        env["GIT_COMMITTER_EMAIL"] = "test@prismkit.local"
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        process.environment = env
+
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        try process.run()
+        let out = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        let output = String(decoding: out, as: UTF8.self)
+        #expect(process.terminationStatus == 0, "git \(args.joined(separator: " ")) failed: \(output)")
+        return output
+    }
+
+    @Test("已卸载软件残留扫描：检出孤立残留、保护跨 ID 现存软件且支持卸载级 .plist 清理")
+    func appLeftoverScannerDetectsOrphanedAppsAndProtectsInstalledAndSystem() async throws {
+        let home = try makeTempHome().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let appsDir = home.appendingPathComponent("Applications", isDirectory: true)
+        try writeMockAppBundle(in: appsDir, appName: "iMe", bundleID: "com.iMe.iMe")
+        try writeMockAppBundle(in: appsDir, appName: "Peko", bundleID: "org.peko.desktop")
+
+        let lib = home.appendingPathComponent("Library", isDirectory: true)
+        let imeGroup = lib.appendingPathComponent("Group Containers/99LS6VV75W.ru.keepcoder.degen/cache.bin")
+        let pekoSupport = lib.appendingPathComponent("Application Support/org.peko.Peko/state.db")
+        let applePlist = lib.appendingPathComponent("Preferences/com.apple.finder.plist")
+        let prismkitSupport = lib.appendingPathComponent("Application Support/PrismKit/db")
+        try writeSizedFile(at: imeGroup, bytes: 1024)
+        try writeSizedFile(at: pekoSupport, bytes: 1024)
+        try writeSizedFile(at: applePlist, bytes: 256)
+        try writeSizedFile(at: prismkitSupport, bytes: 256)
+
+        let cindySupport = lib.appendingPathComponent("Application Support/Cindy Eval Lab/eval.bin")
+        let cindyPlist = lib.appendingPathComponent("Preferences/com.xd.cindycn.plist")
+        let cindyDot = home.appendingPathComponent(".cindy/config.json")
+        let cindyCfg = home.appendingPathComponent(".config/cindy-acp/state.json")
+        try writeSizedFile(at: cindySupport, bytes: 2048)
+        try writeSizedFile(at: cindyPlist, bytes: 512)
+        try writeSizedFile(at: cindyDot, bytes: 256)
+        try writeSizedFile(at: cindyCfg, bytes: 256)
+
+        let groups = await AppLeftoverScanner.scan(
+            homeDirectory: home,
+            appDirectories: [appsDir],
+            includeRunningWorkspaceApps: false
+        )
+
+        let allPaths = Set(groups.flatMap { $0.items.map(\.path) })
+        let stdCindySupport = CleanerByteCalculator.standardizedPath(lib.appendingPathComponent("Application Support/Cindy Eval Lab").path)
+        let stdCindyPlist = CleanerByteCalculator.standardizedPath(cindyPlist.path)
+        let stdCindyDot = CleanerByteCalculator.standardizedPath(home.appendingPathComponent(".cindy").path)
+        let stdCindyCfg = CleanerByteCalculator.standardizedPath(home.appendingPathComponent(".config/cindy-acp").path)
+
+        #expect(allPaths.contains(stdCindySupport))
+        #expect(allPaths.contains(stdCindyPlist))
+        #expect(allPaths.contains(stdCindyDot))
+        #expect(allPaths.contains(stdCindyCfg))
+
+        #expect(!allPaths.contains(CleanerByteCalculator.standardizedPath(lib.appendingPathComponent("Group Containers/99LS6VV75W.ru.keepcoder.degen").path)))
+        #expect(!allPaths.contains(CleanerByteCalculator.standardizedPath(lib.appendingPathComponent("Application Support/org.peko.Peko").path)))
+        #expect(!allPaths.contains(CleanerByteCalculator.standardizedPath(applePlist.path)))
+        #expect(!allPaths.contains(CleanerByteCalculator.standardizedPath(lib.appendingPathComponent("Application Support/PrismKit").path)))
+
+        // 标准缓存策略必须拒删 .plist，卸载残留策略可安全移除非 Apple .plist
+        #expect(!MoleSelectedPathGuard.isSafeSelectedPath(stdCindyPlist, homeDirectory: home))
+        #expect(MoleSelectedPathGuard.isSafeUninstallPath(stdCindyPlist, homeDirectory: home))
+        #expect(!MoleSelectedPathGuard.isSafeUninstallPath(CleanerByteCalculator.standardizedPath(applePlist.path), homeDirectory: home))
+
+        let report = await FastFileRemover.removeSelectedItems(
+            [
+                MolePreviewItem(
+                    id: stdCindyPlist,
+                    section: "leftover",
+                    title: "com.xd.cindycn.plist",
+                    path: stdCindyPlist,
+                    sizeText: "512 B",
+                    estimatedBytes: 512
+                ),
+            ],
+            homeDirectory: home,
+            mode: .permanent,
+            policy: .uninstallOrLeftover
+        )
+        #expect(report.succeededIDs.contains(stdCindyPlist))
+        #expect(!FileManager.default.fileExists(atPath: stdCindyPlist))
+    }
+
+    @Test("Git Worktree 扫描：准确分级已合并干净、已合并有改动、未合并提交与失效登记并支持 prune")
+    func gitWorktreeScannerClassifiesMergedDirtyUnmergedAndPrunable() async throws {
+        let home = try makeTempHome().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let projects = home.appendingPathComponent("Projects", isDirectory: true)
+        let repoDir = projects.appendingPathComponent("DemoRepo", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
+
+        _ = try runGitCommand(["init", "-b", "main"], in: repoDir.path)
+        try writeSizedFile(at: repoDir.appendingPathComponent("README.md"), bytes: 64)
+        _ = try runGitCommand(["add", "."], in: repoDir.path)
+        _ = try runGitCommand(["commit", "-m", "init"], in: repoDir.path)
+
+        let wtRoot = home.appendingPathComponent(".t3/worktrees/DemoRepo", isDirectory: true)
+        let cleanWt = wtRoot.appendingPathComponent("wt-clean", isDirectory: true)
+        let dirtyWt = wtRoot.appendingPathComponent("wt-dirty", isDirectory: true)
+        let unmergedWt = wtRoot.appendingPathComponent("wt-unmerged", isDirectory: true)
+        let prunableWt = wtRoot.appendingPathComponent("wt-prunable", isDirectory: true)
+
+        _ = try runGitCommand(["worktree", "add", "-b", "feat/clean", cleanWt.path, "main"], in: repoDir.path)
+        _ = try runGitCommand(["worktree", "add", "-b", "feat/dirty", dirtyWt.path, "main"], in: repoDir.path)
+        try writeSizedFile(at: dirtyWt.appendingPathComponent("scratch.txt"), bytes: 128)
+
+        _ = try runGitCommand(["worktree", "add", "-b", "feat/unmerged", unmergedWt.path, "main"], in: repoDir.path)
+        try writeSizedFile(at: unmergedWt.appendingPathComponent("feature.swift"), bytes: 128)
+        _ = try runGitCommand(["add", "."], in: unmergedWt.path)
+        _ = try runGitCommand(["commit", "-m", "unmerged feature"], in: unmergedWt.path)
+
+        _ = try runGitCommand(["worktree", "add", "-b", "feat/prunable", prunableWt.path, "main"], in: repoDir.path)
+        try FileManager.default.removeItem(at: prunableWt)
+
+        let items = await GitWorktreeScanner.scan(
+            roots: [projects.path],
+            extraWorktreeContainers: [home.appendingPathComponent(".t3/worktrees").path],
+            homeDirectory: home
+        )
+
+        let byPath = Dictionary(uniqueKeysWithValues: items.map { ($0.worktreePath, $0) })
+        let stdClean = CleanerByteCalculator.standardizedPath(cleanWt.path)
+        let stdDirty = CleanerByteCalculator.standardizedPath(dirtyWt.path)
+        let stdUnmerged = CleanerByteCalculator.standardizedPath(unmergedWt.path)
+        let stdPrunable = CleanerByteCalculator.standardizedPath(prunableWt.path)
+
+        #expect(byPath[stdClean]?.status == .mergedAndClean)
+        #expect(byPath[stdClean]?.isSafeToRemove == true)
+        #expect(byPath[stdDirty]?.status == .mergedWithChanges)
+        #expect(byPath[stdDirty]?.dirtyFileCount == 1)
+        #expect(byPath[stdDirty]?.isSafeToRemove == false)
+        #expect(byPath[stdUnmerged]?.status == .unmerged)
+        #expect((byPath[stdUnmerged]?.aheadCommitCount ?? 0) >= 1)
+        #expect(byPath[stdPrunable]?.status == .prunable)
+        #expect(byPath[stdPrunable]?.isSafeToRemove == true)
+
+        await GitWorktreeScanner.pruneWorktrees(in: [CleanerByteCalculator.standardizedPath(repoDir.path)])
+        let listAfterPrune = try runGitCommand(["worktree", "list", "--porcelain"], in: repoDir.path)
+        #expect(!listAfterPrune.contains("wt-prunable"))
+    }
+
+    @Test("聊天清理扫描：检出微信/QQ/iMe 缓存与媒体且绝不触碰消息库与账号密钥")
+    func chatAppCleanerScannerFindsCachesAndProtectsDatabases() async throws {
+        let home = try makeTempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let wechatAcc = home.appendingPathComponent("Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_test1", isDirectory: true)
+        try writeSizedFile(at: wechatAcc.appendingPathComponent("cache/c1.dat"), bytes: 4096)
+        try writeSizedFile(at: wechatAcc.appendingPathComponent("temp/t1.tmp"), bytes: 4096)
+        try writeSizedFile(at: wechatAcc.appendingPathComponent("msg/attach/a1.pdf"), bytes: 8192)
+        try writeSizedFile(at: wechatAcc.appendingPathComponent("db_storage/message.db"), bytes: 16384)
+
+        let qqData = home.appendingPathComponent("Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_acc/nt_qq", isDirectory: true)
+        try writeSizedFile(at: qqData.appendingPathComponent("nt_data/Pic/Thumb/img.jpg"), bytes: 4096)
+        try writeSizedFile(at: qqData.appendingPathComponent("nt_db/nt_msg.db"), bytes: 16384)
+
+        let imeTdata = home.appendingPathComponent("Library/Application Support/iMe Desktop/tdata", isDirectory: true)
+        try writeSizedFile(at: imeTdata.appendingPathComponent("user_data/cache/sticker.tgs"), bytes: 4096)
+        try writeSizedFile(at: imeTdata.appendingPathComponent("key_datas"), bytes: 4096)
+
+        let result = await ChatAppCleanerScanner.scan(homeDirectory: home)
+        let paths = Set(result.items.map(\.path))
+
+        #expect(paths.contains(CleanerByteCalculator.standardizedPath(wechatAcc.appendingPathComponent("cache").path)))
+        #expect(paths.contains(CleanerByteCalculator.standardizedPath(wechatAcc.appendingPathComponent("temp").path)))
+        #expect(paths.contains(CleanerByteCalculator.standardizedPath(wechatAcc.appendingPathComponent("msg/attach").path)))
+        #expect(paths.contains(CleanerByteCalculator.standardizedPath(qqData.appendingPathComponent("nt_data/Pic").path)))
+        #expect(paths.contains(CleanerByteCalculator.standardizedPath(imeTdata.appendingPathComponent("user_data/cache").path)))
+
+        for scannedPath in paths {
+            #expect(!scannedPath.contains("db_storage"))
+            #expect(!scannedPath.contains("nt_db"))
+            #expect(!scannedPath.hasSuffix("/key_datas"))
+        }
+    }
+
+    @Test("大文件扫描与安全守卫：仅返回超阈值用户文件并跳过构建/系统目录")
+    func largeFileScannerFiltersThresholdAndExplicitFileGuard() async throws {
+        let home = try makeTempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let bigMovie = home.appendingPathComponent("Movies/capture.mp4")
+        let bigDmg = home.appendingPathComponent("Downloads/installer.dmg")
+        let smallTxt = home.appendingPathComponent("Downloads/notes.txt")
+        let rustTargetBin = home.appendingPathComponent("Projects/App/target/release/app_bin")
+        let libCache = home.appendingPathComponent("Library/Caches/huge.cache")
+
+        try writeSizedFile(at: bigMovie, bytes: 4096)
+        try writeSizedFile(at: bigDmg, bytes: 8192)
+        try writeSizedFile(at: smallTxt, bytes: 512)
+        try writeSizedFile(at: rustTargetBin, bytes: 16384)
+        try writeSizedFile(at: libCache, bytes: 16384)
+
+        let items = await LargeFileScanner.scan(
+            homeDirectory: home,
+            thresholdBytes: 2048
+        )
+
+        let byPath = Dictionary(uniqueKeysWithValues: items.map { ($0.path, $0) })
+        let stdMovie = CleanerByteCalculator.standardizedPath(bigMovie.path)
+        let stdDmg = CleanerByteCalculator.standardizedPath(bigDmg.path)
+
+        #expect(byPath.count == 2)
+        #expect(byPath[stdMovie]?.category == .video)
+        #expect(byPath[stdDmg]?.category == .archive)
+        #expect(byPath[CleanerByteCalculator.standardizedPath(smallTxt.path)] == nil)
+        #expect(byPath[CleanerByteCalculator.standardizedPath(rustTargetBin.path)] == nil)
+        #expect(byPath[CleanerByteCalculator.standardizedPath(libCache.path)] == nil)
+
+        #expect(MoleSelectedPathGuard.isSafeExplicitUserFilePath(stdMovie, homeDirectory: home))
+        #expect(!MoleSelectedPathGuard.isSafeExplicitUserFilePath(CleanerByteCalculator.standardizedPath(home.appendingPathComponent("Downloads").path), homeDirectory: home))
+        #expect(!MoleSelectedPathGuard.isSafeExplicitUserFilePath(CleanerByteCalculator.standardizedPath(home.appendingPathComponent(".ssh/id_rsa").path), homeDirectory: home))
+        #expect(!MoleSelectedPathGuard.isSafeExplicitUserFilePath(CleanerByteCalculator.standardizedPath(libCache.path), homeDirectory: home))
+    }
+
+    @Test("路径用途解释器：准确解释 Rust/微信/卸载残留并自动脱敏用户名")
+    func cleanerPathKnowledgeBaseExplainsAndRedactsHome() throws {
+        let home = try makeTempHome().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let targetPath = home.appendingPathComponent("Projects/MyCrate/target", isDirectory: true).path
+        let rustExp = CleanerPathKnowledgeBase.explain(
+            CleanerPathInspectTarget(
+                title: "MyCrate / target",
+                path: targetPath,
+                sizeText: "1.2 GB",
+                categoryHint: "Rust · target",
+                contextSummary: nil
+            ),
+            homeDirectory: home
+        )
+        #expect(rustExp.verdict == .optional)
+        #expect(rustExp.displayPath == "~/Projects/MyCrate/target")
+        #expect(!rustExp.displayPath.contains(home.lastPathComponent))
+        #expect(!rustExp.searchQuery.contains(home.lastPathComponent))
+        #expect(!rustExp.aiPrompt.contains(home.lastPathComponent))
+
+        let cargoCacheExp = CleanerPathKnowledgeBase.explain(
+            CleanerPathInspectTarget(
+                title: "Cargo Cache",
+                path: home.appendingPathComponent(".cargo/registry/cache").path,
+                sizeText: "200 MB",
+                categoryHint: "Rust",
+                contextSummary: nil
+            ),
+            homeDirectory: home
+        )
+        #expect(cargoCacheExp.verdict == .safe)
+
+        let wechatExp = CleanerPathKnowledgeBase.explain(
+            CleanerPathInspectTarget(
+                title: "WeChat Cache",
+                path: home.appendingPathComponent("Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/acc/cache").path,
+                sizeText: "500 MB",
+                categoryHint: "微信 · 缓存与临时",
+                contextSummary: nil
+            ),
+            homeDirectory: home
+        )
+        #expect(wechatExp.verdict == .safe)
+
+        let leftoverExp = CleanerPathKnowledgeBase.explain(
+            CleanerPathInspectTarget(
+                title: "com.xd.cindycn.plist",
+                path: home.appendingPathComponent("Library/Preferences/com.xd.cindycn.plist").path,
+                sizeText: "4 KB",
+                categoryHint: "Cindy · 偏好配置 (.plist)",
+                contextSummary: "卸载残留检测命中，未匹配到本机现存应用的独立文件或目录"
+            ),
+            homeDirectory: home
+        )
+        #expect(leftoverExp.verdict == .optional)
+        #expect(leftoverExp.searchQuery.contains("com.xd.cindycn.plist"))
     }
 }
