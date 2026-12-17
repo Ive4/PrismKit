@@ -122,8 +122,11 @@ struct UpdaterTests {
     }
 
     @Test func localFeedAddsCompatibilityAndRejectsUnsafeSchemes() {
-        #expect(UpdateFeed.defaultURL.host == "lcstp.com")
-        #expect(UpdateFeed.projectURL.host == "lcstp.com")
+        #expect(UpdateFeed.defaultURL.absoluteString == "https://api.github.com/repos/Ive4/PrismKit/releases/latest")
+        #expect(UpdateFeed.projectURL.absoluteString == "https://github.com/Ive4/PrismKit/releases/latest")
+        #expect(UpdateFeed.isGitHubHost(UpdateFeed.defaultURL))
+        #expect(UpdateFeed.isGitHubHost(UpdateFeed.projectURL))
+        #expect(UpdateFeed.url(UpdateFeed.defaultURL.absoluteString) == UpdateFeed.defaultURL)
         let url = UpdateFeed.url("http://127.0.0.1:8787/updates/macshun/stable.json")!
         let items = URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!
         #expect(items.contains(URLQueryItem(name: "platform", value: "macos")))

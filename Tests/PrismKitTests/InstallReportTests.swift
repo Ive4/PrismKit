@@ -32,6 +32,8 @@ struct InstallReportTests {
     }
 
     @Test func endpointFollowsFeed() {
+        #expect(InstallReport.endpoint(feed: UpdateFeed.defaultURL) == nil)
+        #expect(InstallReport.endpoint(feed: UpdateFeed.projectURL) == nil)
         let https = URL(string: "https://lcstp.com/updates/macshun/stable.json?platform=macos&arch=arm64")
         #expect(InstallReport.endpoint(feed: https)?.absoluteString == "https://lcstp.com/api/v1/projects/macshun/installs")
         let local = URL(string: "http://127.0.0.1:8787/updates/macshun/stable.json")

@@ -198,18 +198,22 @@ struct GeneralSettingsView: View {
                 )
                 .settingsAnchor(.autoUpdate)
 
-                SettingsCardDivider()
+                if InstallReport.endpoint(feed: Updater.feedURL) != nil {
+                    SettingsCardDivider()
 
-                SettingsToggleRow(
-                    symbol: "chart.bar",
-                    title: L("发送匿名统计"),
-                    isOn: $sendStats
-                )
-                .settingsAnchor(.stats)
+                    SettingsToggleRow(
+                        symbol: "chart.bar",
+                        title: L("发送匿名统计"),
+                        isOn: $sendStats
+                    )
+                    .settingsAnchor(.stats)
+                }
             } footer: {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(L("每天最多一次，只发送随机化的电脑标识（不可还原）、版本号、系统版本和芯片架构，用于统计用户数；不含文件、剪贴板或任何个人信息。"))
-                    Text(L("检查更新连接拾穗发布服务；下载安装包时经由加速镜像或 GitHub，安装前都会核对 SHA-256 和签名。不上传剪贴板、文件或其他个人内容。"))
+                    if InstallReport.endpoint(feed: Updater.feedURL) != nil {
+                        Text(L("每天最多一次，只发送随机化的电脑标识（不可还原）、版本号、系统版本和芯片架构，用于统计用户数；不含文件、剪贴板或任何个人信息。"))
+                    }
+                    Text(L("检查更新连接 GitHub Releases；安装前都会核对文件大小、SHA-256 和签名。不上传剪贴板、文件或其他个人内容。"))
                     Text(L("Windows 是微软公司的商标，Mac 是苹果公司的商标。本程序与微软、苹果没有任何关联。"))
                 }
             }

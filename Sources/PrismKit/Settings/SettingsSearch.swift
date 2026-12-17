@@ -349,8 +349,12 @@ extension SettingsItem {
               keywords: "更新 升级 新版本 自动 update upgrade automatic github"),
     ]
 
+    static var visibleAll: [SettingsItem] {
+        InstallReport.endpoint(feed: Updater.feedURL) != nil ? all : all.filter { $0.id != .stats }
+    }
+
     static func search(_ query: String) -> [SettingsItem] {
-        all.map { ($0, $0.score(query)) }
+        visibleAll.map { ($0, $0.score(query)) }
             .filter { $0.1 > 0 }
             .sorted { $0.1 > $1.1 }
             .map(\.0)

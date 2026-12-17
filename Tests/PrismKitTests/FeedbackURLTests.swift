@@ -35,19 +35,29 @@ struct FeedbackURLTests {
     }
 
     @Test func missingVersionIsOmitted() {
-        let url = InstallReport.feedbackURL(feed: UpdateFeed.defaultURL, version: nil, system: system)
-        #expect(items(url)["version"] == nil)
-        #expect(items(url)["platform"] == "macos")
+        let custom = URL(string: "https://lcstp.com/updates/macshun/stable.json")
+        let customURL = InstallReport.feedbackURL(feed: custom, version: nil, system: system)
+        #expect(items(customURL)["version"] == nil)
+        #expect(items(customURL)["platform"] == "macos")
+
+        let ghURL = InstallReport.feedbackURL(feed: UpdateFeed.defaultURL, version: nil, system: system)
+        #expect(ghURL?.host == "github.com")
+        #expect(ghURL?.path == "/Ive4/PrismKit/issues/new")
+        let body = items(ghURL)["body"] ?? ""
+        #expect(!body.contains("PrismKit "))
+        #expect(body.contains("macOS 14.5.0 (\(UpdateFeed.runtimeArch))"))
     }
 
     @Test func invalidFeedFallsBackToProjectOrigin() {
         let remoteHTTP = URL(string: "http://example.com/updates/macshun/stable.json")
         for feed in [remoteHTTP, URL(string: "ftp://lcstp.com/x"), nil] {
             let url = InstallReport.feedbackURL(feed: feed, version: "0.3.0", system: system)
-            #expect(url?.host == "lcstp.com")
-            #expect(url?.path == "/projects/macshun/feedback")
+            #expect(url?.host == "github.com")
+            #expect(url?.path == "/Ive4/PrismKit/issues/new")
             #expect(url?.fragment == nil)
-            #expect(items(url)["version"] == "0.3.0")
+            let body = items(url)["body"] ?? ""
+            #expect(body.contains("PrismKit 0.3.0"))
+            #expect(body.contains("macOS 14.5.0 (\(UpdateFeed.runtimeArch))"))
         }
     }
 
@@ -59,6 +69,8 @@ struct FeedbackURLTests {
 
     @Test func defaultFeedExample() {
         let url = InstallReport.feedbackURL(feed: UpdateFeed.url(UpdateFeed.defaultURL.absoluteString), version: "0.3.0", system: system)
-        #expect(url?.absoluteString == "https://lcstp.com/projects/macshun/feedback?version=0.3.0&platform=macos&arch=\(UpdateFeed.runtimeArch)&osVersion=14.5.0")
+        #expect(url?.host == "github.com")
+        #expect(url?.path == "/Ive4/PrismKit/issues/new")
+        #expect(items(url)["body"] == "PrismKit 0.3.0 · macOS 14.5.0 (\(UpdateFeed.runtimeArch))")
     }
 }

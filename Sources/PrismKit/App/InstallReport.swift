@@ -36,12 +36,22 @@ enum InstallReport {
         return components.url
     }
 
-    /// 统计接口。不合规的地址不报告
+    /// 统计接口。GitHub Releases 源或不合规的地址不报告
     static func endpoint(feed: URL?) -> URL? {
-        serverURL(feed: feed, path: "/api/v1/projects/\(project)/installs")
+        guard let feed, !UpdateFeed.isGitHubHost(feed) else { return nil }
+        return serverURL(feed: feed, path: "/api/v1/projects/\(project)/installs")
     }
 
-    /// 官网的反馈页，参数用来预填“软件版本 / 系统”，都可以省略。更新地址不合规时退回官网项目页所在的服务器
+    private static func githubIssuesURL(version: String?, system: OperatingSystemVersion) -> URL? {
+        guard var components = URLComponents(string: "https://github.com/\(Updater.repository)/issues/new") else { return nil }
+        var parts: [String] = []
+        if let version { parts.append("PrismKit \(version)") }
+        parts.append("macOS \(UpdateFeed.systemVersionString(system)) (\(UpdateFeed.runtimeArch))")
+        components.queryItems = [URLQueryItem(name: "body", value: parts.joined(separator: " · "))]
+        return components.url
+    }
+
+    /// 反馈页，参数用来预填“软件版本 / 系统”，都可以省略。GitHub 源跳转到 Issues，更新地址不合规时退回项目页
     static func feedbackURL(
         feed: URL?, fallback: URL? = UpdateFeed.projectURL, version: String? = currentVersion(),
         system: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
@@ -51,7 +61,13 @@ enum InstallReport {
         query += [URLQueryItem(name: "platform", value: "macos"), URLQueryItem(name: "arch", value: UpdateFeed.runtimeArch),
                   URLQueryItem(name: "osVersion", value: UpdateFeed.systemVersionString(system))]
         let path = "/projects/\(project)/feedback"
-        return serverURL(feed: feed, path: path, query: query) ?? serverURL(feed: fallback, path: path, query: query)
+        if let feed, UpdateFeed.isWebURL(feed) {
+            return UpdateFeed.isGitHubHost(feed) ? githubIssuesURL(version: version, system: system) : serverURL(feed: feed, path: path, query: query)
+        }
+        if let fallback, UpdateFeed.isWebURL(fallback) {
+            return UpdateFeed.isGitHubHost(fallback) ? githubIssuesURL(version: version, system: system) : serverURL(feed: fallback, path: path, query: query)
+        }
+        return nil
     }
 
     /// 服务器按严格语义化版本检查：1.2.0、1.3.0-beta.1

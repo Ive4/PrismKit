@@ -4,9 +4,9 @@ import AppKit
 import CryptoKit
 import Security
 
-/// 通过拾穗发布服务检查和下载更新；网络失败时留在软件内提示重试。
-/// 用户点“立即更新”后下载 dmg（先试加速镜像，最后试 GitHub 原始地址，换地址见 fetchPackage），
-/// 核对文件摘要和代码签名（必须和正在运行的这个是同一张证书签的），替换掉自己再重新打开。
+/// 通过 GitHub Releases 检查和下载更新（也支持自定义发布源）；网络失败时留在软件内提示重试。
+/// 用户点“立即更新”后下载 dmg（配置了加速镜像时先试镜像，否则直接从 GitHub Releases 下载），
+/// 核对文件大小、SHA-256 摘要和代码签名（必须和正在运行的这个是同一张证书签的），替换掉自己再重新打开。
 /// 检查时只发一个不带任何个人信息的请求；设置里可以关掉自动检查。只在主线程上用。
 final class Updater: ObservableObject, @unchecked Sendable {
     static let shared = Updater()
@@ -61,7 +61,7 @@ final class Updater: ObservableObject, @unchecked Sendable {
         Bundle.main.bundleURL.pathExtension == "app" && !SelfTest.isRequested && !GuideTest.isRequested
     }
 
-    /// 构建参数和本地测试可指定服务地址；正式版本默认连接自己的服务器。
+    /// 构建参数和本地测试可指定自定义发布源；默认连接 GitHub Releases API。
     static var feedURL: URL? {
         let override = ProcessInfo.processInfo.environment["PRISMKIT_UPDATE_FEED"]
             ?? ProcessInfo.processInfo.environment["MACSHUN_UPDATE_FEED"]
@@ -159,14 +159,20 @@ final class Updater: ObservableObject, @unchecked Sendable {
 
     private func fetchRelease(_ feed: URL, manual: Bool) {
         var request = URLRequest(url: feed, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let isGitHub = UpdateFeed.isGitHubHost(feed)
+        request.setValue(isGitHub ? "application/vnd.github+json" : "application/json", forHTTPHeaderField: "Accept")
+        if isGitHub {
+            request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+        }
         request.setValue("PrismKit/\(AppVersion.current)", forHTTPHeaderField: "User-Agent")
         Self.session.dataTask(with: request) { [weak self] data, response, error in
             let result = Result { () throws -> ReleaseInfo in
                 if let error { throw error }
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                // 服务明确回答“暂无兼容版本”时保留当前版本。
-                if status == 204 { return ReleaseInfo(version: AppVersion.current, pageURL: feed, notes: "", package: nil) }
+                // 服务明确回答“暂无可用版本”时保留当前版本（GitHub 尚无 Release 时会返回 404）。
+                if status == 204 || (status == 404 && isGitHub) {
+                    return ReleaseInfo(version: AppVersion.current, pageURL: UpdateFeed.projectURL, notes: "", package: nil)
+                }
                 guard status == 200, let data else { throw UpdateError.server(status) }
                 return try ReleaseInfo.parse(data, requiresDigest: true)
             }
@@ -245,7 +251,7 @@ final class Updater: ObservableObject, @unchecked Sendable {
     func install() {
         guard let release = available, activity == .none else { return }
         guard let package = release.package else {
-            NSWorkspace.shared.open(UpdateFeed.projectURL)
+            NSWorkspace.shared.open(release.pageURL)
             return
         }
         problem = nil
@@ -433,9 +439,9 @@ final class Updater: ObservableObject, @unchecked Sendable {
         }
     }
 
-    /// 自己装不上时：打开官网；失败包不会交给用户执行。
+    /// 自己装不上时：打开发布页；失败包不会交给用户执行。
     func installManually() {
-        NSWorkspace.shared.open(UpdateFeed.projectURL)
+        NSWorkspace.shared.open(available?.pageURL ?? UpdateFeed.projectURL)
     }
 
     /// 核对发布服务提供的 SHA-256 和大小；安装前还要独立核对代码签名。
@@ -709,8 +715,14 @@ enum AppVersion {
 
 /// 发布协议只允许 HTTPS；本机 HTTP 用于隔离的开发与更新测试。
 enum UpdateFeed {
-    static let defaultURL = URL(string: "https://lcstp.com/updates/macshun/stable.json")!
-    static let projectURL = URL(string: "https://lcstp.com/projects/macshun#downloads")!
+    static let defaultURL = URL(string: "https://api.github.com/repos/\(Updater.repository)/releases/latest")!
+    static let projectURL = URL(string: "https://github.com/\(Updater.repository)/releases/latest")!
+
+    static func isGitHubHost(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        return host == "github.com" || host == "api.github.com"
+    }
+
     static func isLoopback(_ url: URL) -> Bool {
         guard let host = url.host else { return false }
         return ["127.0.0.1", "localhost", "[::1]", "::1"].contains(host)

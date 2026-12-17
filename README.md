@@ -202,13 +202,12 @@ PrismKit 会在设置窗口内按需逐步引导打开对应权限页，授予�
 
 **是否免费？会联网上传我的文件或剪贴板吗？**
 完全免费且源代码开放。PrismKit 默认所有工作都在本机离线完成，**绝不上传任何剪贴板记录、文件内容、键盘记录或位置信息**。仅以下明确由你开启或触发的操作会访问网络：
-- **软件更新**：向拾穗发布服务查询更新并经镜像或 GitHub 下载校验后的安装包（可在设置关闭自动检查）。
-- **可选匿名统计**：每天最多一次，只发送不可还原的随机化机器标识哈希、应用版本、系统版本与芯片架构（可在 **设置 › 通用** 关闭）。
+- **软件更新**：向 [Ive4/PrismKit GitHub Releases](https://github.com/Ive4/PrismKit/releases/latest) 查询更新并下载校验后的安装包（可在设置关闭自动检查）。
 - **跨设备共享与手机互传**：仅在你的局域网或虚拟局域网内端到端加密直传，不经过任何云端服务器。
 - **按需触发的工具联网**：主动点击翻译（可选内置/必应/Google、第三方 API 或纯本地 Ollama）、系统清理首次一键安装 `tw93/Mole`，或路径解读弹窗点击联网查询。
 
 **如何自动或手动更新？**
-PrismKit 定期检查新版本并在发现更新时展示双语更新说明，点击「立即更新」后自动从镜像或 GitHub 下载，强制核对文件大小、SHA-256 摘要与同一张代码签名证书，全部一致才会原地替换重启并保留一切设置与授权。也可以随时在菜单栏选择「检查更新…」。
+PrismKit 定期检查新版本并在发现更新时展示双语更新说明，点击「立即更新」后自动从 GitHub Releases 下载，强制核对文件大小、SHA-256 摘要与同一张代码签名证书，全部一致才会原地替换重启并保留一切设置与授权。也可以随时在菜单栏选择「检查更新…」。
 
 **如何卸载？**
 从菜单栏点击「退出 PrismKit」，将「应用程序」中的 PrismKit 拖入废纸篓即可。
@@ -406,13 +405,12 @@ The app is renamed **PrismKit** while retaining the same bundle identifier and l
 
 **Is PrismKit free? Does it upload my personal data?**
 Yes, 100% free and MIT-licensed open source. Everything runs locally by default—**your clipboard history, files, keystrokes, and location are never uploaded**. Network requests only occur for explicit features you keep enabled or invoke:
-- **Updates**: queries the Gleaning release feed and downloads verified packages via mirrors or GitHub (auto-checks can be turned off).
-- **Optional anonymous install count**: sent at most once daily with a non-reversible SHA-256 machine hash, app version, OS version, and chip arch (can be disabled in **Settings › General**).
+- **Updates**: queries [Ive4/PrismKit GitHub Releases](https://github.com/Ive4/PrismKit/releases/latest) and downloads verified installers (auto-checks can be turned off).
 - **Cross-device sync & Phone Share**: direct end-to-end encrypted LAN/virtual-LAN transfers with zero cloud servers.
 - **On-demand tools**: user-triggered translation (key-free/API engines or purely local Ollama), on-demand `tw93/Mole` CLI deployment, or manual web lookup in Path Inspector.
 
 **How do updates work?**
-When a new release is available, click **Update Now** to download from an accelerated mirror (falling back to GitHub), verify exact byte size, SHA-256 digest, and identical code-signing certificate, then replace in place and relaunch with all settings and permissions preserved.
+When a new release is available, click **Update Now** to download from GitHub Releases, verify exact byte size, SHA-256 digest, and identical code-signing certificate, then replace in place and relaunch with all settings and permissions preserved.
 
 **How do I uninstall?**
 Choose **Quit PrismKit** from the menu bar icon and move `PrismKit.app` from Applications to the Trash.

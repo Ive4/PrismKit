@@ -366,7 +366,7 @@
 /* 检查更新 */
 "检查更新" = "Check for Updates";
 "自动检查更新" = "Check for updates automatically";
-"检查更新连接拾穗发布服务；下载安装包时经由加速镜像或 GitHub，安装前都会核对 SHA-256 和签名。不上传剪贴板、文件或其他个人内容。" = "Update checks contact the Gleaning release service. Installers are downloaded through an accelerated mirror or GitHub, and the SHA-256 and signature are checked before installing. Clipboard data, files and other personal content are never uploaded.";
+"检查更新连接 GitHub Releases；安装前都会核对文件大小、SHA-256 和签名。不上传剪贴板、文件或其他个人内容。" = "Update checks contact GitHub Releases. The file size, SHA-256 digest and code signature are verified before installing. Clipboard data, files and other personal content are never uploaded.";
 "版本 %@" = "Version %@";
 "更新到 %@" = "Update to %@";
 "正在检查更新…" = "Checking for updates…";
@@ -387,7 +387,7 @@
 "以后再说" = "Later";
 "重试" = "Try Again";
 "立即更新" = "Update Now";
-"打开官网下载" = "Open website downloads";
+"前往 GitHub 下载" = "Download on GitHub";
 "好" = "OK";
 "查看完整更新说明" = "Full release notes";
 "下载的文件不完整，请重试。" = "The download is incomplete. Please try again.";

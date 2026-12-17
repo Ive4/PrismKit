@@ -153,7 +153,7 @@ struct UpdateView: View {
                 }
                 Spacer()
                 if updater.problem != nil {
-                    Button(L("打开官网下载")) { updater.installManually() }
+                    Button(L("前往 GitHub 下载")) { updater.installManually() }
                         .nativeButtonHover()
                     Button(L("重试")) {
                         if updater.lastCheckFailed { updater.check(manual: true) } else { updater.install() }
@@ -172,7 +172,7 @@ struct UpdateView: View {
                 }
             } else if updater.problem != nil {
                 Spacer()
-                Button(L("打开官网下载")) { updater.installManually() }
+                Button(L("前往 GitHub 下载")) { updater.installManually() }
                     .nativeButtonHover()
                 Button(L("重试")) { updater.check(manual: true) }
                     .keyboardShortcut(.defaultAction)

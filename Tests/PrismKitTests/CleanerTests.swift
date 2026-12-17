@@ -14,6 +14,16 @@ struct CleanerTests {
         return root
     }
 
+    private func makeCanonicalTempHome() throws -> URL {
+        let raw = try makeTempHome()
+        if let realPtr = Darwin.realpath(raw.path, nil) {
+            let resolved = String(cString: realPtr)
+            Darwin.free(realPtr)
+            return URL(fileURLWithPath: resolved, isDirectory: true)
+        }
+        return raw
+    }
+
     private func writeSizedFile(at url: URL, bytes: Int = 64) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data(repeating: 0x41, count: bytes).write(to: url)
@@ -1106,7 +1116,7 @@ struct CleanerTests {
 
     @Test("已卸载软件残留扫描：检出孤立残留、保护跨 ID 现存软件且支持卸载级 .plist 清理")
     func appLeftoverScannerDetectsOrphanedAppsAndProtectsInstalledAndSystem() async throws {
-        let home = try makeTempHome().resolvingSymlinksInPath()
+        let home = try makeCanonicalTempHome()
         defer { try? FileManager.default.removeItem(at: home) }
 
         let appsDir = home.appendingPathComponent("Applications", isDirectory: true)
@@ -1180,7 +1190,7 @@ struct CleanerTests {
 
     @Test("Git Worktree 扫描：准确分级已合并干净、已合并有改动、未合并提交与失效登记并支持 prune")
     func gitWorktreeScannerClassifiesMergedDirtyUnmergedAndPrunable() async throws {
-        let home = try makeTempHome().resolvingSymlinksInPath()
+        let home = try makeCanonicalTempHome()
         defer { try? FileManager.default.removeItem(at: home) }
 
         let projects = home.appendingPathComponent("Projects", isDirectory: true)
@@ -1313,7 +1323,7 @@ struct CleanerTests {
 
     @Test("路径用途解释器：准确解释 Rust/微信/卸载残留并自动脱敏用户名")
     func cleanerPathKnowledgeBaseExplainsAndRedactsHome() throws {
-        let home = try makeTempHome().resolvingSymlinksInPath()
+        let home = try makeCanonicalTempHome()
         defer { try? FileManager.default.removeItem(at: home) }
 
         let targetPath = home.appendingPathComponent("Projects/MyCrate/target", isDirectory: true).path
