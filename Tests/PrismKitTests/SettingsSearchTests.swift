@@ -90,7 +90,7 @@ struct SettingsSearchTests {
     @Test func groupsCoverAllSettingsTabs() {
         let grouped = SettingsGroup.allCases.flatMap(\.tabs)
         #expect(SettingsGroup.allCases.count == 3)
-        #expect(SettingsTab.settings.count == 15)
+        #expect(SettingsTab.settings.count == 16)
         #expect(grouped == SettingsTab.settings)
         #expect(Set(grouped) == Set(SettingsTab.settings))
     }
@@ -222,6 +222,10 @@ struct SettingsSearchTests {
         #expect(SettingsItem.search("融入监控").contains { $0.id == .statusTrioPlacement && $0.tab == .statusTrio })
         #expect(SettingsItem.search("控制浮窗").contains { $0.id == .statusTrioPopoverEnabled && $0.tab == .statusTrio })
         #expect(SettingsItem.search("滚轮调节音量").contains { $0.id == .statusTrioScrollVolume && $0.tab == .statusTrio })
+        #expect(SettingsItem.search("充电模式").contains { $0.id == .chargingMode && $0.tab == .battery })
+        #expect(SettingsItem.search("AlDente").contains { $0.id == .chargingMode && $0.tab == .battery })
+        #expect(SettingsItem.search("航行模式").contains { $0.id == .chargingSailing && $0.tab == .battery })
+        #expect(SettingsItem.search("高温暂停").contains { $0.id == .chargingHeatProtection && $0.tab == .battery })
     }
 
     @Test func selectionMoveAndOpenSwitchesSection() {

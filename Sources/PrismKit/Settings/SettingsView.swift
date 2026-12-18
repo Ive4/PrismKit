@@ -239,6 +239,13 @@ struct SettingsView: View {
                 onOpenStatusTrioSettings: { selection.tab = .statusTrio },
                 windowVisible: selection.windowVisible
             )
+        case .battery:
+            BatteryChargingSettingsView(
+                config: $configStore.config.charging,
+                configStore: configStore,
+                manager: ChargingManager.shared,
+                windowVisible: selection.windowVisible
+            )
         case .statusTrio:
             StatusTrioSettingsView(
                 config: $configStore.config.statusTrio,
@@ -288,6 +295,8 @@ struct SettingsView: View {
             return .init(color: .orange, help: L("需要授权"))
         case .clipboard where configStore.config.clipboard.enabled && state.pasteboardAccess != .allowed:
             return .init(color: .orange, help: L("需要授权"))
+        case .battery where configStore.config.charging.mode != .system:
+            return .init(color: .green, help: configStore.config.charging.mode.title)
         default:
             return nil
         }

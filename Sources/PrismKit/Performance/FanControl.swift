@@ -97,6 +97,8 @@ enum FanControlDaemon {
         var appliedPreset: FanSpeedPreset = .auto
         var pendingUnlock: (target: FanSpeedPreset, deadline: TimeInterval)? = nil
         var lastApplyFailed = false
+        var chargingEngaged = false
+        var chargingRestoreOnExit = true
         var shouldExit = false
         var watchedClientPID: pid_t = 0
         var verifiedClientPID: pid_t = 0
@@ -208,6 +210,7 @@ enum FanControlDaemon {
         }
 
         let smc = FanControlSMC()
+        let chargingSMC = ChargingSMC()
         var state = DaemonState()
         var events = Array(repeating: kevent(ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nil), count: 4)
 
@@ -237,6 +240,7 @@ enum FanControlDaemon {
                             kq: kq,
                             daemonExecutablePath: daemonExecutablePath,
                             smc: smc,
+                            chargingSMC: chargingSMC,
                             state: &state
                         )
                     }
@@ -247,6 +251,7 @@ enum FanControlDaemon {
                     kq: kq,
                     daemonExecutablePath: daemonExecutablePath,
                     smc: smc,
+                    chargingSMC: chargingSMC,
                     state: &state
                 )
                 usleep(100_000)
@@ -269,7 +274,7 @@ enum FanControlDaemon {
                         state.appliedPreset = .auto
                     }
                 }
-                if !state.manualEngaged && state.pendingUnlock == nil && (now - state.lastActivityUptime) >= autoIdleTimeoutSeconds {
+                if !state.manualEngaged && state.pendingUnlock == nil && !state.chargingEngaged && (now - state.lastActivityUptime) >= autoIdleTimeoutSeconds {
                     state.shouldExit = true
                 }
             }
@@ -277,6 +282,9 @@ enum FanControlDaemon {
 
         if state.manualEngaged || state.pendingUnlock != nil {
             _ = smc.resetAllFansToAuto()
+        }
+        if state.chargingEngaged && state.chargingRestoreOnExit {
+            _ = chargingSMC.resetToSystemDefault()
         }
         if kq >= 0 {
             _ = Darwin.close(kq)
@@ -347,6 +355,7 @@ enum FanControlDaemon {
         kq: Int32,
         daemonExecutablePath: String,
         smc: FanControlSMC,
+        chargingSMC: ChargingSMC,
         state: inout DaemonState
     ) {
         while !state.shouldExit {
@@ -360,6 +369,7 @@ enum FanControlDaemon {
                 kq: kq,
                 daemonExecutablePath: daemonExecutablePath,
                 smc: smc,
+                chargingSMC: chargingSMC,
                 state: &state
             )
             _ = Darwin.close(clientFD)
@@ -371,6 +381,7 @@ enum FanControlDaemon {
         kq: Int32,
         daemonExecutablePath: String,
         smc: FanControlSMC,
+        chargingSMC: ChargingSMC,
         state: inout DaemonState
     ) {
         var noSigPipe: Int32 = 1
@@ -387,7 +398,7 @@ enum FanControlDaemon {
         _ = setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         _ = setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
-        var buffer = [UInt8](repeating: 0, count: 64)
+        var buffer = [UInt8](repeating: 0, count: 256)
         let capacity = buffer.count
         var received = 0
         while received < capacity {
@@ -407,63 +418,105 @@ enum FanControlDaemon {
         guard received > 0 else { return }
 
         let rawLine = String(decoding: buffer.prefix(received), as: UTF8.self)
-        guard let command = FanControlCommand.parse(rawLine) else {
-            sendReply("ERR INVALID\n", to: clientFD)
+        if let command = FanControlCommand.parse(rawLine) {
+            switch command {
+            case .ping:
+                sendReply("OK\n", to: clientFD)
+            case .status:
+                if state.pendingUnlock != nil {
+                    sendReply("UNLOCKING\n", to: clientFD)
+                } else if state.lastApplyFailed {
+                    sendReply("FAILED\n", to: clientFD)
+                } else {
+                    sendReply("APPLIED \(state.appliedPreset.rawValue)\n", to: clientFD)
+                }
+            case .setPreset(.auto):
+                state.pendingUnlock = nil
+                state.lastApplyFailed = false
+                if smc.resetAllFansToAuto() {
+                    state.manualEngaged = false
+                    state.appliedPreset = .auto
+                    sendReply("OK\n", to: clientFD)
+                } else {
+                    sendReply("ERR SMC_RESET\n", to: clientFD)
+                }
+            case .setPreset(let level):
+                state.lastApplyFailed = false
+                if state.pendingUnlock != nil {
+                    state.pendingUnlock?.target = level
+                    sendReply("PENDING\n", to: clientFD)
+                } else {
+                    switch smc.beginApplyPreset(level) {
+                    case .applied:
+                        state.manualEngaged = true
+                        state.appliedPreset = level
+                        sendReply("OK\n", to: clientFD)
+                    case .pendingUnlock:
+                        state.manualEngaged = true
+                        state.pendingUnlock = (target: level, deadline: now + unlockTimeoutSeconds)
+                        state.lastUnlockAttemptUptime = now
+                        sendReply("PENDING\n", to: clientFD)
+                    case .failed:
+                        state.lastApplyFailed = true
+                        sendReply("ERR SMC_WRITE\n", to: clientFD)
+                    }
+                }
+            case .quit:
+                state.pendingUnlock = nil
+                if state.manualEngaged {
+                    _ = smc.resetAllFansToAuto()
+                    state.manualEngaged = false
+                }
+                if state.chargingEngaged && state.chargingRestoreOnExit {
+                    _ = chargingSMC.resetToSystemDefault()
+                    state.chargingEngaged = false
+                }
+                state.appliedPreset = .auto
+                sendReply("OK\n", to: clientFD)
+                state.shouldExit = true
+            }
             return
         }
 
-        switch command {
-        case .ping:
-            sendReply("OK\n", to: clientFD)
-        case .status:
-            if state.pendingUnlock != nil {
-                sendReply("UNLOCKING\n", to: clientFD)
-            } else if state.lastApplyFailed {
-                sendReply("FAILED\n", to: clientFD)
-            } else {
-                sendReply("APPLIED \(state.appliedPreset.rawValue)\n", to: clientFD)
-            }
-        case .setPreset(.auto):
-            state.pendingUnlock = nil
-            state.lastApplyFailed = false
-            if smc.resetAllFansToAuto() {
-                state.manualEngaged = false
-                state.appliedPreset = .auto
+        if let chgCommand = ChargingControlCommand.parse(rawLine) {
+            switch chgCommand {
+            case .caps:
+                sendReply(ChargingControlCommand.formatCapsReply(chargingSMC.probeCapabilities()) + "\n", to: clientFD)
+            case .state:
+                sendReply(ChargingControlCommand.formatStateReply(chargingSMC.readCurrentState()) + "\n", to: clientFD)
+            case .setRestoreOnExit(let restore):
+                state.chargingRestoreOnExit = restore
                 sendReply("OK\n", to: clientFD)
-            } else {
-                sendReply("ERR SMC_RESET\n", to: clientFD)
-            }
-        case .setPreset(let level):
-            state.lastApplyFailed = false
-            if state.pendingUnlock != nil {
-                state.pendingUnlock?.target = level
-                sendReply("PENDING\n", to: clientFD)
-            } else {
-                switch smc.beginApplyPreset(level) {
-                case .applied:
-                    state.manualEngaged = true
-                    state.appliedPreset = level
+            case .reset:
+                if chargingSMC.resetToSystemDefault() {
+                    state.chargingEngaged = false
                     sendReply("OK\n", to: clientFD)
-                case .pendingUnlock:
-                    state.manualEngaged = true
-                    state.pendingUnlock = (target: level, deadline: now + unlockTimeoutSeconds)
-                    state.lastUnlockAttemptUptime = now
-                    sendReply("PENDING\n", to: clientFD)
-                case .failed:
-                    state.lastApplyFailed = true
-                    sendReply("ERR SMC_WRITE\n", to: clientFD)
+                } else {
+                    sendReply("ERR CHG_RESET\n", to: clientFD)
+                }
+            case .apply(let inhibit, let discharge, let bclmLimit, let chwa, let led):
+                switch chargingSMC.apply(
+                    inhibit: inhibit,
+                    discharge: discharge,
+                    bclmLimit: bclmLimit,
+                    chwa: chwa,
+                    led: led
+                ) {
+                case .applied:
+                    state.chargingEngaged = inhibit || discharge || chwa || led != .system || (bclmLimit > 0 && bclmLimit < 100)
+                    sendReply("OK\n", to: clientFD)
+                case .missingInhibitKey:
+                    sendReply("ERR NO_INHIBIT_KEY\n", to: clientFD)
+                case .missingDischargeKey:
+                    sendReply("ERR NO_DISCHARGE_KEY\n", to: clientFD)
+                case .writeFailed:
+                    sendReply("ERR CHG_WRITE\n", to: clientFD)
                 }
             }
-        case .quit:
-            state.pendingUnlock = nil
-            if state.manualEngaged {
-                _ = smc.resetAllFansToAuto()
-                state.manualEngaged = false
-            }
-            state.appliedPreset = .auto
-            sendReply("OK\n", to: clientFD)
-            state.shouldExit = true
+            return
         }
+
+        sendReply("ERR INVALID\n", to: clientFD)
     }
 
     private static func authorizedPeerPID(
@@ -580,6 +633,125 @@ enum FanControlDaemon {
     }
 }
 
+/// 底层 AppleSMC 键值读写客户端，由风扇调速与充电管理共同复用。
+final class SMCKeyClient {
+    private var connection: io_connect_t = 0
+    private var keyInfoCache: [String: SMCReadPacket.KeyInfo] = [:]
+    private(set) var lastError: (kr: kern_return_t, smcResult: UInt8) = (KERN_SUCCESS, 0)
+
+    init() {
+        openConnection()
+    }
+
+    deinit {
+        if connection != 0 {
+            IOServiceClose(connection)
+        }
+    }
+
+    var isConnected: Bool { connection != 0 }
+
+    func ensureConnection() -> Bool {
+        if connection == 0 {
+            openConnection()
+        }
+        return connection != 0
+    }
+
+    func openConnection() {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"))
+        guard service != 0 else {
+            connection = 0
+            return
+        }
+        defer { IOObjectRelease(service) }
+        var conn: io_connect_t = 0
+        if IOServiceOpen(service, mach_task_self_, 0, &conn) == KERN_SUCCESS {
+            connection = conn
+        } else {
+            connection = 0
+        }
+    }
+
+    func isWritableKey(_ key: String, minSize: UInt32) -> Bool {
+        guard let info = readKeyInfo(key), info.size >= minSize else { return false }
+        return (info.attributes & 0x40) != 0
+    }
+
+    func writeWithRetry(
+        key: String,
+        size: UInt32,
+        bytes: [UInt8],
+        maxAttempts: Int,
+        delayMicros: UInt32
+    ) -> Bool {
+        for attempt in 0..<maxAttempts {
+            if writeKeyBytes(key, size: size, bytes: bytes) {
+                return true
+            }
+            if attempt + 1 < maxAttempts {
+                usleep(delayMicros)
+            }
+        }
+        Log.performance.error("SMC write failed for \(key, privacy: .public): kr=\(self.lastError.kr, privacy: .public) smcResult=\(self.lastError.smcResult, privacy: .public)")
+        return false
+    }
+
+    func readKeyInfo(_ key: String) -> SMCReadPacket.KeyInfo? {
+        if let cached = keyInfoCache[key] {
+            return cached
+        }
+        var input = SMCReadPacket()
+        input.key = ChipTemperatureReader.code(key)
+        input.command = 9 // readKeyInfo
+        guard let output = call(&input), output.info.size > 0, output.info.size <= 32 else {
+            return nil
+        }
+        keyInfoCache[key] = output.info
+        return output.info
+    }
+
+    func readKeyBytes(_ key: String) -> [UInt8]? {
+        guard let info = readKeyInfo(key) else { return nil }
+        var input = SMCReadPacket()
+        input.key = ChipTemperatureReader.code(key)
+        input.command = 5 // readBytes
+        input.info.size = info.size
+        guard var output = call(&input) else { return nil }
+        return withUnsafeBytes(of: &output.bytes) { raw in
+            Array(raw.prefix(Int(info.size)))
+        }
+    }
+
+    func writeKeyBytes(_ key: String, size: UInt32, bytes: [UInt8]) -> Bool {
+        guard size > 0, size <= 32, bytes.count <= 32 else { return false }
+        var input = SMCReadPacket()
+        input.key = ChipTemperatureReader.code(key)
+        input.command = 6 // writeBytes
+        input.info.size = size
+        withUnsafeMutableBytes(of: &input.bytes) { raw in
+            raw.initializeMemory(as: UInt8.self, repeating: 0)
+            for (index, byte) in bytes.enumerated() {
+                raw[index] = byte
+            }
+        }
+        return call(&input) != nil
+    }
+
+    private func call(_ input: inout SMCReadPacket) -> SMCReadPacket? {
+        guard connection != 0 else { return nil }
+        var output = SMCReadPacket()
+        var size = MemoryLayout<SMCReadPacket>.stride
+        let result = IOConnectCallStructMethod(connection, 2, &input, size, &output, &size)
+        guard result == KERN_SUCCESS, output.result == 0, size == MemoryLayout<SMCReadPacket>.stride else {
+            lastError = (result, output.result)
+            return nil
+        }
+        lastError = (KERN_SUCCESS, 0)
+        return output
+    }
+}
+
 private final class FanControlSMC {
     enum ImmediateApplyResult {
         case applied
@@ -597,47 +769,35 @@ private final class FanControlSMC {
     private static let fltCode = ChipTemperatureReader.code("flt ")
     private static let fpe2Code = ChipTemperatureReader.code("fpe2")
 
-    private var connection: io_connect_t = 0
-    private var keyInfoCache: [String: SMCReadPacket.KeyInfo] = [:]
+    private let client = SMCKeyClient()
     private var fanModeUsesLowercase: Bool?
-    private var lastError: (kr: kern_return_t, smcResult: UInt8) = (KERN_SUCCESS, 0)
-
-    init() {
-        openConnection()
-    }
-
-    deinit {
-        if connection != 0 {
-            IOServiceClose(connection)
-        }
-    }
 
     static func isManualModeActiveReadOnly() -> Bool? {
         let smc = FanControlSMC()
-        guard smc.connection != 0 else { return nil }
+        guard smc.client.isConnected else { return nil }
         #if arch(arm64)
         let key = smc.fanModeKey(0)
-        guard let bytes = smc.readKeyBytes(key), let mode = bytes.first else { return nil }
+        guard let bytes = smc.client.readKeyBytes(key), let mode = bytes.first else { return nil }
         return mode == 1
         #else
-        guard let bytes = smc.readKeyBytes("FS! "), bytes.count >= 2 else { return nil }
+        guard let bytes = smc.client.readKeyBytes("FS! "), bytes.count >= 2 else { return nil }
         let mask = (UInt16(bytes[0]) << 8) | UInt16(bytes[1])
         return mask != 0
         #endif
     }
 
     func isAnyFanManual() -> Bool {
-        guard ensureConnection() else { return false }
+        guard client.ensureConnection() else { return false }
         #if arch(arm64)
         guard let count = readFanCount() else { return false }
         for index in 0..<count {
-            if readKeyBytes(fanModeKey(index))?.first == 1 {
+            if client.readKeyBytes(fanModeKey(index))?.first == 1 {
                 return true
             }
         }
         return false
         #else
-        guard let bytes = readKeyBytes("FS! "), bytes.count >= 2 else { return false }
+        guard let bytes = client.readKeyBytes("FS! "), bytes.count >= 2 else { return false }
         return ((UInt16(bytes[0]) << 8) | UInt16(bytes[1])) != 0
         #endif
     }
@@ -651,7 +811,7 @@ private final class FanControlSMC {
         var needsUnlock = false
         var anySystemLocked = false
         for index in 0..<resolved.count {
-            let mode = readKeyBytes(fanModeKey(index))?.first
+            let mode = client.readKeyBytes(fanModeKey(index))?.first
             if mode != 1 {
                 needsUnlock = true
             }
@@ -663,23 +823,23 @@ private final class FanControlSMC {
             return writeAllTargets(resolved.targets) ? .applied : .failed
         }
 
-        let hasFtst = readKeyInfo("Ftst") != nil
+        let hasFtst = client.readKeyInfo("Ftst") != nil
         if !hasFtst || !anySystemLocked {
             var directAllSucceeded = true
             for index in 0..<resolved.count {
                 let modeKey = fanModeKey(index)
-                guard let info = readKeyInfo(modeKey), info.size >= 1 else {
+                guard let info = client.readKeyInfo(modeKey), info.size >= 1 else {
                     directAllSucceeded = false
                     break
                 }
-                if !writeKeyBytes(modeKey, size: info.size, bytes: [1]) {
+                if !client.writeKeyBytes(modeKey, size: info.size, bytes: [1]) {
                     directAllSucceeded = false
                     break
                 }
             }
             if directAllSucceeded {
                 usleep(50_000)
-                if (0..<resolved.count).allSatisfy({ readKeyBytes(fanModeKey($0))?.first == 1 }) {
+                if (0..<resolved.count).allSatisfy({ client.readKeyBytes(fanModeKey($0))?.first == 1 }) {
                     return writeAllTargets(resolved.targets) ? .applied : .failed
                 }
             }
@@ -687,26 +847,26 @@ private final class FanControlSMC {
 
         // Apple Silicon M1–M4：仅写入 Ftst = 1 后立刻返回 .pendingUnlock，避免阻塞守护线程与前端操作。
         guard hasFtst,
-              let ftstInfo = readKeyInfo("Ftst"), ftstInfo.size >= 1,
-              let ftstCurrent = readKeyBytes("Ftst") else {
+              let ftstInfo = client.readKeyInfo("Ftst"), ftstInfo.size >= 1,
+              let ftstCurrent = client.readKeyBytes("Ftst") else {
             return .failed
         }
         if ftstCurrent.first != 1 {
-            guard writeWithRetry(key: "Ftst", size: ftstInfo.size, bytes: [1], maxAttempts: 20, delayMicros: 50_000) else {
+            guard client.writeWithRetry(key: "Ftst", size: ftstInfo.size, bytes: [1], maxAttempts: 20, delayMicros: 50_000) else {
                 return .failed
             }
         }
         return .pendingUnlock
         #else
-        guard let modeInfo = readKeyInfo("FS! "), modeInfo.size >= 2,
-              let current = readKeyBytes("FS! "), current.count >= 2 else {
+        guard let modeInfo = client.readKeyInfo("FS! "), modeInfo.size >= 2,
+              let current = client.readKeyBytes("FS! "), current.count >= 2 else {
             return .failed
         }
         var mask = (UInt16(current[0]) << 8) | UInt16(current[1])
         for target in resolved.targets {
             mask |= UInt16(1) << target.id
         }
-        guard writeKeyBytes("FS! ", size: modeInfo.size, bytes: [UInt8(mask >> 8), UInt8(mask & 0xFF)]) else {
+        guard client.writeKeyBytes("FS! ", size: modeInfo.size, bytes: [UInt8(mask >> 8), UInt8(mask & 0xFF)]) else {
             return .failed
         }
         return writeAllTargets(resolved.targets) ? .applied : .failed
@@ -720,23 +880,23 @@ private final class FanControlSMC {
 
         #if arch(arm64)
         let mode0Key = fanModeKey(0)
-        guard let info0 = readKeyInfo(mode0Key), info0.size >= 1 else {
+        guard let info0 = client.readKeyInfo(mode0Key), info0.size >= 1 else {
             return .failed
         }
-        if readKeyBytes(mode0Key)?.first != 1 {
+        if client.readKeyBytes(mode0Key)?.first != 1 {
             // 单次非阻塞试探 F0Md = 1，由外层 kqueue 定时调度而非长 sleep 阻塞。
-            if !writeKeyBytes(mode0Key, size: info0.size, bytes: [1]) {
+            if !client.writeKeyBytes(mode0Key, size: info0.size, bytes: [1]) {
                 return .waiting
             }
         }
 
         for index in 1..<resolved.count {
             let modeKey = fanModeKey(index)
-            guard let info = readKeyInfo(modeKey), info.size >= 1 else {
+            guard let info = client.readKeyInfo(modeKey), info.size >= 1 else {
                 return .failed
             }
-            if readKeyBytes(modeKey)?.first != 1 {
-                if !writeWithRetry(key: modeKey, size: info.size, bytes: [1], maxAttempts: 20, delayMicros: 50_000) {
+            if client.readKeyBytes(modeKey)?.first != 1 {
+                if !client.writeWithRetry(key: modeKey, size: info.size, bytes: [1], maxAttempts: 20, delayMicros: 50_000) {
                     return .waiting
                 }
             }
@@ -749,16 +909,16 @@ private final class FanControlSMC {
     }
 
     func resetAllFansToAuto() -> Bool {
-        guard ensureConnection() else { return false }
+        guard client.ensureConnection() else { return false }
         #if arch(arm64)
         let count = readFanCount() ?? 2
-        if let ftstInfo = readKeyInfo("Ftst"), ftstInfo.size >= 1,
-           let ftstBytes = readKeyBytes("Ftst") {
+        if let ftstInfo = client.readKeyInfo("Ftst"), ftstInfo.size >= 1,
+           let ftstBytes = client.readKeyBytes("Ftst") {
             if ftstBytes.first == 1 {
                 bestEffortZeroManualFans(fanCount: count)
             }
             if ftstBytes.first != 0 {
-                return writeWithRetry(key: "Ftst", size: ftstInfo.size, bytes: [0], maxAttempts: 40, delayMicros: 50_000)
+                return client.writeWithRetry(key: "Ftst", size: ftstInfo.size, bytes: [0], maxAttempts: 40, delayMicros: 50_000)
             }
             // M3/M4 上 Ftst 已为 0 时，thermalmonitord 会将 F*Md 保持在系统模式 3，不能误写回 0。
             return true
@@ -768,26 +928,26 @@ private final class FanControlSMC {
         var success = true
         for index in 0..<count {
             let modeKey = fanModeKey(index)
-            guard let info = readKeyInfo(modeKey), info.size >= 1,
-                  let bytes = readKeyBytes(modeKey), bytes.first == 1 else {
+            guard let info = client.readKeyInfo(modeKey), info.size >= 1,
+                  let bytes = client.readKeyBytes(modeKey), bytes.first == 1 else {
                 continue
             }
-            if !writeWithRetry(key: modeKey, size: info.size, bytes: [0], maxAttempts: 20, delayMicros: 50_000) {
+            if !client.writeWithRetry(key: modeKey, size: info.size, bytes: [0], maxAttempts: 20, delayMicros: 50_000) {
                 success = false
             }
             _ = writeFanTarget(index, rpm: 0)
         }
         return success
         #else
-        guard let modeInfo = readKeyInfo("FS! "), modeInfo.size >= 2 else {
+        guard let modeInfo = client.readKeyInfo("FS! "), modeInfo.size >= 2 else {
             return false
         }
-        return writeKeyBytes("FS! ", size: modeInfo.size, bytes: [0, 0])
+        return client.writeKeyBytes("FS! ", size: modeInfo.size, bytes: [0, 0])
         #endif
     }
 
     private func resolveTargets(for preset: FanSpeedPreset) -> (count: Int, targets: [(id: Int, rpm: Int)])? {
-        guard ensureConnection(),
+        guard client.ensureConnection(),
               let count = readFanCount(), count > 0 else {
             return nil
         }
@@ -817,50 +977,28 @@ private final class FanControlSMC {
     private func bestEffortZeroManualFans(fanCount: Int) {
         for index in 0..<fanCount {
             let modeKey = fanModeKey(index)
-            guard let info = readKeyInfo(modeKey), info.size >= 1,
-                  let bytes = readKeyBytes(modeKey), bytes.first == 1 else {
+            guard let info = client.readKeyInfo(modeKey), info.size >= 1,
+                  let bytes = client.readKeyBytes(modeKey), bytes.first == 1 else {
                 continue
             }
-            _ = writeKeyBytes(modeKey, size: info.size, bytes: [0])
+            _ = client.writeKeyBytes(modeKey, size: info.size, bytes: [0])
             _ = writeFanTarget(index, rpm: 0)
         }
     }
     #endif
 
-    private func ensureConnection() -> Bool {
-        if connection == 0 {
-            openConnection()
-        }
-        return connection != 0
-    }
-
-    private func openConnection() {
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"))
-        guard service != 0 else {
-            connection = 0
-            return
-        }
-        defer { IOObjectRelease(service) }
-        var conn: io_connect_t = 0
-        if IOServiceOpen(service, mach_task_self_, 0, &conn) == KERN_SUCCESS {
-            connection = conn
-        } else {
-            connection = 0
-        }
-    }
-
     private func fanModeKey(_ index: Int) -> String {
         if let lower = fanModeUsesLowercase {
             return lower ? String(format: "F%Xmd", index) : String(format: "F%XMd", index)
         }
-        let lower = readKeyInfo("F0md") != nil
+        let lower = client.readKeyInfo("F0md") != nil
         fanModeUsesLowercase = lower
         return lower ? String(format: "F%Xmd", index) : String(format: "F%XMd", index)
     }
 
     private func readFanCount() -> Int? {
-        guard let info = readKeyInfo("FNum"), info.type == Self.ui8Code, info.size == 1,
-              let bytes = readKeyBytes("FNum"), let count = bytes.first else {
+        guard let info = client.readKeyInfo("FNum"), info.type == Self.ui8Code, info.size == 1,
+              let bytes = client.readKeyBytes("FNum"), let count = bytes.first else {
             return nil
         }
         let intCount = Int(count)
@@ -879,8 +1017,8 @@ private final class FanControlSMC {
     }
 
     private func readFanValue(_ key: String) -> Double? {
-        guard let info = readKeyInfo(key),
-              let bytes = readKeyBytes(key) else {
+        guard let info = client.readKeyInfo(key),
+              let bytes = client.readKeyBytes(key) else {
             return nil
         }
         return bytes.withUnsafeBytes { raw -> Double? in
@@ -898,7 +1036,7 @@ private final class FanControlSMC {
 
     private func writeFanTarget(_ index: Int, rpm: Int) -> Bool {
         let key = String(format: "F%XTg", index)
-        guard let info = readKeyInfo(key) else { return false }
+        guard let info = client.readKeyInfo(key) else { return false }
         let bytes: [UInt8]
         if info.type == Self.fltCode && info.size == 4 {
             let bits = Float(rpm).bitPattern.littleEndian
@@ -910,80 +1048,7 @@ private final class FanControlSMC {
         } else {
             return false
         }
-        return writeWithRetry(key: key, size: info.size, bytes: bytes, maxAttempts: 20, delayMicros: 50_000)
-    }
-
-    private func writeWithRetry(
-        key: String,
-        size: UInt32,
-        bytes: [UInt8],
-        maxAttempts: Int,
-        delayMicros: UInt32
-    ) -> Bool {
-        for attempt in 0..<maxAttempts {
-            if writeKeyBytes(key, size: size, bytes: bytes) {
-                return true
-            }
-            if attempt + 1 < maxAttempts {
-                usleep(delayMicros)
-            }
-        }
-        Log.performance.error("SMC write failed for \(key, privacy: .public): kr=\(self.lastError.kr, privacy: .public) smcResult=\(self.lastError.smcResult, privacy: .public)")
-        return false
-    }
-
-    private func readKeyInfo(_ key: String) -> SMCReadPacket.KeyInfo? {
-        if let cached = keyInfoCache[key] {
-            return cached
-        }
-        var input = SMCReadPacket()
-        input.key = ChipTemperatureReader.code(key)
-        input.command = 9 // readKeyInfo
-        guard let output = call(&input), output.info.size > 0, output.info.size <= 32 else {
-            return nil
-        }
-        keyInfoCache[key] = output.info
-        return output.info
-    }
-
-    private func readKeyBytes(_ key: String) -> [UInt8]? {
-        guard let info = readKeyInfo(key) else { return nil }
-        var input = SMCReadPacket()
-        input.key = ChipTemperatureReader.code(key)
-        input.command = 5 // readBytes
-        input.info.size = info.size
-        guard var output = call(&input) else { return nil }
-        return withUnsafeBytes(of: &output.bytes) { raw in
-            Array(raw.prefix(Int(info.size)))
-        }
-    }
-
-    private func writeKeyBytes(_ key: String, size: UInt32, bytes: [UInt8]) -> Bool {
-        guard size > 0, size <= 32, bytes.count <= 32 else { return false }
-        var input = SMCReadPacket()
-        input.key = ChipTemperatureReader.code(key)
-        input.command = 6 // writeBytes
-        input.info.size = size
-        withUnsafeMutableBytes(of: &input.bytes) { raw in
-            raw.initializeMemory(as: UInt8.self, repeating: 0)
-            for (index, byte) in bytes.enumerated() {
-                raw[index] = byte
-            }
-        }
-        return call(&input) != nil
-    }
-
-    private func call(_ input: inout SMCReadPacket) -> SMCReadPacket? {
-        guard connection != 0 else { return nil }
-        var output = SMCReadPacket()
-        var size = MemoryLayout<SMCReadPacket>.stride
-        let result = IOConnectCallStructMethod(connection, 2, &input, size, &output, &size)
-        guard result == KERN_SUCCESS, output.result == 0, size == MemoryLayout<SMCReadPacket>.stride else {
-            lastError = (result, output.result)
-            return nil
-        }
-        lastError = (KERN_SUCCESS, 0)
-        return output
+        return client.writeWithRetry(key: key, size: info.size, bytes: bytes, maxAttempts: 20, delayMicros: 50_000)
     }
 }
 
@@ -1043,11 +1108,10 @@ final class FanControlManager: ObservableObject {
         statusPollWorkItem?.cancel()
         statusPollWorkItem = nil
 
-        let rawPath = Bundle.main.executableURL?.path ?? ProcessInfo.processInfo.arguments.first ?? ""
-        let executablePath = rawPath.isEmpty ? "" : FanControlDaemon.canonicalExecutablePath(rawPath)
-        let installPrompt = L("PrismKit 需要一次性安装风扇控制服务，安装后无需重复输入密码。")
+        let executablePath = Self.currentExecutablePath()
+        let installPrompt = L("PrismKit 需要一次性安装硬件控制服务（用于风扇调速与充电管理），安装后无需重复输入密码。")
         let alreadyInstalled = !executablePath.isEmpty
-            && FanControlDaemon.isInstalledPlistMatching(executablePath: executablePath)
+            && Self.isDaemonInstalledAndMatching(executablePath: executablePath)
             && FileManager.default.fileExists(atPath: FanControlDaemon.socketPath)
 
         if alreadyInstalled {
@@ -1153,6 +1217,26 @@ final class FanControlManager: ObservableObject {
         }
     }
 
+    func resetLocalStateAfterUninstall() {
+        statusPollWorkItem?.cancel()
+        statusPollWorkItem = nil
+        commandGeneration &+= 1
+        didCommunicateWithDaemon = false
+        isAuthorizing = false
+        isSyncing = false
+        confirmedPreset = .auto
+        preset = .auto
+    }
+
+    nonisolated static func currentExecutablePath() -> String {
+        let rawPath = Bundle.main.executableURL?.path ?? ProcessInfo.processInfo.arguments.first ?? ""
+        return rawPath.isEmpty ? "" : FanControlDaemon.canonicalExecutablePath(rawPath)
+    }
+
+    nonisolated static func isDaemonInstalledAndMatching(executablePath: String = currentExecutablePath()) -> Bool {
+        !executablePath.isEmpty && FanControlDaemon.isInstalledPlistMatching(executablePath: executablePath)
+    }
+
     func shutdown() {
         let shouldNotifyDaemon = didCommunicateWithDaemon || preset != .auto || confirmedPreset != .auto
         statusPollWorkItem?.cancel()
@@ -1242,7 +1326,7 @@ final class FanControlManager: ObservableObject {
         }
     }
 
-    private nonisolated static func installAndBootstrapDaemon(
+    nonisolated static func installAndBootstrapDaemon(
         executablePath: String,
         prompt: String
     ) -> DaemonSetupResult {
@@ -1273,6 +1357,35 @@ final class FanControlManager: ObservableObject {
         fi
         """
 
+        let scriptResult = runPrivilegedShellScript(cmd, prompt: prompt)
+        guard scriptResult == .ready else { return scriptResult }
+
+        let deadline = CFAbsoluteTimeGetCurrent() + 5.0
+        while CFAbsoluteTimeGetCurrent() < deadline {
+            if sendCommand(.ping, to: socketPath, timeoutSeconds: 4) == "OK" {
+                return .ready
+            }
+            usleep(100_000)
+        }
+        Log.performance.error("fan-daemon installed but failed PING within 5s at \(socketPath, privacy: .public)")
+        return .installFailed
+    }
+
+    nonisolated static func uninstallDaemon(prompt: String) -> DaemonSetupResult {
+        let label = FanControlDaemon.label
+        let plistPath = FanControlDaemon.plistPath
+        let socketPath = FanControlDaemon.socketPath
+        let cmd = """
+        /bin/launchctl bootout system/\(label) >/dev/null 2>&1 || true
+        /bin/launchctl bootout system \(posixShellQuote(plistPath)) >/dev/null 2>&1 || true
+        /bin/rm -f \(posixShellQuote(plistPath)) \(posixShellQuote(socketPath))
+        """
+        let result = runPrivilegedShellScript(cmd, prompt: prompt)
+        guard result == .ready else { return result }
+        return FileManager.default.fileExists(atPath: plistPath) ? .installFailed : .ready
+    }
+
+    private nonisolated static func runPrivilegedShellScript(_ cmd: String, prompt: String) -> DaemonSetupResult {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         proc.arguments = [
@@ -1300,21 +1413,20 @@ final class FanControlManager: ObservableObject {
             Log.performance.error("fan-control osascript exited with \(proc.terminationStatus, privacy: .public): \(errText, privacy: .public)")
             return classifyOsascriptFailure(stderr: errText)
         }
-
-        let deadline = CFAbsoluteTimeGetCurrent() + 5.0
-        while CFAbsoluteTimeGetCurrent() < deadline {
-            if sendCommand(.ping, to: socketPath, timeoutSeconds: 4) == "OK" {
-                return .ready
-            }
-            usleep(100_000)
-        }
-        Log.performance.error("fan-daemon installed but failed PING within 5s at \(socketPath, privacy: .public)")
-        return .installFailed
+        return .ready
     }
 
     private nonisolated static func sendCommand(
         _ command: FanControlCommand,
-        to socketPath: String,
+        to socketPath: String = FanControlDaemon.socketPath,
+        timeoutSeconds: Int
+    ) -> String? {
+        sendRawCommand(command.wireLine, to: socketPath, timeoutSeconds: timeoutSeconds)
+    }
+
+    nonisolated static func sendRawCommand(
+        _ wireLine: String,
+        to socketPath: String = FanControlDaemon.socketPath,
         timeoutSeconds: Int
     ) -> String? {
         var addr = sockaddr_un()
@@ -1337,7 +1449,7 @@ final class FanControlManager: ObservableObject {
         }
         guard connected == 0 else { return nil }
 
-        let outBytes = Array(command.wireLine.utf8)
+        let outBytes = Array(wireLine.utf8)
         var sent = 0
         while sent < outBytes.count {
             let n = outBytes.withUnsafeBytes { raw -> ssize_t in
@@ -1353,7 +1465,7 @@ final class FanControlManager: ObservableObject {
             }
         }
 
-        var inBuffer = [UInt8](repeating: 0, count: 64)
+        var inBuffer = [UInt8](repeating: 0, count: 256)
         let inCapacity = inBuffer.count
         var received = 0
         while received < inCapacity {

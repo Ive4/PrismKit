@@ -588,6 +588,7 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
                 trioService.$network.map { _ in () }.eraseToAnyPublisher(),
                 trioService.$battery.map { _ in () }.eraseToAnyPublisher(),
                 trioService.$hasBattery.map { _ in () }.eraseToAnyPublisher(),
+                trioService.$chargingState.map { _ in () }.eraseToAnyPublisher(),
             ])
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in
@@ -704,7 +705,21 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
                 case .disconnected: L("未连接")
                 }
                 if trio.hasBattery, let bat = trio.battery {
-                    return L("状态：音量 %@ · %@ · 电量 %ld%%", vol, net, bat.percent)
+                    var batNotes: [String] = []
+                    if trio.chargingState != .system, ChargingManager.isInstantiated {
+                        batNotes.append(ChargingManager.shared.phase.compactStatusText)
+                    } else if bat.isCharging {
+                        batNotes.append(L("充电中"))
+                    } else if bat.externalConnected {
+                        batNotes.append(L("已插电"))
+                    }
+                    if bat.isLowPowerMode {
+                        batNotes.append(L("低电量模式"))
+                    }
+                    if batNotes.isEmpty {
+                        return L("状态：音量 %@ · %@ · 电量 %ld%%", vol, net, bat.percent)
+                    }
+                    return L("状态：音量 %@ · %@ · 电量 %ld%%（%@）", vol, net, bat.percent, batNotes.joined(separator: " · "))
                 }
                 return L("状态：音量 %@ · %@", vol, net)
             }

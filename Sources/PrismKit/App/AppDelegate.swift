@@ -476,6 +476,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         eventTaps?.stop()
         PerformanceMonitor.shared.stop()
         if StatusTrioService.isInstantiated { StatusTrioService.shared.stop() }
+        if ChargingManager.isInstantiated {
+            ChargingManager.shared.shutdown()
+        }
         if FanControlManager.isInstantiated {
             FanControlManager.shared.shutdown()
         }
@@ -646,6 +649,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if config.display.keyboardBrightnessControlEnabled || config.display.keyboardVolumeControlEnabled {
             DisplayExternalController.shared.refreshKnownExternalDisplays()
         }
+        if config.charging.mode != .system || ChargingManager.isInstantiated {
+            ChargingManager.shared.applyConfig(config.charging, configStore: configStore)
+        }
         Updater.shared.setAutomatic(config.update.automatic)
         schedulePermissionTimer()
     }
@@ -683,6 +689,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.asleep = true
             self?.updateBackgroundTimers()
             MainActor.assumeIsolated {
+                if ChargingManager.isInstantiated {
+                    ChargingManager.shared.handleWillSleep()
+                }
                 self?._clipboard?.handleWillSleep()
                 self?._screenCapture?.releaseIdleMemory()
                 self?.statusMenu?.releaseIdleMemory()
@@ -695,7 +704,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.asleep = false
             self.updateBackgroundTimers()
             self.eventTaps?.verifyActive()
-            MainActor.assumeIsolated { self._clipboard?.handleDidWake() }
+            MainActor.assumeIsolated {
+                if ChargingManager.isInstantiated {
+                    ChargingManager.shared.handleDidWake()
+                }
+                self._clipboard?.handleDidWake()
+            }
         })
         workspaceObservers.append(center.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
             self?.screenAsleep = true

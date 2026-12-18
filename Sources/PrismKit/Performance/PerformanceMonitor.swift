@@ -691,6 +691,20 @@ final class PerformanceMonitor: ObservableObject {
         }
     }
 
+    func refreshAfterChargingChange() {
+        precondition(Thread.isMainThread)
+        guard menuVisible, !paused else { return }
+        let currentGen = generation
+        for delay in [1.2, 3.0] {
+            worker.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self,
+                      self.workerGeneration.get() == currentGen,
+                      self.activeRequest.get().readsDetails else { return }
+                self.sampleOnce(generation: currentGen)
+            }
+        }
+    }
+
     func runningAppsSnapshot() -> [pid_t: RunningAppMeta] {
         let cached = runningApps.get()
         if !cached.isEmpty || !Thread.isMainThread {

@@ -13,6 +13,7 @@ final class StatusTrioService: ObservableObject {
     @Published private(set) var bluetooth = StatusTrioBluetoothState()
     @Published private(set) var battery: BatteryDetails?
     @Published private(set) var hasBattery = false
+    @Published private(set) var chargingState: StatusTrioChargingVisualState = .system
     @Published private(set) var lastRefreshedAt: Date?
 
     let audioController = StatusTrioAudioController()
@@ -45,6 +46,9 @@ final class StatusTrioService: ObservableObject {
             self?.battery = next
             self?.hasBattery = (next != nil)
             self?.lastRefreshedAt = Date()
+        }
+        if ChargingManager.isInstantiated {
+            chargingState = ChargingManager.shared.statusTrioVisualState
         }
     }
 
@@ -88,7 +92,27 @@ final class StatusTrioService: ObservableObject {
         if includeBluetooth {
             bluetoothController.refresh()
         }
+        if ChargingManager.isInstantiated {
+            chargingState = ChargingManager.shared.statusTrioVisualState
+        }
         lastRefreshedAt = Date()
+    }
+
+    func updateChargingState(_ next: StatusTrioChargingVisualState) {
+        guard chargingState != next else { return }
+        chargingState = next
+        lastRefreshedAt = Date()
+    }
+
+    func refreshBatteryAfterChargingChange() {
+        guard enabled, !paused else { return }
+        batteryController.refresh()
+        for delay in [1.2, 3.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.enabled, !self.paused else { return }
+                self.batteryController.refresh()
+            }
+        }
     }
 
     func iconState(config: StatusTrioConfig) -> StatusTrioIconState {
@@ -101,6 +125,7 @@ final class StatusTrioService: ObservableObject {
             isCharging: battery?.isCharging ?? false,
             externalConnected: battery?.externalConnected ?? false,
             isLowPowerMode: battery?.isLowPowerMode ?? false,
+            chargingState: chargingState,
             connectionKind: network.connectionKind,
             signalBars: network.signalBars,
             isBluetoothAudioActive: config.prioritizeBluetoothAudio && audio.isBluetoothOutputActive,
@@ -117,6 +142,9 @@ final class StatusTrioService: ObservableObject {
             audioController.start()
             networkController.start()
             batteryController.start()
+            if ChargingManager.isInstantiated {
+                chargingState = ChargingManager.shared.statusTrioVisualState
+            }
             if popoverVisible {
                 bluetoothController.refresh()
             }
@@ -159,13 +187,15 @@ final class StatusTrioService: ObservableObject {
         audio: StatusTrioAudioState,
         network: StatusTrioNetworkState,
         bluetooth: StatusTrioBluetoothState,
-        battery: BatteryDetails?
+        battery: BatteryDetails?,
+        chargingState: StatusTrioChargingVisualState = .system
     ) {
         self.audio = audio
         self.network = network
         self.bluetooth = bluetooth
         self.battery = battery
         self.hasBattery = (battery != nil)
+        self.chargingState = chargingState
         self.lastRefreshedAt = Date()
     }
     #endif

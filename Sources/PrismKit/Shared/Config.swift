@@ -1216,6 +1216,127 @@ struct StatusTrioConfig: Codable, Equatable {
     }
 }
 
+enum ChargingMode: String, Codable, Equatable, CaseIterable, Identifiable {
+    case system
+    case limit
+    case sailing
+    case topUp
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .system: L("系统默认")
+        case .limit: L("上限养护")
+        case .sailing: L("航行模式")
+        case .topUp: L("临时充满")
+        }
+    }
+
+    var compactTitle: String {
+        switch self {
+        case .system: L("自动")
+        case .limit: L("养护")
+        case .sailing: L("航行")
+        case .topUp: L("充满")
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .system: "bolt.circle"
+        case .limit: "battery.75"
+        case .sailing: "arrow.up.and.down.circle"
+        case .topUp: "battery.100percent.bolt"
+        }
+    }
+}
+
+enum ChargingSleepPolicy: String, Codable, Equatable, CaseIterable, Identifiable {
+    case keepLimit
+    case allowSystem
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .keepLimit: L("保持限充")
+        case .allowSystem: L("休眠交还系统")
+        }
+    }
+}
+
+struct ChargingConfig: Codable, Equatable {
+    static let minChargeLimit = 50
+    static let maxChargeLimit = 100
+    static let minSailingLowerLimit = 40
+    static let minSailingGap = 5
+    static let minHeatCelsius = 33
+    static let maxHeatCelsius = 45
+    static let presetLimits = [60, 70, 80, 90]
+    static let heatThresholdChoices = [35, 38, 40, 42]
+
+    var mode: ChargingMode = .system
+    var previousNonTopUpMode: ChargingMode = .limit
+    var chargeLimit: Int = 80
+    var sailingLowerLimit: Int = 70
+    var dischargeAboveLimit = false
+    var heatProtectionEnabled = true
+    var heatProtectionCelsius: Int = 38
+    var sleepPolicy: ChargingSleepPolicy = .keepLimit
+    var syncMagSafeLED = true
+    var restoreOnQuit = true
+
+    static func normalizedChargeLimit(_ raw: Int) -> Int {
+        min(maxChargeLimit, max(minChargeLimit, raw))
+    }
+
+    static func normalizedSailingLowerLimit(_ raw: Int, upperLimit: Int) -> Int {
+        let clampedUpper = normalizedChargeLimit(upperLimit)
+        let maxLower = max(minSailingLowerLimit, clampedUpper - minSailingGap)
+        return min(maxLower, max(minSailingLowerLimit, raw))
+    }
+
+    static func normalizedHeatCelsius(_ raw: Int) -> Int {
+        min(maxHeatCelsius, max(minHeatCelsius, raw))
+    }
+
+    static func normalizedPreviousMode(_ raw: ChargingMode) -> ChargingMode {
+        raw == .topUp ? .limit : raw
+    }
+
+    mutating func normalize() {
+        chargeLimit = Self.normalizedChargeLimit(chargeLimit)
+        sailingLowerLimit = Self.normalizedSailingLowerLimit(sailingLowerLimit, upperLimit: chargeLimit)
+        heatProtectionCelsius = Self.normalizedHeatCelsius(heatProtectionCelsius)
+        previousNonTopUpMode = Self.normalizedPreviousMode(previousNonTopUpMode)
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = ChargingConfig()
+        mode = c.value(.mode, default: d.mode)
+        previousNonTopUpMode = Self.normalizedPreviousMode(
+            c.value(.previousNonTopUpMode, default: d.previousNonTopUpMode)
+        )
+        chargeLimit = Self.normalizedChargeLimit(c.value(.chargeLimit, default: d.chargeLimit))
+        sailingLowerLimit = Self.normalizedSailingLowerLimit(
+            c.value(.sailingLowerLimit, default: d.sailingLowerLimit),
+            upperLimit: chargeLimit
+        )
+        dischargeAboveLimit = c.value(.dischargeAboveLimit, default: d.dischargeAboveLimit)
+        heatProtectionEnabled = c.value(.heatProtectionEnabled, default: d.heatProtectionEnabled)
+        heatProtectionCelsius = Self.normalizedHeatCelsius(
+            c.value(.heatProtectionCelsius, default: d.heatProtectionCelsius)
+        )
+        sleepPolicy = c.value(.sleepPolicy, default: d.sleepPolicy)
+        syncMagSafeLED = c.value(.syncMagSafeLED, default: d.syncMagSafeLED)
+        restoreOnQuit = c.value(.restoreOnQuit, default: d.restoreOnQuit)
+    }
+}
+
 struct AppConfig: Codable, Equatable {
     var keyboard = KeyboardConfig()
     var clipboard = ClipboardConfig()
@@ -1226,6 +1347,7 @@ struct AppConfig: Codable, Equatable {
     var update = UpdateConfig()
     var performance = PerformanceConfig()
     var statusTrio = StatusTrioConfig()
+    var charging = ChargingConfig()
     var enhancements = SystemEnhancementsConfig()
     var cleaner = CleanerConfig()
     var display = DisplayConfig()
@@ -1247,6 +1369,7 @@ struct AppConfig: Codable, Equatable {
         update = c.value(.update, default: UpdateConfig())
         performance = c.value(.performance, default: PerformanceConfig())
         statusTrio = c.value(.statusTrio, default: StatusTrioConfig())
+        charging = c.value(.charging, default: ChargingConfig())
         enhancements = c.value(.enhancements, default: SystemEnhancementsConfig())
         cleaner = c.value(.cleaner, default: CleanerConfig())
         display = c.value(.display, default: DisplayConfig())

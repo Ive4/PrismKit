@@ -227,6 +227,7 @@ struct StatusTrioPopoverView: View {
     @ObservedObject var configStore: ConfigStore
     @ObservedObject var service: StatusTrioService
     @ObservedObject var model: StatusTrioPopoverModel
+    @ObservedObject private var chargingManager = ChargingManager.shared
     let onOpenSettings: (SettingsTab?) -> Void
     let onDismiss: () -> Void
     @Environment(\.colorScheme) private var colorScheme
@@ -1112,19 +1113,7 @@ struct StatusTrioPopoverView: View {
     // MARK: - Battery Card
 
     private func batteryCard(_ battery: BatteryDetails) -> some View {
-        let tint: Color = if battery.isCharging {
-            .green
-        } else if battery.isLowPowerMode {
-            .yellow
-        } else if battery.percent <= 20 {
-            .red
-        } else {
-            .accentColor
-        }
-
-        let symbol = battery.isCharging
-            ? "battery.100percent.bolt"
-            : (battery.percent <= 20 ? "battery.25" : "battery.100percent")
+        let (tint, symbol) = batteryCardVisual(for: battery, chargingState: service.chargingState)
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -1180,9 +1169,60 @@ struct StatusTrioPopoverView: View {
                 .buttonStyle(.link)
                 .font(.system(size: 10.5))
             }
+
+            Rectangle()
+                .fill(palette.dividerColor)
+                .frame(height: 0.75)
+
+            ChargingQuickControlStrip(
+                configStore: configStore,
+                manager: chargingManager,
+                isDark: palette.isDark,
+                compactSpacing: false,
+                onNotice: { model.showNotice($0) },
+                onOpenChargingSettings: {
+                    onDismiss()
+                    onOpenSettings(.battery)
+                }
+            )
         }
         .padding(11)
         .modifier(TrioCardModifier())
+    }
+
+    private func batteryCardVisual(
+        for battery: BatteryDetails,
+        chargingState: StatusTrioChargingVisualState
+    ) -> (tint: Color, symbol: String) {
+        let ecoOr: (Color) -> Color = { battery.isLowPowerMode ? .yellow : $0 }
+        switch chargingState {
+        case .heatPaused, .heatWarning:
+            return (.red, "thermometer.sun.fill")
+        case .dischargingToLimit:
+            return (.orange, "arrow.down.circle.fill")
+        case .toppingUp:
+            return (ecoOr(.green), "battery.100percent.bolt")
+        case .holdingAtLimit:
+            return (ecoOr(.teal), "powerplug.fill")
+        case .sailingHolding:
+            return (ecoOr(.cyan), "powerplug.fill")
+        case .chargingToLimit, .sailingCharging:
+            return (ecoOr(.green), "battery.100percent.bolt")
+        case .system:
+            if battery.isCharging {
+                return (ecoOr(.green), "battery.100percent.bolt")
+            }
+            if battery.externalConnected {
+                return (ecoOr(.mint), "powerplug.fill")
+            }
+            if battery.isLowPowerMode {
+                return (battery.percent <= 10 ? .red : .yellow, battery.percent <= 10 ? "battery.0" : "leaf.fill")
+            }
+            if battery.percent <= 20 {
+                return (.red, "battery.25")
+            }
+            return (.accentColor, "battery.100percent")
+        }
     }
 
     private func metaChip(_ text: String, tint: Color? = nil) -> some View {

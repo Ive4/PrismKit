@@ -148,7 +148,12 @@ struct StatusTrioSettingsView: View {
 
                 SettingsCardDivider()
 
-                SettingsRow(title: L("配色模式")) {
+                SettingsRow(
+                    title: L("配色模式"),
+                    subtitle: config.colorMode == .semantic
+                        ? L("电池环、电量条、状态徽标与蓝牙音频均按状态全彩着色，一眼区分充电、插电、节能、限充、航行与告警")
+                        : L("主体随菜单栏保持单色自适应，在状态徽标、限充刻度与节能/低电告警处保留语义色点缀")
+                ) {
                     SettingsSegmentedControl(
                         items: StatusTrioColorMode.allCases,
                         selection: $config.colorMode,
@@ -253,7 +258,7 @@ struct StatusTrioSettingsView: View {
                     symbol: "hand.raised.fill",
                     symbolColor: .secondary,
                     title: L("零提权与按需扫描"),
-                    subtitle: L("不申请管理员权限或修改系统内核设置；蓝牙列表和附近 Wi-Fi 仅在展开控制浮窗时按需读取。")
+                    subtitle: L("状态读取不申请管理员权限或修改系统内核设置；蓝牙列表和附近 Wi-Fi 仅在展开控制浮窗时按需读取（仅开启限充等充电模式时才需按需授权）。")
                 ) {
                     EmptyView()
                 }
@@ -399,20 +404,80 @@ struct StatusTrioSettingsView: View {
 
 // MARK: - 实时图标预览
 
-private struct StatusTrioPreviewRow: View {
-    let config: StatusTrioConfig
-    let performanceConfig: PerformanceConfig
-    @ObservedObject var service: StatusTrioService
-    let windowVisible: Bool
-    @Environment(\.colorScheme) private var colorScheme
+private enum StatusTrioPreviewPreset: String, CaseIterable, Identifiable {
+    case live
+    case charging
+    case plugged
+    case lowPower
+    case limitHolding
+    case sailingHolding
+    case discharging
+    case topUp
+    case heatPaused
+    case lowBattery
+    case muted
 
-    private var isLive: Bool { config.enabled && windowVisible }
+    var id: Self { self }
 
-    private var previewState: StatusTrioIconState {
-        if isLive {
-            return service.iconState(config: config)
+    var title: String {
+        switch self {
+        case .live: L("实时")
+        case .charging: L("充电")
+        case .plugged: L("插电")
+        case .lowPower: L("节能")
+        case .limitHolding: L("限充")
+        case .sailingHolding: L("航行")
+        case .discharging: L("放电")
+        case .topUp: L("充满")
+        case .heatPaused: L("高温")
+        case .lowBattery: L("低电")
+        case .muted: L("静音")
         }
-        return StatusTrioIconState(
+    }
+
+    var description: String {
+        switch self {
+        case .live:
+            L("点击下方状态可预览各电池与充电模式在菜单栏中的图标样式")
+        case .charging:
+            L("绿色弧线/填充 + 镂空闪电，表示正在充电")
+        case .plugged:
+            L("薄荷绿 + 镂空插头，表示已接通电源但未充电")
+        case .lowPower:
+            L("明黄色 + 镂空叶片，表示系统处于低电量节能模式")
+        case .limitHolding:
+            L("青绿色 + 插头/暂停 + 上限刻度，表示已达限充上限并电源直供")
+        case .sailingHolding:
+            L("海蓝色上下限区间带与双刻度，表示处于航行养护区间")
+        case .discharging:
+            L("橙色 + 镂空向下箭头 + 目标刻度，表示正在主动放电至上限")
+        case .topUp:
+            L("充电色 + 橙色闪电与满电端点，表示临时充满至 100% 进行中")
+        case .heatPaused:
+            L("红色 + 镂空感叹号，表示电池温度过高已暂停充电")
+        case .lowBattery:
+            L("电量 ≤20% 呈红色告警，≤10% 额外显示镂空感叹号")
+        case .muted:
+            L("音量图标全部熄灭，简洁提示当前系统输出已静音")
+        }
+    }
+
+    func dotColor(isLive: Bool) -> Color? {
+        switch self {
+        case .live: return isLive ? .green : .secondary.opacity(0.5)
+        case .charging: return .green
+        case .plugged: return .mint
+        case .lowPower: return .yellow
+        case .limitHolding: return .teal
+        case .sailingHolding: return .cyan
+        case .discharging, .topUp: return .orange
+        case .heatPaused, .lowBattery: return .red
+        case .muted: return .secondary.opacity(0.65)
+        }
+    }
+
+    func makeIconState(config: StatusTrioConfig) -> StatusTrioIconState {
+        var state = StatusTrioIconState(
             style: config.iconStyle,
             size: config.iconSize,
             colorMode: config.colorMode,
@@ -421,12 +486,77 @@ private struct StatusTrioPreviewRow: View {
             isCharging: false,
             externalConnected: false,
             isLowPowerMode: false,
+            chargingState: .system,
             connectionKind: .wifi,
             signalBars: 3,
             isBluetoothAudioActive: false,
             volume: 0.65,
             isOutputMuted: false
         )
+        switch self {
+        case .live:
+            break
+        case .charging:
+            state.batteryPercent = 68
+            state.isCharging = true
+            state.externalConnected = true
+        case .plugged:
+            state.batteryPercent = 80
+            state.externalConnected = true
+        case .lowPower:
+            state.batteryPercent = 64
+            state.isLowPowerMode = true
+        case .limitHolding:
+            state.batteryPercent = 80
+            state.externalConnected = true
+            state.chargingState = .holdingAtLimit(limit: 80, fallbackCutoff: false)
+        case .sailingHolding:
+            state.batteryPercent = 75
+            state.externalConnected = true
+            state.chargingState = .sailingHolding(lower: 70, upper: 80, fallbackCutoff: false)
+        case .discharging:
+            state.batteryPercent = 86
+            state.externalConnected = true
+            state.chargingState = .dischargingToLimit(target: 80)
+        case .topUp:
+            state.batteryPercent = 88
+            state.isCharging = true
+            state.externalConnected = true
+            state.chargingState = .toppingUp
+        case .heatPaused:
+            state.batteryPercent = 72
+            state.externalConnected = true
+            state.chargingState = .heatPaused
+        case .lowBattery:
+            state.batteryPercent = 16
+        case .muted:
+            state.volume = 0.0
+            state.isOutputMuted = true
+        }
+        return state
+    }
+}
+
+@MainActor
+private final class StatusTrioPreviewModel: ObservableObject {
+    @Published var selectedPreset: StatusTrioPreviewPreset = .live
+}
+
+private struct StatusTrioPreviewRow: View {
+    let config: StatusTrioConfig
+    let performanceConfig: PerformanceConfig
+    @ObservedObject var service: StatusTrioService
+    let windowVisible: Bool
+    @StateObject private var previewModel = StatusTrioPreviewModel()
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var isLive: Bool { config.enabled && windowVisible }
+
+    private var previewState: StatusTrioIconState {
+        if previewModel.selectedPreset == .live, isLive {
+            return service.iconState(config: config)
+        }
+        return previewModel.selectedPreset.makeIconState(config: config)
     }
 
     private var previewTrioConfig: StatusTrioConfig {
@@ -473,61 +603,156 @@ private struct StatusTrioPreviewRow: View {
             nil
         }
         let perfRendered = renderedPerformancePreview(trioSlot: previewTrioSlot)
+        let isShowingLive = previewModel.selectedPreset == .live && isLive
 
-        HStack(spacing: 12) {
-            HStack(spacing: 6) {
-                Text(L("菜单栏预览"))
-                    .font(.system(size: 13))
-                SettingsStatusPill(
-                    text: isLive ? L("实时") : L("示例"),
-                    dotColor: isLive ? .green : .secondary.opacity(0.5),
-                    tint: isLive ? .green : .secondary
-                )
-            }
-            Spacer(minLength: 12)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                HStack(spacing: 6) {
+                    Text(L("菜单栏预览"))
+                        .font(.system(size: 13))
+                    SettingsStatusPill(
+                        text: isShowingLive ? L("实时") : (previewModel.selectedPreset == .live ? L("示例") : previewModel.selectedPreset.title),
+                        dotColor: previewModel.selectedPreset.dotColor(isLive: isLive),
+                        tint: isShowingLive ? .green : .secondary
+                    )
+                }
+                Spacer(minLength: 12)
 
-            Group {
-                if let rendered, let previewTrioSlot, let perfRendered {
-                    let perfNS = NSImage(cgImage: perfRendered.image, size: perfRendered.size)
-                    let trioX = PerformanceMenuBarImage.trioOriginX(for: performanceConfig, trioSlot: previewTrioSlot)
-                    ZStack(alignment: .leading) {
-                        Image(nsImage: perfNS)
-                            .interpolation(.high)
-                            .frame(width: perfRendered.size.width, height: perfRendered.size.height)
+                Group {
+                    if let rendered, let previewTrioSlot, let perfRendered {
+                        let perfNS = NSImage(cgImage: perfRendered.image, size: perfRendered.size)
+                        let trioX = PerformanceMenuBarImage.trioOriginX(for: performanceConfig, trioSlot: previewTrioSlot)
+                        ZStack(alignment: .leading) {
+                            Image(nsImage: perfNS)
+                                .interpolation(.high)
+                                .frame(width: perfRendered.size.width, height: perfRendered.size.height)
+                            Image(nsImage: rendered)
+                                .interpolation(.high)
+                                .frame(width: rendered.size.width, height: rendered.size.height)
+                                .offset(x: trioX)
+                        }
+                    } else if let rendered {
                         Image(nsImage: rendered)
                             .interpolation(.high)
                             .frame(width: rendered.size.width, height: rendered.size.height)
-                            .offset(x: trioX)
+                    } else if let perfRendered {
+                        let perfNS = NSImage(cgImage: perfRendered.image, size: perfRendered.size)
+                        Image(nsImage: perfNS)
+                            .interpolation(.high)
+                            .frame(width: perfRendered.size.width, height: perfRendered.size.height)
+                    } else {
+                        Text("—")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                } else if let rendered {
-                    Image(nsImage: rendered)
-                        .interpolation(.high)
-                        .frame(width: rendered.size.width, height: rendered.size.height)
-                } else if let perfRendered {
-                    let perfNS = NSImage(cgImage: perfRendered.image, size: perfRendered.size)
-                    Image(nsImage: perfNS)
-                        .interpolation(.high)
-                        .frame(width: perfRendered.size.width, height: perfRendered.size.height)
-                } else {
-                    Text("—")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 28)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(colorScheme == .dark ? Color.black.opacity(0.36) : Color.black.opacity(0.055))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(palette.divider, lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                )
+            }
+
+            StatusTrioPreviewFlowLayout(horizontalSpacing: 5, verticalSpacing: 5) {
+                ForEach(StatusTrioPreviewPreset.allCases) { preset in
+                    let selected = previewModel.selectedPreset == preset
+                    let label = preset == .live ? (isLive ? L("实时") : L("示例")) : preset.title
+                    let dot = preset.dotColor(isLive: isLive)
+                    Button {
+                        previewModel.selectedPreset = preset
+                    } label: {
+                        HStack(spacing: 4) {
+                            if let dot {
+                                Circle()
+                                    .fill(dot)
+                                    .frame(width: 5.5, height: 5.5)
+                            }
+                            Text(label)
+                                .font(.system(size: 10.5, weight: selected ? .semibold : .medium))
+                                .foregroundStyle(selected ? Color.accentColor : .secondary)
+                        }
+                        .padding(.horizontal, 7.5)
+                        .padding(.vertical, 3)
+                        .background(
+                            Capsule().fill(
+                                selected
+                                    ? Color.accentColor.opacity(colorScheme == .dark ? 0.22 : 0.13)
+                                    : palette.subSurfaceFill
+                            )
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(selected ? Color.accentColor.opacity(0.45) : Color.clear, lineWidth: 0.75)
+                        )
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 12)
-            .frame(height: 28)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(colorScheme == .dark ? Color.black.opacity(0.36) : Color.black.opacity(0.055))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(palette.divider, lineWidth: 0.75)
-                    .allowsHitTesting(false)
-            )
+
+            Text(previewModel.selectedPreset.description)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
+    }
+}
+
+private struct StatusTrioPreviewFlowLayout: Layout {
+    var horizontalSpacing: CGFloat = 5
+    var verticalSpacing: CGFloat = 5
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var totalWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > 0 && currentX + size.width > maxWidth {
+                totalWidth = max(totalWidth, currentX - horizontalSpacing)
+                currentX = 0
+                currentY += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            currentX += size.width + horizontalSpacing
+            rowHeight = max(rowHeight, size.height)
+        }
+        if currentX > 0 {
+            totalWidth = max(totalWidth, currentX - horizontalSpacing)
+        }
+        return CGSize(
+            width: proposal.width ?? totalWidth,
+            height: subviews.isEmpty ? 0 : currentY + rowHeight
+        )
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var currentX = bounds.minX
+        var currentY = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > bounds.minX && currentX + size.width > bounds.maxX {
+                currentX = bounds.minX
+                currentY += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            subview.place(at: CGPoint(x: currentX, y: currentY), proposal: ProposedViewSize(size))
+            currentX += size.width + horizontalSpacing
+            rowHeight = max(rowHeight, size.height)
+        }
     }
 }
 

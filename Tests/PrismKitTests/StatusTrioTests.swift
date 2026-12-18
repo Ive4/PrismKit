@@ -331,6 +331,276 @@ struct StatusTrioTests {
         #expect(nonTransparentPixelCount(in: pixelData(of: capsuleCG)) > 30)
     }
 
+    @Test func chargingVisualStateMappingCoversAllPhases() {
+        var limitCfg = ChargingConfig()
+        limitCfg.mode = .limit
+
+        var systemCfg = ChargingConfig()
+        systemCfg.mode = .system
+
+        #expect(
+            StatusTrioChargingVisualState.from(config: systemCfg, phase: .holdingAtLimit(limit: 80), helperReady: true)
+                == .system
+        )
+        #expect(
+            StatusTrioChargingVisualState.from(config: limitCfg, phase: .holdingAtLimit(limit: 80), helperReady: false)
+                == .system
+        )
+        #expect(
+            StatusTrioChargingVisualState.from(config: limitCfg, phase: .chargingToLimit(limit: 80), helperReady: true)
+                == .chargingToLimit(limit: 80)
+        )
+        #expect(
+            StatusTrioChargingVisualState.from(config: limitCfg, phase: .holdingAtLimit(limit: 80), helperReady: true)
+                == .holdingAtLimit(limit: 80, fallbackCutoff: false)
+        )
+        #expect(
+            StatusTrioChargingVisualState.from(config: limitCfg, phase: .holdingAtLimitFallback(limit: 80), helperReady: true)
+                == .holdingAtLimit(limit: 80, fallbackCutoff: true)
+        )
+        #expect(
+            StatusTrioChargingVisualState.from(config: limitCfg, phase: .sailingCharging(lower: 70, upper: 80), helperReady: true)
+                == .sailingCharging(lower: 70, upper: 80)
+        )
+        #expect(
+            StatusTrioChargingVisualState.from(config: limitCfg, phase: .sailingHolding(lower: 70, upper: 80), helperReady: true)
+                == .sailingHolding(lower: 70, upper: 80, fallbackCutoff: false)
+        )
+        #expect(
+            StatusTrioChargingVisualState.from(config: limitCfg, phase: .sailingHoldingFallback(lower: 70, upper: 80), helperReady: true)
+                == .sailingHolding(lower: 70, upper: 80, fallbackCutoff: true)
+        )
+        #expect(
+            StatusTrioChargingVisualState.from(config: limitCfg, phase: .dischargingToLimit(target: 80), helperReady: true)
+                == .dischargingToLimit(target: 80)
+        )
+        #expect(
+            StatusTrioChargingVisualState.from(config: limitCfg, phase: .toppingUp, helperReady: true)
+                == .toppingUp
+        )
+        #expect(
+            StatusTrioChargingVisualState.from(config: limitCfg, phase: .heatPaused(celsius: 40), helperReady: true)
+                == .heatPaused
+        )
+        #expect(
+            StatusTrioChargingVisualState.from(config: limitCfg, phase: .heatWarning(celsius: 39), helperReady: true)
+                == .heatWarning
+        )
+        #expect(
+            StatusTrioChargingVisualState.from(config: limitCfg, phase: .topUpComplete, helperReady: true)
+                == .system
+        )
+        #expect(
+            StatusTrioChargingVisualState.from(config: limitCfg, phase: .onBattery, helperReady: true)
+                == .system
+        )
+    }
+
+    @Test func iconRendererShowsAllStatesAcrossStylesAndColorModes() throws {
+        func render(_ state: StatusTrioIconState, tint: StatusTrioIconTint) throws -> Data {
+            let cg = try #require(StatusTrioIconRenderer.renderCGImage(state: state, tint: tint, scale: 2))
+            let data = pixelData(of: cg)
+            #expect(nonTransparentPixelCount(in: data) > 40)
+            return data
+        }
+
+        for style in StatusTrioIconStyle.allCases {
+            for colorMode in StatusTrioColorMode.allCases {
+                for tint in [StatusTrioIconTint.darkMenuBar, .lightMenuBar] {
+                    func makeState(
+                        percent: Int = 72,
+                        charging: Bool = false,
+                        external: Bool = false,
+                        lowPower: Bool = false,
+                        chargingState: StatusTrioChargingVisualState = .system
+                    ) -> StatusTrioIconState {
+                        StatusTrioIconState(
+                            style: style,
+                            size: .medium,
+                            colorMode: colorMode,
+                            hasBattery: true,
+                            batteryPercent: percent,
+                            isCharging: charging,
+                            externalConnected: external,
+                            isLowPowerMode: lowPower,
+                            chargingState: chargingState,
+                            connectionKind: .wifi,
+                            signalBars: 3,
+                            isBluetoothAudioActive: false,
+                            volume: 0.65,
+                            isOutputMuted: false
+                        )
+                    }
+
+                    let baseline72 = try render(makeState(percent: 72), tint: tint)
+                    let baseline80 = try render(makeState(percent: 80), tint: tint)
+                    let charging72 = try render(makeState(percent: 72, charging: true, external: true), tint: tint)
+                    let plugged80 = try render(makeState(percent: 80, charging: false, external: true), tint: tint)
+                    let lowPower72 = try render(makeState(percent: 72, lowPower: true), tint: tint)
+                    let chargingLowPower72 = try render(makeState(percent: 72, charging: true, external: true, lowPower: true), tint: tint)
+                    let low16 = try render(makeState(percent: 16), tint: tint)
+                    let critical8 = try render(makeState(percent: 8), tint: tint)
+                    let limitCharging65 = try render(makeState(percent: 65, charging: true, external: true, chargingState: .chargingToLimit(limit: 80)), tint: tint)
+                    let plainCharging65 = try render(makeState(percent: 65, charging: true, external: true), tint: tint)
+                    let limitHold80 = try render(makeState(percent: 80, external: true, chargingState: .holdingAtLimit(limit: 80, fallbackCutoff: false)), tint: tint)
+                    let limitHoldFallback80 = try render(makeState(percent: 80, external: true, chargingState: .holdingAtLimit(limit: 80, fallbackCutoff: true)), tint: tint)
+                    let sailingCharging74 = try render(makeState(percent: 74, charging: true, external: true, chargingState: .sailingCharging(lower: 70, upper: 80)), tint: tint)
+                    let sailingHold75 = try render(makeState(percent: 75, external: true, chargingState: .sailingHolding(lower: 70, upper: 80, fallbackCutoff: false)), tint: tint)
+                    let discharging86 = try render(makeState(percent: 86, external: true, chargingState: .dischargingToLimit(target: 80)), tint: tint)
+                    let topUp86 = try render(makeState(percent: 86, charging: true, external: true, chargingState: .toppingUp), tint: tint)
+                    let heatPaused72 = try render(makeState(percent: 72, external: true, chargingState: .heatPaused), tint: tint)
+
+                    // 单色模式下也必须通过镂空徽标与刻度清晰区分，绝不能退化成同一张白图/黑图
+                    #expect(charging72 != baseline72)
+                    #expect(plugged80 != baseline80)
+                    #expect(lowPower72 != baseline72)
+                    #expect(chargingLowPower72 != baseline72)
+                    if colorMode == .semantic {
+                        #expect(chargingLowPower72 != charging72)
+                    }
+                    #expect(critical8 != low16)
+                    #expect(limitCharging65 != plainCharging65)
+                    #expect(limitHold80 != plugged80)
+                    #expect(limitHold80 != limitHoldFallback80)
+                    #expect(sailingCharging74 != charging72)
+                    #expect(sailingHold75 != limitHold80)
+                    #expect(discharging86 != baseline80)
+                    #expect(topUp86 != plainCharging65)
+                    #expect(heatPaused72 != baseline72)
+                    #expect(heatPaused72 != charging72)
+                }
+            }
+        }
+    }
+
+    @Test func iconRendererSemanticColorsMatchStateRoles() throws {
+        func countPixels(in data: Data, matching predicate: (_ r: Int, _ g: Int, _ b: Int) -> Bool) -> Int {
+            var matches = 0
+            var i = 0
+            while i + 3 < data.count {
+                let a = Int(data[i + 3])
+                if a > 80 {
+                    // premultiplied RGBA -> 近似还原非透明像素比例
+                    let r = min(255, Int(data[i]) * 255 / a)
+                    let g = min(255, Int(data[i + 1]) * 255 / a)
+                    let b = min(255, Int(data[i + 2]) * 255 / a)
+                    if predicate(r, g, b) {
+                        matches += 1
+                    }
+                }
+                i += 4
+            }
+            return matches
+        }
+
+        for style in StatusTrioIconStyle.allCases {
+            func render(_ mutator: (inout StatusTrioIconState) -> Void) throws -> Data {
+                var state = StatusTrioIconState(
+                    style: style,
+                    size: .medium,
+                    colorMode: .semantic,
+                    hasBattery: true,
+                    batteryPercent: 75,
+                    isCharging: false,
+                    externalConnected: false,
+                    isLowPowerMode: false,
+                    chargingState: .system,
+                    connectionKind: .wifi,
+                    signalBars: 3,
+                    isBluetoothAudioActive: false,
+                    volume: 0.65,
+                    isOutputMuted: false
+                )
+                mutator(&state)
+                let cg = try #require(StatusTrioIconRenderer.renderCGImage(state: state, tint: .darkMenuBar, scale: 2))
+                return pixelData(of: cg)
+            }
+
+            let unmuted = try render { _ in }
+            let muted = try render { $0.isOutputMuted = true; $0.volume = 0 }
+            let charging = try render { $0.isCharging = true; $0.externalConnected = true }
+            let plugged = try render { $0.externalConnected = true }
+            let lowPower = try render { $0.isLowPowerMode = true }
+            let limitHold = try render { $0.externalConnected = true; $0.chargingState = .holdingAtLimit(limit: 80, fallbackCutoff: false) }
+            let sailingHold = try render { $0.externalConnected = true; $0.chargingState = .sailingHolding(lower: 70, upper: 80, fallbackCutoff: false) }
+            let discharging = try render { $0.batteryPercent = 86; $0.externalConnected = true; $0.chargingState = .dischargingToLimit(target: 80) }
+            let heatPaused = try render { $0.externalConnected = true; $0.chargingState = .heatPaused }
+
+            #expect(muted != unmuted)
+            #expect(countPixels(in: muted) { r, g, b in r > 180 && g < 100 && b < 100 } == 0)
+            #expect(countPixels(in: charging) { r, g, b in g > r + 40 && g > b + 30 } >= 15)
+            #expect(countPixels(in: plugged) { r, g, b in g > r + 35 && b > r + 20 } >= 15)
+            #expect(countPixels(in: lowPower) { r, g, b in r > 180 && g > 140 && b < 80 } >= 15)
+            #expect(countPixels(in: limitHold) { r, g, b in g > r + 45 && b > r + 45 } >= 15)
+            #expect(countPixels(in: sailingHold) { r, g, b in b > g && b > r + 40 } >= 15)
+            #expect(sailingHold != limitHold)
+            #expect(countPixels(in: discharging) { r, g, b in r > 180 && g > 80 && g < r - 30 && b < 80 } >= 15)
+            #expect(countPixels(in: heatPaused) { r, g, b in r > 180 && g < 100 && b < 100 } >= 15)
+        }
+    }
+
+    @Test func iconRendererMonochromeKeepsBodyNeutralAndColorsStateBadges() throws {
+        func countPixels(in data: Data, matching predicate: (_ r: Int, _ g: Int, _ b: Int) -> Bool) -> Int {
+            var matches = 0
+            var i = 0
+            while i + 3 < data.count {
+                let a = Int(data[i + 3])
+                if a > 80 {
+                    let r = min(255, Int(data[i]) * 255 / a)
+                    let g = min(255, Int(data[i + 1]) * 255 / a)
+                    let b = min(255, Int(data[i + 2]) * 255 / a)
+                    if predicate(r, g, b) {
+                        matches += 1
+                    }
+                }
+                i += 4
+            }
+            return matches
+        }
+
+        for style in StatusTrioIconStyle.allCases {
+            func render(_ mutator: (inout StatusTrioIconState) -> Void) throws -> Data {
+                var state = StatusTrioIconState(
+                    style: style,
+                    size: .medium,
+                    colorMode: .monochrome,
+                    hasBattery: true,
+                    batteryPercent: 75,
+                    isCharging: false,
+                    externalConnected: false,
+                    isLowPowerMode: false,
+                    chargingState: .system,
+                    connectionKind: .wifi,
+                    signalBars: 3,
+                    isBluetoothAudioActive: false,
+                    volume: 0.65,
+                    isOutputMuted: false
+                )
+                mutator(&state)
+                let cg = try #require(StatusTrioIconRenderer.renderCGImage(state: state, tint: .darkMenuBar, scale: 2))
+                return pixelData(of: cg)
+            }
+
+            let normal = try render { _ in }
+            let charging = try render { $0.isCharging = true; $0.externalConnected = true }
+            let lowPower = try render { $0.isLowPowerMode = true }
+            let limitHold = try render { $0.externalConnected = true; $0.chargingState = .holdingAtLimit(limit: 80, fallbackCutoff: false) }
+            let sailingHold = try render { $0.externalConnected = true; $0.chargingState = .sailingHolding(lower: 70, upper: 80, fallbackCutoff: false) }
+            let discharging = try render { $0.batteryPercent = 86; $0.externalConnected = true; $0.chargingState = .dischargingToLimit(target: 80) }
+            let heatPaused = try render { $0.externalConnected = true; $0.chargingState = .heatPaused }
+
+            // 常态单色不带任何彩色像素
+            #expect(countPixels(in: normal) { r, g, b in max(r, max(g, b)) - min(r, min(g, b)) > 20 } == 0)
+            // 各个状态下保留清晰徽标/刻度/告警语义色彩
+            #expect(countPixels(in: charging) { r, g, b in g > r + 40 && g > b + 30 } >= 8)
+            #expect(countPixels(in: lowPower) { r, g, b in r > 180 && g > 140 && b < 80 } >= 15)
+            #expect(countPixels(in: limitHold) { r, g, b in g > r + 45 && b > r + 45 } >= 8)
+            #expect(countPixels(in: sailingHold) { r, g, b in b > g && b > r + 40 } >= 8)
+            #expect(countPixels(in: discharging) { r, g, b in r > 180 && g > 80 && g < r - 30 && b < 80 } >= 8)
+            #expect(countPixels(in: heatPaused) { r, g, b in r > 180 && g < 100 && b < 100 } >= 15)
+        }
+    }
+
     // MARK: - Scroll Accumulator
 
     @Test func scrollAccumulatorHandlesDiscreteAndTrackpadDeltas() {

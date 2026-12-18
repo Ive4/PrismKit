@@ -18,6 +18,7 @@ struct SettingsItem: Identifiable {
         case displayScale, refreshRate, displayBrightness, displayKeyboardControl, displayInputSource, displayProfiles
         case performanceEnabled, cpuUsage, gpuUsage, memoryUsage, chipTemperature, networkSpeed, bluetoothBattery, listeningPorts, performanceAlerts
         case performanceMenuBarStyle, combinePerformanceProcessors, performanceRefreshInterval, performanceEffects
+        case chargingMode, chargingLimit, chargingSailing, chargingDischarge, chargingHeatProtection, chargingSleepPolicy, chargingHelper
         case statusTrioEnabled, statusTrioPlacement, statusTrioPopoverEnabled, statusTrioStyle, statusTrioScrollVolume, statusTrioSections, statusTrioLocation
         case cleanerEnabled, cleanerDeletionMode, cleanerShortcut, cleanerEngine
         case lockMicrophone, toggleMicMute, autoSwitchInputSource, inputSourceIndicator, keepAwake, presentationMode, presentationModeShortcut, quitGuard
@@ -223,6 +224,20 @@ extension SettingsItem {
               keywords: "端口 监听 tcp 进程 占用 port listening network process"),
         .init(id: .performanceAlerts, tab: .performance, title: "资源与低电提醒",
               keywords: "通知 告警 警告 cpu 占用过高 内存紧张 低电量 alert notification warning threshold"),
+        .init(id: .chargingMode, tab: .battery, title: "充电模式",
+              keywords: "充电管理 电池管理 充电模式 限充 养护 航行 临时充满 aldente battery charging mode limit sailing top up"),
+        .init(id: .chargingLimit, tab: .battery, title: "充电上限",
+              keywords: "电池保护 限充 百分比 80% 70% 60% 90% charge limit threshold max battery health"),
+        .init(id: .chargingSailing, tab: .battery, title: "航行补电下限",
+              keywords: "航行模式 区间 滞回 补电 电池保护 sailing mode lower threshold hysteresis"),
+        .init(id: .chargingDischarge, tab: .battery, title: "高于上限时自动放电",
+              keywords: "强制放电 放电 高于上限 电源直供 discharge above limit adapter cutoff chie"),
+        .init(id: .chargingHeatProtection, tab: .battery, title: "高温自动暂停充电",
+              keywords: "高温暂停 高温保护 电池温度 过热 停充 heat protection thermal temperature pause charging"),
+        .init(id: .chargingSleepPolicy, tab: .battery, title: "休眠时充电策略",
+              keywords: "合盖 休眠 睡眠 保持限充 magsafe 指示灯 退出恢复 sleep policy lid close magsafe led restore"),
+        .init(id: .chargingHelper, tab: .battery, title: "硬件控制服务",
+              keywords: "授权 提权 守护进程 smc helper daemon uninstall 卸载 恢复默认"),
         .init(id: .statusTrioEnabled, tab: .statusTrio, title: "状态三合一",
               keywords: "status trio 三合一 菜单栏 状态栏 wifi 电池 电量 音量 蓝牙 快捷 控制中心 menu bar status icon"),
         .init(id: .statusTrioPlacement, tab: .statusTrio, title: "显示方式",

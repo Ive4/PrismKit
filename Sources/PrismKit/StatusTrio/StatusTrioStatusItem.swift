@@ -258,12 +258,13 @@ final class StatusTrioStatusItem: NSObject, NSMenuDelegate {
             }
             .store(in: &subscriptions)
 
-        Publishers.Merge4(
+        Publishers.MergeMany([
             service.$audio.map { _ in () }.eraseToAnyPublisher(),
             service.$network.map { _ in () }.eraseToAnyPublisher(),
             service.$battery.map { _ in () }.eraseToAnyPublisher(),
-            service.$hasBattery.map { _ in () }.eraseToAnyPublisher()
-        )
+            service.$hasBattery.map { _ in () }.eraseToAnyPublisher(),
+            service.$chargingState.map { _ in () }.eraseToAnyPublisher(),
+        ])
         .receive(on: DispatchQueue.main)
         .sink { [weak self] in
             self?.renderIconIfNeeded(force: false)
@@ -386,6 +387,12 @@ final class StatusTrioStatusItem: NSObject, NSMenuDelegate {
         var parts = [netText, L("音量 %@", volText)]
         if iconState.hasBattery {
             parts.append(L("电量 %ld%%", iconState.batteryPercent))
+            if iconState.isLowPowerMode {
+                parts.append(L("低电量模式"))
+            }
+            if iconState.chargingState != .system, ChargingManager.isInstantiated {
+                parts.append(ChargingManager.shared.phase.compactStatusText)
+            }
         }
         button.setAccessibilityValue(parts.joined(separator: ", "))
     }
@@ -417,7 +424,14 @@ final class StatusTrioStatusItem: NSObject, NSMenuDelegate {
         lines.append(netLine)
 
         if service.hasBattery, let battery = service.battery {
-            lines.append(L("电池：%ld%%（%@）", battery.percent, StatusTrioBatteryController.statusSummary(for: battery)))
+            var batParts: [String] = [StatusTrioBatteryController.statusSummary(for: battery)]
+            if battery.isLowPowerMode {
+                batParts.append(L("低电量模式"))
+            }
+            if service.chargingState != .system, ChargingManager.isInstantiated {
+                batParts.append(ChargingManager.shared.phase.compactStatusText)
+            }
+            lines.append(L("电池：%ld%%（%@）", battery.percent, batParts.joined(separator: " · ")))
         }
 
         if config.showsPopoverOnClick {

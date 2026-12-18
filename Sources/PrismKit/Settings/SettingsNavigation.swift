@@ -22,7 +22,7 @@ enum SettingsGroup: String, CaseIterable, Identifiable {
     var tabs: [SettingsTab] {
         switch self {
         case .efficiency: [.capture, .recording, .clipboard, .fileSearch, .translation, .inputSource]
-        case .devices: [.display, .microphone, .performance, .statusTrio]
+        case .devices: [.display, .microphone, .performance, .battery, .statusTrio]
         case .system: [.cleaner, .keepAwake, .presentationMode, .quitGuard, .general]
         }
     }
@@ -45,7 +45,7 @@ enum ClipboardSettingsSection: String, CaseIterable, Identifiable {
 
 enum SettingsTab: Hashable, CaseIterable, Identifiable {
     case capture, recording, clipboard, fileSearch, translation, inputSource
-    case display, microphone, performance, statusTrio
+    case display, microphone, performance, battery, statusTrio
     case cleaner, keepAwake, presentationMode, quitGuard, general
 
     var id: Self { self }
@@ -53,14 +53,14 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
     /// 侧栏中的设置页（与分组顺序一致）。
     static let settings: [SettingsTab] = [
         .capture, .recording, .clipboard, .fileSearch, .translation, .inputSource,
-        .display, .microphone, .performance, .statusTrio,
+        .display, .microphone, .performance, .battery, .statusTrio,
         .cleaner, .keepAwake, .presentationMode, .quitGuard, .general,
     ]
 
     var group: SettingsGroup {
         switch self {
         case .capture, .recording, .clipboard, .fileSearch, .translation, .inputSource: .efficiency
-        case .display, .microphone, .performance, .statusTrio: .devices
+        case .display, .microphone, .performance, .battery, .statusTrio: .devices
         case .cleaner, .keepAwake, .presentationMode, .quitGuard, .general: .system
         }
     }
@@ -77,6 +77,7 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
         case .display: L("显示器")
         case .microphone: L("麦克风")
         case .performance: L("监控")
+        case .battery: L("电池与充电")
         case .statusTrio: L("状态三合一")
         case .cleaner: L("系统清理")
         case .keepAwake: L("防休眠")
@@ -98,6 +99,7 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
         case .display: L("显示器")
         case .microphone: L("麦克风")
         case .performance: L("监控")
+        case .battery: L("电池与充电管理")
         case .statusTrio: L("状态三合一")
         case .cleaner: L("系统清理")
         case .keepAwake: L("防休眠")
@@ -118,6 +120,7 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
         case .display: "display"
         case .microphone: "mic.fill"
         case .performance: "gauge.with.dots.needle.50percent"
+        case .battery: "battery.100percent.bolt"
         case .statusTrio: "switch.2"
         case .cleaner: "bubbles.and.sparkles"
         case .keepAwake: "cup.and.saucer.fill"
@@ -138,6 +141,7 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
         case .display: .teal
         case .microphone: .red
         case .performance: .cyan
+        case .battery: .green
         case .statusTrio: .blue
         case .cleaner: .mint
         case .keepAwake: .brown

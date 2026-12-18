@@ -95,6 +95,15 @@ struct UpdaterTests {
         let v100En = ReleaseNotes.highlights(v100, chinese: false)
         #expect(v100Zh.count == 9)
         #expect(v100En.count == 9)
+
+        let v101 = try notes("1.0.1")
+        #expect(ReleaseNotes.summary(v101, chinese: true).hasPrefix("PrismKit 1.0.1"))
+        #expect(ReleaseNotes.summary(v101, chinese: false).hasPrefix("PrismKit 1.0.1"))
+        #expect(!ReleaseNotes.summary(v101, chinese: false).unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) })
+        let v101Zh = ReleaseNotes.highlights(v101, chinese: true)
+        let v101En = ReleaseNotes.highlights(v101, chinese: false)
+        #expect(v101Zh.count == 3)
+        #expect(v101En.count == 3)
     }
 
     @Test func digest() throws {

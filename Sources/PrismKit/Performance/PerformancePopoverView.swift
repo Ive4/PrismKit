@@ -666,10 +666,18 @@ struct PerformancePopoverView: View {
         case .network:
             NetworkTabView(monitor: monitor, model: model)
         case .hardware:
-            HardwareTabView(monitor: monitor, model: model) {
-                onDismiss()
-                onOpenCleaner()
-            }
+            HardwareTabView(
+                monitor: monitor,
+                model: model,
+                onOpenBatterySettings: {
+                    onDismiss()
+                    onOpenSettings(.battery)
+                },
+                onOpenCleaner: {
+                    onDismiss()
+                    onOpenCleaner()
+                }
+            )
         }
     }
 }
@@ -1963,6 +1971,9 @@ private struct NetworkTabView: View {
 private struct HardwareTabView: View {
     @ObservedObject var monitor: PerformanceMonitor
     @ObservedObject var model: PerformancePopoverModel
+    @ObservedObject private var configStore = ConfigStore.shared
+    @ObservedObject private var chargingManager = ChargingManager.shared
+    let onOpenBatterySettings: () -> Void
     let onOpenCleaner: () -> Void
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.performanceEffectLevel) private var effectLevel
@@ -2783,6 +2794,19 @@ private struct HardwareTabView: View {
                     )
                 }
             }
+
+            Rectangle()
+                .fill(palette.dividerColor)
+                .frame(height: 0.75)
+
+            ChargingQuickControlStrip(
+                configStore: configStore,
+                manager: chargingManager,
+                isDark: palette.isDark,
+                compactSpacing: true,
+                onNotice: { model.showNotice($0) },
+                onOpenChargingSettings: onOpenBatterySettings
+            )
         }
         .padding(9)
         .modifier(PopoverCardModifier())
