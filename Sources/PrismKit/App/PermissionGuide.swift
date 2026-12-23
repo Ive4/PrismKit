@@ -344,8 +344,8 @@ struct PermissionGuideView: View {
         .overlay(alignment: .topTrailing) {
             Button(action: close) {
                 Image(systemName: "xmark")
-                    .font(.system(size: 9, weight: .bold))
-                    .frame(width: 18, height: 18)
+                    .font(.system(size: 11, weight: .bold))
+                    .frame(width: 24, height: 24)
             }
             .buttonStyle(ChipButtonStyle(shape: Circle()))
             .help(L("关闭引导"))

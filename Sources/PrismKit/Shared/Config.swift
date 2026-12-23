@@ -850,6 +850,90 @@ struct CleanerConfig: Codable, Equatable {
     }
 }
 
+struct ArchiveConfig: Codable, Equatable {
+    var enabled = true
+    var openShortcut: WinShortcut?
+    var customEnginePath = ""
+    var defaultCompressPresetID = ArchiveCompressPreset.standardZipID
+    var defaultExtractDestinationMode: ArchiveExtractDestinationMode = .sameFolderSmart
+    var customExtractDirectory = ""
+    var moveArchiveToTrashAfterExtract = false
+    var autoOpenDestinationAfterExtract = true
+    var excludeSystemHiddenFiles = true
+    var dmgOpenBehavior: ArchiveDMGOpenBehavior = .smartWorkbench
+    var appArchiveBehavior: ArchiveAppArchiveBehavior = .promptInstall
+    var associateDiskImages = false
+    var compressPresets: [ArchiveCompressPreset] = ArchiveCompressPreset.builtInDefaults
+    var extractPresets: [ArchiveExtractPreset] = ArchiveExtractPreset.builtInDefaults
+    var recentArchives: [String] = []
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = ArchiveConfig()
+        enabled = c.value(.enabled, default: d.enabled)
+        openShortcut = try? c.decodeIfPresent(WinShortcut.self, forKey: .openShortcut)
+        customEnginePath = c.value(.customEnginePath, default: d.customEnginePath)
+        defaultCompressPresetID = c.value(.defaultCompressPresetID, default: d.defaultCompressPresetID)
+        defaultExtractDestinationMode = c.value(.defaultExtractDestinationMode, default: d.defaultExtractDestinationMode)
+        customExtractDirectory = c.value(.customExtractDirectory, default: d.customExtractDirectory)
+        moveArchiveToTrashAfterExtract = c.value(.moveArchiveToTrashAfterExtract, default: d.moveArchiveToTrashAfterExtract)
+        autoOpenDestinationAfterExtract = c.value(.autoOpenDestinationAfterExtract, default: d.autoOpenDestinationAfterExtract)
+        excludeSystemHiddenFiles = c.value(.excludeSystemHiddenFiles, default: d.excludeSystemHiddenFiles)
+        dmgOpenBehavior = c.value(.dmgOpenBehavior, default: d.dmgOpenBehavior)
+        appArchiveBehavior = c.value(.appArchiveBehavior, default: d.appArchiveBehavior)
+        associateDiskImages = c.value(.associateDiskImages, default: d.associateDiskImages)
+        let loadedCompress = c.value(.compressPresets, default: d.compressPresets)
+        compressPresets = loadedCompress.isEmpty ? d.compressPresets : loadedCompress
+        let loadedExtract = c.value(.extractPresets, default: d.extractPresets)
+        extractPresets = loadedExtract.isEmpty ? d.extractPresets : loadedExtract
+        recentArchives = c.value(.recentArchives, default: d.recentArchives)
+    }
+
+    mutating func recordRecentArchive(_ path: String) {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        recentArchives.removeAll { $0 == trimmed }
+        recentArchives.insert(trimmed, at: 0)
+        if recentArchives.count > 20 {
+            recentArchives = Array(recentArchives.prefix(20))
+        }
+    }
+}
+
+struct AppUpdateConfig: Codable, Equatable {
+    var enabled = true
+    var openShortcut: WinShortcut?
+    var customBrewPath = ""
+    var customMisePath = ""
+    var customMasPath = ""
+    var includeGreedyCasks = true
+    var miseIncludeBump = false
+    var syncBrewBeforeCheck = false
+    var manualCaskOverrides: [String: String] = [:]
+    var ignoredCaskVersions: [String: String] = [:]
+    var lastCheckedAt: Date?
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = AppUpdateConfig()
+        enabled = c.value(.enabled, default: d.enabled)
+        openShortcut = try? c.decodeIfPresent(WinShortcut.self, forKey: .openShortcut)
+        customBrewPath = c.value(.customBrewPath, default: d.customBrewPath)
+        customMisePath = c.value(.customMisePath, default: d.customMisePath)
+        customMasPath = c.value(.customMasPath, default: d.customMasPath)
+        includeGreedyCasks = c.value(.includeGreedyCasks, default: d.includeGreedyCasks)
+        miseIncludeBump = c.value(.miseIncludeBump, default: d.miseIncludeBump)
+        syncBrewBeforeCheck = c.value(.syncBrewBeforeCheck, default: d.syncBrewBeforeCheck)
+        manualCaskOverrides = c.value(.manualCaskOverrides, default: d.manualCaskOverrides)
+        ignoredCaskVersions = c.value(.ignoredCaskVersions, default: d.ignoredCaskVersions)
+        lastCheckedAt = try? c.decodeIfPresent(Date.self, forKey: .lastCheckedAt)
+    }
+}
+
 enum StatusTrioIconStyle: String, Codable, CaseIterable, Identifiable {
     case ring
     case capsule
@@ -1350,8 +1434,13 @@ struct AppConfig: Codable, Equatable {
     var charging = ChargingConfig()
     var enhancements = SystemEnhancementsConfig()
     var cleaner = CleanerConfig()
+    var archive = ArchiveConfig()
+    var appUpdate = AppUpdateConfig()
     var display = DisplayConfig()
     var general = GeneralConfig()
+    var voiceInput = VoiceInputConfig()
+    var aiCenter = AICenterConfig()
+    var downloads = DownloadConfig()
 
     init() {}
 
@@ -1372,8 +1461,13 @@ struct AppConfig: Codable, Equatable {
         charging = c.value(.charging, default: ChargingConfig())
         enhancements = c.value(.enhancements, default: SystemEnhancementsConfig())
         cleaner = c.value(.cleaner, default: CleanerConfig())
+        archive = c.value(.archive, default: ArchiveConfig())
+        appUpdate = c.value(.appUpdate, default: AppUpdateConfig())
         display = c.value(.display, default: DisplayConfig())
         general = c.value(.general, default: GeneralConfig())
+        voiceInput = c.value(.voiceInput, default: VoiceInputConfig())
+        aiCenter = c.value(.aiCenter, default: AICenterConfig())
+        downloads = c.value(.downloads, default: DownloadConfig())
     }
 }
 

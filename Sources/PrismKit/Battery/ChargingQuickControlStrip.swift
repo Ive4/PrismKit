@@ -71,9 +71,9 @@ struct ChargingQuickControlStrip: View {
                     onOpenChargingSettings()
                 } label: {
                     Image(systemName: "gearshape")
-                        .font(.system(size: 10.5, weight: .medium))
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(secondaryText)
-                        .frame(width: 20, height: 20)
+                        .frame(width: 24, height: 24)
                         .background(trackFill, in: Circle())
                 }
                 .buttonStyle(.plain)
@@ -89,14 +89,14 @@ struct ChargingQuickControlStrip: View {
                         manager.selectMode(mode, configStore: configStore, onNotice: onNotice)
                     } label: {
                         Text(modeLabel(for: mode))
-                            .font(.system(size: compactSpacing ? 10 : 10.5, weight: selected ? .semibold : .medium))
+                            .font(.system(size: compactSpacing ? 10.5 : 11, weight: selected ? .semibold : .medium))
                             .monospacedDigit()
                             .foregroundStyle(selected ? (mode == .system ? primaryText : tint) : secondaryText)
                             .lineLimit(1)
                             .minimumScaleFactor(0.85)
-                            .frame(maxWidth: .infinity)
+                            .frame(maxWidth: .infinity, minHeight: 24)
                             .padding(.horizontal, 4)
-                            .padding(.vertical, compactSpacing ? 4 : 4.5)
+                            .padding(.vertical, 2)
                             .background {
                                 if selected {
                                     Capsule()

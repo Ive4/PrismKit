@@ -204,8 +204,9 @@ struct BatteryChargingSettingsView: View {
                         Button(L("立即恢复原模式")) {
                             manager.selectMode(config.previousNonTopUpMode, configStore: configStore)
                         }
-                        .controlSize(.small)
                         .nativeButtonHover()
+                        .controlSize(.regular)
+                        .frame(minHeight: 28)
                     }
                 }
 
@@ -319,8 +320,9 @@ struct BatteryChargingSettingsView: View {
                             Button(L("卸载并恢复默认")) {
                                 manager.uninstallHelper(configStore: configStore) { _ in }
                             }
-                            .controlSize(.small)
                             .nativeButtonHover()
+                            .controlSize(.regular)
+                            .frame(minHeight: 28)
                             .disabled(manager.isAuthorizing)
                         }
                     }
@@ -337,8 +339,9 @@ struct BatteryChargingSettingsView: View {
                     Button(L("打开系统电池设置…")) {
                         StatusTrioBatteryController.openBatterySystemSettings()
                     }
-                    .controlSize(.small)
                     .nativeButtonHover()
+                    .controlSize(.regular)
+                    .frame(minHeight: 28)
                 }
             }
         }

@@ -19,12 +19,21 @@ final class CleanerWindowController: NSObject, NSWindowDelegate {
         }
     }
 
-    func show(section: CleanerSidebarSelection? = nil, at pointer: CGPoint = NSEvent.mouseLocation) {
+    func show(
+        section: CleanerSidebarSelection? = nil,
+        appUpdateTab: AppUpdateSidebarTab? = nil,
+        at pointer: CGPoint = NSEvent.mouseLocation
+    ) {
         let controller = CleanerController.shared
         controller.cancelIdleRelease()
         controller.refreshEnvironmentIfNeeded(configStore: ConfigStore.shared)
-        if let section {
+        if let appUpdateTab {
+            AppUpdateController.shared.sidebarTab = appUpdateTab
+            controller.selectSidebar(section ?? .module(.appUpdate))
+        } else if let section {
             controller.selectSidebar(section)
+        } else if controller.sidebarSelection == .module(.appUpdate) {
+            AppUpdateController.shared.refreshIfNeeded(configStore: ConfigStore.shared)
         }
 
         var center = false
@@ -34,8 +43,9 @@ final class CleanerWindowController: NSObject, NSWindowDelegate {
                 controller: controller
             )
             let host = NSHostingController(rootView: root)
+            host.sizingOptions = []
             let window = NSWindow(contentViewController: host)
-            window.title = L("系统清理")
+            window.title = L("清理与升级")
             window.identifier = Self.windowID
             window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
             window.titlebarAppearsTransparent = true
@@ -71,20 +81,27 @@ final class CleanerWindowController: NSObject, NSWindowDelegate {
             let controller = CleanerController.shared
 
             if flags.isEmpty && event.keyCode == 53 {
+                let appUpdate = AppUpdateController.shared
                 let hadPending = controller.pendingCleanConfirm
                     || controller.pendingDevCacheConfirm
                     || controller.pendingChatConfirm
                     || controller.pendingLargeFilesConfirm
                     || controller.pendingSmartCleanConfirm
                     || controller.pendingUninstallConfirm
+                    || controller.pendingBrewUninstallConfirm
                     || controller.pendingLeftoverConfirm
                     || controller.pendingInstallerConfirm
                     || controller.pendingPurgeConfirm
                     || controller.pendingWorktreeConfirm
                     || controller.pendingAnalyzeTrashPath != nil
                     || controller.pendingSlimConfirm
+                    || appUpdate.pendingMigrationConfirm != nil
+                    || appUpdate.pendingBatchMigrateConfirm
+                    || appUpdate.pendingUpgradeAllConfirm
+                    || appUpdate.pendingCleanAllOrphanedConfirm
                 if hadPending {
                     controller.clearAllConfirmations()
+                    appUpdate.clearConfirmations()
                     return nil
                 }
                 return event
@@ -112,6 +129,11 @@ final class CleanerWindowController: NSObject, NSWindowDelegate {
                 return nil
             }
 
+            if chars == "f", controller.sidebarSelection == .module(.appUpdate) {
+                NotificationCenter.default.post(name: AppUpdateController.focusSearchNotification, object: nil)
+                return nil
+            }
+
             return event
         }
     }
@@ -129,13 +151,24 @@ final class CleanerWindowController: NSObject, NSWindowDelegate {
         case .module(.largeFiles):
             if !controller.isLargeFilesBusy { controller.scanLargeFiles(switchSidebar: false) }
         case .module(.uninstall):
-            if controller.uninstallTab == .leftovers {
+            switch controller.uninstallTab {
+            case .leftovers:
                 if !controller.isLeftoverBusy { controller.scanLeftovers() }
-            } else if !controller.isUninstallBusy {
-                controller.loadInstalledApps(forceRefresh: true)
+            case .homebrew:
+                if !AppUpdateController.shared.isBusy {
+                    AppUpdateController.shared.refreshAll(configStore: ConfigStore.shared, syncBrewIndex: false)
+                }
+            case .installed:
+                if !controller.isUninstallBusy {
+                    controller.loadInstalledApps(forceRefresh: true)
+                }
             }
         case .module(.installer):
             if !controller.isInstallerBusy { controller.scanInstallers() }
+        case .module(.appUpdate):
+            if !AppUpdateController.shared.isBusy {
+                AppUpdateController.shared.refreshAll(configStore: ConfigStore.shared, syncBrewIndex: false)
+            }
         case .module(.purge):
             if controller.purgeTab == .worktrees {
                 if !controller.isWorktreeBusy { controller.scanWorktrees() }

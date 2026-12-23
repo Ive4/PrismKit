@@ -281,8 +281,8 @@ struct CleanerDevCacheView: View {
                         Label(L("重新扫描"), systemImage: "arrow.clockwise")
                             .font(.system(size: 11.5))
                     }
-                    .controlSize(.small)
                     .nativeButtonHover()
+                    .controlSize(.small)
                     .disabled(controller.isDevCacheBusy)
                 }
 
@@ -299,14 +299,14 @@ struct CleanerDevCacheView: View {
                     Button(L("全选当前")) {
                         controller.selectAllDevCachesInCurrentFilter()
                     }
-                    .controlSize(.small)
                     .nativeButtonHover()
+                    .controlSize(.small)
 
                     Button(L("取消当前")) {
                         controller.deselectAllDevCachesInCurrentFilter()
                     }
-                    .controlSize(.small)
                     .nativeButtonHover()
+                    .controlSize(.small)
                 }
             }
             .padding(.horizontal, 18)
@@ -395,30 +395,30 @@ struct CleanerDevCacheView: View {
                     )
                 } label: {
                     Image(systemName: "questionmark.circle")
-                        .font(.system(size: 11.5))
-                        .frame(width: 22, height: 22)
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 28, height: 28)
                 }
-                .buttonStyle(HoverIconStyle(color: .blue))
+                .buttonStyle(HoverIconStyle(color: .blue, size: .row))
                 .help(L("查询用途与清理建议"))
 
                 Button {
                     controller.revealInFinder(item.path)
                 } label: {
                     Image(systemName: "folder")
-                        .font(.system(size: 11.5))
-                        .frame(width: 22, height: 22)
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 28, height: 28)
                 }
-                .buttonStyle(HoverIconStyle())
+                .buttonStyle(HoverIconStyle(size: .row))
                 .help(L("在访达中显示"))
 
                 Button {
                     controller.addToWhitelist(item.path)
                 } label: {
                     Image(systemName: "shield")
-                        .font(.system(size: 11.5))
-                        .frame(width: 22, height: 22)
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 28, height: 28)
                 }
-                .buttonStyle(HoverIconStyle(color: .mint))
+                .buttonStyle(HoverIconStyle(color: .mint, size: .row))
                 .help(L("加入白名单"))
             }
         } trailing: {

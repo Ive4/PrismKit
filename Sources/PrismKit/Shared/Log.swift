@@ -17,4 +17,9 @@ enum Log {
     static let battery = Logger(subsystem: subsystem, category: "battery")
     static let translation = Logger(subsystem: subsystem, category: "translation")
     static let statusTrio = Logger(subsystem: subsystem, category: "statusTrio")
+    static let archive = Logger(subsystem: subsystem, category: "archive")
+    static let appUpdate = Logger(subsystem: subsystem, category: "appUpdate")
+    static let voice = Logger(subsystem: subsystem, category: "voice")
+    static let ai = Logger(subsystem: subsystem, category: "ai")
+    static let download = Logger(subsystem: subsystem, category: "download")
 }

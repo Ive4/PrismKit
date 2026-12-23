@@ -38,7 +38,7 @@
 	<key>NSHumanReadableCopyright</key>
 	<string>Copyright © 2026 LingCore. MIT License.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>开启跨设备剪贴板共享后，用于在局域网内发现并加密连接你的其他 PrismKit 和 Win顺 电脑。</string>
+	<string>开启跨设备剪贴板共享或 AI 记忆与会话局域网加密同步后，用于在局域网内发现并加密连接你的其他 PrismKit 和 Win顺 电脑。</string>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>用于读取你在打开或存储面板中选择的访达窗口所在的文件夹。</string>
 	<key>NSLocationUsageDescription</key>
@@ -47,9 +47,185 @@
 	<string>仅在你主动开启后，用于读取当前连接的 Wi-Fi 网络名称（SSID），不会收集或上传位置信息。</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>开启“状态三合一”后，用于查看已配对蓝牙设备列表并快捷连接或断开设备。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>用于按住快捷键时录制你的语音并在本机转写为文字。</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>用于使用苹果系统自带的语音识别功能将你的语音转写为文字（默认优先使用本机离线识别）。</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_shunsync._tcp</string>
+		<string>_prism-ai-sync._tcp</string>
+	</array>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>io.github.lingcore.winshun.action</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>prismkit</string>
+			</array>
+		</dict>
+	</array>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Archive File</string>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.archive</string>
+				<string>public.zip-archive</string>
+				<string>org.7-zip.7-zip-archive</string>
+				<string>com.rarlab.rar-archive</string>
+				<string>public.tar-archive</string>
+				<string>org.gnu.gnu-zip-archive</string>
+				<string>org.gnu.gnu-zip-tar-archive</string>
+				<string>public.bzip2-archive</string>
+				<string>public.tar-bzip2-archive</string>
+				<string>org.tukaani.xz-archive</string>
+				<string>org.tukaani.tar-xz-archive</string>
+				<string>public.zstd-archive</string>
+				<string>public.tar-zstd-archive</string>
+				<string>public.iso-image</string>
+				<string>com.microsoft.cab</string>
+				<string>com.microsoft.wim</string>
+			</array>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>7z</string>
+				<string>zip</string>
+				<string>rar</string>
+				<string>tar</string>
+				<string>gz</string>
+				<string>tgz</string>
+				<string>bz2</string>
+				<string>tbz</string>
+				<string>tbz2</string>
+				<string>xz</string>
+				<string>txz</string>
+				<string>zst</string>
+				<string>tzst</string>
+				<string>iso</string>
+				<string>cab</string>
+				<string>wim</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Disk Image</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.apple.disk-image-udif</string>
+			</array>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>dmg</string>
+			</array>
+		</dict>
+	</array>
+	<key>UTImportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.archive</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>7-Zip Archive</string>
+			<key>UTTypeIdentifier</key>
+			<string>org.7-zip.7-zip-archive</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>7z</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.archive</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>RAR Archive</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.rarlab.rar-archive</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>rar</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.archive</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Zstandard Archive</string>
+			<key>UTTypeIdentifier</key>
+			<string>public.zstd-archive</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>zst</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.archive</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Zstandard Compressed Tar Archive</string>
+			<key>UTTypeIdentifier</key>
+			<string>public.tar-zstd-archive</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>tzst</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.archive</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Windows Imaging Format</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.microsoft.wim</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>wim</string>
+				</array>
+			</dict>
+		</dict>
 	</array>
 	<key>NSServices</key>
 	<array>
@@ -66,6 +242,89 @@
 			<key>NSSendTypes</key>
 			<array>
 				<string>NSStringPboardType</string>
+			</array>
+		</dict>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>使用 PrismKit 压缩</string>
+			</dict>
+			<key>NSMessage</key>
+			<string>compressWithPrismKit</string>
+			<key>NSPortName</key>
+			<string>PrismKit</string>
+			<key>NSRequiredContext</key>
+			<dict/>
+			<key>NSSendTypes</key>
+			<array>
+				<string>public.file-url</string>
+				<string>NSFilenamesPboardType</string>
+			</array>
+			<key>NSSendFileTypes</key>
+			<array>
+				<string>public.item</string>
+				<string>public.folder</string>
+			</array>
+		</dict>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>使用 PrismKit 解压到当前文件夹</string>
+			</dict>
+			<key>NSMessage</key>
+			<string>extractWithPrismKit</string>
+			<key>NSPortName</key>
+			<string>PrismKit</string>
+			<key>NSRequiredContext</key>
+			<dict/>
+			<key>NSSendTypes</key>
+			<array>
+				<string>public.file-url</string>
+				<string>NSFilenamesPboardType</string>
+			</array>
+			<key>NSSendFileTypes</key>
+			<array>
+				<string>public.archive</string>
+				<string>public.zip-archive</string>
+				<string>org.7-zip.7-zip-archive</string>
+				<string>com.rarlab.rar-archive</string>
+				<string>public.tar-archive</string>
+				<string>org.gnu.gnu-zip-archive</string>
+				<string>org.gnu.gnu-zip-tar-archive</string>
+				<string>public.bzip2-archive</string>
+				<string>public.tar-bzip2-archive</string>
+				<string>org.tukaani.xz-archive</string>
+				<string>org.tukaani.tar-xz-archive</string>
+				<string>public.zstd-archive</string>
+				<string>public.tar-zstd-archive</string>
+				<string>public.iso-image</string>
+				<string>com.microsoft.cab</string>
+				<string>com.microsoft.wim</string>
+			</array>
+		</dict>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>在 PrismKit 压缩工作台中打开</string>
+			</dict>
+			<key>NSMessage</key>
+			<string>openInArchiveWorkbench</string>
+			<key>NSPortName</key>
+			<string>PrismKit</string>
+			<key>NSRequiredContext</key>
+			<dict/>
+			<key>NSSendTypes</key>
+			<array>
+				<string>public.file-url</string>
+				<string>NSFilenamesPboardType</string>
+			</array>
+			<key>NSSendFileTypes</key>
+			<array>
+				<string>public.item</string>
+				<string>public.folder</string>
 			</array>
 		</dict>
 	</array>

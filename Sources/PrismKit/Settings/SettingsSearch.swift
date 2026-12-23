@@ -21,6 +21,11 @@ struct SettingsItem: Identifiable {
         case chargingMode, chargingLimit, chargingSailing, chargingDischarge, chargingHeatProtection, chargingSleepPolicy, chargingHelper
         case statusTrioEnabled, statusTrioPlacement, statusTrioPopoverEnabled, statusTrioStyle, statusTrioScrollVolume, statusTrioSections, statusTrioLocation
         case cleanerEnabled, cleanerDeletionMode, cleanerShortcut, cleanerEngine
+        case appUpdateStrategy, appUpdateToolchains
+        case archiveEnabled, archiveShortcut, archiveEngine, archivePresets, archiveDMGPolicy
+        case voiceInputEnabled, voiceInputShortcut, voiceInputEngine, voiceInputRules, voiceInputAIPolish
+        case aiCenterEnabled, aiCenterShortcut, aiCenterEngine, aiCenterMirrors, aiCenterLanSync
+        case downloadsEnabled, downloadsShortcut, downloadsEngine, downloadsDirectory, downloadsProxy, downloadsClipboard
         case lockMicrophone, toggleMicMute, autoSwitchInputSource, inputSourceIndicator, keepAwake, presentationMode, presentationModeShortcut, quitGuard
         case clipboardEnabled, clipboardPhoneShare, clipboardShortcuts, maxItems, clipboardMaxDays, recordImages, clipboardKeepDuplicates, clipboardStripTracking, clipboardSnippetVariables, clipboardSnippetExpansion
         case clipboardHoverPreview, clipboardDefaultFilter, clipboardBatchSeparator
@@ -252,18 +257,64 @@ extension SettingsItem {
               keywords: "status trio 音频 麦克风 wifi 蓝牙 电池 排序 开关 sections audio bluetooth battery order"),
         .init(id: .statusTrioLocation, tab: .statusTrio, title: "Wi-Fi 名称（定位服务）",
               keywords: "status trio 定位 位置 权限 ssid wifi 名称 location permission privacy"),
-        .init(id: .cleanerEnabled, tab: .cleaner, title: "启用系统清理",
-              keywords: "系统清理 垃圾清理 语言缓存 开发缓存 rust go cargo npm pnpm python pip uv swift xcode gradle maven 卸载 应用瘦身 磁盘分析 构建产物 mole cleaner uninstall slim purge analyze dev cache 聊天清理 微信 企微 qq 钉钉 飞书 大文件 卸载残留 worktree 用途查询"),
-        .init(id: .cleanerShortcut, tab: .cleaner, title: "打开系统清理快捷键",
-              keywords: "系统清理 快捷键 热键 cleaner shortcut hotkey"),
+        .init(id: .cleanerEnabled, tab: .cleaner, title: "启用清理与升级",
+              keywords: "清理与升级 系统管家 系统清理 垃圾清理 语言缓存 开发缓存 rust go cargo npm pnpm python pip uv swift xcode gradle maven 卸载 应用瘦身 磁盘分析 构建产物 mole cleaner uninstall slim purge analyze dev cache 聊天清理 微信 企微 qq 钉钉 飞书 大文件 卸载残留 worktree 用途查询 应用升级 软件更新 homebrew brew cask formula mise 转为brew 迁移 app update upgrade migrate"),
+        .init(id: .cleanerShortcut, tab: .cleaner, title: "打开清理与升级快捷键",
+              keywords: "清理与升级 系统清理 快捷键 热键 cleaner shortcut hotkey"),
         .init(id: .cleanerDeletionMode, tab: .cleaner, title: "默认清理方式",
               keywords: "废纸篓 永久删除 清理 安全策略 deletion mode trash permanent"),
         .init(id: .cleanerEngine, tab: .cleaner, title: "Mole CLI",
               keywords: "mole 白名单 扫描目录 引擎 清理工具 whitelist purge paths engine"),
+        .init(id: .appUpdateStrategy, tab: .cleaner, title: "包含自带更新的 Cask (--greedy)",
+              keywords: "greedy auto_updates bump mise 跨主版本 同步索引 brew update 应用升级"),
+        .init(id: .appUpdateToolchains, tab: .cleaner, title: "Homebrew 与 mise 工具链",
+              keywords: "homebrew brew mise 路径 可执行文件 binary path toolchain 应用升级"),
+        .init(id: .archiveEnabled, tab: .archive, title: "启用压缩与解压",
+              keywords: "压缩 解压 7zip 7z zip rar tar tgz txz betterzip 打包 分卷 加密 archive extract compress"),
+        .init(id: .archiveShortcut, tab: .archive, title: "打开压缩工作台快捷键",
+              keywords: "压缩 工作台 快捷键 热键 archive shortcut hotkey"),
+        .init(id: .archiveEngine, tab: .archive, title: "7zz 引擎状态",
+              keywords: "7zip 7zz 引擎 下载 安装 路径 engine install"),
+        .init(id: .archivePresets, tab: .archive, title: "访达右键默认压缩预设",
+              keywords: "压缩预设 解压目录 分卷 加密 隐藏文件 preset extract compress default"),
+        .init(id: .archiveDMGPolicy, tab: .archive, title: "DMG 与软件包策略",
+              keywords: "dmg 磁盘镜像 app pkg 挂载 安装 关联 排除 容器 disk image mount install"),
         .init(id: .autoSwitchInputSource, tab: .inputSource, title: "按应用自动切换输入法",
               keywords: "输入法 自动切换 中英文 记忆 规则 input source method keyboard switch app"),
         .init(id: .inputSourceIndicator, tab: .inputSource, title: "光标旁显示输入法浮标",
               keywords: "输入法 浮标 提示 光标 中英 状态 input source indicator hud badge caret"),
+        .init(id: .voiceInputEnabled, tab: .voiceInput, title: "启用语音输入",
+              keywords: "语音输入 语音转文字 听写 口述 voice input dictation speech to text asr"),
+        .init(id: .voiceInputShortcut, tab: .voiceInput, title: "语音输入触发方式",
+              keywords: "语音 热键 快捷键 长按 option 双击 voice shortcut hotkey hold"),
+        .init(id: .voiceInputEngine, tab: .voiceInput, title: "语音识别引擎（ASR）",
+              keywords: "apple speech openbot sensevoice qwen3 asr firered zipformer whisper parakeet sherpa onnx hugging face model"),
+        .init(id: .voiceInputRules, tab: .voiceInput, title: "本地规则整理（纯离线 · 零延迟）",
+              keywords: "词库 术语 口水词 标点 空格 glossary dictionary filler punctuation"),
+        .init(id: .voiceInputAIPolish, tab: .voiceInput, title: "AI 润色",
+              keywords: "ai 润色 ollama lm studio llm polish"),
+        .init(id: .aiCenterEnabled, tab: .aiCenter, title: "启用 AI 中心",
+              keywords: "ai 工作台 中心 本地模型 ollama workbench local llm"),
+        .init(id: .aiCenterShortcut, tab: .aiCenter, title: "打开 AI 工作台快捷键",
+              keywords: "ai 工作台 快捷键 热键 workbench shortcut hotkey"),
+        .init(id: .aiCenterEngine, tab: .aiCenter, title: "Ollama CLI 状态",
+              keywords: "ollama cli 路径 服务 显存 keep alive prism-ai sidecar"),
+        .init(id: .aiCenterMirrors, tab: .aiCenter, title: "Hugging Face 默认下载源",
+              keywords: "hugging face hf-mirror modelscope 魔搭 镜像 下载 mirror"),
+        .init(id: .aiCenterLanSync, tab: .aiCenter, title: "局域网安全同步",
+              keywords: "零信任 局域网 安全同步 加密 隐身 配对 mtls spake2 记忆 会话 lan sync peer zero trust"),
+        .init(id: .downloadsEnabled, tab: .downloads, title: "下载工具",
+              keywords: "下载中心 下载工具 aria2 多线程 分片 断点续传 downloads engine"),
+        .init(id: .downloadsShortcut, tab: .downloads, title: "打开下载中心快捷键",
+              keywords: "下载 快捷键 热键 downloads shortcut hotkey"),
+        .init(id: .downloadsEngine, tab: .downloads, title: "aria2c 引擎状态",
+              keywords: "aria2 aria2c 引擎 homebrew 路径 回退 engine binary"),
+        .init(id: .downloadsDirectory, tab: .downloads, title: "默认下载目录",
+              keywords: "下载目录 保存位置 限速 带宽 downloads directory folder speed limit"),
+        .init(id: .downloadsProxy, tab: .downloads, title: "代理模式",
+              keywords: "代理 socks5 http https 直连 proxy download"),
+        .init(id: .downloadsClipboard, tab: .downloads, title: "剪贴板链接轻量识别",
+              keywords: "剪贴板 链接 识别 自动填入 clipboard url detect download"),
         .init(id: .lockMicrophone, tab: .microphone, title: "锁定默认麦克风",
               keywords: "麦克风 蓝牙 耳机 airpods 音质 变糊 hfp 音频 输入 lock microphone audio input"),
         .init(id: .toggleMicMute, tab: .microphone, title: "全局静音快捷键",
@@ -450,9 +501,10 @@ struct SettingsSearchField: View {
                     selection.clearSearch()
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 13))
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 28, height: 28)
                 }
-                .buttonStyle(HoverIconStyle())
+                .buttonStyle(HoverIconStyle(size: .row))
                 .help(L("清空搜索"))
                 .accessibilityLabel(L("清空搜索"))
             }

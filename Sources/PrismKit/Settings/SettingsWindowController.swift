@@ -62,19 +62,24 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                 clipboardProvider: clipboardProvider, selection: selection
             )
             let host = NSHostingController(rootView: root.environmentObject(selection))
+            host.sizingOptions = []
             let window = NSWindow(contentViewController: host)
             window.title = L("PrismKit 设置")
             window.identifier = SettingsWindowController.windowID
             window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
             window.titlebarAppearsTransparent = true
             window.titleVisibility = .hidden
+            window.minSize = NSSize(width: 740, height: 540)
             window.isReleasedWhenClosed = false
             window.hidesOnDeactivate = false
             window.delegate = self
             window.setFrameAutosaveName("SettingsWindow")
             center = !window.setFrameUsingName("SettingsWindow")
             // Resolve the SwiftUI size before positioning the window for its first presentation.
-            if center { window.setContentSize(host.view.fittingSize) }
+            if center {
+                let fit = host.view.fittingSize
+                window.setContentSize(NSSize(width: max(820, fit.width), height: max(660, fit.height)))
+            }
             // 窗口关掉、被挡住或最小化时暂停依赖可见状态的界面更新。
             occlusionObserver = NotificationCenter.default.addObserver(
                 forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main

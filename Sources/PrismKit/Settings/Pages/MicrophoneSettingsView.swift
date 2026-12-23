@@ -62,7 +62,8 @@ struct MicrophoneSettingsView: View {
                             Image(systemName: "arrow.clockwise")
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .controlSize(.regular)
+                        .frame(minHeight: 28)
                         .help(L("刷新麦克风列表"))
                     }
                 }

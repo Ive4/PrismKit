@@ -36,7 +36,7 @@ enum CleanerModuleGroup: String, CaseIterable, Identifiable, Sendable {
     var modules: [CleanerModule] {
         switch self {
         case .cleanup: [.clean, .devCache, .chat, .largeFiles, .purge, .installer]
-        case .apps: [.uninstall, .slim]
+        case .apps: [.appUpdate, .uninstall, .slim]
         case .utilities: [.analyze, .optimize]
         }
     }
@@ -49,6 +49,7 @@ enum CleanerModule: String, CaseIterable, Identifiable, Hashable, Sendable {
     case largeFiles
     case purge
     case installer
+    case appUpdate
     case uninstall
     case slim
     case analyze
@@ -64,6 +65,7 @@ enum CleanerModule: String, CaseIterable, Identifiable, Hashable, Sendable {
         case .largeFiles: L("大文件")
         case .purge: L("构建产物")
         case .installer: L("旧安装包")
+        case .appUpdate: L("应用升级")
         case .uninstall: L("应用卸载")
         case .slim: L("应用瘦身")
         case .analyze: L("空间透镜")
@@ -79,10 +81,11 @@ enum CleanerModule: String, CaseIterable, Identifiable, Hashable, Sendable {
         case .largeFiles: L("按体积与类型定位主目录下长期占空间的大文件")
         case .purge: L("清理代码项目构建缓存（node_modules、.build 等）")
         case .installer: L("清理下载或桌面遗留的安装包")
+        case .appUpdate: L("统一检查与升级 Homebrew / mise，支持将独立应用转为 Brew 管理")
         case .uninstall: L("卸载应用及关联缓存与配置")
         case .slim: L("移除通用应用中的 Intel 代码以节省空间")
         case .analyze: L("查看磁盘占用排行，定位大文件")
-        case .optimize: L("刷新系统缓存、DNS 与修复偏好配置")
+        case .optimize: L("Siri 与模型控制、原生缓存修复、系统大资产审计与后台启动项管理")
         }
     }
 
@@ -94,6 +97,7 @@ enum CleanerModule: String, CaseIterable, Identifiable, Hashable, Sendable {
         case .largeFiles: "doc.zipper"
         case .purge: "hammer.fill"
         case .installer: "shippingbox.and.arrow.backward.fill"
+        case .appUpdate: "arrow.triangle.2.circlepath"
         case .uninstall: "trash.square.fill"
         case .slim: "arrow.down.right.and.arrow.up.left"
         case .analyze: "chart.pie.fill"
@@ -115,6 +119,8 @@ enum CleanerTaskSlot: String, Hashable, Sendable {
     case uninstallList
     case uninstallPlan
     case uninstallClean
+    case brewUninstallInspect
+    case brewUninstallClean
     case installer
     case purge
     case analyze
@@ -124,8 +130,23 @@ enum CleanerTaskSlot: String, Hashable, Sendable {
     case smartClean
 }
 
+enum CleanerTerminalLogTab: String, CaseIterable, Identifiable, Sendable {
+    case cleaner
+    case appUpdate
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .cleaner: L("清理日志")
+        case .appUpdate: L("升级日志")
+        }
+    }
+}
+
 enum CleanerUninstallTab: String, CaseIterable, Identifiable, Sendable {
     case installed
+    case homebrew
     case leftovers
 
     var id: Self { self }
@@ -133,6 +154,7 @@ enum CleanerUninstallTab: String, CaseIterable, Identifiable, Sendable {
     var title: String {
         switch self {
         case .installed: L("已安装应用")
+        case .homebrew: "Homebrew"
         case .leftovers: L("卸载残留")
         }
     }

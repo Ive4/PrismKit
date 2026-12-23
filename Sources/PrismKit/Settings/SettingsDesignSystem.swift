@@ -769,7 +769,8 @@ struct SettingsBanner: View {
                             .buttonStyle(.borderedProminent)
                             .tint(tone == .warning ? .orange : .accentColor)
                             .nativeButtonHover()
-                            .controlSize(.small)
+                            .controlSize(.regular)
+                            .frame(minHeight: 28)
                     }
                     if let secondaryTitle, let secondaryAction {
                         Button(secondaryTitle, action: secondaryAction)
@@ -1049,9 +1050,10 @@ struct ExcludedAppsCardContent: View {
                         bundleIDs.removeAll { $0 == id }
                     } label: {
                         Image(systemName: "minus.circle.fill")
-                            .font(.body)
+                            .font(.system(size: 13, weight: .medium))
+                            .frame(width: 28, height: 28)
                     }
-                    .buttonStyle(HoverIconStyle(color: .red))
+                    .buttonStyle(HoverIconStyle(color: .red, size: .row))
                     .help(L("移除"))
                 }
                 .padding(.horizontal, 14)
@@ -1065,8 +1067,9 @@ struct ExcludedAppsCardContent: View {
                 subtitle: subtitle
             ) {
                 Button(L("添加应用…"), action: addApp)
-                    .controlSize(.small)
                     .nativeButtonHover()
+                    .controlSize(.regular)
+                    .frame(minHeight: 28)
             }
             .settingsAnchor(anchor)
         }

@@ -129,8 +129,8 @@ struct CleanerSmartScanView: View {
                     tint: .teal,
                     state: controller.smartOptimizeState,
                     detail: controller.smartOptimizeState == .done
-                        ? L("%ld 组可优化", controller.optimizePreview?.sections.count ?? 0)
-                        : L("检查缩略图与网络缓存")
+                        ? optimizeScanDoneDetail
+                        : L("检查 Siri 占用、系统缓存与后台启动项")
                 )
             }
             .frame(maxWidth: 680)
@@ -220,8 +220,8 @@ struct CleanerSmartScanView: View {
                             Label(L("重新扫描"), systemImage: "arrow.clockwise")
                                 .font(.system(size: 12))
                         }
-                        .controlSize(.small)
                         .nativeButtonHover()
+                        .controlSize(.small)
                     }
 
                     LazyVGrid(
@@ -428,8 +428,37 @@ struct CleanerSmartScanView: View {
         }
     }
 
+    private var optimizeScanDoneDetail: String {
+        if let snapshot = controller.systemMaintenanceSnapshot {
+            if snapshot.reclaimableBytes > 0 {
+                return L("可释 %@", CleanerByteFormatter.format(snapshot.reclaimableBytes))
+            }
+            if snapshot.orphanLaunchAgentCount > 0 {
+                return L("%ld 个孤儿项", snapshot.orphanLaunchAgentCount)
+            }
+            return L("%ld 项可免密维护", snapshot.passwordlessAvailableCount)
+        }
+        return L("%ld 项可免密维护", MaintenanceTaskID.passwordlessTasks.count)
+    }
+
     private var bentoOptimizeCard: some View {
-        let groupCount = controller.optimizePreview?.sections.count ?? 0
+        let snapshot = controller.systemMaintenanceSnapshot
+        let orphanCount = snapshot?.orphanLaunchAgentCount ?? 0
+        let reclaimable = snapshot?.reclaimableBytes ?? 0
+        let siriRSS = snapshot?.siri.totalProcessRSSBytes ?? 0
+        let freeCount = snapshot?.passwordlessAvailableCount ?? MaintenanceTaskID.passwordlessTasks.count
+
+        let pillText: String = {
+            if orphanCount > 0 { return L("%ld 个孤儿项", orphanCount) }
+            if freeCount > 0 { return L("免密可用") }
+            return L("状态良好")
+        }()
+        let pillTint: Color = orphanCount > 0 ? .orange : (freeCount > 0 ? .green : .teal)
+        let pillTextColor: Color = orphanCount > 0
+            ? MaintenanceContrastColor.warningText(colorScheme)
+            : (freeCount > 0
+                ? MaintenanceContrastColor.successText(colorScheme)
+                : MaintenanceContrastColor.tealText(colorScheme))
 
         return SettingsCard {
             VStack(alignment: .leading, spacing: 12) {
@@ -438,19 +467,29 @@ struct CleanerSmartScanView: View {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(CleanerModule.optimize.title)
                             .font(.system(size: 13.5, weight: .semibold))
-                        Text(L("%ld 组维护项", groupCount))
+                        Text(L("%ld 项免密修复", freeCount))
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    SettingsStatusPill(text: L("需授权"), tint: .teal)
+                    Text(pillText)
+                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(pillTextColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            Capsule()
+                                .fill(pillTint.opacity(colorScheme == .dark ? 0.20 : 0.12))
+                        )
                 }
 
-                Text(groupCount > 0 ? L("就绪") : L("无需维护"))
-                    .font(.system(size: 22, weight: .bold, design: .rounded))
-                    .foregroundStyle(groupCount > 0 ? .primary : .secondary)
+                Text(reclaimable > 0
+                    ? CleanerByteFormatter.format(reclaimable)
+                    : (snapshot != nil ? L("就绪") : L("待体检")))
+                    .font(.system(size: 22, weight: .bold, design: .rounded).monospacedDigit())
+                    .foregroundStyle(snapshot != nil ? .primary : .secondary)
 
-                Text(L("刷新缩略图、图标与 DNS 缓存，单独在系统维护页触发。"))
+                Text(L("纯原生体检（无需 Mole）：Siri 常驻 %@ · %ld 项免密修复 · %ld 个孤儿启动项。", CleanerByteFormatter.format(siriRSS), freeCount, orphanCount))
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -461,7 +500,7 @@ struct CleanerSmartScanView: View {
                     controller.selectSidebar(.module(.optimize))
                 } label: {
                     HStack(spacing: 4) {
-                        Text(L("前往优化"))
+                        Text(L("前往系统维护"))
                         Image(systemName: "chevron.right")
                             .font(.system(size: 10, weight: .semibold))
                     }
@@ -490,15 +529,15 @@ struct CleanerSmartScanView: View {
                     if module == .chat && controller.chatTotalBytes > 0 {
                         Text(CleanerByteFormatter.format(controller.chatTotalBytes))
                             .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(.green)
+                            .foregroundStyle(PrismContrastColor.success(colorScheme))
                     } else if module == .largeFiles && controller.largeFilesTotalBytes > 0 {
                         Text(CleanerByteFormatter.format(controller.largeFilesTotalBytes))
                             .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(.pink)
+                            .foregroundStyle(PrismContrastColor.purple(colorScheme))
                     } else if module == .purge && controller.purgeTotalBytes > 0 {
                         Text(CleanerByteFormatter.format(controller.purgeTotalBytes))
                             .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(.indigo)
+                            .foregroundStyle(PrismContrastColor.accentBlue(colorScheme))
                     }
                     Image(systemName: "chevron.right")
                         .font(.system(size: 9.5, weight: .semibold))

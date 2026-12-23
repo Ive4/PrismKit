@@ -220,11 +220,10 @@ private struct SyncFileToastView: View {
                         Spacer(minLength: 4)
                         Button(action: onDismiss) {
                             Image(systemName: "xmark")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 20, height: 20)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .frame(width: 24, height: 24)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(HoverIconStyle(size: .compact))
                         .help(L("忽略"))
                     }
 
@@ -247,10 +246,14 @@ private struct SyncFileToastView: View {
             HStack(spacing: 8) {
                 Button(L("接收并复制"), action: onCopy)
                     .buttonStyle(.borderedProminent)
+                    .nativeButtonHover()
                     .controlSize(.small)
+                    .frame(minHeight: 24)
                 Button(L("存到下载"), action: onSave)
                     .buttonStyle(.bordered)
+                    .nativeButtonHover()
                     .controlSize(.small)
+                    .frame(minHeight: 24)
                 Spacer(minLength: 0)
             }
 
@@ -264,7 +267,9 @@ private struct SyncFileToastView: View {
                     .frame(width: 34, alignment: .trailing)
                 Button(L("取消"), action: onCancel)
                     .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    .nativeButtonHover()
+                    .controlSize(.small)
+                    .frame(minHeight: 24)
             }
 
         case .done(let message):

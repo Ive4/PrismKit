@@ -1380,4 +1380,270 @@ struct CleanerTests {
         #expect(leftoverExp.verdict == .optional)
         #expect(leftoverExp.searchQuery.contains("com.xd.cindycn.plist"))
     }
+
+    @Test("应用升级跳转卸载：Mole 门槛、Cask 匹配优先级、延迟选中与回退路由")
+    @MainActor
+    func uninstallRoutingFromAppUpdateHandlesCaskFormulaMissingAndDeferredLoad() async throws {
+        // 1. Uninstall 模块任何页签都不再被 Mole 引导页拦截
+        #expect(!CleanerWindowView.selectionRequiresMole(.module(.uninstall), uninstallTab: .installed))
+        #expect(!CleanerWindowView.selectionRequiresMole(.module(.uninstall), uninstallTab: .homebrew))
+        #expect(!CleanerWindowView.selectionRequiresMole(.module(.uninstall), uninstallTab: .leftovers))
+        #expect(CleanerWindowView.selectionRequiresMole(.module(.clean), uninstallTab: .installed))
+
+        // 2. matchInstalledApp 优先级：路径 > Bundle ID > .app 名 > 名称；Formula/缺失 Cask 返回 nil
+        let apps = [
+            MoleInstalledApp(name: "PathApp", bundleID: "com.other.path", source: "Homebrew", uninstallName: "PathApp", path: "/Applications/Exact.app", sizeText: "10 MB"),
+            MoleInstalledApp(name: "BundleApp", bundleID: "com.example.exact", source: "Homebrew", uninstallName: "BundleApp", path: "/Applications/Renamed.app", sizeText: "10 MB"),
+            MoleInstalledApp(name: "LeafApp", bundleID: "unknown", source: "App", uninstallName: "LeafApp", path: "/Applications/TargetLeaf.app", sizeText: "10 MB"),
+            MoleInstalledApp(name: "My Tool", bundleID: "unknown", source: "App", uninstallName: "My Tool", path: "/Applications/Other.app", sizeText: "10 MB"),
+        ]
+        let byPath = BrewUninstallTarget(
+            name: "path-cask",
+            displayName: "BundleApp",
+            kind: .cask,
+            isAppMissing: false,
+            appPaths: ["/Applications/Exact.app"],
+            appBundleNames: ["TargetLeaf.app"],
+            bundleIDs: ["com.example.exact"]
+        )
+        #expect(CleanerController.matchInstalledApp(for: byPath, in: apps)?.path == "/Applications/Exact.app")
+
+        let byBundle = BrewUninstallTarget(
+            name: "bundle-cask",
+            displayName: "Other",
+            kind: .cask,
+            isAppMissing: false,
+            appPaths: [],
+            appBundleNames: ["TargetLeaf.app"],
+            bundleIDs: ["com.example.exact"]
+        )
+        #expect(CleanerController.matchInstalledApp(for: byBundle, in: apps)?.path == "/Applications/Renamed.app")
+
+        let byLeaf = BrewUninstallTarget(
+            name: "leaf-cask",
+            displayName: "Other",
+            kind: .cask,
+            isAppMissing: false,
+            appPaths: [],
+            appBundleNames: ["targetleaf.app"],
+            bundleIDs: []
+        )
+        #expect(CleanerController.matchInstalledApp(for: byLeaf, in: apps)?.path == "/Applications/TargetLeaf.app")
+
+        let byCompactName = BrewUninstallTarget(
+            name: "my-tool",
+            displayName: "mytool",
+            kind: .cask,
+            isAppMissing: false,
+            appPaths: [],
+            appBundleNames: ["Nonexistent.app"],
+            bundleIDs: []
+        )
+        #expect(CleanerController.matchInstalledApp(for: byCompactName, in: apps)?.path == "/Applications/Other.app")
+
+        let formulaTarget = BrewUninstallTarget(name: "wireshark", displayName: "wireshark", kind: .formula, isAppMissing: false)
+        let missingCaskTarget = BrewUninstallTarget(name: "mac-sai", displayName: "Mac Sai", kind: .cask, isAppMissing: true, appBundleNames: ["Mac Sai.app"])
+        #expect(CleanerController.matchInstalledApp(for: formulaTarget, in: apps) == nil)
+        #expect(CleanerController.matchInstalledApp(for: missingCaskTarget, in: apps) == nil)
+
+        // 3. 路由测试：隔离实例 + Mock 执行器，不触发真实 brew/mo 写操作
+        let mockRunner = BrewUninstallCommandRunner(
+            inspectReverseDependents: { _, _, _ in [] },
+            executeUninstall: { _, _, _, _ in AppUpdateCommandOutput(exitCode: 0, stdout: "", stderr: "") },
+            cancel: { _ in },
+            measureBytes: { _ in 1024 }
+        )
+        let cleaner = CleanerController(forTesting: true, brewUninstallRunner: mockRunner)
+        let appUpdate = AppUpdateController(forTesting: true)
+        let suiteName = "PrismKitRoutingTests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let configStore = ConfigStore(defaults: defaults)
+
+        let wiresharkPkg = BrewInstalledPackage(
+            name: "wireshark",
+            displayName: "wireshark",
+            kind: .formula,
+            installedVersion: "5.0.0",
+            latestVersion: "5.0.1",
+            outdated: true
+        )
+        let missingPkg = BrewInstalledPackage(
+            name: "mac-sai",
+            displayName: "Mac Sai",
+            kind: .cask,
+            installedVersion: "1.32.0",
+            latestVersion: "1.33.1",
+            outdated: true,
+            appBundleNames: ["Mac Sai.app"],
+            appPaths: []
+        )
+        let itermPkg = BrewInstalledPackage(
+            name: "iterm2",
+            displayName: "iTerm2",
+            kind: .cask,
+            installedVersion: "3.7.9",
+            latestVersion: "3.7.10",
+            outdated: true,
+            appBundleNames: ["iTerm.app"],
+            appPaths: ["/Applications/iTerm.app"],
+            uninstallBundleIDs: ["com.googlecode.iterm2"]
+        )
+        appUpdate.brewAvailability = .available(path: "/opt/homebrew/bin/brew", version: "4.0.0")
+        appUpdate.hasLoadedOnce = true
+        appUpdate.brewInstalled = [wiresharkPkg, missingPkg, itermPkg]
+
+        // 3a. Formula 直接进 Homebrew 页签并选中
+        cleaner.openUninstall(forBrewTarget: formulaTarget, appUpdateController: appUpdate, configStore: configStore)
+        #expect(cleaner.sidebarSelection == .module(.uninstall))
+        #expect(cleaner.uninstallTab == .homebrew)
+        #expect(cleaner.selectedBrewPackageForUninstall?.id == "formula:wireshark")
+        cleaner.cancel(slot: .brewUninstallInspect)
+
+        // 3b. 缺失 Cask 残留直接进 Homebrew 页签并选中
+        cleaner.openUninstall(forBrewTarget: missingCaskTarget, appUpdateController: appUpdate, configStore: configStore)
+        #expect(cleaner.uninstallTab == .homebrew)
+        #expect(cleaner.selectedBrewPackageForUninstall?.id == "cask:mac-sai")
+        cleaner.cancel(slot: .brewUninstallInspect)
+
+        // 3c. 桌面 Cask + Mole 未安装 → 回退到 Homebrew 页签并选中
+        cleaner.moleAvailability = .notFound
+        cleaner.openUninstall(forBrewTarget: BrewUninstallTarget(package: itermPkg), appUpdateController: appUpdate, configStore: configStore)
+        #expect(cleaner.uninstallTab == .homebrew)
+        #expect(cleaner.selectedBrewPackageForUninstall?.id == "cask:iterm2")
+        cleaner.cancel(slot: .brewUninstallInspect)
+
+        // 3d. 桌面 Cask + Mole 已安装 + installedApps 已加载 → 进已安装应用并选中
+        let itermApp = MoleInstalledApp(name: "iTerm2", bundleID: "com.googlecode.iterm2", source: "Homebrew", uninstallName: "iTerm", path: "/Applications/iTerm.app", sizeText: "50 MB")
+        cleaner.moleAvailability = .available(path: "/usr/bin/true", version: "test")
+        cleaner.installedApps = [itermApp]
+        cleaner.openUninstall(forBrewTarget: BrewUninstallTarget(package: itermPkg), appUpdateController: appUpdate, configStore: configStore)
+        #expect(cleaner.uninstallTab == .installed)
+        #expect(cleaner.selectedAppForUninstall?.path == "/Applications/iTerm.app")
+        cleaner.cancel(slot: .uninstallPlan)
+
+        // 3e. 延迟加载：installedApps 尚未加载 → 先记录 pending，命中后选中；若最终未命中则回退 Homebrew
+        cleaner.installedApps = []
+        cleaner.selectedAppForUninstall = nil
+        cleaner.openUninstall(forBrewTarget: BrewUninstallTarget(package: itermPkg), appUpdateController: appUpdate, configStore: configStore)
+        cleaner.cancel(slot: .uninstallList)
+        #expect(cleaner.uninstallTab == .installed)
+        #expect(cleaner.pendingAppUninstallTarget?.packageID == "cask:iterm2")
+        cleaner.installedApps = [itermApp]
+        cleaner.resolvePendingAppUninstallTarget(isFinalPass: true, appUpdateController: appUpdate, configStore: configStore)
+        #expect(cleaner.pendingAppUninstallTarget == nil)
+        #expect(cleaner.selectedAppForUninstall?.path == "/Applications/iTerm.app")
+        cleaner.cancel(slot: .uninstallPlan)
+
+        cleaner.pendingAppUninstallTarget = BrewUninstallTarget(package: itermPkg)
+        cleaner.installedApps = []
+        cleaner.resolvePendingAppUninstallTarget(isFinalPass: true, appUpdateController: appUpdate, configStore: configStore)
+        #expect(cleaner.pendingAppUninstallTarget == nil)
+        #expect(cleaner.uninstallTab == .homebrew)
+        #expect(cleaner.selectedBrewPackageForUninstall?.id == "cask:iterm2")
+        cleaner.cancel(slot: .brewUninstallInspect)
+
+        // 3f. Homebrew 列表尚未加载时记录 pendingBrewUninstallPackageID，刷新完成后自动选中
+        let coldUpdate = AppUpdateController(forTesting: true)
+        coldUpdate.hasLoadedOnce = false
+        coldUpdate.isRefreshing = true
+        cleaner.openUninstall(forBrewTarget: formulaTarget, appUpdateController: coldUpdate, configStore: configStore)
+        #expect(cleaner.pendingBrewUninstallPackageID == "formula:wireshark")
+        coldUpdate.brewInstalled = [wiresharkPkg]
+        coldUpdate.hasLoadedOnce = true
+        coldUpdate.isRefreshing = false
+        cleaner.handleBrewPackagesRefreshed([wiresharkPkg], appUpdateController: coldUpdate, configStore: configStore)
+        #expect(cleaner.pendingBrewUninstallPackageID == nil)
+        #expect(cleaner.selectedBrewPackageForUninstall?.id == "formula:wireshark")
+        cleaner.cancel(slot: .brewUninstallInspect)
+    }
+
+    @Test("原生 Homebrew 卸载闭环：检查反向依赖、两步确认、成功入库与失败保留")
+    @MainActor
+    func nativeHomebrewUninstallStateFlowAndHistoryRecording() async throws {
+        let recordedArgs = Locked<[[String]]>([])
+        let shouldFail = Locked<Bool>(false)
+        let mockRunner = BrewUninstallCommandRunner(
+            inspectReverseDependents: { _, formula, _ in
+                formula == "wireshark" ? ["termshark"] : []
+            },
+            executeUninstall: { _, args, _, onLog in
+                recordedArgs.update { $0.append(args) }
+                onLog("Uninstalling \(args.last ?? "")...\n")
+                if shouldFail.get() {
+                    return AppUpdateCommandOutput(exitCode: 1, stdout: "", stderr: "Error: Refusing to uninstall wireshark\n")
+                }
+                return AppUpdateCommandOutput(exitCode: 0, stdout: "Removed\n", stderr: "")
+            },
+            cancel: { _ in },
+            measureBytes: { _ in 42_000_000 }
+        )
+
+        let cleaner = CleanerController(forTesting: true, brewUninstallRunner: mockRunner)
+        let appUpdate = AppUpdateController(forTesting: true)
+        let suiteName = "PrismKitBrewUninstallTests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let configStore = ConfigStore(defaults: defaults)
+
+        let wiresharkPkg = BrewInstalledPackage(
+            name: "wireshark",
+            displayName: "wireshark",
+            kind: .formula,
+            installedVersion: "5.0.0",
+            latestVersion: "5.0.1",
+            outdated: true
+        )
+        appUpdate.brewAvailability = .available(path: "/opt/homebrew/bin/brew", version: "4.0.0")
+        appUpdate.hasLoadedOnce = true
+        appUpdate.brewInstalled = [wiresharkPkg]
+        appUpdate.brewOutdated = [
+            BrewOutdatedItem(name: "wireshark", kind: .formula, installedVersions: ["5.0.0"], currentVersion: "5.0.1")
+        ]
+
+        // 1. 选中并等待异步检查完成
+        cleaner.selectBrewPackageForUninstall(wiresharkPkg, appUpdateController: appUpdate, configStore: configStore)
+        for _ in 0..<50 where cleaner.brewUninstallInspecting {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let inspection = try #require(cleaner.brewUninstallInspection)
+        #expect(inspection.reverseDependents == ["termshark"])
+        #expect(inspection.estimatedBytes == 42_000_000)
+        #expect(inspection.commandPreview == "brew uninstall --formula wireshark")
+
+        // 2. 两步确认与 Esc 取消
+        cleaner.requestUninstallBrewPackage(appUpdateController: appUpdate, configStore: configStore)
+        #expect(cleaner.pendingBrewUninstallConfirm == true)
+        #expect(recordedArgs.get().isEmpty)
+        cleaner.clearAllConfirmations()
+        #expect(cleaner.pendingBrewUninstallConfirm == false)
+
+        // 3. 失败场景：保留选中，记录失败报告，不写入清理历史，不移除包
+        shouldFail.set(true)
+        cleaner.confirmUninstallBrewPackage(appUpdateController: appUpdate, configStore: configStore)
+        for _ in 0..<50 where cleaner.brewUninstallCleaning {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(recordedArgs.get() == [["uninstall", "--formula", "wireshark"]])
+        #expect(cleaner.selectedBrewPackageForUninstall?.id == "formula:wireshark")
+        #expect(cleaner.lastBrewUninstallReport?.failedItems == ["Error: Refusing to uninstall wireshark"])
+        #expect(configStore.config.cleaner.recentRuns.isEmpty)
+        #expect(appUpdate.brewInstalled.contains { $0.id == "formula:wireshark" })
+
+        // 4. 成功场景：产生完成报告、写入历史、清空选中、从 AppUpdate 移除包
+        shouldFail.set(false)
+        cleaner.confirmUninstallBrewPackage(appUpdateController: appUpdate, configStore: configStore)
+        for _ in 0..<50 where cleaner.brewUninstallCleaning {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let successReport = try #require(cleaner.lastBrewUninstallReport)
+        #expect(successReport.removedItems == 1)
+        #expect(successReport.freedBytes == 42_000_000)
+        #expect(successReport.failedItems.isEmpty)
+        #expect(cleaner.selectedBrewPackageForUninstall == nil)
+        #expect(configStore.config.cleaner.recentRuns.count == 1)
+        #expect(configStore.config.cleaner.recentRuns[0].module == CleanerModule.uninstall.rawValue)
+        #expect(!appUpdate.brewInstalled.contains { $0.id == "formula:wireshark" })
+        #expect(!appUpdate.brewOutdated.contains { $0.id == "formula:wireshark" })
+    }
 }

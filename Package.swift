@@ -7,21 +7,30 @@ let package = Package(
     name: "PrismKit",
     platforms: [.macOS(.v14)],
     targets: [
+        .target(
+            name: "CSherpaOnnxABI",
+            path: "Sources/CSherpaOnnxABI",
+            publicHeadersPath: "include"
+        ),
         .executableTarget(
             name: "PrismKit",
+            dependencies: ["CSherpaOnnxABI"],
             path: "Sources/PrismKit",
             exclude: [],
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("AudioToolbox"),
+                .linkedFramework("AVFoundation"),
                 .linkedFramework("CoreAudio"),
                 .linkedFramework("CoreLocation"),
                 .linkedFramework("CoreWLAN"),
+                .linkedFramework("FinderSync"),
                 .linkedFramework("IOBluetooth"),
                 .linkedFramework("IOKit"),
                 .linkedFramework("IOSurface"),
                 .linkedFramework("ServiceManagement"),
+                .linkedFramework("Speech"),
                 .linkedFramework("SystemConfiguration"),
             ]
         ),

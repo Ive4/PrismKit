@@ -64,6 +64,7 @@ enum KeyCode {
     static let option: CGKeyCode = 0x3A
     static let control: CGKeyCode = 0x3B
     static let rightShift: CGKeyCode = 0x3C
+    static let rightOption: CGKeyCode = 0x3D
     static let rightControl: CGKeyCode = 0x3E
     static let keypadEnter: CGKeyCode = 0x4C
     static let f5: CGKeyCode = 0x60

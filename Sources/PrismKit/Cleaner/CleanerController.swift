@@ -10,6 +10,44 @@ enum CleanerSidebarSelection: Hashable {
     case whitelistAndSettings
 }
 
+struct BrewUninstallCommandRunner: Sendable {
+    var inspectReverseDependents: @Sendable (_ brewPath: String, _ formulaName: String, _ taskKey: String) async throws -> [String]
+    var executeUninstall: @Sendable (_ brewPath: String, _ arguments: [String], _ taskKey: String, _ onLogLine: @escaping @Sendable (String) -> Void) async throws -> AppUpdateCommandOutput
+    var cancel: @Sendable (_ taskKey: String) async -> Void
+    var measureBytes: @Sendable (_ paths: [String]) async -> Int64
+
+    static func live(bridge: AppUpdateCLIBridge) -> BrewUninstallCommandRunner {
+        BrewUninstallCommandRunner(
+            inspectReverseDependents: { brewPath, formulaName, taskKey in
+                try await bridge.fetchBrewReverseDependents(
+                    brewPath: brewPath,
+                    formulaName: formulaName,
+                    taskKey: taskKey
+                )
+            },
+            executeUninstall: { brewPath, arguments, taskKey, onLogLine in
+                try await bridge.runStreamingCommand(
+                    executablePath: brewPath,
+                    arguments: arguments,
+                    taskKey: taskKey,
+                    noAutoUpdate: true,
+                    onLogLine: onLogLine
+                )
+            },
+            cancel: { taskKey in
+                await bridge.cancel(taskKey: taskKey)
+            },
+            measureBytes: { paths in
+                var total: Int64 = 0
+                for path in paths {
+                    total += await FastDirectorySizer.directorySize(path: path)
+                }
+                return total
+            }
+        )
+    }
+}
+
 /// 独立终端日志存储：节流合并 CLI 流式输出，避免扫描期高频刷新触发整个主界面重绘。
 @MainActor
 final class CleanerLogStore: ObservableObject {
@@ -75,6 +113,7 @@ final class CleanerController: ObservableObject {
 
     let logStore = CleanerLogStore()
     @Published var isLogSheetPresented = false
+    @Published var activeLogTab: CleanerTerminalLogTab = .cleaner
     @Published var inspectedPathTarget: CleanerPathInspectTarget?
 
     // MARK: - 全局环境状态
@@ -216,6 +255,17 @@ final class CleanerController: ObservableObject {
     @Published var uninstallProgressText = ""
     @Published var lastUninstallReport: CleanerRunReport?
 
+    @Published var pendingAppUninstallTarget: BrewUninstallTarget?
+    @Published var pendingBrewUninstallPackageID: String?
+    @Published var brewUninstallSearchText = ""
+    @Published var selectedBrewPackageForUninstall: BrewInstalledPackage?
+    @Published var brewUninstallInspection: BrewUninstallInspection?
+    @Published var brewUninstallInspecting = false
+    @Published var pendingBrewUninstallConfirm = false
+    @Published var brewUninstallCleaning = false
+    @Published var brewUninstallProgressText = ""
+    @Published var lastBrewUninstallReport: CleanerRunReport?
+
     @Published var leftoverGroups: [AppLeftoverGroup] = []
     @Published var selectedLeftoverIDs: Set<String> = []
     @Published var selectedLeftoverGroupID: String?
@@ -288,13 +338,25 @@ final class CleanerController: ObservableObject {
     @Published var analyzeError: String?
     @Published var pendingAnalyzeTrashPath: String?
 
-    // MARK: - 系统维护优化（optimize）
+    // MARK: - 系统维护优化与 Siri 控制中心（原生 Swift，无需 Mole）
 
     @Published var optimizePreview: MoleOptimizePreview?
     @Published var optimizeScanning = false
     @Published var optimizeRunning = false
     @Published var optimizeProgressDetail = ""
     @Published var optimizeFinishedMessage: String?
+    @Published var systemMaintenanceSnapshot: SystemMaintenanceSnapshot?
+    @Published var systemMaintenanceScanStep = ""
+    @Published var systemMaintenanceTaskStatuses: [String: MaintenanceTaskRunStatus] = [:]
+    @Published var systemMaintenanceTaskMessages: [String: String] = [:]
+    @Published var systemMaintenanceLastReport: SystemMaintenanceRunReport?
+    @Published var systemMaintenanceCompletedSteps = 0
+    @Published var systemMaintenanceTotalSteps = 0
+    @Published var lastSiriProcessRelease: SiriProcessReleaseResult?
+    @Published var lastSiriLocaleReleaseNotice: String?
+    @Published var siriActionBusy = false
+    @Published var launchAgentBusyIDs: Set<String> = []
+    private let maintenanceService = SystemMaintenanceService()
 
     // MARK: - 通用应用瘦身（slim）
 
@@ -324,6 +386,11 @@ final class CleanerController: ObservableObject {
     private var tasks: [CleanerTaskSlot: Task<Void, Never>] = [:]
     private var uninstallPlanCache: [String: MoleUninstallPlan] = [:]
     private var uninstallPlanToken: UInt64 = 0
+    private var brewUninstallInspectionCache: [String: BrewUninstallInspection] = [:]
+    private var brewUninstallInspectToken: UInt64 = 0
+    private let brewUninstallRunnerOverride: BrewUninstallCommandRunner?
+    private weak var pendingUninstallAppUpdateController: AppUpdateController?
+    private weak var pendingUninstallConfigStore: ConfigStore?
     private var analyzeCache: [String: MoleAnalyzeResult] = [:]
     private var analyzeToken: UInt64 = 0
     private var installerToken: UInt64 = 0
@@ -344,9 +411,15 @@ final class CleanerController: ObservableObject {
     #endif
 
     private init() {
+        brewUninstallRunnerOverride = nil
         Self.isInstantiated = true
         refreshRunningApplicationsCache()
         installRunningAppObservers()
+    }
+
+    init(forTesting: Bool, brewUninstallRunner: BrewUninstallCommandRunner? = nil) {
+        _ = forTesting
+        brewUninstallRunnerOverride = brewUninstallRunner
     }
 
     deinit {
@@ -420,7 +493,7 @@ final class CleanerController: ObservableObject {
     }
 
     var isUninstallBusy: Bool {
-        uninstallCleaning
+        uninstallCleaning || brewUninstallCleaning
     }
 
     var isInstallerBusy: Bool {
@@ -460,6 +533,7 @@ final class CleanerController: ObservableObject {
         if case .cleaning = smartScanPhase { return true }
         return cleanSystemRunning
             || uninstallCleaning
+            || brewUninstallCleaning
             || leftoverCleaning
             || installerCleaning
             || purgeCleaning
@@ -479,6 +553,7 @@ final class CleanerController: ObservableObject {
             || isUninstallBusy
             || uninstallLoadingList
             || uninstallLoadingPlan
+            || brewUninstallInspecting
             || isInstallerBusy
             || isPurgeBusy
             || isAnalyzeBusy
@@ -495,8 +570,11 @@ final class CleanerController: ObservableObject {
         case .devCache: isDevCacheBusy
         case .chat: isChatBusy
         case .largeFiles: isLargeFilesBusy
-        case .uninstall: uninstallLoadingList || uninstallLoadingPlan || uninstallCleaning || isLeftoverBusy
+        case .uninstall:
+            uninstallLoadingList || uninstallLoadingPlan || uninstallCleaning
+                || brewUninstallInspecting || brewUninstallCleaning || isLeftoverBusy
         case .installer: isInstallerBusy
+        case .appUpdate: AppUpdateController.isInstantiated ? AppUpdateController.shared.isBusy : false
         case .purge: isPurgeBusy || isWorktreeBusy
         case .analyze: isAnalyzeBusy
         case .optimize: isOptimizeBusy
@@ -615,6 +693,16 @@ final class CleanerController: ObservableObject {
         uninstallSearchText = ""
         uninstallProgressText = ""
         lastUninstallReport = nil
+        pendingAppUninstallTarget = nil
+        pendingBrewUninstallPackageID = nil
+        pendingUninstallAppUpdateController = nil
+        pendingUninstallConfigStore = nil
+        brewUninstallSearchText = ""
+        selectedBrewPackageForUninstall = nil
+        brewUninstallInspection = nil
+        brewUninstallInspectionCache.removeAll()
+        brewUninstallProgressText = ""
+        lastBrewUninstallReport = nil
 
         installerItems.removeAll()
         selectedInstallerIDs.removeAll()
@@ -645,6 +733,17 @@ final class CleanerController: ObservableObject {
         optimizePreview = nil
         optimizeProgressDetail = ""
         optimizeFinishedMessage = nil
+        systemMaintenanceSnapshot = nil
+        systemMaintenanceScanStep = ""
+        systemMaintenanceTaskStatuses.removeAll()
+        systemMaintenanceTaskMessages.removeAll()
+        systemMaintenanceLastReport = nil
+        systemMaintenanceCompletedSteps = 0
+        systemMaintenanceTotalSteps = 0
+        lastSiriProcessRelease = nil
+        lastSiriLocaleReleaseNotice = nil
+        siriActionBusy = false
+        launchAgentBusyIDs.removeAll()
 
         slimPreview = nil
         slimHasScanned = false
@@ -1078,7 +1177,7 @@ final class CleanerController: ObservableObject {
     }
 
     private var hasAnySmartScanResult: Bool {
-        molePreview != nil || devCacheHasScanned || installerHasScanned || optimizePreview != nil
+        molePreview != nil || devCacheHasScanned || installerHasScanned || optimizePreview != nil || systemMaintenanceSnapshot != nil
     }
 
     private func checkSmartScanCompletion() {
@@ -1186,11 +1285,14 @@ final class CleanerController: ObservableObject {
                 scanLargeFiles(switchSidebar: false)
             }
         case .module(.uninstall):
-            if uninstallTab == .installed {
+            switch uninstallTab {
+            case .installed:
                 if installedApps.isEmpty && !uninstallLoadingList {
                     loadInstalledApps()
                 }
-            } else {
+            case .homebrew:
+                AppUpdateController.shared.refreshIfNeeded(configStore: ConfigStore.shared)
+            case .leftovers:
                 if !leftoverHasScanned && !isLeftoverBusy {
                     scanLeftovers()
                 }
@@ -1206,6 +1308,8 @@ final class CleanerController: ObservableObject {
                     scanWorktrees()
                 }
             }
+        case .module(.appUpdate):
+            AppUpdateController.shared.refreshIfNeeded(configStore: ConfigStore.shared)
         case .history:
             if isMoleInstalled && !historyLoading {
                 loadHistory()
@@ -1221,10 +1325,22 @@ final class CleanerController: ObservableObject {
     func setUninstallTab(_ tab: CleanerUninstallTab) {
         clearAllConfirmations()
         uninstallTab = tab
-        if tab == .leftovers && !leftoverHasScanned && !isLeftoverBusy {
-            scanLeftovers()
-        } else if tab == .installed && installedApps.isEmpty && !uninstallLoadingList {
-            loadInstalledApps()
+        switch tab {
+        case .installed:
+            if installedApps.isEmpty && !uninstallLoadingList {
+                loadInstalledApps()
+            }
+        case .homebrew:
+            let config = pendingUninstallConfigStore ?? ConfigStore.shared
+            if let appUpdate = pendingUninstallAppUpdateController {
+                appUpdate.refreshIfNeeded(configStore: config)
+            } else if AppUpdateController.isInstantiated || brewUninstallRunnerOverride == nil {
+                AppUpdateController.shared.refreshIfNeeded(configStore: config)
+            }
+        case .leftovers:
+            if !leftoverHasScanned && !isLeftoverBusy {
+                scanLeftovers()
+            }
         }
     }
 
@@ -1992,10 +2108,13 @@ final class CleanerController: ObservableObject {
         selectedUninstallItems.reduce(0) { $0 + max(0, $1.estimatedBytes) }
     }
 
-    func loadInstalledApps(forceRefresh: Bool = false) {
+    func loadInstalledApps(forceRefresh: Bool = false, preservePendingTarget: Bool = false) {
         guard !uninstallCleaning else { return }
         clearAllConfirmations()
         lastUninstallReport = nil
+        if !preservePendingTarget {
+            pendingAppUninstallTarget = nil
+        }
         cancel(slot: .uninstallList)
 
         let hadApps = !installedApps.isEmpty
@@ -2017,6 +2136,7 @@ final class CleanerController: ObservableObject {
                 }
                 if !fastApps.isEmpty {
                     self.installedApps = fastApps
+                    self.resolvePendingAppUninstallTarget(isFinalPass: false)
                 }
             }
 
@@ -2024,6 +2144,7 @@ final class CleanerController: ObservableObject {
             guard case .available(let executablePath, _) = self.moleAvailability else {
                 self.uninstallLoadingList = false
                 self.tasks[.uninstallList] = nil
+                self.resolvePendingAppUninstallTarget(isFinalPass: true)
                 return
             }
 
@@ -2049,10 +2170,12 @@ final class CleanerController: ObservableObject {
                     }
                 }
                 self.uninstallLoadingList = false
+                self.resolvePendingAppUninstallTarget(isFinalPass: true)
             } catch {
                 self.tasks[.uninstallList] = nil
                 guard !Task.isCancelled else { return }
                 self.uninstallLoadingList = false
+                self.resolvePendingAppUninstallTarget(isFinalPass: true)
                 if self.installedApps.isEmpty {
                     self.showNotice(L("加载已安装应用列表失败：%@", error.localizedDescription))
                 }
@@ -2063,6 +2186,7 @@ final class CleanerController: ObservableObject {
     func selectAppForUninstall(_ app: MoleInstalledApp) {
         guard !uninstallCleaning else { return }
         clearAllConfirmations()
+        pendingAppUninstallTarget = nil
 
         let cacheKey = CleanerByteCalculator.standardizedPath(app.path)
         selectedAppForUninstall = app
@@ -2271,6 +2395,12 @@ final class CleanerController: ObservableObject {
                 self.uninstallPlan = nil
                 self.selectedUninstallFileIDs.removeAll()
                 self.showNotice(L("已完成卸载 %@ · 已释放 %@", app.name, CleanerByteFormatter.format(report.freedBytes)))
+                AppUpdateController.unregisterCaskIfNeeded(
+                    appPath: app.path,
+                    bundleID: app.bundleID,
+                    isHomebrewHint: app.source.lowercased() == "homebrew",
+                    configStore: configStore
+                )
             } else if let plan = self.uninstallPlan {
                 let remainingCore = plan.coreItems.filter { !report.succeededIDs.contains($0.id) }
                 let remainingPersonal = plan.personalDataItems.filter { !report.succeededIDs.contains($0.id) }
@@ -2283,6 +2413,453 @@ final class CleanerController: ObservableObject {
                     rawOutput: plan.rawOutput
                 )
                 self.selectedUninstallFileIDs.subtract(report.succeededIDs)
+            }
+        }
+    }
+
+    // MARK: - 应用升级联动与原生 Homebrew 卸载
+
+    static func matchInstalledApp(for target: BrewUninstallTarget, in apps: [MoleInstalledApp]) -> MoleInstalledApp? {
+        guard target.prefersInstalledAppUninstaller, !apps.isEmpty else { return nil }
+
+        let targetPaths = Set(target.appPaths.map { CleanerByteCalculator.standardizedPath($0) })
+        if !targetPaths.isEmpty,
+           let byPath = apps.first(where: { targetPaths.contains(CleanerByteCalculator.standardizedPath($0.path)) }) {
+            return byPath
+        }
+
+        let targetBundleIDs = Set(
+            target.bundleIDs
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty && $0 != "unknown" }
+        )
+        if !targetBundleIDs.isEmpty,
+           let byBundleID = apps.first(where: {
+               let candidate = $0.bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+               return !candidate.isEmpty && candidate != "unknown" && targetBundleIDs.contains(candidate)
+           }) {
+            return byBundleID
+        }
+
+        let targetBundleFilenames = Set(target.appBundleNames.map { $0.lowercased() })
+        if !targetBundleFilenames.isEmpty,
+           let byFilename = apps.first(where: {
+               let leaf = ($0.path as NSString).lastPathComponent.lowercased()
+               return targetBundleFilenames.contains(leaf)
+           }) {
+            return byFilename
+        }
+
+        let rawNames = [target.displayName, target.name]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        if !rawNames.isEmpty {
+            let exactNames = Set(rawNames)
+            if let byExactName = apps.first(where: {
+                exactNames.contains($0.name.lowercased()) || exactNames.contains($0.uninstallName.lowercased())
+            }) {
+                return byExactName
+            }
+
+            let compactTargets = Set(rawNames.map(Self.compactMatchToken).filter { $0.count >= 3 })
+            if !compactTargets.isEmpty,
+               let byCompactName = apps.first(where: {
+                   compactTargets.contains(Self.compactMatchToken($0.name))
+                       || compactTargets.contains(Self.compactMatchToken($0.uninstallName))
+               }) {
+                return byCompactName
+            }
+        }
+        return nil
+    }
+
+    private static func compactMatchToken(_ raw: String) -> String {
+        raw.lowercased()
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: "_", with: "")
+    }
+
+    func filteredBrewPackagesForUninstall(from packages: [BrewInstalledPackage]) -> [BrewInstalledPackage] {
+        let query = brewUninstallSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !query.isEmpty else { return packages }
+        let staleLabel = L("残留登记").lowercased()
+        return packages.filter { pkg in
+            if pkg.displayName.lowercased().contains(query)
+                || pkg.name.lowercased().contains(query)
+                || pkg.kind.shortBadge.lowercased().contains(query)
+                || (pkg.desc ?? "").lowercased().contains(query) {
+                return true
+            }
+            if pkg.isAppMissing && staleLabel.contains(query) {
+                return true
+            }
+            return false
+        }
+    }
+
+    func openUninstall(
+        forBrewTarget target: BrewUninstallTarget,
+        appUpdateController: AppUpdateController? = nil,
+        configStore: ConfigStore? = nil
+    ) {
+        let appUpdateController = appUpdateController ?? .shared
+        let configStore = configStore ?? .shared
+        if uninstallCleaning || brewUninstallCleaning {
+            showNotice(L("当前正在执行卸载，请等待完成或先停止"))
+            return
+        }
+        clearAllConfirmations()
+        lastUninstallReport = nil
+        lastBrewUninstallReport = nil
+        sidebarSelection = .module(.uninstall)
+        pendingUninstallAppUpdateController = appUpdateController
+        pendingUninstallConfigStore = configStore
+
+        if target.prefersInstalledAppUninstaller && isMoleInstalled {
+            uninstallTab = .installed
+            uninstallSearchText = ""
+            pendingBrewUninstallPackageID = nil
+
+            if !installedApps.isEmpty {
+                if let matched = Self.matchInstalledApp(for: target, in: installedApps) {
+                    pendingAppUninstallTarget = nil
+                    selectAppForUninstall(matched)
+                } else if uninstallLoadingList {
+                    pendingAppUninstallTarget = target
+                } else {
+                    routeToBrewUninstallTab(
+                        target: target,
+                        appUpdateController: appUpdateController,
+                        configStore: configStore
+                    )
+                }
+            } else {
+                pendingAppUninstallTarget = target
+                loadInstalledApps(forceRefresh: false, preservePendingTarget: true)
+            }
+            return
+        }
+
+        routeToBrewUninstallTab(
+            target: target,
+            appUpdateController: appUpdateController,
+            configStore: configStore
+        )
+    }
+
+    private func routeToBrewUninstallTab(
+        target: BrewUninstallTarget,
+        appUpdateController: AppUpdateController,
+        configStore: ConfigStore
+    ) {
+        pendingAppUninstallTarget = nil
+        uninstallTab = .homebrew
+        brewUninstallSearchText = ""
+        lastBrewUninstallReport = nil
+
+        if let matched = appUpdateController.brewInstalled.first(where: {
+            $0.id == target.packageID || ($0.kind == target.kind && $0.name == target.name)
+        }) {
+            pendingBrewUninstallPackageID = nil
+            selectBrewPackageForUninstall(
+                matched,
+                appUpdateController: appUpdateController,
+                configStore: configStore
+            )
+            return
+        }
+
+        if !appUpdateController.hasLoadedOnce {
+            pendingBrewUninstallPackageID = target.packageID
+            if !appUpdateController.isRefreshing {
+                appUpdateController.refreshAll(configStore: configStore, syncBrewIndex: false)
+            }
+            return
+        }
+
+        pendingBrewUninstallPackageID = nil
+        let fallback = BrewInstalledPackage(
+            name: target.name,
+            displayName: target.displayName,
+            kind: target.kind,
+            installedVersion: "—",
+            latestVersion: "—",
+            outdated: false,
+            appBundleNames: target.appBundleNames,
+            appPaths: target.appPaths,
+            uninstallBundleIDs: target.bundleIDs
+        )
+        selectBrewPackageForUninstall(
+            fallback,
+            appUpdateController: appUpdateController,
+            configStore: configStore
+        )
+    }
+
+    func resolvePendingAppUninstallTarget(
+        isFinalPass: Bool,
+        appUpdateController: AppUpdateController? = nil,
+        configStore: ConfigStore? = nil
+    ) {
+        guard let target = pendingAppUninstallTarget else { return }
+        if let matched = Self.matchInstalledApp(for: target, in: installedApps) {
+            pendingAppUninstallTarget = nil
+            selectAppForUninstall(matched)
+            return
+        }
+        guard isFinalPass else { return }
+        pendingAppUninstallTarget = nil
+        let updateCtrl = appUpdateController ?? pendingUninstallAppUpdateController ?? AppUpdateController.shared
+        let cfgStore = configStore ?? pendingUninstallConfigStore ?? ConfigStore.shared
+        routeToBrewUninstallTab(target: target, appUpdateController: updateCtrl, configStore: cfgStore)
+    }
+
+    func handleBrewPackagesRefreshed(
+        _ packages: [BrewInstalledPackage],
+        appUpdateController: AppUpdateController,
+        configStore: ConfigStore
+    ) {
+        if let pendingID = pendingBrewUninstallPackageID,
+           let matched = packages.first(where: { $0.id == pendingID }) {
+            pendingBrewUninstallPackageID = nil
+            selectBrewPackageForUninstall(
+                matched,
+                appUpdateController: appUpdateController,
+                configStore: configStore
+            )
+            return
+        }
+        if let current = selectedBrewPackageForUninstall {
+            if let updated = packages.first(where: { $0.id == current.id }) {
+                selectedBrewPackageForUninstall = updated
+            } else if !brewUninstallCleaning {
+                selectedBrewPackageForUninstall = nil
+                brewUninstallInspection = nil
+            }
+        }
+    }
+
+    func selectBrewPackageForUninstall(
+        _ package: BrewInstalledPackage,
+        appUpdateController: AppUpdateController? = nil,
+        configStore: ConfigStore? = nil
+    ) {
+        let appUpdateController = appUpdateController ?? .shared
+        let configStore = configStore ?? .shared
+        guard !brewUninstallCleaning else { return }
+        clearAllConfirmations()
+        pendingBrewUninstallPackageID = nil
+        pendingUninstallAppUpdateController = appUpdateController
+        pendingUninstallConfigStore = configStore
+        selectedBrewPackageForUninstall = package
+        lastBrewUninstallReport = nil
+
+        if let cached = brewUninstallInspectionCache[package.id] {
+            cancel(slot: .brewUninstallInspect)
+            brewUninstallInspecting = false
+            brewUninstallInspection = cached
+            return
+        }
+
+        cancel(slot: .brewUninstallInspect)
+        brewUninstallInspectToken &+= 1
+        let expectedToken = brewUninstallInspectToken
+        brewUninstallInspection = nil
+        brewUninstallInspecting = true
+
+        let runner = brewUninstallRunnerOverride ?? .live(bridge: appUpdateController.bridge)
+        let brewPath = appUpdateController.brewAvailability.executablePath
+            ?? AppUpdateCLIBridge.resolveBrewExecutable(customPath: configStore.config.appUpdate.customBrewPath)
+        let commandArgs = package.brewUninstallArguments
+
+        launchTask(slot: .brewUninstallInspect) { [weak self] in
+            guard let self else { return }
+            let prefix = brewPath.map { AppUpdateCLIBridge.resolveBrewPrefix(brewPath: $0) } ?? "/opt/homebrew"
+            let paths = await Task.detached(priority: .userInitiated) {
+                AppUpdateCLIBridge.resolveBrewInstallPaths(for: package, brewPrefix: prefix)
+            }.value
+            let bytes = await runner.measureBytes(paths)
+
+            var dependents: [String] = []
+            var depsCheckFailed = false
+            if package.kind == .formula, let brewPath {
+                do {
+                    dependents = try await runner.inspectReverseDependents(
+                        brewPath,
+                        package.name,
+                        CleanerTaskSlot.brewUninstallInspect.rawValue
+                    )
+                } catch is CancellationError {
+                    self.tasks[.brewUninstallInspect] = nil
+                    return
+                } catch AppUpdateCLIError.cancelled {
+                    self.tasks[.brewUninstallInspect] = nil
+                    return
+                } catch {
+                    depsCheckFailed = true
+                }
+            }
+
+            self.tasks[.brewUninstallInspect] = nil
+            guard !Task.isCancelled, self.brewUninstallInspectToken == expectedToken else { return }
+            let inspection = BrewUninstallInspection(
+                packageID: package.id,
+                installPaths: paths,
+                estimatedBytes: bytes,
+                reverseDependents: dependents,
+                reverseDepsCheckFailed: depsCheckFailed,
+                commandArguments: commandArgs
+            )
+            self.brewUninstallInspectionCache[package.id] = inspection
+            self.brewUninstallInspection = inspection
+            self.brewUninstallInspecting = false
+        }
+    }
+
+    func requestUninstallBrewPackage(
+        appUpdateController: AppUpdateController? = nil,
+        configStore: ConfigStore? = nil
+    ) {
+        let appUpdateController = appUpdateController ?? .shared
+        let configStore = configStore ?? .shared
+        guard selectedBrewPackageForUninstall != nil, !brewUninstallCleaning else { return }
+        if !pendingBrewUninstallConfirm {
+            armConfirmation { [weak self] in self?.pendingBrewUninstallConfirm = true }
+            return
+        }
+        confirmUninstallBrewPackage(appUpdateController: appUpdateController, configStore: configStore)
+    }
+
+    func confirmUninstallBrewPackage(
+        appUpdateController: AppUpdateController? = nil,
+        configStore: ConfigStore? = nil
+    ) {
+        let appUpdateController = appUpdateController ?? .shared
+        let configStore = configStore ?? .shared
+        guard let package = selectedBrewPackageForUninstall, !brewUninstallCleaning else { return }
+        let brewPath = appUpdateController.brewAvailability.executablePath
+            ?? AppUpdateCLIBridge.resolveBrewExecutable(customPath: configStore.config.appUpdate.customBrewPath)
+        guard let brewPath else {
+            showNotice(L("未检测到 Homebrew，无法执行卸载"))
+            return
+        }
+
+        clearAllConfirmations()
+        brewUninstallCleaning = true
+        lastBrewUninstallReport = nil
+        brewUninstallProgressText = package.displayName
+
+        let args = package.brewUninstallArguments
+        let estimatedBytes = brewUninstallInspection?.packageID == package.id
+            ? max(0, brewUninstallInspection?.estimatedBytes ?? 0)
+            : 0
+        let runner = brewUninstallRunnerOverride ?? .live(bridge: appUpdateController.bridge)
+        logStore.append("\n$ brew \(args.joined(separator: " "))\n")
+
+        launchTask(slot: .brewUninstallClean) { [weak self] in
+            guard let self else { return }
+            let onLogLine: @Sendable (String) -> Void = { [weak self] line in
+                Task { @MainActor [weak self] in
+                    self?.logStore.append(line)
+                    let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        self?.brewUninstallProgressText = String(trimmed.prefix(120))
+                    }
+                }
+            }
+
+            do {
+                let res = try await runner.executeUninstall(
+                    brewPath,
+                    args,
+                    CleanerTaskSlot.brewUninstallClean.rawValue,
+                    onLogLine
+                )
+                self.tasks[.brewUninstallClean] = nil
+                guard !Task.isCancelled else {
+                    self.brewUninstallCleaning = false
+                    return
+                }
+                self.brewUninstallCleaning = false
+
+                if res.exitCode == 0 {
+                    let report = CleanerRunReport(
+                        finishedAt: Date(),
+                        freedBytes: estimatedBytes,
+                        removedItems: 1,
+                        skippedSystemCount: 0,
+                        failedItems: [],
+                        wasCancelled: false,
+                        succeededIDs: [package.id],
+                        deletionMode: .permanent
+                    )
+                    self.lastBrewUninstallReport = report
+                    self.brewUninstallInspectionCache.removeValue(forKey: package.id)
+                    self.selectedBrewPackageForUninstall = nil
+                    self.brewUninstallInspection = nil
+                    self.diskSummary = CleanerDiskSummary.current()
+
+                    let summary = package.isAppMissing
+                        ? L("移除 Brew 残留登记 %@", package.displayName)
+                        : L("通过 Homebrew 卸载 %@", package.displayName)
+                    configStore.config.cleaner.recordRun(CleanerHistoryEntry(
+                        id: UUID().uuidString,
+                        date: report.finishedAt,
+                        module: CleanerModule.uninstall.rawValue,
+                        summary: summary,
+                        removedItems: 1,
+                        freedBytes: estimatedBytes,
+                        failedCount: 0,
+                        deletionMode: .permanent
+                    ))
+                    self.showNotice(
+                        package.isAppMissing
+                            ? L("已移除 %@ 的 Brew 残留登记", package.displayName)
+                            : L("已通过 Homebrew 卸载 %@", package.displayName)
+                    )
+                    appUpdateController.removeInstalledBrewPackageLocally(id: package.id)
+                    if self.brewUninstallRunnerOverride == nil && !appUpdateController.isBusy {
+                        appUpdateController.refreshAll(configStore: configStore, syncBrewIndex: false)
+                    }
+                } else {
+                    let detail = AppUpdateCLIBridge.lastMeaningfulStderrLine(res.stderr)
+                    let reason = detail.isEmpty
+                        ? L("操作失败（状态码 %ld）", Int(res.exitCode))
+                        : detail
+                    self.lastBrewUninstallReport = CleanerRunReport(
+                        finishedAt: Date(),
+                        freedBytes: 0,
+                        removedItems: 0,
+                        skippedSystemCount: 0,
+                        failedItems: [reason],
+                        wasCancelled: false,
+                        succeededIDs: [],
+                        deletionMode: .permanent
+                    )
+                    self.showNotice(L("卸载失败：%@", reason))
+                }
+            } catch is CancellationError {
+                self.tasks[.brewUninstallClean] = nil
+                self.brewUninstallCleaning = false
+            } catch AppUpdateCLIError.cancelled {
+                self.tasks[.brewUninstallClean] = nil
+                self.brewUninstallCleaning = false
+            } catch {
+                self.tasks[.brewUninstallClean] = nil
+                self.brewUninstallCleaning = false
+                let reason = error.localizedDescription
+                self.lastBrewUninstallReport = CleanerRunReport(
+                    finishedAt: Date(),
+                    freedBytes: 0,
+                    removedItems: 0,
+                    skippedSystemCount: 0,
+                    failedItems: [reason],
+                    wasCancelled: false,
+                    succeededIDs: [],
+                    deletionMode: .permanent
+                )
+                self.showNotice(L("卸载失败：%@", reason))
             }
         }
     }
@@ -3747,10 +4324,10 @@ final class CleanerController: ObservableObject {
         }
     }
 
-    // MARK: - 系统维护优化（optimize）
+    // MARK: - 系统维护优化与 Siri 控制中心（原生 Swift，无需 Mole）
 
     func scanOptimize(switchSidebar: Bool = true) {
-        guard case .available(let executablePath, _) = moleAvailability, !optimizeRunning else { return }
+        guard !optimizeRunning else { return }
         cancel(slot: .optimize)
         clearAllConfirmations()
         if switchSidebar {
@@ -3758,39 +4335,60 @@ final class CleanerController: ObservableObject {
         }
         optimizeScanning = true
         optimizeFinishedMessage = nil
+        systemMaintenanceScanStep = L("SIP 与 Siri")
         if case .scanning = smartScanPhase {
             smartOptimizeState = .scanning
         }
-        logStore.append("\n$ mo optimize --dry-run\n")
+        logStore.append("\n$ [native maintenance checkup]\n")
+
+        let voiceConfig = ConfigStore.shared.config.voiceInput
+        let service = maintenanceService
 
         launchTask(slot: .optimize) { [weak self] in
             guard let self else { return }
-            let onLogLine: @Sendable (String) -> Void = { [weak self] chunk in
-                Task { @MainActor [weak self] in
-                    self?.logStore.append(chunk)
+            let snapshot = await service.performFullCheckup(
+                voiceInputConfig: voiceConfig,
+                onStep: { [weak self] step in
+                    Task { @MainActor [weak self] in
+                        self?.systemMaintenanceScanStep = step
+                    }
                 }
-            }
-            do {
-                let preview = try await self.moleBridge.runOptimizeDryRun(
-                    executablePath: executablePath,
-                    taskKey: CleanerTaskSlot.optimize.rawValue,
-                    onLogLine: onLogLine
-                )
-                self.tasks[.optimize] = nil
-                guard !Task.isCancelled else { return }
-                self.optimizePreview = preview
-                self.optimizeScanning = false
-                self.smartOptimizeState = .done
-                self.checkSmartScanCompletion()
-            } catch {
-                self.tasks[.optimize] = nil
-                guard !Task.isCancelled else { return }
-                self.optimizeScanning = false
-                self.smartOptimizeState = .failed(error.localizedDescription)
-                self.checkSmartScanCompletion()
-                self.showNotice(L("获取优化项目预览失败：%@", error.localizedDescription))
-            }
+            )
+            self.tasks[.optimize] = nil
+            guard !Task.isCancelled else { return }
+            self.systemMaintenanceSnapshot = snapshot
+            self.optimizePreview = Self.synthesizeOptimizePreview(from: snapshot)
+            self.systemMaintenanceScanStep = ""
+            self.optimizeScanning = false
+            self.smartOptimizeState = .done
+            self.checkSmartScanCompletion()
+            self.logStore.append(
+                "[native checkup] sip=\(snapshot.siri.sipEnabled) siriProcs=\(snapshot.siri.processes.count) "
+                + "siriCache=\(snapshot.siri.userCacheTotalBytes) models=\(snapshot.siri.systemModels.count) "
+                + "snapshots=\(snapshot.caches.timeMachineSnapshots.count) agents=\(snapshot.launchAgents.count) "
+                + "orphans=\(snapshot.orphanLaunchAgentCount)\n"
+            )
         }
+    }
+
+    private static func synthesizeOptimizePreview(from snapshot: SystemMaintenanceSnapshot) -> MoleOptimizePreview {
+        let summary = L("纯原生体检（无需 Mole）：Siri 常驻 %@ · %ld 项免密修复 · %ld 个孤儿启动项。", CleanerByteFormatter.format(snapshot.siri.totalProcessRSSBytes), snapshot.passwordlessAvailableCount, snapshot.orphanLaunchAgentCount)
+        let sections = [
+            MoleOptimizeSection(
+                title: L("免密即时维护（4 项）"),
+                items: MaintenanceTaskID.passwordlessTasks.map(\.title)
+            ),
+            MoleOptimizeSection(
+                title: L("按需提权维护（5 项）"),
+                items: MaintenanceTaskID.elevatedTasks.map(\.title)
+            ),
+        ]
+        return MoleOptimizePreview(
+            systemSummary: summary,
+            diagnosisLines: [],
+            sections: sections,
+            rawOutput: summary
+        )
     }
 
     func requestRunOptimize(configStore: ConfigStore) {
@@ -3798,86 +4396,358 @@ final class CleanerController: ObservableObject {
     }
 
     func confirmRunOptimize(configStore: ConfigStore) {
-        guard case .available(let executablePath, _) = moleAvailability, !optimizeRunning, !optimizeScanning else { return }
+        guard !optimizeRunning, !optimizeScanning else { return }
+        guard let snapshot = systemMaintenanceSnapshot else {
+            scanOptimize(switchSidebar: false)
+            return
+        }
+        let plan = SystemMaintenanceBatchPlan.presetSelection(for: .dailyNoPassword, snapshot: snapshot)
+        runSystemMaintenanceBatch(plan: plan, configStore: configStore)
+    }
+
+    func runSystemMaintenanceBatch(
+        plan: SystemMaintenanceBatchPlan,
+        configStore: ConfigStore
+    ) {
+        guard let snapshot = systemMaintenanceSnapshot, !optimizeRunning, !optimizeScanning else { return }
+        let total = plan.selectedCount(snapshot: snapshot)
+        guard total > 0 else { return }
+
         clearAllConfirmations()
         optimizeRunning = true
         optimizeProgressDetail = ""
         optimizeFinishedMessage = nil
-        logStore.append("\n$ sudo mo optimize\n")
+        systemMaintenanceCompletedSteps = 0
+        systemMaintenanceTotalSteps = total
+        systemMaintenanceTaskStatuses.removeAll()
+        systemMaintenanceTaskMessages.removeAll()
+
+        for id in plan.selectedCacheIDs {
+            systemMaintenanceTaskStatuses[id.rawValue] = .pending
+        }
+        if plan.includeAerialWallpaper {
+            systemMaintenanceTaskStatuses["asset.aerialWallpaper"] = .pending
+        }
+        if plan.includeSiriSilence {
+            systemMaintenanceTaskStatuses["siri.silence"] = .pending
+        }
+        if plan.includeSiriUserCache {
+            systemMaintenanceTaskStatuses["siri.userCache"] = .pending
+        }
+        if plan.includeSiriProcessTrim {
+            systemMaintenanceTaskStatuses["siri.processTrim"] = .pending
+        }
+        if !plan.selectedSystemModelIDs.isEmpty {
+            systemMaintenanceTaskStatuses["siri.systemModels"] = .pending
+        }
+
+        let service = maintenanceService
+        let voiceConfig = configStore.config.voiceInput
+        let beforeProcs = snapshot.siri.processes
+        let beforeRSS = snapshot.siri.totalProcessRSSBytes
 
         launchTask(slot: .optimize) { [weak self] in
             guard let self else { return }
-            let onLogLine: @Sendable (String) -> Void = { [weak self] chunk in
-                let filtered = Self.stripAuthSentinels(chunk)
-                guard !filtered.isEmpty else { return }
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.logStore.append(filtered)
-                    if let hint = MoleModuleParsers.parseCleanProgressHint(filtered) {
-                        self.optimizeProgressDetail = hint
+            let report = await service.executeBatch(
+                plan: plan,
+                snapshot: snapshot,
+                onStepStatus: { [weak self] stepID, status, detail in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.systemMaintenanceTaskStatuses[stepID] = status
+                        if !detail.isEmpty {
+                            self.systemMaintenanceTaskMessages[stepID] = detail
+                        }
+                        if status == .running {
+                            self.optimizeProgressDetail = MaintenanceTaskID(rawValue: stepID)?.title ?? stepID
+                        } else if status == .succeeded || status == .skipped || status == .failed {
+                            self.systemMaintenanceCompletedSteps = min(
+                                self.systemMaintenanceTotalSteps,
+                                self.systemMaintenanceCompletedSteps + 1
+                            )
+                        }
+                    }
+                },
+                onLog: { [weak self] chunk in
+                    Task { @MainActor [weak self] in
+                        self?.logStore.append(chunk)
                     }
                 }
-            }
-            do {
-                let result = try await self.moleBridge.runPrivilegedMole(
-                    executablePath: executablePath,
-                    arguments: ["optimize"],
-                    promptMessage: L("请输入管理员密码以执行系统优化"),
-                    taskKey: CleanerTaskSlot.optimize.rawValue,
-                    timeoutSeconds: 240,
-                    onLogLine: onLogLine
+            )
+            self.tasks[.optimize] = nil
+            guard !Task.isCancelled else { return }
+
+            self.systemMaintenanceLastReport = report
+            self.optimizeRunning = false
+            self.optimizeProgressDetail = ""
+
+            let refreshed = await service.performFullCheckup(voiceInputConfig: voiceConfig)
+            guard !Task.isCancelled else { return }
+            self.systemMaintenanceSnapshot = refreshed
+            self.optimizePreview = Self.synthesizeOptimizePreview(from: refreshed)
+            self.diskSummary = CleanerDiskSummary.current()
+
+            if plan.includeSiriProcessTrim {
+                self.lastSiriProcessRelease = SiriProcessReleaseResult(
+                    beforeCount: beforeProcs.count,
+                    afterCount: refreshed.siri.processes.count,
+                    beforeRSSBytes: beforeRSS,
+                    afterRSSBytes: refreshed.siri.totalProcessRSSBytes,
+                    reclaimedBytes: max(0, beforeRSS - refreshed.siri.totalProcessRSSBytes)
                 )
-                self.tasks[.optimize] = nil
-                guard !Task.isCancelled else { return }
-                self.optimizeRunning = false
-                self.optimizeProgressDetail = ""
+            }
 
-                if result.exitCode == 125 || result.output.contains("PRISMKIT_AUTH_CANCELED") {
-                    self.showNotice(L("已取消管理员授权"))
-                    return
-                }
-                if result.exitCode == 126 || result.output.contains("PRISMKIT_AUTH_FAILED") {
-                    self.showNotice(L("管理员密码不正确，请重试"))
-                    return
-                }
+            if report.failedCount == 0 && report.skippedCount == 0 {
+                self.optimizeFinishedMessage = L("系统维护完成 · 成功 %ld 项", report.succeededCount)
+                self.showNotice(L("系统维护完成 · 成功 %ld 项", report.succeededCount))
+            } else {
+                self.optimizeFinishedMessage = L("部分完成 · 成功 %ld / 跳过 %ld / 失败 %ld", report.succeededCount, report.skippedCount, report.failedCount)
+                self.showNotice(self.optimizeFinishedMessage ?? "")
+            }
 
-                let cleanedOutput = MoleOutputParser.stripANSI(result.output)
-                let executedTasks = cleanedOutput.contains("➤")
-                    || cleanedOutput.lowercased().contains("applied")
-                    || cleanedOutput.lowercased().contains("unchanged")
+            configStore.config.cleaner.recordRun(CleanerHistoryEntry(
+                id: UUID().uuidString,
+                date: report.finishedAt,
+                module: CleanerModule.optimize.rawValue,
+                summary: L("系统维护（成功 %ld 项）", report.succeededCount),
+                removedItems: report.succeededCount,
+                freedBytes: report.totalFreedBytes,
+                failedCount: report.failedCount,
+                deletionMode: .permanent
+            ))
+        }
+    }
 
-                if result.exitCode != 0 && !executedTasks {
-                    let detail = Self.lastMeaningfulOutputLine(cleanedOutput)
-                    self.showNotice(detail.isEmpty
-                        ? L("系统优化未完成（状态码 %ld）", Int(result.exitCode))
-                        : L("系统优化未完成：%@", detail))
-                    return
-                }
+    func runSingleMaintenanceTask(_ taskID: MaintenanceTaskID, configStore: ConfigStore) {
+        var plan = SystemMaintenanceBatchPlan.empty
+        plan.selectedCacheIDs.insert(taskID)
+        runSystemMaintenanceBatch(plan: plan, configStore: configStore)
+    }
 
-                if result.exitCode != 0 {
-                    self.optimizeFinishedMessage = L("优化已执行，部分项目未完成，可查看终端日志")
-                    self.showNotice(L("优化已执行，部分项目未能修改"))
-                } else {
-                    self.optimizeFinishedMessage = L("系统优化已完成")
-                    self.showNotice(L("系统优化已完成"))
-                }
+    func runCleanAerialWallpaper(configStore: ConfigStore) {
+        var plan = SystemMaintenanceBatchPlan.empty
+        plan.includeAerialWallpaper = true
+        runSystemMaintenanceBatch(plan: plan, configStore: configStore)
+    }
 
+    func clearMaintenanceReport() {
+        systemMaintenanceLastReport = nil
+        optimizeFinishedMessage = nil
+        systemMaintenanceTaskStatuses.removeAll()
+        systemMaintenanceTaskMessages.removeAll()
+    }
+
+    func setSiriPreference(_ key: SiriPreferenceToggleKey, enabled: Bool) {
+        guard !siriActionBusy else { return }
+        siriActionBusy = true
+        let service = maintenanceService.siriService
+        let voiceConfig = ConfigStore.shared.config.voiceInput
+        Task { [weak self] in
+            guard let self else { return }
+            let ok = await service.setPreference(key, enabled: enabled)
+            let updatedSiri = await service.inspect(voiceInputConfig: voiceConfig)
+            self.siriActionBusy = false
+            if let current = self.systemMaintenanceSnapshot {
+                self.systemMaintenanceSnapshot = SystemMaintenanceSnapshot(
+                    scannedAt: Date(),
+                    siri: updatedSiri,
+                    caches: current.caches,
+                    assets: current.assets,
+                    launchAgents: current.launchAgents
+                )
+            }
+            if !ok {
+                self.showNotice(L("修改 Siri 偏好失败：%@", key.title))
+            }
+        }
+    }
+
+    func silenceSiriAndReleaseProcesses(configStore: ConfigStore) {
+        guard !siriActionBusy, !optimizeRunning else { return }
+        siriActionBusy = true
+        let service = maintenanceService.siriService
+        let voiceConfig = configStore.config.voiceInput
+        Task { [weak self] in
+            guard let self else { return }
+            let prefRes = await service.silenceAllSiri()
+            let procRes = await service.releaseIdleProcesses()
+            let updatedSiri = await service.inspect(voiceInputConfig: voiceConfig)
+            self.siriActionBusy = false
+            self.lastSiriProcessRelease = procRes
+            if let current = self.systemMaintenanceSnapshot {
+                self.systemMaintenanceSnapshot = SystemMaintenanceSnapshot(
+                    scannedAt: Date(),
+                    siri: updatedSiri,
+                    caches: current.caches,
+                    assets: current.assets,
+                    launchAgents: current.launchAgents
+                )
+            }
+            if prefRes.succeeded {
+                self.showNotice(L("已静默 Siri 并回收 %@", CleanerByteFormatter.format(procRes.reclaimedBytes)))
+            } else {
+                self.showNotice(L("部分 Siri 开关写入失败，已尝试释放空转进程"))
+            }
+        }
+    }
+
+    func restoreSiriDefaults() {
+        guard !siriActionBusy else { return }
+        siriActionBusy = true
+        let service = maintenanceService.siriService
+        let voiceConfig = ConfigStore.shared.config.voiceInput
+        Task { [weak self] in
+            guard let self else { return }
+            let ok = await service.restoreDefaults()
+            let updatedSiri = await service.inspect(voiceInputConfig: voiceConfig)
+            self.siriActionBusy = false
+            if let current = self.systemMaintenanceSnapshot {
+                self.systemMaintenanceSnapshot = SystemMaintenanceSnapshot(
+                    scannedAt: Date(),
+                    siri: updatedSiri,
+                    caches: current.caches,
+                    assets: current.assets,
+                    launchAgents: current.launchAgents
+                )
+            }
+            self.showNotice(ok ? L("已恢复 Siri 默认设置") : L("恢复 Siri 默认设置失败"))
+        }
+    }
+
+    func clearSiriUserCaches(configStore: ConfigStore) {
+        guard !siriActionBusy, !optimizeRunning else { return }
+        siriActionBusy = true
+        let service = maintenanceService.siriService
+        let voiceConfig = configStore.config.voiceInput
+        Task { [weak self] in
+            guard let self else { return }
+            let res = await service.clearUserCaches()
+            let updatedSiri = await service.inspect(voiceInputConfig: voiceConfig)
+            self.siriActionBusy = false
+            self.diskSummary = CleanerDiskSummary.current()
+            if let current = self.systemMaintenanceSnapshot {
+                self.systemMaintenanceSnapshot = SystemMaintenanceSnapshot(
+                    scannedAt: Date(),
+                    siri: updatedSiri,
+                    caches: current.caches,
+                    assets: current.assets,
+                    launchAgents: current.launchAgents
+                )
+            }
+            if res.freedBytes > 0 || res.removedCount > 0 {
                 configStore.config.cleaner.recordRun(CleanerHistoryEntry(
                     id: UUID().uuidString,
                     date: Date(),
                     module: CleanerModule.optimize.rawValue,
-                    summary: L("执行系统优化"),
-                    removedItems: self.optimizePreview?.sections.count ?? 0,
-                    freedBytes: 0,
-                    failedCount: result.exitCode == 0 ? 0 : 1,
+                    summary: L("清理用户态 Siri 缓存（%ld 项）", res.removedCount),
+                    removedItems: res.removedCount,
+                    freedBytes: res.freedBytes,
+                    failedCount: res.failures.count,
                     deletionMode: .permanent
                 ))
+            }
+            self.showNotice(L("已清理用户态 Siri 缓存（释放 %@）", CleanerByteFormatter.format(res.freedBytes)))
+        }
+    }
+
+    func releaseIdleSpeechLocales(configStore: ConfigStore) {
+        guard !siriActionBusy else { return }
+        siriActionBusy = true
+        let service = maintenanceService.siriService
+        let voiceConfig = configStore.config.voiceInput
+        Task { [weak self] in
+            guard let self else { return }
+            let res = await service.releaseIdleReservedLocales(voiceInputConfig: voiceConfig)
+            let updatedSiri = await service.inspect(voiceInputConfig: voiceConfig)
+            self.siriActionBusy = false
+            if let current = self.systemMaintenanceSnapshot {
+                self.systemMaintenanceSnapshot = SystemMaintenanceSnapshot(
+                    scannedAt: Date(),
+                    siri: updatedSiri,
+                    caches: current.caches,
+                    assets: current.assets,
+                    launchAgents: current.launchAgents
+                )
+            }
+            if let protected = res.skippedProtected.first {
+                let label = Locale.current.localizedString(forIdentifier: protected) ?? protected
+                self.lastSiriLocaleReleaseNotice = L("已保留当前语音输入法使用的语种：%@", label)
+            } else if !res.released.isEmpty {
+                self.lastSiriLocaleReleaseNotice = L("已释放 %ld 个空闲语音预约", res.released.count)
+            } else {
+                self.lastSiriLocaleReleaseNotice = L("当前没有可释放的空闲语音预约")
+            }
+            self.showNotice(self.lastSiriLocaleReleaseNotice ?? "")
+        }
+    }
+
+    func deleteSelectedSiriSystemModels(_ modelIDs: Set<String>, configStore: ConfigStore) {
+        guard !modelIDs.isEmpty else { return }
+        var plan = SystemMaintenanceBatchPlan.empty
+        plan.selectedSystemModelIDs = modelIDs
+        runSystemMaintenanceBatch(plan: plan, configStore: configStore)
+    }
+
+    func toggleLaunchAgent(_ item: LaunchAgentItem, enabled: Bool) {
+        guard !launchAgentBusyIDs.contains(item.id) else { return }
+        launchAgentBusyIDs.insert(item.id)
+        let inspector = maintenanceService.launchAgentInspector
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await inspector.setEnabled(item, enabled: enabled)
+                let updated = await inspector.scan()
+                self.launchAgentBusyIDs.remove(item.id)
+                if let current = self.systemMaintenanceSnapshot {
+                    self.systemMaintenanceSnapshot = SystemMaintenanceSnapshot(
+                        scannedAt: Date(),
+                        siri: current.siri,
+                        caches: current.caches,
+                        assets: current.assets,
+                        launchAgents: updated
+                    )
+                }
+                self.showNotice(enabled ? L("已启用 %@", item.label) : L("已停用 %@", item.label))
             } catch {
-                self.tasks[.optimize] = nil
-                guard !Task.isCancelled else { return }
-                self.optimizeRunning = false
-                self.optimizeProgressDetail = ""
-                self.showNotice(L("无法执行 Mole：%@", error.localizedDescription))
+                self.launchAgentBusyIDs.remove(item.id)
+                self.showNotice(error.localizedDescription)
+            }
+        }
+    }
+
+    func trashLaunchAgent(_ item: LaunchAgentItem, configStore: ConfigStore) {
+        guard !launchAgentBusyIDs.contains(item.id) else { return }
+        launchAgentBusyIDs.insert(item.id)
+        let inspector = maintenanceService.launchAgentInspector
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await inspector.moveToTrash(item)
+                let updated = await inspector.scan()
+                self.launchAgentBusyIDs.remove(item.id)
+                if let current = self.systemMaintenanceSnapshot {
+                    self.systemMaintenanceSnapshot = SystemMaintenanceSnapshot(
+                        scannedAt: Date(),
+                        siri: current.siri,
+                        caches: current.caches,
+                        assets: current.assets,
+                        launchAgents: updated
+                    )
+                }
+                configStore.config.cleaner.recordRun(CleanerHistoryEntry(
+                    id: UUID().uuidString,
+                    date: Date(),
+                    module: CleanerModule.optimize.rawValue,
+                    summary: L("移除启动项 %@", item.label),
+                    removedItems: 1,
+                    freedBytes: 0,
+                    failedCount: 0,
+                    deletionMode: .trash
+                ))
+                self.showNotice(L("已停止并将 %@ 移入废纸篓", item.label))
+            } catch {
+                self.launchAgentBusyIDs.remove(item.id)
+                self.showNotice(error.localizedDescription)
             }
         }
     }
@@ -4147,6 +5017,28 @@ final class CleanerController: ObservableObject {
             uninstallLoadingPlan = false
         case .uninstallClean:
             uninstallCleaning = false
+        case .brewUninstallInspect:
+            brewUninstallInspecting = false
+            let cancelRunner = brewUninstallRunnerOverride
+            let appUpdate = pendingUninstallAppUpdateController ?? (AppUpdateController.isInstantiated ? AppUpdateController.shared : nil)
+            Task {
+                if let cancelRunner {
+                    await cancelRunner.cancel(CleanerTaskSlot.brewUninstallInspect.rawValue)
+                } else if let appUpdate {
+                    await appUpdate.bridge.cancel(taskKey: CleanerTaskSlot.brewUninstallInspect.rawValue)
+                }
+            }
+        case .brewUninstallClean:
+            brewUninstallCleaning = false
+            let cancelRunner = brewUninstallRunnerOverride
+            let appUpdate = pendingUninstallAppUpdateController ?? (AppUpdateController.isInstantiated ? AppUpdateController.shared : nil)
+            Task {
+                if let cancelRunner {
+                    await cancelRunner.cancel(CleanerTaskSlot.brewUninstallClean.rawValue)
+                } else if let appUpdate {
+                    await appUpdate.bridge.cancel(taskKey: CleanerTaskSlot.brewUninstallClean.rawValue)
+                }
+            }
         case .installer:
             installerScanning = false
             installerCleaning = false
@@ -4167,8 +5059,9 @@ final class CleanerController: ObservableObject {
             optimizeScanning = false
             optimizeRunning = false
             optimizeProgressDetail = ""
+            systemMaintenanceScanStep = ""
             if smartOptimizeState == .scanning {
-                smartOptimizeState = optimizePreview != nil ? .done : .idle
+                smartOptimizeState = (systemMaintenanceSnapshot != nil || optimizePreview != nil) ? .done : .idle
             }
         case .slim:
             slimScanning = false
@@ -4188,6 +5081,9 @@ final class CleanerController: ObservableObject {
         }
         tasks.removeAll()
         moleBridge.cancelAll()
+        if AppUpdateController.isInstantiated {
+            AppUpdateController.shared.cancelAll()
+        }
         clearAllConfirmations()
 
         updatingMole = false
@@ -4195,6 +5091,14 @@ final class CleanerController: ObservableObject {
         uninstallLoadingList = false
         uninstallLoadingPlan = false
         uninstallCleaning = false
+        brewUninstallInspecting = false
+        brewUninstallCleaning = false
+        if let cancelRunner = brewUninstallRunnerOverride {
+            Task {
+                await cancelRunner.cancel(CleanerTaskSlot.brewUninstallInspect.rawValue)
+                await cancelRunner.cancel(CleanerTaskSlot.brewUninstallClean.rawValue)
+            }
+        }
         installerScanning = false
         installerCleaning = false
         purgeScanning = false
@@ -4222,6 +5126,8 @@ final class CleanerController: ObservableObject {
         optimizeScanning = false
         optimizeRunning = false
         optimizeProgressDetail = ""
+        systemMaintenanceScanStep = ""
+        siriActionBusy = false
         slimScanning = false
         slimRunning = false
         historyLoading = false
@@ -4533,6 +5439,7 @@ final class CleanerController: ObservableObject {
         pendingLeftoverConfirm = false
         pendingSmartCleanConfirm = false
         pendingUninstallConfirm = false
+        pendingBrewUninstallConfirm = false
         pendingInstallerConfirm = false
         pendingPurgeConfirm = false
         pendingAnalyzeTrashPath = nil

@@ -429,6 +429,7 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
     private let openClipboard: () -> Void
     private let openFileSearch: () -> Void
     private let openTranslation: () -> Void
+    private let openVoiceInput: () -> Void
     private let capture: (CaptureMode) -> Void
     private let captureDelayed: (CaptureMode, Int) -> Void
     private let startRecording: (_ fullscreen: Bool) -> Void
@@ -448,6 +449,9 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         let statusTrio: StatusTrioConfig
         let hideMenuBarIcon: Bool
         let cleanerEnabled: Bool
+        let aiCenterEnabled: Bool
+        let downloadsEnabled: Bool
+        let archiveEnabled: Bool
     }
 
     private struct LayoutKey: Equatable {
@@ -498,6 +502,7 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         openClipboard: @escaping () -> Void = {},
         openFileSearch: @escaping () -> Void = {},
         openTranslation: @escaping () -> Void = {},
+        openVoiceInput: @escaping () -> Void = {},
         capture: @escaping (CaptureMode) -> Void = { _ in },
         captureDelayed: @escaping (CaptureMode, Int) -> Void = { _, _ in },
         startRecording: @escaping (_ fullscreen: Bool) -> Void = { _ in },
@@ -510,6 +515,7 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         self.openClipboard = openClipboard
         self.openFileSearch = openFileSearch
         self.openTranslation = openTranslation
+        self.openVoiceInput = openVoiceInput
         self.capture = capture
         self.captureDelayed = captureDelayed
         self.startRecording = startRecording
@@ -556,7 +562,10 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
                     performance: $0.performance,
                     statusTrio: $0.statusTrio,
                     hideMenuBarIcon: $0.general.hideMenuBarIcon,
-                    cleanerEnabled: $0.cleaner.enabled
+                    cleanerEnabled: $0.cleaner.enabled,
+                    aiCenterEnabled: $0.aiCenter.enabled,
+                    downloadsEnabled: $0.downloads.enabled,
+                    archiveEnabled: $0.archive.enabled
                 )
             }
             .removeDuplicates()
@@ -572,6 +581,9 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
                 }
                 MainActor.assumeIsolated {
                     self.popover?.model.cleanerEnabled = observed.cleanerEnabled
+                    self.popover?.model.aiCenterEnabled = observed.aiCenterEnabled
+                    self.popover?.model.downloadsEnabled = observed.downloadsEnabled
+                    self.popover?.model.archiveEnabled = observed.archiveEnabled
                 }
                 if !observed.performance.enabled || observed.hideMenuBarIcon {
                     MainActor.assumeIsolated { self.popover?.close() }
@@ -686,6 +698,28 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         lastAccessibilityKey = nil
     }
 
+    static func downloadToolTipLine(
+        activeCount: Int,
+        speedBytesPerSec: Double,
+        primaryTitle: String?,
+        primaryProgressPercent: Int?
+    ) -> String? {
+        guard activeCount > 0 else { return nil }
+        let truncated = primaryTitle.map { title in
+            title.count > 18 ? String(title.prefix(17)) + "…" : title
+        }
+        if let truncated, let pct = primaryProgressPercent {
+            if speedBytesPerSec > 0 {
+                return L("下载：%ld 项进行中 · ↓ %@/s（%@ %ld%%）", activeCount, CleanerByteFormatter.format(Int64(speedBytesPerSec)), truncated, pct)
+            }
+            return L("下载：%ld 项进行中（%@ %ld%%）", activeCount, truncated, pct)
+        }
+        if speedBytesPerSec > 0 {
+            return L("下载：%ld 项进行中 · ↓ %@/s", activeCount, CleanerByteFormatter.format(Int64(speedBytesPerSec)))
+        }
+        return L("下载：%ld 项进行中", activeCount)
+    }
+
     func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint, userData data: UnsafeMutableRawPointer?) -> String {
         let name = state.allGood ? L("PrismKit") : L("PrismKit：需要授权")
         let snapshot = performance.currentSnapshot
@@ -727,6 +761,22 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
                 ? min(max(0, statusTrioConfig.activeInsertIndex(in: performanceConfig)), values.count)
                 : values.count
             values.insert(trioSummary, at: insertAt)
+        }
+        if configStore.config.downloads.enabled, DownloadWorkbenchController.isInstantiated {
+            let downloadLine = MainActor.assumeIsolated { () -> String? in
+                let dl = DownloadWorkbenchController.shared
+                let activeTasks = dl.tasks.filter { $0.status.isActive }
+                let primary = activeTasks.first
+                return Self.downloadToolTipLine(
+                    activeCount: activeTasks.count,
+                    speedBytesPerSec: dl.effectiveSpeedBytesPerSec,
+                    primaryTitle: primary?.title,
+                    primaryProgressPercent: primary.map { Int(($0.progressFraction * 100).rounded()) }
+                )
+            }
+            if let downloadLine {
+                values.append(downloadLine)
+            }
         }
         let hint = performanceConfig.enabled ? L("左键查看监控，右键更多操作") : L("点击打开设置")
         let lines = [name] + values + [hint]
@@ -1079,6 +1129,9 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
             onOpenSettings: openSettings
         )
         created.model.cleanerEnabled = configStore.config.cleaner.enabled
+        created.model.aiCenterEnabled = configStore.config.aiCenter.enabled
+        created.model.downloadsEnabled = configStore.config.downloads.enabled
+        created.model.archiveEnabled = configStore.config.archive.enabled
         self.popover = created
         return created
     }
@@ -1116,6 +1169,12 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         ensurePopover().toggle(relativeTo: sender, initialTab: .overview)
     }
 
+    struct DownloadMenuTaskSummary: Equatable {
+        let title: String
+        let progressPercent: Int
+        let etaText: String?
+    }
+
     struct ContextMenuSnapshot {
         var config: AppConfig
         var allGood: Bool = true
@@ -1132,6 +1191,18 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         var audioMuted: Bool = false
         var wifiAvailable: Bool = false
         var wifiPowerOn: Bool = false
+        var aiUnifiedStatus: AIUnifiedServiceStatus = .ollamaStopped(offlineCount: 0)
+        var aiHostURL: String = LocalLLMDetector.ollamaBaseURL
+        var aiHotModels: [AIRunningModelState] = []
+        var aiSyncEnabled: Bool = false
+        var aiSyncOnlineCount: Int = 0
+        var downloadEngineState: DownloadEngineState = .idleStandby(version: nil)
+        var downloadActiveCount: Int = 0
+        var downloadPausedCount: Int = 0
+        var downloadFailedCount: Int = 0
+        var downloadSpeedBytesPerSec: Double = 0
+        var downloadActiveConnections: Int = 0
+        var downloadActiveItems: [DownloadMenuTaskSummary] = []
 
         var isRecording: Bool {
             recordingPhase == .recording || recordingPhase == .finalizing
@@ -1164,6 +1235,44 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
             (false, false, false)
         }
 
+        let (aiStatus, aiHost, aiHot): (AIUnifiedServiceStatus, String, [AIRunningModelState]) = if AIWorkbenchController.isInstantiated {
+            (
+                AIWorkbenchController.shared.unifiedStatus,
+                AIWorkbenchController.shared.runtimeStatus?.hostURL ?? config.aiCenter.hostURL,
+                AIWorkbenchController.shared.runningModels
+            )
+        } else {
+            (.ollamaStopped(offlineCount: 0), config.aiCenter.hostURL, [])
+        }
+
+        var downloadEngineState: DownloadEngineState = .idleStandby(version: nil)
+        var downloadActiveCount = 0
+        var downloadPausedCount = 0
+        var downloadFailedCount = 0
+        var downloadSpeedBytesPerSec: Double = 0
+        var downloadActiveConnections = 0
+        var downloadActiveItems: [DownloadMenuTaskSummary] = []
+        if DownloadWorkbenchController.isInstantiated {
+            let dl = DownloadWorkbenchController.shared
+            if AIWorkbenchController.isInstantiated {
+                dl.syncModelJobs(AIWorkbenchController.shared.downloadJobs)
+            }
+            downloadEngineState = dl.engineState
+            let activeTasks = dl.tasks.filter { $0.status.isActive }
+            downloadActiveCount = activeTasks.count
+            downloadPausedCount = dl.pausedCount
+            downloadFailedCount = dl.failedCount
+            downloadSpeedBytesPerSec = dl.effectiveSpeedBytesPerSec
+            downloadActiveConnections = dl.effectiveActiveConnections
+            downloadActiveItems = activeTasks.prefix(2).map { task in
+                DownloadMenuTaskSummary(
+                    title: task.title,
+                    progressPercent: Int((task.progressFraction * 100).rounded()),
+                    etaText: task.etaSeconds.map { DownloadFormatters.etaText($0) }
+                )
+            }
+        }
+
         return ContextMenuSnapshot(
             config: config,
             allGood: state.allGood,
@@ -1179,7 +1288,19 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
             externalDisplays: Self.onlineExternalScreens(),
             audioMuted: audioMuted,
             wifiAvailable: wifiAvailable,
-            wifiPowerOn: wifiPowerOn
+            wifiPowerOn: wifiPowerOn,
+            aiUnifiedStatus: aiStatus,
+            aiHostURL: aiHost,
+            aiHotModels: aiHot,
+            aiSyncEnabled: AIWorkbenchController.isInstantiated ? (AIWorkbenchController.shared.syncStatus?.enabled ?? false) : false,
+            aiSyncOnlineCount: AIWorkbenchController.isInstantiated ? AIWorkbenchController.shared.syncOnlinePeerCount : 0,
+            downloadEngineState: downloadEngineState,
+            downloadActiveCount: downloadActiveCount,
+            downloadPausedCount: downloadPausedCount,
+            downloadFailedCount: downloadFailedCount,
+            downloadSpeedBytesPerSec: downloadSpeedBytesPerSec,
+            downloadActiveConnections: downloadActiveConnections,
+            downloadActiveItems: downloadActiveItems
         )
     }
 
@@ -1305,6 +1426,35 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
                 symbol: "character.book.closed"
             ))
         }
+        if config.voiceInput.enabled {
+            productivityItems.append(makeMenuAction(
+                L("语音输入"),
+                action: #selector(menuOpenVoiceInput),
+                target: target,
+                symbol: "waveform.and.mic"
+            ))
+        }
+        if config.aiCenter.enabled {
+            let aiItem = NSMenuItem(title: L("AI 工作台"), action: nil, keyEquivalent: "")
+            aiItem.image = NSImage(systemSymbolName: "cpu", accessibilityDescription: nil)
+            let hotCount = snapshot.aiHotModels.count
+            if hotCount > 0 {
+                aiItem.badge = NSMenuItemBadge(string: L("%ld 常驻", hotCount))
+            }
+            aiItem.submenu = buildAIWorkbenchSubmenu(snapshot: snapshot, target: target)
+            productivityItems.append(aiItem)
+        }
+        if config.downloads.enabled {
+            let dlItem = NSMenuItem(title: L("下载中心"), action: nil, keyEquivalent: "")
+            dlItem.image = NSImage(systemSymbolName: "arrow.down.circle", accessibilityDescription: nil)
+            if snapshot.downloadActiveCount > 0 {
+                dlItem.badge = NSMenuItemBadge(string: L("%ld 进行中", snapshot.downloadActiveCount))
+            } else if snapshot.downloadFailedCount > 0 {
+                dlItem.badge = NSMenuItemBadge(string: L("%ld 失败", snapshot.downloadFailedCount))
+            }
+            dlItem.submenu = buildDownloadsSubmenu(snapshot: snapshot, target: target)
+            productivityItems.append(dlItem)
+        }
         if config.clipboard.phoneShareEnabled {
             productivityItems.append(makeMenuAction(
                 L("手机互传"),
@@ -1315,10 +1465,18 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         }
         if config.cleaner.enabled {
             productivityItems.append(makeMenuAction(
-                L("系统清理"),
+                L("清理与升级"),
                 action: #selector(menuOpenCleaner),
                 target: target,
-                symbol: "bubbles.and.sparkles"
+                symbol: "sparkles.rectangle.stack"
+            ))
+        }
+        if config.archive.enabled {
+            productivityItems.append(makeMenuAction(
+                L("压缩与解压"),
+                action: #selector(menuOpenArchive),
+                target: target,
+                symbol: "doc.zipper"
             ))
         }
         appendSection(title: L("效率工具"), items: productivityItems, to: menu)
@@ -1617,6 +1775,185 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         return submenu
     }
 
+    private static func buildAIWorkbenchSubmenu(snapshot: ContextMenuSnapshot, target: AnyObject?) -> NSMenu {
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+
+        let statusText: String
+        switch snapshot.aiUnifiedStatus {
+        case .runningManaged:
+            statusText = L("Ollama 运行中 · %@", snapshot.aiHostURL.replacingOccurrences(of: "http://", with: ""))
+        case .attachedExternal:
+            statusText = L("外部 Ollama 运行中 · %@", snapshot.aiHostURL.replacingOccurrences(of: "http://", with: ""))
+        default:
+            statusText = snapshot.aiUnifiedStatus.shortLabel
+        }
+        let statusItem = NSMenuItem(title: statusText, action: nil, keyEquivalent: "")
+        statusItem.isEnabled = false
+        submenu.addItem(statusItem)
+
+        for hot in snapshot.aiHotModels.prefix(3) {
+            let vram = CleanerByteFormatter.format(max(hot.sizeVramBytes, hot.sizeBytes))
+            let rem = hot.remainingText().map { " · \(L("剩 %@", $0))" } ?? ""
+            let row = NSMenuItem(title: "  \(hot.name) · \(vram)\(rem)", action: nil, keyEquivalent: "")
+            row.isEnabled = false
+            submenu.addItem(row)
+        }
+
+        submenu.addItem(.separator())
+        submenu.addItem(makeMenuAction(
+            L("打开 AI 工作台…"),
+            action: #selector(menuOpenAIWorkbench),
+            target: target,
+            symbol: "cpu"
+        ))
+        submenu.addItem(makeMenuAction(
+            L("探索与下载模型…"),
+            action: #selector(menuOpenAIExplore),
+            target: target,
+            symbol: "arrow.down.circle"
+        ))
+
+        submenu.addItem(.separator())
+        switch snapshot.aiUnifiedStatus {
+        case .runningManaged:
+            submenu.addItem(makeMenuAction(
+                L("停止托管服务"),
+                action: #selector(menuStopManagedOllama),
+                target: target,
+                symbol: "stop.circle"
+            ))
+        case .attachedExternal:
+            let extItem = NSMenuItem(title: L("外部服务运行中（不接管停止）"), action: nil, keyEquivalent: "")
+            extItem.isEnabled = false
+            submenu.addItem(extItem)
+        case .ollamaStopped:
+            submenu.addItem(makeMenuAction(
+                L("启动 Ollama 服务"),
+                action: #selector(menuStartManagedOllama),
+                target: target,
+                symbol: "play.circle"
+            ))
+        default:
+            break
+        }
+
+        submenu.addItem(makeMenuAction(
+            L("卸载全部常驻模型（释放显存）"),
+            action: #selector(menuUnloadAllAIModels),
+            target: target,
+            symbol: "eject",
+            isEnabled: !snapshot.aiHotModels.isEmpty
+        ))
+
+        let lanSyncTitle: String
+        if snapshot.aiSyncEnabled {
+            if snapshot.aiSyncOnlineCount > 0 {
+                lanSyncTitle = L("局域网同步（%ld 在线 · 立即同步）", snapshot.aiSyncOnlineCount)
+            } else {
+                lanSyncTitle = L("局域网同步（零信任 · 管理设备…）")
+            }
+        } else {
+            lanSyncTitle = L("局域网同步（管理设备…）")
+        }
+        submenu.addItem(makeMenuAction(
+            lanSyncTitle,
+            action: #selector(menuAISyncLanAction),
+            target: target,
+            symbol: "arrow.left.arrow.right",
+            isEnabled: true
+        ))
+
+        submenu.addItem(.separator())
+        submenu.addItem(makeMenuAction(
+            L("AI 中心设置…"),
+            action: #selector(menuOpenAICenterSettings),
+            target: target,
+            symbol: "gearshape"
+        ))
+        return submenu
+    }
+
+    private static func buildDownloadsSubmenu(snapshot: ContextMenuSnapshot, target: AnyObject?) -> NSMenu {
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+
+        let statusText: String = {
+            switch snapshot.downloadEngineState {
+            case .aria2Running:
+                if snapshot.downloadActiveCount > 0 && snapshot.downloadSpeedBytesPerSec > 0 {
+                    return L("aria2 运行中 · ↓ %@/s · %ld 连接", CleanerByteFormatter.format(Int64(snapshot.downloadSpeedBytesPerSec)), max(1, snapshot.downloadActiveConnections))
+                }
+                return L("aria2 运行中")
+            case .aria2Starting:
+                return L("正在启动 aria2…")
+            case .nativeFallback:
+                return L("原生回退模式")
+            case .idleStandby:
+                return L("空闲待命")
+            case .engineError:
+                return L("引擎异常 · 已切回原生")
+            }
+        }()
+        let statusItem = NSMenuItem(title: statusText, action: nil, keyEquivalent: "")
+        statusItem.isEnabled = false
+        submenu.addItem(statusItem)
+
+        for item in snapshot.downloadActiveItems.prefix(2) {
+            let truncated = item.title.count > 20 ? String(item.title.prefix(19)) + "…" : item.title
+            let etaPart = item.etaText.map { " · \($0)" } ?? ""
+            let row = NSMenuItem(title: "  \(truncated) · \(item.progressPercent)%\(etaPart)", action: nil, keyEquivalent: "")
+            row.isEnabled = false
+            submenu.addItem(row)
+        }
+
+        submenu.addItem(.separator())
+        submenu.addItem(makeMenuAction(
+            L("打开下载中心…"),
+            action: #selector(menuOpenDownloadWorkbench),
+            target: target,
+            symbol: "arrow.down.circle"
+        ))
+        submenu.addItem(makeMenuAction(
+            L("新建下载…"),
+            action: #selector(menuOpenNewDownload),
+            target: target,
+            symbol: "plus.circle"
+        ))
+
+        submenu.addItem(.separator())
+        submenu.addItem(makeMenuAction(
+            L("暂停全部"),
+            action: #selector(menuPauseAllDownloads),
+            target: target,
+            symbol: "pause.circle",
+            isEnabled: snapshot.downloadActiveCount > 0
+        ))
+        submenu.addItem(makeMenuAction(
+            L("继续全部"),
+            action: #selector(menuResumeAllDownloads),
+            target: target,
+            symbol: "play.circle",
+            isEnabled: snapshot.downloadPausedCount > 0
+        ))
+        submenu.addItem(makeMenuAction(
+            L("限速模式（%ld MB/s）", snapshot.config.downloads.speedLimitMBps),
+            action: #selector(menuToggleDownloadSpeedLimit),
+            target: target,
+            symbol: "speedometer",
+            state: snapshot.config.downloads.speedLimitEnabled ? .on : .off
+        ))
+
+        submenu.addItem(.separator())
+        submenu.addItem(makeMenuAction(
+            L("下载工具设置…"),
+            action: #selector(menuOpenDownloadSettings),
+            target: target,
+            symbol: "gearshape"
+        ))
+        return submenu
+    }
+
     private static func appendSection(title: String?, items: [NSMenuItem], to menu: NSMenu) {
         guard !items.isEmpty else { return }
         if !menu.items.isEmpty {
@@ -1760,9 +2097,76 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
     }
     @objc private func menuOpenFileSearch() { openFileSearch() }
     @objc private func menuOpenTranslation() { openTranslation() }
+    @objc private func menuOpenVoiceInput() { openVoiceInput() }
+    @objc private func menuOpenAIWorkbench() {
+        guard configStore.config.aiCenter.enabled else { return }
+        MainActor.assumeIsolated { AIWorkbenchWindowController.shared.show(domain: .localModels, segment: nil) }
+    }
+    @objc private func menuOpenAIExplore() {
+        guard configStore.config.aiCenter.enabled else { return }
+        MainActor.assumeIsolated { AIWorkbenchWindowController.shared.show(domain: .localModels, segment: .explore) }
+    }
+    @objc private func menuStartManagedOllama() {
+        MainActor.assumeIsolated {
+            AIWorkbenchController.shared.ensureStarted()
+            Task { await AIWorkbenchController.shared.startOllama() }
+        }
+    }
+    @objc private func menuStopManagedOllama() {
+        MainActor.assumeIsolated {
+            _ = Task { await AIWorkbenchController.shared.stopOllama() }
+        }
+    }
+    @objc private func menuUnloadAllAIModels() {
+        MainActor.assumeIsolated {
+            _ = Task { await AIWorkbenchController.shared.unloadAllModels() }
+        }
+    }
+    @objc private func menuAISyncLanAction() {
+        MainActor.assumeIsolated {
+            let ctrl = AIWorkbenchController.shared
+            ctrl.ensureStarted()
+            if ctrl.syncStatus?.enabled == true {
+                Task { await ctrl.syncAllPeersNow() }
+            } else {
+                AIWorkbenchWindowController.shared.show(domain: .memoryAndSessions)
+                ctrl.isLanSyncSheetPresented = true
+            }
+        }
+    }
+    @objc private func menuOpenAICenterSettings() { openSettings(.aiCenter) }
+    @objc private func menuOpenDownloadWorkbench() {
+        guard configStore.config.downloads.enabled else { return }
+        MainActor.assumeIsolated { DownloadWorkbenchWindowController.shared.show() }
+    }
+    @objc private func menuOpenNewDownload() {
+        guard configStore.config.downloads.enabled else { return }
+        MainActor.assumeIsolated { DownloadWorkbenchWindowController.shared.show(openNewDownload: true) }
+    }
+    @objc private func menuPauseAllDownloads() {
+        MainActor.assumeIsolated {
+            _ = Task { await DownloadWorkbenchController.shared.pauseAll() }
+        }
+    }
+    @objc private func menuResumeAllDownloads() {
+        MainActor.assumeIsolated {
+            _ = Task { await DownloadWorkbenchController.shared.resumeAll() }
+        }
+    }
+    @objc private func menuToggleDownloadSpeedLimit() {
+        MainActor.assumeIsolated {
+            configStore.config.downloads.speedLimitEnabled.toggle()
+            DownloadWorkbenchController.shared.applyConfig(configStore.config.downloads)
+        }
+    }
+    @objc private func menuOpenDownloadSettings() { openSettings(.downloads) }
     @objc private func menuOpenCleaner() {
         guard configStore.config.cleaner.enabled else { return }
         MainActor.assumeIsolated { CleanerWindowController.shared.show() }
+    }
+    @objc private func menuOpenArchive() {
+        guard configStore.config.archive.enabled else { return }
+        MainActor.assumeIsolated { ArchiveWindowController.shared.show() }
     }
     @objc private func menuOpenActivityMonitor() {
         NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))

@@ -17,6 +17,7 @@ final class FrontAppTracker {
     let fileSearchPanelActive = Locked(false)
     let captureActive = Locked(false)
     let scrollingCaptureActive = Locked(false)
+    let voiceInputActive = Locked(false)
     /// 设置里正在录快捷键：键盘规则先停一下，录下用户实际按的键
     let recordingShortcut = Locked(false)
     /// 最近一次按键的键盘是哪种布局（Win 键发出 ⌘ 还是 ⌥）

@@ -38,7 +38,8 @@ struct PresentationModeSettingsView: View {
                         presentation.toggle()
                     }
                     .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    .controlSize(.regular)
+                    .frame(minHeight: 28)
                 }
 
                 SettingsCardDivider()

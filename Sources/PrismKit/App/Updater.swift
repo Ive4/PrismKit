@@ -21,6 +21,7 @@ final class Updater: ObservableObject, @unchecked Sendable {
     /// 比正在用的新的版本
     @Published private(set) var available: ReleaseInfo?
     @Published private(set) var activity = Activity.none
+    @Published private(set) var downloadSnapshot: SharedDownloadBadgeSnapshot?
     /// 最近一次手动检查或安装失败的原因，给用户看
     @Published private(set) var problem: String?
     /// 最近一次失败来自“检查更新”还是“下载安装”，决定“重试”按钮执行哪一步
@@ -276,11 +277,24 @@ final class Updater: ObservableObject, @unchecked Sendable {
                 let dmg = try await Self.fetchPackage(package) { url in
                     // 换一个地址，进度从头算
                     report(0)
-                    return try await Self.downloadFile(from: url, into: work, progress: report)
+                    return try await Self.downloadCandidate(
+                        from: url,
+                        into: work,
+                        expectedSize: package.size,
+                        expectedSHA256: package.sha256,
+                        progress: report,
+                        onSnapshot: { snapshot in
+                            DispatchQueue.main.async {
+                                guard let self, self.installToken == token else { return }
+                                self.downloadSnapshot = snapshot
+                            }
+                        }
+                    )
                 }
                 let me = self
                 let proceed = await MainActor.run { () -> Bool in
                     guard !Task.isCancelled, let me, me.installToken == token else { return false }
+                    me.downloadSnapshot = nil
                     me.activity = .installing
                     return true
                 }
@@ -303,7 +317,92 @@ final class Updater: ObservableObject, @unchecked Sendable {
         installToken = UUID()
         installTask?.cancel()
         installTask = nil
+        downloadSnapshot = nil
         activity = .none
+    }
+
+    /// Pre-flight HEAD check through Updater.session (with SessionDelegate) so any
+    /// https -> http downgrade or unsafe redirect is hard-rejected BEFORE aria2c sees the URL.
+    /// Returns nil only when HEAD is unsupported (405/501) so caller falls back to native downloadFile.
+    static func preflightHeadRedirectCheck(
+        url: URL,
+        session: URLSession = Updater.session
+    ) async throws -> URL? {
+        guard UpdateFeed.isWebURL(url) else { throw UpdateError.invalidResponse }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        req.httpMethod = "HEAD"
+        req.setValue("PrismKit/\(AppVersion.current)", forHTTPHeaderField: "User-Agent")
+        let (_, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw UpdateError.invalidResponse
+        }
+        // SessionDelegate rejects unsafe redirects by passing nil, leaving a 3xx response.
+        if (300..<400).contains(http.statusCode) {
+            if let loc = http.value(forHTTPHeaderField: "Location"),
+               let target = URL(string: loc, relativeTo: http.url ?? url)?.absoluteURL,
+               !allowedRedirect(from: http.url ?? url, to: target) {
+                throw UpdateError.invalidResponse
+            }
+            throw UpdateError.invalidResponse
+        }
+        if http.statusCode == 405 || http.statusCode == 501 {
+            return nil
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw UpdateError.server(http.statusCode)
+        }
+        let finalURL = http.url ?? url
+        guard allowedRedirect(from: url, to: finalURL) else {
+            throw UpdateError.invalidResponse
+        }
+        return finalURL
+    }
+
+    static func downloadCandidate(
+        from url: URL,
+        into directory: URL,
+        expectedSize: Int?,
+        expectedSHA256: String?,
+        engine: DownloadEngineService = .shared,
+        session: URLSession = Updater.session,
+        progress: (@Sendable (Double) -> Void)? = nil,
+        onSnapshot: (@Sendable (SharedDownloadBadgeSnapshot?) -> Void)? = nil
+    ) async throws -> (file: URL, status: Int) {
+        let resolvedURL = try await preflightHeadRedirectCheck(url: url, session: session)
+        if let resolvedURL, engine.canUseAria2() {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let dmg = directory.appendingPathComponent("\(UUID().uuidString).dmg")
+            do {
+                let req = EngineDownloadRequest(
+                    taskID: UUID(),
+                    uris: [resolvedURL],
+                    destinationURL: dmg,
+                    originKind: .appUpdate,
+                    expectedSize: Int64(expectedSize ?? 0),
+                    expectedSHA256: expectedSHA256,
+                    maxConnections: 4,
+                    minSplitSize: "5M",
+                    allowResume: false,
+                    allowSessionSave: false
+                )
+                let result = try await engine.downloadFile(req) { badge, _, _, _, _ in
+                    progress?(badge.progress)
+                    onSnapshot?(badge)
+                }
+                onSnapshot?(nil)
+                return (result.fileURL, result.httpStatus)
+            } catch is CancellationError {
+                onSnapshot?(nil)
+                try? FileManager.default.removeItem(at: dmg)
+                throw CancellationError()
+            } catch {
+                onSnapshot?(nil)
+                try? FileManager.default.removeItem(at: dmg)
+                Log.app.warning("aria2 update download failed; falling back to native URLSession: \(DownloadRedactor.redact(error.localizedDescription), privacy: .public)")
+            }
+        }
+        onSnapshot?(nil)
+        return try await downloadFile(from: url, into: directory, progress: progress)
     }
 
     /// 按顺序试每个地址（镜像在前，原始地址在后）：下载、状态码、大小和 SHA-256 都对才算数，返回下载好的文件。
@@ -433,6 +532,7 @@ final class Updater: ObservableObject, @unchecked Sendable {
             }
             Log.app.error("更新失败：\(error.localizedDescription, privacy: .public)")
             self.activity = .none
+            self.downloadSnapshot = nil
             self.installTask = nil
             self.lastCheckFailed = false
             self.problem = error.localizedDescription

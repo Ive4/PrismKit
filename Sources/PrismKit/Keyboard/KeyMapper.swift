@@ -25,6 +25,12 @@ enum SystemCommand: Equatable {
     case openSettings
     /// 全局打开系统清理工作台
     case openCleaner
+    /// 全局打开压缩与解压工作台
+    case openArchive
+    /// 全局打开 AI 工作台
+    case openAIWorkbench
+    /// 全局打开下载中心
+    case openDownloadWorkbench
     /// 全局切换默认麦克风静音
     case toggleMicrophoneMute
     /// 全局切换演示/会议模式
@@ -43,6 +49,11 @@ enum SystemCommand: Equatable {
     case toggleExternalMute(displayID: CGDirectDisplayID)
     /// 全局快捷短语自动展开
     case expandSnippet(itemID: UUID, triggerLength: Int)
+    /// 语音输入法控制
+    case voiceInputHoldStart
+    case voiceInputHoldEnd
+    case voiceInputToggle
+    case voiceInputCancel
 }
 
 /// 对一次按键的处理结果。
@@ -72,12 +83,21 @@ struct KeyContext {
     var presentationModeEnabled: Bool = true
     var cleanerEnabled: Bool = true
     var openCleanerShortcut: WinShortcut? = nil
+    var archiveEnabled: Bool = true
+    var openArchiveShortcut: WinShortcut? = nil
+    var aiCenterEnabled: Bool = true
+    var openAIWorkbenchShortcut: WinShortcut? = nil
+    var downloadsEnabled: Bool = true
+    var openDownloadWorkbenchShortcut: WinShortcut? = nil
     var searchPanelActive = false
     var recordingEnabled: Bool = true
     var recordingShortcut: WinShortcut? = nil
     var scrollCaptureEnabled: Bool = true
     var scrollCaptureShortcut: WinShortcut? = nil
     var colorPickerShortcut: WinShortcut? = nil
+    var voiceInputEnabled: Bool = true
+    var voiceInputTriggerMode: VoiceTriggerMode = .holdModifier
+    var voiceInputToggleShortcut: WinShortcut? = nil
 }
 
 /// 热键规则。只做判断，不碰系统事件，方便测试。
@@ -122,6 +142,12 @@ struct KeyMapper {
            recording == shortcut, shortcut.canBeGlobalHotkey(layout: config.layout) {
             return .command(.startRecording)
         }
+        if context.voiceInputEnabled,
+           context.voiceInputTriggerMode == .toggleShortcut,
+           let voiceToggle = context.voiceInputToggleShortcut,
+           voiceToggle == shortcut, voiceToggle.canBeGlobalHotkey(layout: config.layout) {
+            return .command(.voiceInputToggle)
+        }
         if context.clipboardEnabled {
             if let open = context.clipboardOpenShortcut {
                 if open == shortcut, open.canBeGlobalHotkey(layout: config.layout) {
@@ -142,6 +168,18 @@ struct KeyMapper {
         if context.cleanerEnabled, let openCleaner = context.openCleanerShortcut,
            openCleaner == shortcut, openCleaner.canBeGlobalHotkey(layout: config.layout) {
             return .command(.openCleaner)
+        }
+        if context.archiveEnabled, let openArchive = context.openArchiveShortcut,
+           openArchive == shortcut, openArchive.canBeGlobalHotkey(layout: config.layout) {
+            return .command(.openArchive)
+        }
+        if context.aiCenterEnabled, let openAI = context.openAIWorkbenchShortcut,
+           openAI == shortcut, openAI.canBeGlobalHotkey(layout: config.layout) {
+            return .command(.openAIWorkbench)
+        }
+        if context.downloadsEnabled, let openDL = context.openDownloadWorkbenchShortcut,
+           openDL == shortcut, openDL.canBeGlobalHotkey(layout: config.layout) {
+            return .command(.openDownloadWorkbench)
         }
         if let micMute = context.toggleMicMuteShortcut,
            micMute == shortcut, micMute.canBeGlobalHotkey(layout: config.layout) {

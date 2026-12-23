@@ -117,13 +117,30 @@ struct UpdateView: View {
         case .checking:
             EmptyView()
         case .downloading(let fraction):
-            HStack(spacing: 12) {
-                ProgressView(value: fraction)
-                Text(L("正在下载 %ld%%", Int((fraction * 100).rounded())))
-                    .font(.callout.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                Button(L("取消")) { updater.cancel() }
-                    .nativeButtonHover()
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 12) {
+                    ProgressView(value: fraction)
+                    Text(L("正在下载 %ld%%", Int((fraction * 100).rounded())))
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Button(L("取消")) { updater.cancel() }
+                        .nativeButtonHover()
+                        .controlSize(.regular)
+                        .frame(minHeight: 28)
+                }
+                let snapshot = updater.downloadSnapshot ?? SharedDownloadBadgeSnapshot(
+                    taskID: UUID(),
+                    engineKind: .nativeURLSession,
+                    connections: 1,
+                    bytesPerSec: 0,
+                    progress: fraction,
+                    resumable: false
+                )
+                SharedDownloadEngineCaption(snapshot: snapshot) { _ in
+                    DownloadWorkbenchWindowController.shared.show(
+                        selectedTaskID: updater.downloadSnapshot?.taskID
+                    )
+                }
             }
         case .installing:
             HStack(spacing: 12) {
@@ -155,35 +172,49 @@ struct UpdateView: View {
                 if updater.problem != nil {
                     Button(L("前往 GitHub 下载")) { updater.installManually() }
                         .nativeButtonHover()
+                        .controlSize(.regular)
+                        .frame(minHeight: 28)
                     Button(L("重试")) {
                         if updater.lastCheckFailed { updater.check(manual: true) } else { updater.install() }
                     }
                         .keyboardShortcut(.defaultAction)
                         .buttonStyle(.borderedProminent)
                         .nativeButtonHover()
+                        .controlSize(.regular)
+                        .frame(minHeight: 28)
                 } else {
                     Button(L("以后再说"), action: close)
                         .keyboardShortcut(.cancelAction)
                         .nativeButtonHover()
+                        .controlSize(.regular)
+                        .frame(minHeight: 28)
                     Button(L("立即更新")) { updater.install() }
                         .keyboardShortcut(.defaultAction)
                         .buttonStyle(.borderedProminent)
                         .nativeButtonHover()
+                        .controlSize(.regular)
+                        .frame(minHeight: 28)
                 }
             } else if updater.problem != nil {
                 Spacer()
                 Button(L("前往 GitHub 下载")) { updater.installManually() }
                     .nativeButtonHover()
+                    .controlSize(.regular)
+                    .frame(minHeight: 28)
                 Button(L("重试")) { updater.check(manual: true) }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
                     .nativeButtonHover()
+                    .controlSize(.regular)
+                    .frame(minHeight: 28)
             } else {
                 Spacer()
                 Button(L("好"), action: close)
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
                     .nativeButtonHover()
+                    .controlSize(.regular)
+                    .frame(minHeight: 28)
             }
         }
     }

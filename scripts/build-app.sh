@@ -54,21 +54,82 @@ for lang in en zh-Hans; do
     cp -R "$ROOT/Resources/$lang.lproj" "$APP/Contents/Resources/$lang.lproj"
 done
 
+# 编译并内嵌访达右键扩展 (FinderSync Extension)
+EXT_SRC="$ROOT/Sources/PrismKitFinderSync/FinderSyncExtension.swift"
+EXT_PLIST="$ROOT/Sources/PrismKitFinderSync/Info.plist"
+EXT_ENT="$ROOT/Sources/PrismKitFinderSync/Entitlements.plist"
+EXT_APP="$APP/Contents/PlugIns/PrismKitFinderSync.appex"
+mkdir -p "$EXT_APP/Contents/MacOS" "$EXT_APP/Contents/Resources"
+cp "$EXT_PLIST" "$EXT_APP/Contents/Info.plist"
+cp "$ROOT/Resources/AppIcon.icns" "$EXT_APP/Contents/Resources/AppIcon.icns"
+
+SDK_PATH="$(xcrun --show-sdk-path)"
+build_finder_ext() {
+    local arch="$1"
+    local out="$2"
+    local opt_flag="-O"
+    if [[ "$CONFIGURATION" == "debug" ]]; then
+        opt_flag="-Onone"
+    fi
+    xcrun swiftc -parse-as-library -application-extension "$opt_flag" \
+        -module-name PrismKitFinderSync \
+        -target "${arch}-apple-macos14.0" \
+        -sdk "$SDK_PATH" \
+        -framework AppKit -framework FinderSync -framework Foundation \
+        -Xlinker -e -Xlinker _NSExtensionMain \
+        "$EXT_SRC" -o "$out"
+}
+
+if [[ "${UNIVERSAL:-}" == "1" ]]; then
+    EXT_ARM="$ROOT/.build/finder-ext-arm64"
+    EXT_X86="$ROOT/.build/finder-ext-x86_64"
+    build_finder_ext "arm64" "$EXT_ARM"
+    build_finder_ext "x86_64" "$EXT_X86"
+    lipo -create "$EXT_ARM" "$EXT_X86" -output "$EXT_APP/Contents/MacOS/PrismKitFinderSync"
+    rm -f "$EXT_ARM" "$EXT_X86"
+else
+    build_finder_ext "$(uname -m)" "$EXT_APP/Contents/MacOS/PrismKitFinderSync"
+fi
+
+# 可选随包内嵌 prism-ai Rust Sidecar（无 Rust/Cargo 环境自动跳过，确保纯 swift build 正常通过）
+AI_SIDECAR_SRC="${PRISMKIT_AI_SIDECAR:-$ROOT/../prism-ai/target/release/prism-ai}"
+AI_HELPER_DST=""
+if [[ -f "$AI_SIDECAR_SRC" && -x "$AI_SIDECAR_SRC" ]]; then
+    mkdir -p "$APP/Contents/Helpers"
+    AI_HELPER_DST="$APP/Contents/Helpers/prism-ai"
+    cp "$AI_SIDECAR_SRC" "$AI_HELPER_DST"
+    chmod 755 "$AI_HELPER_DST"
+    echo "已内嵌 AI Sidecar：$AI_HELPER_DST"
+fi
+
 IDENTITIES="$(security find-identity -p codesigning "$KEYCHAIN" 2>/dev/null || true)"
 if [[ -f "$KEYCHAIN" ]] && grep -qF "$IDENTITY" <<< "$IDENTITIES"; then
     security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+    # Inside-Out 逐层签名：Helpers -> PlugIns -> 主 .app
+    if [[ -n "$AI_HELPER_DST" ]]; then
+        codesign --force --sign "$IDENTITY" --keychain "$KEYCHAIN" --timestamp=none --options runtime "$AI_HELPER_DST"
+    fi
+    codesign --force --sign "$IDENTITY" --keychain "$KEYCHAIN" --timestamp=none --entitlements "$EXT_ENT" "$EXT_APP"
     codesign --force --sign "$IDENTITY" --keychain "$KEYCHAIN" --timestamp=none "$APP"
 else
     echo "警告：没有找到开发证书，改用临时签名。这样每次重新编译后都要重新授权。" >&2
     echo "      运行一次 scripts/dev-cert.sh 可以解决。" >&2
+    if [[ -n "$AI_HELPER_DST" ]]; then
+        codesign --force --sign - "$AI_HELPER_DST"
+    fi
+    codesign --force --sign - --entitlements "$EXT_ENT" "$EXT_APP"
     codesign --force --sign - "$APP"
 fi
+if [[ -n "$AI_HELPER_DST" ]]; then
+    codesign --verify --strict "$AI_HELPER_DST"
+fi
+codesign --verify --strict "$EXT_APP"
 codesign --verify --strict "$APP"
 echo "已生成：$APP"
 
 if [[ "${1:-}" == "--install" ]]; then
     # 改名前的进程叫 MacShun / WinShun、装在 Mac顺.app / Win顺.app，一并退出、删掉
-    for process in PrismKit MacShun WinShun; do
+    for process in PrismKitFinderSync PrismKit MacShun WinShun; do
         if pgrep -x "$process" >/dev/null; then
             # 程序收到终止信号后会正常退出，把系统状态恢复原样
             pkill -TERM -x "$process" || true
@@ -77,6 +138,10 @@ if [[ "${1:-}" == "--install" ]]; then
     done
     rm -rf "$INSTALLED" "/Applications/Mac顺.app" "/Applications/Win顺.app"
     ditto "$APP" "$INSTALLED"
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$INSTALLED" >/dev/null 2>&1 || true
+    /System/Library/CoreServices/pbs -flush >/dev/null 2>&1 || true
+    pluginkit -a "$INSTALLED/Contents/PlugIns/PrismKitFinderSync.appex" >/dev/null 2>&1 || true
+    pluginkit -e use -i "io.github.lingcore.winshun.FinderSync" >/dev/null 2>&1 || true
     open "$INSTALLED"
     echo "已安装并启动：$INSTALLED"
 fi

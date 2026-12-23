@@ -131,8 +131,9 @@ struct ClipboardSettingsView: View {
                     Button(L("打开手机互传…")) {
                         NotificationCenter.default.post(name: .openPhoneShare, object: nil)
                     }
-                    .controlSize(.small)
                     .nativeButtonHover()
+                    .controlSize(.regular)
+                    .frame(minHeight: 28)
                 }
             }
         }

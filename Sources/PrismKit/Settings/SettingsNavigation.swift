@@ -3,7 +3,7 @@
 import AppKit
 import SwiftUI
 
-/// 侧栏功能分组，按使用场景归纳 15 个设置页。
+/// 侧栏功能分组，按使用场景归纳 20 个设置页。
 enum SettingsGroup: String, CaseIterable, Identifiable {
     case efficiency
     case devices
@@ -21,7 +21,7 @@ enum SettingsGroup: String, CaseIterable, Identifiable {
 
     var tabs: [SettingsTab] {
         switch self {
-        case .efficiency: [.capture, .recording, .clipboard, .fileSearch, .translation, .inputSource]
+        case .efficiency: [.capture, .recording, .clipboard, .fileSearch, .translation, .archive, .inputSource, .voiceInput, .aiCenter, .downloads]
         case .devices: [.display, .microphone, .performance, .battery, .statusTrio]
         case .system: [.cleaner, .keepAwake, .presentationMode, .quitGuard, .general]
         }
@@ -44,7 +44,7 @@ enum ClipboardSettingsSection: String, CaseIterable, Identifiable {
 }
 
 enum SettingsTab: Hashable, CaseIterable, Identifiable {
-    case capture, recording, clipboard, fileSearch, translation, inputSource
+    case capture, recording, clipboard, fileSearch, translation, archive, inputSource, voiceInput, aiCenter, downloads
     case display, microphone, performance, battery, statusTrio
     case cleaner, keepAwake, presentationMode, quitGuard, general
 
@@ -52,14 +52,14 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
 
     /// 侧栏中的设置页（与分组顺序一致）。
     static let settings: [SettingsTab] = [
-        .capture, .recording, .clipboard, .fileSearch, .translation, .inputSource,
+        .capture, .recording, .clipboard, .fileSearch, .translation, .archive, .inputSource, .voiceInput, .aiCenter, .downloads,
         .display, .microphone, .performance, .battery, .statusTrio,
         .cleaner, .keepAwake, .presentationMode, .quitGuard, .general,
     ]
 
     var group: SettingsGroup {
         switch self {
-        case .capture, .recording, .clipboard, .fileSearch, .translation, .inputSource: .efficiency
+        case .capture, .recording, .clipboard, .fileSearch, .translation, .archive, .inputSource, .voiceInput, .aiCenter, .downloads: .efficiency
         case .display, .microphone, .performance, .battery, .statusTrio: .devices
         case .cleaner, .keepAwake, .presentationMode, .quitGuard, .general: .system
         }
@@ -73,13 +73,17 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
         case .clipboard: L("剪贴板")
         case .fileSearch: L("文件搜索")
         case .translation: L("翻译")
+        case .archive: L("压缩与解压")
         case .inputSource: L("输入法")
+        case .voiceInput: L("语音输入")
+        case .aiCenter: L("AI 中心")
+        case .downloads: L("下载工具")
         case .display: L("显示器")
         case .microphone: L("麦克风")
         case .performance: L("监控")
         case .battery: L("电池与充电")
         case .statusTrio: L("状态三合一")
-        case .cleaner: L("系统清理")
+        case .cleaner: L("清理与升级")
         case .keepAwake: L("防休眠")
         case .presentationMode: L("演示模式")
         case .quitGuard: L("防误触")
@@ -95,13 +99,17 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
         case .clipboard: L("剪贴板历史")
         case .fileSearch: L("文件搜索")
         case .translation: L("翻译")
+        case .archive: L("压缩与解压工作台")
         case .inputSource: L("输入法")
+        case .voiceInput: L("语音输入")
+        case .aiCenter: L("AI 中心")
+        case .downloads: L("下载工具与共享引擎")
         case .display: L("显示器")
         case .microphone: L("麦克风")
         case .performance: L("监控")
         case .battery: L("电池与充电管理")
         case .statusTrio: L("状态三合一")
-        case .cleaner: L("系统清理")
+        case .cleaner: L("清理与升级")
         case .keepAwake: L("防休眠")
         case .presentationMode: L("演示/会议模式")
         case .quitGuard: L("防误触退出")
@@ -116,13 +124,17 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
         case .clipboard: "doc.on.clipboard.fill"
         case .fileSearch: "doc.text.magnifyingglass"
         case .translation: "character.book.closed.fill"
+        case .archive: "doc.zipper"
         case .inputSource: "character.cursor.ibeam"
+        case .voiceInput: "waveform.and.mic"
+        case .aiCenter: "cpu.fill"
+        case .downloads: "arrow.down.circle.fill"
         case .display: "display"
         case .microphone: "mic.fill"
         case .performance: "gauge.with.dots.needle.50percent"
         case .battery: "battery.100percent.bolt"
         case .statusTrio: "switch.2"
-        case .cleaner: "bubbles.and.sparkles"
+        case .cleaner: "sparkles.rectangle.stack.fill"
         case .keepAwake: "cup.and.saucer.fill"
         case .presentationMode: "person.wave.2.fill"
         case .quitGuard: "hand.raised.fill"
@@ -137,7 +149,11 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
         case .clipboard: .orange
         case .fileSearch: .green
         case .translation: .indigo
+        case .archive: .indigo
         case .inputSource: .pink
+        case .voiceInput: .teal
+        case .aiCenter: .purple
+        case .downloads: .cyan
         case .display: .teal
         case .microphone: .red
         case .performance: .cyan
@@ -168,7 +184,11 @@ enum GlobalShortcutSlot: Hashable {
     case toggleMicMute
     case togglePresentationMode
     case openCleaner
+    case openArchive
     case openSettings
+    case voiceInputToggle
+    case openAIWorkbench
+    case openDownloadWorkbench
 }
 
 extension AppConfig {
@@ -189,7 +209,11 @@ extension AppConfig {
             (.toggleMicMute, enhancements.toggleMicMuteShortcut),
             (.togglePresentationMode, enhancements.togglePresentationModeShortcut),
             (.openCleaner, cleaner.openShortcut),
+            (.openArchive, archive.openShortcut),
             (.openSettings, general.openSettingsShortcut),
+            (.voiceInputToggle, voiceInput.toggleShortcut),
+            (.openAIWorkbench, aiCenter.openShortcut),
+            (.openDownloadWorkbench, downloads.openShortcut),
         ]
         return entries.compactMap { $0.0 == slot ? nil : $0.1 }
     }

@@ -170,6 +170,7 @@ struct HoverLinkStyle: ButtonStyle {
                 .foregroundStyle(ifGiven: color)
                 .underline(hovering)
                 .opacity(configuration.isPressed ? 0.6 : 1)
+                .padding(.vertical, 2)
                 .contentShape(Rectangle())
                 .linkCursor()
         }
@@ -180,16 +181,67 @@ extension ButtonStyle where Self == HoverLinkStyle {
     static var hoverLink: Self { HoverLinkStyle() }
 }
 
-/// 只有图标的按钮（列表里的 ⊖ 移除）：平时灰色，鼠标停在上面变成 color
+/// 只有图标的按钮（列表里的 ⊖ 移除）：平时灰色，鼠标停在上面出现柔和圆角底板并变成 color
 struct HoverIconStyle: ButtonStyle {
     var color: Color = .primary
+    var size: PrismIconButtonSize? = nil
+    var cornerRadius: CGFloat? = nil
+    var showHoverBackdrop = true
 
     func makeBody(configuration: Configuration) -> some View {
+        HoverIconBody(
+            configuration: configuration,
+            color: color,
+            size: size,
+            cornerRadius: cornerRadius,
+            showHoverBackdrop: showHoverBackdrop
+        )
+    }
+}
+
+private struct HoverIconBody: View {
+    let configuration: ButtonStyleConfiguration
+    let color: Color
+    let size: PrismIconButtonSize?
+    let cornerRadius: CGFloat?
+    let showHoverBackdrop: Bool
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let radius = cornerRadius ?? size?.cornerRadius ?? 7
+        let isSemanticColor = color != .primary && color != .secondary
         HoverReader { hovering in
+            let backdrop: Color = {
+                guard showHoverBackdrop && hovering else { return .clear }
+                if isSemanticColor {
+                    return color.opacity(isDark ? 0.22 : 0.14)
+                }
+                return Color.primary.opacity(isDark ? 0.11 : 0.075)
+            }()
             configuration.label
+                .modifier(OptionalSquareFrameModifier(size: size?.hitSize))
                 .foregroundStyle(hovering ? AnyShapeStyle(color) : AnyShapeStyle(.secondary))
-                .opacity(configuration.isPressed ? 0.6 : 1)
+                .background(
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .fill(backdrop)
+                )
+                .opacity(isEnabled ? (configuration.isPressed ? 0.65 : 1.0) : 0.42)
+                .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
                 .contentShape(Rectangle())
+        }
+    }
+}
+
+private struct OptionalSquareFrameModifier: ViewModifier {
+    let size: CGFloat?
+
+    func body(content: Content) -> some View {
+        if let size {
+            content.frame(width: size, height: size)
+        } else {
+            content
         }
     }
 }
@@ -220,7 +272,7 @@ private struct HoverTint<S: Shape>: ViewModifier {
 }
 
 /// 系统样式的按钮（“添加应用…”“一键授权”）本身没有悬停效果，盖一层和 HoverTintStyle 一样的颜色。
-/// 形状照 macOS 26 起的按钮量的：按钮的大小正好是底板，普通的圆角 6，小号 5，大号是胶囊
+/// 形状照 macOS 26 起的按钮量的：按钮的大小正好是底板，普通的圆角 6，小号 5，大号统一为 8pt 连续圆角矩形（匹配 .buttonBorderShape(.roundedRectangle(radius: 8))）
 private struct NativeButtonHover: ViewModifier {
     @Environment(\.controlSize) private var controlSize
 
@@ -232,7 +284,7 @@ private struct NativeButtonHover: ViewModifier {
         switch controlSize {
         case .mini: AnyShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
         case .small: AnyShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-        case .large, .extraLarge: AnyShape(Capsule())
+        case .large, .extraLarge: AnyShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         default: AnyShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
     }

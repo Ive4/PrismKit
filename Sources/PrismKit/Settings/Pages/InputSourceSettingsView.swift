@@ -95,8 +95,9 @@ struct InputSourceSettingsView: View {
                                 inputSwitcher.clearRemembered()
                                 ui.show(L("已清除各应用的输入法记忆"))
                             }
-                            .controlSize(.small)
                             .nativeButtonHover()
+                            .controlSize(.regular)
+                            .frame(minHeight: 28)
                         }
                     }
                 }
@@ -118,8 +119,9 @@ struct InputSourceSettingsView: View {
                     Button(L("添加应用…")) {
                         chooseAppForInputRule()
                     }
-                    .controlSize(.small)
                     .nativeButtonHover()
+                    .controlSize(.regular)
+                    .frame(minHeight: 28)
                     .disabled(inputSwitcher.availableSources.isEmpty)
                 }
 
@@ -199,9 +201,10 @@ struct InputSourceSettingsView: View {
                 config.appInputSourceRules.removeValue(forKey: bundleID)
             } label: {
                 Image(systemName: "minus.circle.fill")
-                    .font(.body)
+                    .font(.system(size: 13, weight: .medium))
+                    .frame(width: 28, height: 28)
             }
-            .buttonStyle(HoverIconStyle(color: .red))
+            .buttonStyle(HoverIconStyle(color: .red, size: .row))
             .help(L("移除规则"))
         }
         .padding(.horizontal, 14)

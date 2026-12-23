@@ -117,49 +117,7 @@ private struct StatusTrioContentHeightKey: PreferenceKey {
     }
 }
 
-private struct TrioPalette {
-    let isDark: Bool
-
-    init(_ colorScheme: ColorScheme) {
-        self.isDark = colorScheme == .dark
-    }
-
-    var primaryText: Color {
-        isDark ? Color.white.opacity(0.95) : Color.black.opacity(0.88)
-    }
-
-    var secondaryText: Color {
-        isDark ? Color.white.opacity(0.72) : Color.black.opacity(0.58)
-    }
-
-    var tertiaryText: Color {
-        isDark ? Color.white.opacity(0.54) : Color.black.opacity(0.45)
-    }
-
-    var dividerColor: Color {
-        isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.09)
-    }
-
-    var trackFill: Color {
-        isDark ? Color.white.opacity(0.13) : Color.black.opacity(0.08)
-    }
-
-    var subTileFill: Color {
-        isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.045)
-    }
-
-    var rowHoverFill: Color {
-        isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.06)
-    }
-
-    var controlGlassTint: Color? {
-        isDark ? Color.white.opacity(0.10) : nil
-    }
-
-    var toastTint: Color {
-        isDark ? Color.black.opacity(0.32) : Color.white.opacity(0.58)
-    }
-}
+private typealias TrioPalette = PrismPopoverPalette
 
 private struct TrioCardModifier: ViewModifier {
     var cornerRadius: CGFloat = 14
@@ -184,39 +142,6 @@ private struct TrioCardModifier: ViewModifier {
                 )
                 .allowsHitTesting(false)
             )
-    }
-}
-
-private struct TrioGlassPillModifier: ViewModifier {
-    var tint: Color? = nil
-    var interactive = true
-    @Environment(\.colorScheme) private var colorScheme
-
-    func body(content: Content) -> some View {
-        if #available(macOS 26.0, *), ScreenshotRenderMode.shouldUseLiquidGlass {
-            var glass: Glass = .regular
-            if let tint { glass = glass.tint(tint) }
-            if interactive { glass = glass.interactive() }
-            return AnyView(content.glassEffect(glass, in: Capsule()))
-        } else {
-            let isDark = colorScheme == .dark
-            return AnyView(
-                content
-                    .background(Capsule().fill(.ultraThinMaterial))
-                    .overlay {
-                        if let tint {
-                            Capsule().fill(tint).allowsHitTesting(false)
-                        }
-                    }
-                    .overlay(
-                        Capsule().strokeBorder(
-                            Color.white.opacity(isDark ? 0.20 : 0.65),
-                            lineWidth: 0.75
-                        )
-                        .allowsHitTesting(false)
-                    )
-            )
-        }
     }
 }
 
@@ -293,7 +218,7 @@ struct StatusTrioPopoverView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
-                .modifier(TrioGlassPillModifier(tint: palette.toastTint, interactive: false))
+                .modifier(PrismGlassSurfaceModifier(shape: Capsule(), tint: palette.toastTint, interactive: false))
                 .padding(.horizontal, 14)
                 .padding(.bottom, 10)
                 .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
@@ -348,11 +273,11 @@ struct StatusTrioPopoverView: View {
     private func headerButton(symbol: String, help: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 11.5, weight: .semibold))
+                .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(palette.primaryText)
-                .frame(width: 26, height: 26)
+                .frame(width: 28, height: 28)
                 .contentShape(Circle())
-                .modifier(TrioGlassPillModifier(tint: palette.controlGlassTint, interactive: true))
+                .modifier(PrismGlassSurfaceModifier(shape: Circle(), tint: palette.controlGlassTint, interactive: true))
         }
         .buttonStyle(.plain)
         .help(help)
@@ -372,6 +297,7 @@ struct StatusTrioPopoverView: View {
                 onOpenSettings(.statusTrio)
             }
             .buttonStyle(.borderedProminent)
+            .nativeButtonHover()
             .controlSize(.small)
         }
         .frame(maxWidth: .infinity)
@@ -433,7 +359,7 @@ struct StatusTrioPopoverView: View {
                     Image(systemName: symbol)
                         .font(.system(size: 12))
                         .foregroundStyle(audio.isOutputMuted ? Color.orange : palette.secondaryText)
-                        .frame(width: 22, height: 22)
+                        .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -626,7 +552,7 @@ struct StatusTrioPopoverView: View {
                     ))
                     .labelsHidden()
                     .toggleStyle(.switch)
-                    .controlSize(.mini)
+                    .controlSize(.small)
                     .disabled(net.isTogglingPower)
                     .accessibilityLabel(L("Wi-Fi 开关"))
                 }
@@ -657,23 +583,18 @@ struct StatusTrioPopoverView: View {
             if net.ipv4Address != nil || net.bandLabel != nil || net.transmitRateMbps != nil {
                 HStack(spacing: 6) {
                     if let ip = net.ipv4Address {
-                        Button {
+                        PrismChipButton(
+                            title: ip,
+                            symbol: model.copiedTextID == "wifi.ip" ? "checkmark" : "doc.on.doc",
+                            size: .compact,
+                            tint: model.copiedTextID == "wifi.ip" ? .green : .secondary,
+                            textColor: model.copiedTextID == "wifi.ip" ? PrismContrastColor.success(colorScheme) : palette.primaryText,
+                            isSelected: model.copiedTextID == "wifi.ip",
+                            monospacedDigits: true,
+                            helpText: L("点击复制本机 IP")
+                        ) {
                             model.markCopied("wifi.ip", value: ip)
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text(ip)
-                                    .font(.system(size: 10.5))
-                                    .monospacedDigit()
-                                Image(systemName: model.copiedTextID == "wifi.ip" ? "checkmark" : "doc.on.doc")
-                                    .font(.system(size: 9))
-                                    .foregroundStyle(model.copiedTextID == "wifi.ip" ? Color.green : palette.secondaryText)
-                            }
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(palette.subTileFill, in: Capsule())
                         }
-                        .buttonStyle(.plain)
-                        .help(L("点击复制本机 IP"))
                     }
                     if let band = net.bandLabel {
                         metaChip(band)
@@ -857,6 +778,7 @@ struct StatusTrioPopoverView: View {
                                         submitPasswordConnect(for: item)
                                     }
                                     .buttonStyle(.borderedProminent)
+                                    .nativeButtonHover()
                                     .controlSize(.small)
                                     .disabled(model.passwordInput.isEmpty || net.connectingNetworkID != nil)
 
@@ -864,6 +786,7 @@ struct StatusTrioPopoverView: View {
                                         model.cancelPasswordPrompt()
                                     }
                                     .buttonStyle(.bordered)
+                                    .nativeButtonHover()
                                     .controlSize(.small)
                                 }
                                 if let pwErr = model.passwordError {

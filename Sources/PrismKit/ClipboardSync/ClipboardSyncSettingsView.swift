@@ -186,8 +186,9 @@ struct ClipboardSyncSettingsSections: View {
             Button(sync.isPaused ? L("恢复共享") : L("暂停共享")) {
                 sync.togglePause()
             }
-            .controlSize(.small)
             .nativeButtonHover()
+            .controlSize(.regular)
+            .frame(minHeight: 28)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -219,8 +220,9 @@ struct ClipboardSyncSettingsSections: View {
                     onCopyInviteCode(code)
                     ui.show(L("已复制邀请码，在另一台电脑的 Win顺 或 PrismKit 粘贴连接即可"))
                 }
-                .controlSize(.small)
                 .nativeButtonHover()
+                .controlSize(.regular)
+                .frame(minHeight: 28)
             }
         }
         .padding(.horizontal, 14)
@@ -326,8 +328,9 @@ struct ClipboardSyncSettingsSections: View {
             Button(L("移除"), role: .destructive) {
                 confirmRemovePeer(peer)
             }
-            .controlSize(.small)
             .nativeButtonHover()
+            .controlSize(.regular)
+            .frame(minHeight: 28)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
@@ -350,8 +353,9 @@ struct ClipboardSyncSettingsSections: View {
             Button(L("连接")) {
                 startConnectOrPair(endpoint: peer.endpoint, label: peer.deviceName)
             }
-            .controlSize(.small)
             .nativeButtonHover()
+            .controlSize(.regular)
+            .frame(minHeight: 28)
             .disabled(sync.activePairing != nil)
         }
         .padding(.horizontal, 14)
@@ -384,15 +388,17 @@ struct ClipboardSyncSettingsSections: View {
                         onCopyInviteCode(address)
                         ui.show(L("已复制本机地址 %@", address))
                     }
-                    .controlSize(.small)
                     .nativeButtonHover()
+                    .controlSize(.regular)
+                    .frame(minHeight: 28)
                 }
                 Button(L("重新扫描")) {
                     sync.refreshDiscoveryAndReconnect()
                     ui.show(L("已重新扫描局域网并尝试重连设备"))
                 }
-                .controlSize(.small)
                 .nativeButtonHover()
+                .controlSize(.regular)
+                .frame(minHeight: 28)
             }
         }
 
@@ -417,8 +423,9 @@ struct ClipboardSyncSettingsSections: View {
                 HStack(spacing: 8) {
                     if sync.isPairingWindowOpen {
                         Button(L("关闭临时配对窗口")) { sync.closePairingWindow() }
-                            .controlSize(.small)
                             .nativeButtonHover()
+                            .controlSize(.regular)
+                            .frame(minHeight: 28)
                         Text(L("2 分钟内允许新设备发起配对…"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -427,8 +434,9 @@ struct ClipboardSyncSettingsSections: View {
                             sync.openPairingWindow()
                             ui.show(L("已临时开放配对 2 分钟"))
                         }
-                        .controlSize(.small)
                         .nativeButtonHover()
+                        .controlSize(.regular)
+                        .frame(minHeight: 28)
                     }
                     Spacer(minLength: 0)
                 }
@@ -471,13 +479,15 @@ struct ClipboardSyncSettingsSections: View {
                                 testManualPeer(ep)
                             }
                         }
-                        .controlSize(.small)
                         .nativeButtonHover()
+                        .controlSize(.regular)
+                        .frame(minHeight: 28)
                         Button(L("移除")) {
                             config.manualPeers.removeAll { $0 == addr }
                         }
-                        .controlSize(.small)
                         .nativeButtonHover()
+                        .controlSize(.regular)
+                        .frame(minHeight: 28)
                     }
                 }
             }
@@ -497,14 +507,16 @@ struct ClipboardSyncSettingsSections: View {
                     try? sync.cacheManager.ensureRootDirectory()
                     NSWorkspace.shared.activateFileViewerSelecting([sync.cacheManager.rootDirectory])
                 }
-                .controlSize(.small)
                 .nativeButtonHover()
+                .controlSize(.regular)
+                .frame(minHeight: 28)
                 Button(L("清空缓存")) {
                     sync.clearCache()
                     ui.show(L("已清空接收文件缓存"))
                 }
-                .controlSize(.small)
                 .nativeButtonHover()
+                .controlSize(.regular)
+                .frame(minHeight: 28)
                 .disabled(sync.cacheBytes == 0)
             }
         }
@@ -516,8 +528,9 @@ struct ClipboardSyncSettingsSections: View {
             Button(L("重置群组密钥…"), role: .destructive) {
                 confirmResetGroup()
             }
-            .controlSize(.small)
             .nativeButtonHover()
+            .controlSize(.regular)
+            .frame(minHeight: 28)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)

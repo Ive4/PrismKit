@@ -51,6 +51,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return controller
     }
 
+    @MainActor private func ensureVoiceInput() -> VoiceInputController {
+        let voice = VoiceInputController.shared
+        voice.onOpenSettings = { [weak self] in
+            self?.refreshPermissionsNow()
+            self?.settingsWindow.show(tab: .voiceInput)
+        }
+        voice.onNotifyClipboardOwnWrite = { [weak self] in
+            self?._clipboard?.noteExternalOwnPasteboardWrite()
+        }
+        return voice
+    }
+
     @MainActor private func ensureFileSearch() -> FileSearchController {
         if let existing = _fileSearch { return existing }
         let controller = FileSearchController(configStore: configStore)
@@ -105,6 +117,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             openCleaner: { [weak self] in
                 guard self?.configStore.config.cleaner.enabled == true else { return }
                 CleanerWindowController.shared.show()
+            },
+            openAppUpdate: { [weak self] in
+                guard self?.configStore.config.cleaner.enabled == true else { return }
+                CleanerWindowController.shared.show(section: .module(.appUpdate))
+            },
+            openArchiveWorkbench: { [weak self] in
+                guard self?.configStore.config.archive.enabled == true else { return }
+                ArchiveWindowController.shared.show()
             },
             startScrollCapture: { [weak self] in
                 guard let self,
@@ -304,6 +324,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self?.ensureTranslation().show()
                 }
             },
+            openVoiceInput: { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.configStore.config.voiceInput.enabled else { return }
+                    self._clipboard?.hide()
+                    self.ensureVoiceInput().handleToggle()
+                }
+            },
             capture: { [weak self] mode in
                 MainActor.assumeIsolated {
                     guard let self, self.isCaptureModeEnabled(mode) else { return }
@@ -421,6 +448,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         })
 
         applyConfig(configStore.config)
+        NSApp.servicesProvider = PrismKitServicesProvider.shared
+        NSUpdateDynamicServices()
+        ArchiveWindowController.shared.onOpenSettings = { [weak self] in
+            MainActor.assumeIsolated {
+                self?.refreshPermissionsNow()
+                self?.settingsWindow.show(tab: .archive)
+            }
+        }
+        AIWorkbenchWindowController.shared.onOpenSettings = { [weak self] in
+            MainActor.assumeIsolated {
+                self?.refreshPermissionsNow()
+                self?.settingsWindow.show(tab: .aiCenter)
+            }
+        }
+        DownloadWorkbenchWindowController.shared.onOpenSettings = { [weak self] item in
+            MainActor.assumeIsolated {
+                self?.refreshPermissionsNow()
+                if let item {
+                    self?.settingsWindow.show(tab: .downloads, reveal: item)
+                } else {
+                    self?.settingsWindow.show(tab: .downloads)
+                }
+            }
+        }
         startEventTapsIfPossible()
 
         if GuideTest.isRequested {
@@ -450,6 +501,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // 匿名装机报告（自测和授权引导测试已经在上面返回了）
         InstallReport.start()
+
+        if configStore.config.voiceInput.enabled && configStore.config.voiceInput.prewarmModelOnLaunch {
+            ensureVoiceInput().scheduleIdleWarmupIfNeeded(delaySeconds: 3.5)
+        }
 
         let clipboardNeedsSetup = configStore.config.clipboard.enabled && state.pasteboardAccess != .allowed
         if !state.allGood || clipboardNeedsSetup {
@@ -496,6 +551,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         SpotlightContentSearch.shared.cancelAll()
         ContentExtractor.terminateAllHelpers()
         if CleanerController.isInstantiated { CleanerController.shared.cancelAll() }
+        if AppUpdateController.isInstantiated { AppUpdateController.shared.cancelAll() }
+        if ArchiveController.isInstantiated {
+            MainActor.assumeIsolated {
+                ArchiveController.shared.cancelAllTasks()
+                ArchiveController.shared.detachAllDMGsSync()
+                ArchiveController.shared.cleanupAllPreviewCaches()
+            }
+        }
+        MainActor.assumeIsolated {
+            if VoiceInputController.isInstantiated {
+                VoiceInputController.shared.shutdown()
+            }
+            if DownloadWorkbenchController.isInstantiated {
+                DownloadWorkbenchController.shared.shutdownSync()
+            } else if DownloadEngineService.isInstantiated {
+                DownloadEngineService.shared.shutdownSync()
+            }
+            if AIWorkbenchController.isInstantiated {
+                AIWorkbenchController.shared.shutdownSync()
+            }
+        }
         _clipboard?.stopSync()
         ClipboardFileExport.cleanDragCache()
         if !SelfTest.isRequested { _clipboard?.store.saveNow() }
@@ -506,6 +582,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshPermissionsNow()
         settingsWindow.show()
         return true
+    }
+
+    /// 响应访达双击关联压缩包/DMG、「打开方式」传入的文件路径，或 FinderSync 扩展发来的 `prismkit://` 指令。
+    func application(_ sender: NSApplication, open urls: [URL]) {
+        guard configStore.config.archive.enabled else { return }
+        MainActor.assumeIsolated {
+            let dmgBehavior = configStore.config.archive.dmgOpenBehavior
+            var fileURLs: [URL] = []
+            for url in urls {
+                if let action = ArchiveActionURLParser.parse(url) {
+                    PrismKitServicesProvider.shared.handleActionRequest(action)
+                } else if url.isFileURL {
+                    if ArchiveFormat.isExcludedSoftwareOrContainer(url) {
+                        continue
+                    }
+                    if url.pathExtension.lowercased() == "dmg" && dmgBehavior != .smartWorkbench {
+                        ArchiveDMGService.openWithSystemDiskImageMounter(url)
+                    } else {
+                        fileURLs.append(url)
+                    }
+                }
+            }
+            if !fileURLs.isEmpty {
+                ArchiveWindowController.shared.show(opening: fileURLs)
+            }
+        }
     }
 
     /// 被 kill 等方式结束时也走正常退出流程，确保退出前保存状态。
@@ -549,6 +651,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .openCleaner:
             guard configStore.config.cleaner.enabled else { return }
             CleanerWindowController.shared.show()
+        case .openArchive:
+            guard configStore.config.archive.enabled else { return }
+            ArchiveWindowController.shared.show()
+        case .openAIWorkbench:
+            guard configStore.config.aiCenter.enabled else { return }
+            AIWorkbenchWindowController.shared.show()
+        case .openDownloadWorkbench:
+            guard configStore.config.downloads.enabled else { return }
+            DownloadWorkbenchWindowController.shared.show()
         case .finishScrollingCapture:
             _screenCapture?.finishScrolling()
         case .cancelScrollingCapture:
@@ -588,6 +699,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DisplayExternalController.shared.toggleMute(displayID: displayID)
         case .expandSnippet(let itemID, let triggerLength):
             ensureClipboard().expandSnippet(itemID: itemID, triggerLength: triggerLength)
+        case .voiceInputHoldStart:
+            ensureVoiceInput().handleHoldStart()
+        case .voiceInputHoldEnd:
+            ensureVoiceInput().handleHoldEnd()
+        case .voiceInputToggle:
+            ensureVoiceInput().handleToggle()
+        case .voiceInputCancel:
+            ensureVoiceInput().cancelActiveSession()
         }
     }
 
@@ -609,6 +728,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if !config.cleaner.enabled {
             CleanerWindowController.shared.closeIfVisible()
+        }
+        if !config.archive.enabled {
+            ArchiveWindowController.shared.closeIfVisible()
+        }
+        if !config.aiCenter.enabled {
+            AIWorkbenchWindowController.shared.closeIfVisible()
+        }
+        if !config.downloads.enabled {
+            DownloadWorkbenchWindowController.shared.closeIfVisible()
+        }
+        if VoiceInputController.isInstantiated {
+            VoiceInputController.shared.applyConfig(config.voiceInput)
+        }
+        if DownloadWorkbenchController.isInstantiated {
+            DownloadWorkbenchController.shared.applyConfig(config.downloads)
         }
         let needsLocalFileSearch = config.fileSearch.enabled
             && config.fileSearch.activated
@@ -677,6 +811,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DisplayScalingModel.shared.releaseIdleCache()
         }
         PerformanceMonitor.shared.releaseIdleMemory()
+        if VoiceInputController.isInstantiated {
+            VoiceInputController.shared.releaseIdleMemory()
+        }
         statusMenu?.releaseIdleMemory()
         statusTrioItem?.releaseIdleMemory()
         AppInfo.clearIconCache()
@@ -847,6 +984,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func pollPermissions() {
         let before = (state.accessibilityGranted, state.inputMonitoringGranted)
         state.refreshPermissions()
+        MainActor.assumeIsolated {
+            if VoiceInputController.isInstantiated {
+                VoiceInputController.shared.refreshPermissions()
+            }
+        }
 
         let after = (state.accessibilityGranted, state.inputMonitoringGranted)
         if before != after {
@@ -869,5 +1011,143 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         logPermissionsIfChanged()
         schedulePermissionTimer()
+    }
+}
+
+/// 统一承接 macOS 右键「服务」菜单请求（文本翻译 + 压缩工作台）。
+final class PrismKitServicesProvider: NSObject {
+    static let shared = PrismKitServicesProvider()
+
+    @objc func translateSelectedText(
+        _ pboard: NSPasteboard,
+        userData: String?,
+        error: AutoreleasingUnsafeMutablePointer<NSString?>
+    ) {
+        TranslationServicesProvider.shared.translateSelectedText(pboard, userData: userData, error: error)
+    }
+
+    @objc func compressWithPrismKit(
+        _ pboard: NSPasteboard,
+        userData: String?,
+        error: AutoreleasingUnsafeMutablePointer<NSString?>
+    ) {
+        let urls = extractURLs(from: pboard)
+        guard !urls.isEmpty else { return }
+        performCompress(urls: urls)
+    }
+
+    @objc func extractWithPrismKit(
+        _ pboard: NSPasteboard,
+        userData: String?,
+        error: AutoreleasingUnsafeMutablePointer<NSString?>
+    ) {
+        let urls = extractURLs(from: pboard).filter {
+            !ArchiveFormat.isExcludedSoftwareOrContainer($0)
+                && ArchiveFormat.detect(from: $0).map { !$0.isDiskImage } == true
+        }
+        guard !urls.isEmpty else { return }
+        performExtract(urls: urls)
+    }
+
+    @objc func openInArchiveWorkbench(
+        _ pboard: NSPasteboard,
+        userData: String?,
+        error: AutoreleasingUnsafeMutablePointer<NSString?>
+    ) {
+        let urls = extractURLs(from: pboard)
+        guard !urls.isEmpty else { return }
+        Task { @MainActor in
+            guard ConfigStore.shared.config.archive.enabled else { return }
+            ArchiveWindowController.shared.show(opening: urls)
+        }
+    }
+
+    @MainActor
+    func handleActionRequest(_ request: ArchiveActionRequest) {
+        switch request.operation {
+        case .compress:
+            performCompress(urls: request.urls)
+        case .extract:
+            var standardArchives: [URL] = []
+            var dmgURLs: [URL] = []
+            for url in request.urls where !ArchiveFormat.isExcludedSoftwareOrContainer(url) {
+                guard let fmt = ArchiveFormat.detect(from: url) else { continue }
+                if fmt.isDiskImage {
+                    dmgURLs.append(url)
+                } else {
+                    standardArchives.append(url)
+                }
+            }
+            if !dmgURLs.isEmpty {
+                ArchiveWindowController.shared.show(opening: dmgURLs)
+            }
+            if !standardArchives.isEmpty {
+                performExtract(urls: standardArchives)
+            }
+        case .open:
+            ArchiveWindowController.shared.show(opening: request.urls)
+        }
+    }
+
+    func performCompress(urls: [URL]) {
+        Task { @MainActor in
+            guard ConfigStore.shared.config.archive.enabled else { return }
+            EnhancementHUD.shared.show(symbol: "doc.zipper", text: L("正在后台打包…"), duration: 1.5)
+            let result = await ArchiveController.shared.runSilentCompress(items: urls, preset: nil)
+            switch result {
+            case .success(let outputURL):
+                EnhancementHUD.shared.show(
+                    symbol: "checkmark.circle.fill",
+                    text: String(format: L("已压缩：%@"), outputURL.lastPathComponent),
+                    duration: 1.8
+                )
+            case .failure(let err):
+                if case ArchiveEngineError.passwordRequired = err {
+                    let cfg = ConfigStore.shared.config.archive
+                    let preset = cfg.compressPresets.first { $0.id == cfg.defaultCompressPresetID }
+                    ArchiveWindowController.shared.show(opening: urls, compressPreset: preset)
+                    EnhancementHUD.shared.show(symbol: "lock.fill", text: L("加密预设请在工作台输入密码后打包"), duration: 2.2)
+                } else {
+                    EnhancementHUD.shared.show(symbol: "exclamationmark.triangle.fill", text: err.localizedDescription, duration: 2.2)
+                }
+            }
+        }
+    }
+
+    func performExtract(urls: [URL]) {
+        Task { @MainActor in
+            guard ConfigStore.shared.config.archive.enabled else { return }
+            for url in urls {
+                let result = await ArchiveController.shared.runSilentExtract(archiveURL: url, preset: nil)
+                switch result {
+                case .success(let destDir):
+                    EnhancementHUD.shared.show(
+                        symbol: "checkmark.circle.fill",
+                        text: String(format: L("已解压到：%@"), destDir.lastPathComponent),
+                        duration: 1.8
+                    )
+                case .failure(let err):
+                    if case ArchiveEngineError.passwordRequired = err {
+                        ArchiveWindowController.shared.show(opening: [url])
+                    } else if case ArchiveEngineError.softwareArchiveRequiresWorkbench = err {
+                        ArchiveWindowController.shared.show(opening: [url])
+                        EnhancementHUD.shared.show(symbol: "app.badge.checkmark", text: L("检测到应用安装包，已打开工作台引导安装"), duration: 2.2)
+                    } else {
+                        EnhancementHUD.shared.show(symbol: "exclamationmark.triangle.fill", text: err.localizedDescription, duration: 2.2)
+                    }
+                }
+            }
+        }
+    }
+
+    private func extractURLs(from pboard: NSPasteboard) -> [URL] {
+        if let urls = pboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !urls.isEmpty {
+            return urls
+        }
+        if let paths = pboard.propertyList(forType: NSPasteboard.PasteboardType("NSFilenamesPboardType")) as? [String] {
+            return paths.map { URL(fileURLWithPath: $0) }
+        }
+        return []
     }
 }

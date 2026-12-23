@@ -2303,7 +2303,9 @@ private struct PhoneShareSheetView: View {
                             .foregroundStyle(.red)
                         Spacer(minLength: 0)
                         Button(L("重新生成"), action: onRetry)
-                            .controlSize(.mini)
+                            .nativeButtonHover()
+                            .controlSize(.small)
+                            .frame(minHeight: 24)
                     }
                     .padding(8)
                     .background(Color.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -2374,7 +2376,9 @@ private struct PhoneShareSheetView: View {
                                 .lineLimit(1)
                             Spacer(minLength: 0)
                             Button(L("断开")) { onRevokeClient(client.id) }
-                                .controlSize(.mini)
+                                .nativeButtonHover()
+                                .controlSize(.small)
+                                .frame(minHeight: 24)
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
@@ -2409,12 +2413,16 @@ private struct PhoneShareSheetView: View {
                                     Button(L("复制")) {
                                         onCopyReceived(item)
                                     }
-                                    .controlSize(.mini)
+                                    .nativeButtonHover()
+                                    .controlSize(.small)
+                                    .frame(minHeight: 24)
                                     if item.fileURL != nil {
                                         Button(L("访达")) {
                                             onRevealReceived(item)
                                         }
-                                        .controlSize(.mini)
+                                        .nativeButtonHover()
+                                        .controlSize(.small)
+                                        .frame(minHeight: 24)
                                     }
                                 }
                                 .padding(.horizontal, 8)

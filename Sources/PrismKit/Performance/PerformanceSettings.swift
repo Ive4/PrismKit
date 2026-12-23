@@ -65,8 +65,9 @@ struct PerformanceSettings: View {
                         Button(L("前往设置")) {
                             onOpenStatusTrioSettings()
                         }
-                        .controlSize(.small)
                         .nativeButtonHover()
+                        .controlSize(.regular)
+                        .frame(minHeight: 28)
                     }
                 }
 
@@ -231,32 +232,35 @@ struct PerformanceSettings: View {
                     Button(L("打开活动监视器")) {
                         NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))
                     }
-                    .controlSize(.small)
                     .nativeButtonHover()
+                    .controlSize(.regular)
+                    .frame(minHeight: 28)
                 }
 
                 SettingsCardDivider()
 
                 SettingsRow(
-                    symbol: "bubbles.and.sparkles",
+                    symbol: "sparkles.rectangle.stack.fill",
                     symbolColor: .mint,
-                    title: L("系统清理"),
+                    title: L("清理与升级"),
                     subtitle: cleanerEnabled
-                        ? L("在监控浮窗右上角与“硬件”页也可快速直达系统清理工作台")
-                        : L("需先在“系统清理”页开启功能")
+                        ? L("在监控浮窗右上角与“硬件”页也可快速直达清理与升级工作台")
+                        : L("需先在“清理与升级”页开启功能")
                 ) {
                     if cleanerEnabled {
-                        Button(L("打开系统清理…")) {
+                        Button(L("打开清理与升级…")) {
                             CleanerWindowController.shared.show()
                         }
-                        .controlSize(.small)
                         .nativeButtonHover()
+                        .controlSize(.regular)
+                        .frame(minHeight: 28)
                     } else {
                         Button(L("前往开启")) {
                             onOpenCleanerSettings()
                         }
-                        .controlSize(.small)
                         .nativeButtonHover()
+                        .controlSize(.regular)
+                        .frame(minHeight: 28)
                     }
                 }
             }
@@ -389,10 +393,10 @@ struct PerformanceSettings: View {
                     }
                 } label: {
                     Image(systemName: "chevron.up")
-                        .font(.system(size: 10, weight: .semibold))
-                        .frame(width: 20, height: 20)
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 28, height: 28)
                 }
-                .buttonStyle(HoverIconStyle())
+                .buttonStyle(HoverIconStyle(size: .row))
                 .disabled(index == 0)
                 .help(L("上移"))
                 .accessibilityLabel(L("上移"))
@@ -403,10 +407,10 @@ struct PerformanceSettings: View {
                     }
                 } label: {
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                        .frame(width: 20, height: 20)
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 28, height: 28)
                 }
-                .buttonStyle(HoverIconStyle())
+                .buttonStyle(HoverIconStyle(size: .row))
                 .disabled(index + 1 >= count)
                 .help(L("下移"))
                 .accessibilityLabel(L("下移"))
@@ -459,10 +463,10 @@ struct PerformanceSettings: View {
                     }
                 } label: {
                     Image(systemName: "chevron.up")
-                        .font(.system(size: 10, weight: .semibold))
-                        .frame(width: 20, height: 20)
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 28, height: 28)
                 }
-                .buttonStyle(HoverIconStyle())
+                .buttonStyle(HoverIconStyle(size: .row))
                 .disabled(index == 0)
                 .help(L("上移"))
                 .accessibilityLabel(L("上移"))
@@ -473,10 +477,10 @@ struct PerformanceSettings: View {
                     }
                 } label: {
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                        .frame(width: 20, height: 20)
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 28, height: 28)
                 }
-                .buttonStyle(HoverIconStyle())
+                .buttonStyle(HoverIconStyle(size: .row))
                 .disabled(index + 1 >= count)
                 .help(L("下移"))
                 .accessibilityLabel(L("下移"))
@@ -486,10 +490,10 @@ struct PerformanceSettings: View {
                 onOpenStatusTrioSettings()
             } label: {
                 Image(systemName: "slider.horizontal.3")
-                    .font(.system(size: 11, weight: .medium))
-                    .frame(width: 28, height: 20)
+                    .font(.system(size: 13, weight: .medium))
+                    .frame(width: 28, height: 28)
             }
-            .buttonStyle(HoverIconStyle())
+            .buttonStyle(HoverIconStyle(size: .row))
             .help(L("前往状态三合一设置"))
             .accessibilityLabel(L("前往状态三合一设置"))
         }

@@ -316,11 +316,13 @@ private struct UpdateCardRow: View {
                 Button(L("更新到 %@", release.version)) { UpdateWindowController.shared.show(activate: true) }
                     .buttonStyle(.borderedProminent)
                     .nativeButtonHover()
-                    .controlSize(.small)
+                    .controlSize(.regular)
+                    .frame(minHeight: 28)
             } else {
                 Button(L("检查更新")) { updater.check(manual: true) }
                     .nativeButtonHover()
-                    .controlSize(.small)
+                    .controlSize(.regular)
+                    .frame(minHeight: 28)
                     .disabled(updater.activity != .none)
             }
         }
@@ -409,7 +411,8 @@ private struct PermissionCardRow: View {
                 Button(actionTitle, action: request)
                     .buttonStyle(.borderedProminent)
                     .nativeButtonHover()
-                    .controlSize(.small)
+                    .controlSize(.regular)
+                    .frame(minHeight: 28)
             }
         }
         .padding(.horizontal, 14)

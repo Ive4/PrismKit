@@ -422,8 +422,8 @@ struct CleanerPathInspectorSheet: View {
                     isPresented = nil
                 }
                 .keyboardShortcut(.cancelAction)
-                .controlSize(.small)
                 .nativeButtonHover()
+                .controlSize(.small)
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 13)
@@ -476,8 +476,8 @@ struct CleanerPathInspectorSheet: View {
                                         .font(.system(size: 11.5, weight: .medium))
                                         .frame(maxWidth: .infinity)
                                 }
-                                .controlSize(.small)
                                 .nativeButtonHover()
+                                .controlSize(.small)
                             }
                         }
                         .padding(.horizontal, 14)
@@ -492,8 +492,8 @@ struct CleanerPathInspectorSheet: View {
                                 Label(L("复制 AI 询问词"), systemImage: "sparkles")
                                     .font(.system(size: 11.5))
                             }
-                            .controlSize(.small)
                             .nativeButtonHover()
+                            .controlSize(.small)
 
                             Button {
                                 controller.copyPathToClipboard(target.path)
@@ -501,8 +501,8 @@ struct CleanerPathInspectorSheet: View {
                                 Label(L("复制路径"), systemImage: "doc.on.doc")
                                     .font(.system(size: 11.5))
                             }
-                            .controlSize(.small)
                             .nativeButtonHover()
+                            .controlSize(.small)
 
                             Spacer()
 
@@ -512,8 +512,8 @@ struct CleanerPathInspectorSheet: View {
                                 Label(L("在访达中显示"), systemImage: "folder")
                                     .font(.system(size: 11.5))
                             }
-                            .controlSize(.small)
                             .nativeButtonHover()
+                            .controlSize(.small)
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)

@@ -88,8 +88,8 @@ struct CleanerChatView: View {
                         Label(L("重新扫描"), systemImage: "arrow.clockwise")
                             .font(.system(size: 12))
                     }
-                    .controlSize(.small)
                     .nativeButtonHover()
+                    .controlSize(.small)
                     .disabled(controller.isChatBusy)
                 }
 
@@ -109,14 +109,14 @@ struct CleanerChatView: View {
                         Spacer()
 
                         Button(L("推荐选项")) { controller.applyChatPreset(.recommended) }
-                            .controlSize(.small)
                             .nativeButtonHover()
+                            .controlSize(.small)
                         Button(L("全选当前")) { controller.selectAllChatInCurrentFilter() }
-                            .controlSize(.small)
                             .nativeButtonHover()
+                            .controlSize(.small)
                         Button(L("取消当前")) { controller.deselectAllChatInCurrentFilter() }
-                            .controlSize(.small)
                             .nativeButtonHover()
+                            .controlSize(.small)
                     }
                 }
             }
@@ -184,8 +184,8 @@ struct CleanerChatView: View {
             Button(L("授予完全磁盘访问权限")) {
                 Permissions.openFullDiskAccessSettings()
             }
-            .controlSize(.small)
             .nativeButtonHover()
+            .controlSize(.small)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
@@ -363,8 +363,8 @@ struct CleanerChatView: View {
                 Button(L("退出应用")) {
                     controller.quitChatApp(app)
                 }
-                .controlSize(.small)
                 .nativeButtonHover()
+                .controlSize(.small)
             }
         }
         .padding(12)
@@ -434,30 +434,30 @@ struct CleanerChatView: View {
                     )
                 } label: {
                     Image(systemName: "questionmark.circle")
-                        .font(.system(size: 11.5))
-                        .frame(width: 22, height: 22)
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 28, height: 28)
                 }
-                .buttonStyle(HoverIconStyle(color: .blue))
+                .buttonStyle(HoverIconStyle(color: .blue, size: .row))
                 .help(L("查询用途与清理建议"))
 
                 Button {
                     controller.revealInFinder(item.path)
                 } label: {
                     Image(systemName: "folder")
-                        .font(.system(size: 11.5))
-                        .frame(width: 22, height: 22)
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 28, height: 28)
                 }
-                .buttonStyle(HoverIconStyle())
+                .buttonStyle(HoverIconStyle(size: .row))
                 .help(L("在访达中显示"))
 
                 Button {
                     controller.addToWhitelist(item.path)
                 } label: {
                     Image(systemName: "shield")
-                        .font(.system(size: 11.5))
-                        .frame(width: 22, height: 22)
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 28, height: 28)
                 }
-                .buttonStyle(HoverIconStyle(color: .mint))
+                .buttonStyle(HoverIconStyle(color: .mint, size: .row))
                 .help(L("加入白名单"))
             }
         } trailing: {
@@ -644,8 +644,8 @@ struct CleanerLargeFilesView: View {
                         Label(L("重新扫描"), systemImage: "arrow.clockwise")
                             .font(.system(size: 12))
                     }
-                    .controlSize(.small)
                     .nativeButtonHover()
+                    .controlSize(.small)
                     .disabled(controller.isLargeFilesBusy)
                 }
 
@@ -671,11 +671,11 @@ struct CleanerLargeFilesView: View {
                     Spacer()
 
                     Button(L("全选当前")) { controller.selectAllLargeFiles() }
-                        .controlSize(.small)
                         .nativeButtonHover()
+                        .controlSize(.small)
                     Button(L("取消当前")) { controller.deselectAllLargeFiles() }
-                        .controlSize(.small)
                         .nativeButtonHover()
+                        .controlSize(.small)
                 }
             }
             .padding(.horizontal, 22)
@@ -800,30 +800,30 @@ struct CleanerLargeFilesView: View {
                     )
                 } label: {
                     Image(systemName: "questionmark.circle")
-                        .font(.system(size: 11.5))
-                        .frame(width: 22, height: 22)
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 28, height: 28)
                 }
-                .buttonStyle(HoverIconStyle(color: .blue))
+                .buttonStyle(HoverIconStyle(color: .blue, size: .row))
                 .help(L("查询用途与清理建议"))
 
                 Button {
                     controller.revealInFinder(item.path)
                 } label: {
                     Image(systemName: "folder")
-                        .font(.system(size: 11.5))
-                        .frame(width: 22, height: 22)
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 28, height: 28)
                 }
-                .buttonStyle(HoverIconStyle())
+                .buttonStyle(HoverIconStyle(size: .row))
                 .help(L("在访达中显示"))
 
                 Button {
                     controller.addToWhitelist(item.path)
                 } label: {
                     Image(systemName: "shield")
-                        .font(.system(size: 11.5))
-                        .frame(width: 22, height: 22)
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 28, height: 28)
                 }
-                .buttonStyle(HoverIconStyle(color: .mint))
+                .buttonStyle(HoverIconStyle(color: .mint, size: .row))
                 .help(L("加入白名单"))
             }
         } trailing: {

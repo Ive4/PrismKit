@@ -89,10 +89,10 @@ struct StatusTrioSettingsView: View {
                                         }
                                     } label: {
                                         Image(systemName: "chevron.left")
-                                            .font(.system(size: 10, weight: .semibold))
-                                            .frame(width: 20, height: 20)
+                                            .font(.system(size: 13, weight: .medium))
+                                            .frame(width: 28, height: 28)
                                     }
-                                    .buttonStyle(HoverIconStyle())
+                                    .buttonStyle(HoverIconStyle(size: .row))
                                     .disabled(visiblePos <= 0)
                                     .help(L("向左移动"))
                                     .accessibilityLabel(L("向左移动"))
@@ -103,10 +103,10 @@ struct StatusTrioSettingsView: View {
                                         }
                                     } label: {
                                         Image(systemName: "chevron.right")
-                                            .font(.system(size: 10, weight: .semibold))
-                                            .frame(width: 20, height: 20)
+                                            .font(.system(size: 13, weight: .medium))
+                                            .frame(width: 28, height: 28)
                                     }
-                                    .buttonStyle(HoverIconStyle())
+                                    .buttonStyle(HoverIconStyle(size: .row))
                                     .disabled(visiblePos >= slotCount)
                                     .help(L("向右移动"))
                                     .accessibilityLabel(L("向右移动"))
@@ -116,8 +116,9 @@ struct StatusTrioSettingsView: View {
                             Button(L("监控设置")) {
                                 onOpenPerformanceSettings()
                             }
-                            .controlSize(.small)
                             .nativeButtonHover()
+                            .controlSize(.regular)
+                            .frame(minHeight: 28)
                         }
                     }
                     .settingsAnchor(.statusTrioPopoverEnabled)
@@ -246,8 +247,9 @@ struct StatusTrioSettingsView: View {
                         Button(locationButtonTitle) {
                             service.networkController.requestLocationAuthorization()
                         }
-                        .controlSize(.small)
                         .nativeButtonHover()
+                        .controlSize(.regular)
+                        .frame(minHeight: 28)
                     }
                 }
                 .settingsAnchor(.statusTrioLocation)
@@ -362,10 +364,10 @@ struct StatusTrioSettingsView: View {
                     }
                 } label: {
                     Image(systemName: "chevron.up")
-                        .font(.system(size: 10, weight: .semibold))
-                        .frame(width: 20, height: 20)
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 28, height: 28)
                 }
-                .buttonStyle(HoverIconStyle())
+                .buttonStyle(HoverIconStyle(size: .row))
                 .disabled(index == 0)
                 .help(L("上移"))
                 .accessibilityLabel(L("上移"))
@@ -376,10 +378,10 @@ struct StatusTrioSettingsView: View {
                     }
                 } label: {
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                        .frame(width: 20, height: 20)
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 28, height: 28)
                 }
-                .buttonStyle(HoverIconStyle())
+                .buttonStyle(HoverIconStyle(size: .row))
                 .disabled(index + 1 >= count)
                 .help(L("下移"))
                 .accessibilityLabel(L("下移"))

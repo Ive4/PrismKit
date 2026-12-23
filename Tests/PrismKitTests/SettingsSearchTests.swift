@@ -90,7 +90,7 @@ struct SettingsSearchTests {
     @Test func groupsCoverAllSettingsTabs() {
         let grouped = SettingsGroup.allCases.flatMap(\.tabs)
         #expect(SettingsGroup.allCases.count == 3)
-        #expect(SettingsTab.settings.count == 16)
+        #expect(SettingsTab.settings.count == 20)
         #expect(grouped == SettingsTab.settings)
         #expect(Set(grouped) == Set(SettingsTab.settings))
     }
@@ -114,6 +114,7 @@ struct SettingsSearchTests {
         #expect(SettingsItem.all.first { $0.id == .presentationModeShortcut }?.tab == .presentationMode)
 
         #expect(finds("系统清理", .cleanerEnabled))
+        #expect(finds("清理与升级", .cleanerEnabled))
         #expect(SettingsItem.all.first { $0.id == .cleanerEnabled }?.tab == .cleaner)
         #expect(SettingsItem.all.first { $0.id == .cleanerShortcut }?.tab == .cleaner)
         #expect(SettingsItem.all.first { $0.id == .cleanerDeletionMode }?.tab == .cleaner)
@@ -204,6 +205,10 @@ struct SettingsSearchTests {
 
     @Test func newFeatureDiscoverySearchTargets() {
         #expect(SettingsItem.search("系统清理").contains { $0.tab == .cleaner })
+        #expect(SettingsItem.search("清理与升级").contains { $0.tab == .cleaner })
+        #expect(SettingsItem.search("应用升级").contains { $0.tab == .cleaner })
+        #expect(SettingsItem.search("mise").contains { $0.tab == .cleaner })
+        #expect(SettingsItem.search("Homebrew").contains { $0.tab == .cleaner })
         #expect(SettingsItem.search("演示模式").contains { $0.tab == .presentationMode })
         #expect(SettingsItem.search("手机互传").contains { $0.id == .clipboardPhoneShare && $0.tab == .clipboard })
         #expect(SettingsItem.search("悬停预览").contains { $0.id == .clipboardHoverPreview && $0.tab == .clipboard })
@@ -223,6 +228,26 @@ struct SettingsSearchTests {
         #expect(SettingsItem.search("控制浮窗").contains { $0.id == .statusTrioPopoverEnabled && $0.tab == .statusTrio })
         #expect(SettingsItem.search("滚轮调节音量").contains { $0.id == .statusTrioScrollVolume && $0.tab == .statusTrio })
         #expect(SettingsItem.search("充电模式").contains { $0.id == .chargingMode && $0.tab == .battery })
+        #expect(SettingsItem.search("AI 工作台").contains { $0.tab == .aiCenter })
+        #expect(SettingsItem.search("Ollama").contains { $0.id == .aiCenterEngine && $0.tab == .aiCenter })
+        #expect(SettingsItem.search("hf-mirror").contains { $0.id == .aiCenterMirrors && $0.tab == .aiCenter })
+        #expect(SettingsItem.search("下载工具").contains { $0.id == .downloadsEnabled && $0.tab == .downloads })
+        #expect(SettingsItem.search("aria2").contains { $0.id == .downloadsEngine && $0.tab == .downloads })
+        #expect(SettingsItem.search("默认下载目录").contains { $0.id == .downloadsDirectory && $0.tab == .downloads })
+        #expect(SettingsItem.search("代理模式").contains { $0.id == .downloadsProxy && $0.tab == .downloads })
+        #expect(SettingsItem.search("剪贴板链接").contains { $0.id == .downloadsClipboard && $0.tab == .downloads })
+        #expect(SettingsItem.search("下载中心快捷键").contains { $0.id == .downloadsShortcut && $0.tab == .downloads })
+        let dlShortcut = WinShortcut(keyCode: KeyCode.d, modifiers: [.ctrl, .alt])
+        var dlKB = KeyboardConfig()
+        dlKB.layout = .windows
+        let dlMapper = KeyMapper(config: dlKB)
+        let dlCtx = KeyContext(
+            appKind: .normal,
+            clipboardEnabled: true,
+            downloadsEnabled: true,
+            openDownloadWorkbenchShortcut: dlShortcut
+        )
+        #expect(dlMapper.action(keyCode: KeyCode.d, flags: [.maskControl, .maskAlternate], context: dlCtx) == .command(.openDownloadWorkbench))
         #expect(SettingsItem.search("AlDente").contains { $0.id == .chargingMode && $0.tab == .battery })
         #expect(SettingsItem.search("航行模式").contains { $0.id == .chargingSailing && $0.tab == .battery })
         #expect(SettingsItem.search("高温暂停").contains { $0.id == .chargingHeatProtection && $0.tab == .battery })

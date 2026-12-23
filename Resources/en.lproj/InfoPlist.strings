@@ -2,4 +2,6 @@
 "CFBundleName" = "PrismKit";
 "NSAppleEventsUsageDescription" = "Read the folder of the Finder window you selected in an Open or Save dialog.";
 "CFBundleDisplayName" = "PrismKit";
-"NSLocalNetworkUsageDescription" = "Used when cross-device clipboard sharing is enabled to discover and encrypt connections with your other PrismKit and WinShun computers on the local network.";
+"NSLocalNetworkUsageDescription" = "Used when cross-device clipboard sharing or encrypted LAN sync for AI memory and sessions is enabled to discover and securely connect to your other PrismKit and WinShun computers on the local network.";
+"NSMicrophoneUsageDescription" = "Used to record your speech while holding the voice input shortcut and transcribe it on this Mac.";
+"NSSpeechRecognitionUsageDescription" = "Used for Apple's built-in Speech framework to transcribe your voice into text (on-device recognition is preferred by default).";

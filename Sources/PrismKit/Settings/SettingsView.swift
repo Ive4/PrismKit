@@ -10,7 +10,7 @@ struct SettingsView: View {
     @ObservedObject var selection: SettingsSelection
     @Environment(\.colorScheme) private var colorScheme
 
-    static let sidebarWidth: CGFloat = 216
+    static let sidebarWidth: CGFloat = PrismLayout.sidebarWidth
 
     init(
         configStore: ConfigStore,
@@ -146,33 +146,29 @@ struct SettingsView: View {
 
     private func sidebarButton(_ tab: SettingsTab) -> some View {
         let selected = selection.tab == tab
-        let ink = Color.primary
-        return Button {
-            selection.tab = tab
-        } label: {
-            HoverReader { hovering in
-                Group {
-                    if tab == .clipboard,
-                       configStore.config.clipboard.enabled,
-                       state.pasteboardAccess == .allowed,
-                       configStore.config.clipboard.sync.enabled {
-                        ClipboardSyncSidebarRow(tab: tab, selected: selected, sync: clipboardProvider().sync)
-                    } else {
-                        SidebarRow(tab: tab, selected: selected, badge: sidebarBadge(for: tab))
-                    }
-                }
-                .foregroundStyle(selected ? Color.white : ink)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4.5)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(selected ? Color.accentColor : ink.opacity(hovering ? 0.065 : 0))
+        return PrismSidebarRow(
+            symbol: tab.symbol,
+            tint: tab.tint,
+            title: tab.title,
+            isSelected: selected,
+            action: { selection.tab = tab }
+        ) { activeSelected in
+            if tab == .clipboard,
+               configStore.config.clipboard.enabled,
+               state.pasteboardAccess == .allowed,
+               configStore.config.clipboard.sync.enabled {
+                ClipboardSyncBadgeDot(activeSelected: activeSelected, sync: clipboardProvider().sync)
+            } else if let badge = sidebarBadge(for: tab) {
+                Circle()
+                    .fill(badge.color.gradient)
+                    .frame(width: 7, height: 7)
+                    .overlay(
+                        Circle()
+                            .strokeBorder(Color.white.opacity(activeSelected ? 0.8 : 0), lineWidth: 1)
                     )
-                    .contentShape(Rectangle())
+                    .help(badge.help)
             }
         }
-        .buttonStyle(.plain)
     }
 
     @ViewBuilder
@@ -214,11 +210,38 @@ struct SettingsView: View {
                 config: $configStore.config.translation,
                 otherShortcuts: { configStore.config.otherGlobalShortcuts(excluding: $0) }
             )
+        case .archive:
+            ArchiveSettingsPageView(
+                config: $configStore.config.archive,
+                controller: ArchiveController.shared,
+                otherShortcuts: configStore.config.otherGlobalShortcuts(excluding: .openArchive)
+            )
         case .inputSource:
             InputSourceSettingsView(
                 config: $configStore.config.enhancements,
                 inputSwitcher: InputSourceSwitcher.shared,
                 state: state
+            )
+        case .voiceInput:
+            VoiceInputSettingsView(
+                config: $configStore.config.voiceInput,
+                controller: VoiceInputController.shared,
+                state: state,
+                otherShortcuts: configStore.config.otherGlobalShortcuts(excluding: .voiceInputToggle)
+            )
+        case .aiCenter:
+            AICenterSettingsView(
+                config: $configStore.config.aiCenter,
+                controller: AIWorkbenchController.shared,
+                configStore: configStore,
+                otherShortcuts: configStore.config.otherGlobalShortcuts(excluding: .openAIWorkbench)
+            )
+        case .downloads:
+            DownloadSettingsView(
+                config: $configStore.config.downloads,
+                controller: DownloadWorkbenchController.shared,
+                configStore: configStore,
+                otherShortcuts: configStore.config.otherGlobalShortcuts(excluding: .openDownloadWorkbench)
             )
         case .display:
             DisplaySettingsView(model: DisplayScalingModel.shared, config: $configStore.config.display)
@@ -259,6 +282,8 @@ struct SettingsView: View {
             CleanerSettingsPageView(
                 config: $configStore.config.cleaner,
                 controller: CleanerController.shared,
+                appUpdateConfig: $configStore.config.appUpdate,
+                appUpdateController: AppUpdateController.shared,
                 otherShortcuts: configStore.config.otherGlobalShortcuts(excluding: .openCleaner)
             )
         case .keepAwake:
@@ -297,6 +322,10 @@ struct SettingsView: View {
             return .init(color: .orange, help: L("需要授权"))
         case .battery where configStore.config.charging.mode != .system:
             return .init(color: .green, help: configStore.config.charging.mode.title)
+        case .downloads where DownloadWorkbenchController.isInstantiated && DownloadWorkbenchController.shared.failedCount > 0:
+            return .init(color: .orange, help: L("%ld 失败", DownloadWorkbenchController.shared.failedCount))
+        case .downloads where DownloadWorkbenchController.isInstantiated && DownloadWorkbenchController.shared.activeCount > 0:
+            return .init(color: .blue, help: L("%ld 进行中", DownloadWorkbenchController.shared.activeCount))
         default:
             return nil
         }
@@ -337,9 +366,8 @@ private struct SidebarVersion: View {
     }
 }
 
-private struct ClipboardSyncSidebarRow: View {
-    let tab: SettingsTab
-    let selected: Bool
+private struct ClipboardSyncBadgeDot: View {
+    let activeSelected: Bool
     @ObservedObject var sync: ClipboardSyncService
 
     private var badge: SidebarRow.Badge? {
@@ -354,7 +382,16 @@ private struct ClipboardSyncSidebarRow: View {
     }
 
     var body: some View {
-        SidebarRow(tab: tab, selected: selected, badge: badge)
+        if let badge {
+            Circle()
+                .fill(badge.color.gradient)
+                .frame(width: 7, height: 7)
+                .overlay(
+                    Circle()
+                        .strokeBorder(Color.white.opacity(activeSelected ? 0.8 : 0), lineWidth: 1)
+                )
+                .help(badge.help)
+        }
     }
 }
 

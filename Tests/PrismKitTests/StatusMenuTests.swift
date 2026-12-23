@@ -69,8 +69,12 @@ struct StatusMenuTests {
             L("剪贴板历史"),
             L("文件搜索"),
             L("翻译"),
+            L("语音输入"),
+            L("AI 工作台"),
+            L("下载中心"),
             L("手机互传"),
-            L("系统清理"),
+            L("清理与升级"),
+            L("压缩与解压"),
             L("快捷控制"),
             L("防休眠"),
             L("演示模式"),
@@ -108,6 +112,15 @@ struct StatusMenuTests {
             L("监控设置…"),
             L("状态三合一设置…"),
         ])
+
+        let aiSub = try #require(item(titled: L("AI 工作台"), in: menu)?.submenu)
+        #expect(item(titled: L("打开 AI 工作台…"), in: aiSub) != nil)
+        #expect(item(titled: L("AI 中心设置…"), in: aiSub) != nil)
+
+        let dlSub = try #require(item(titled: L("下载中心"), in: menu)?.submenu)
+        #expect(item(titled: L("打开下载中心…"), in: dlSub) != nil)
+        #expect(item(titled: L("新建下载…"), in: dlSub) != nil)
+        #expect(item(titled: L("下载工具设置…"), in: dlSub) != nil)
     }
 
     @Test func permissionBannerAppearsAtTopWhenNotAllGood() throws {
@@ -157,7 +170,11 @@ struct StatusMenuTests {
         config.clipboard.phoneShareEnabled = false
         config.fileSearch.enabled = false
         config.translation.enabled = false
+        config.voiceInput.enabled = false
+        config.aiCenter.enabled = false
+        config.downloads.enabled = false
         config.cleaner.enabled = false
+        config.archive.enabled = false
         config.enhancements.presentationModeEnabled = false
         config.performance.enabled = false
 
@@ -318,5 +335,82 @@ struct StatusMenuTests {
         #expect(sectionHeaders(in: standaloneMonitorSub).isEmpty)
         #expect(item(titled: L("取消静音"), in: standaloneMonitorSub) == nil)
         #expect(item(titled: L("关闭 Wi-Fi"), in: standaloneMonitorSub) == nil)
+    }
+
+    @Test func aiWorkbenchSubmenuShowsHotBadgeAndProtectsExternalService() throws {
+        let hot = [AIRunningModelState(name: "qwen3.5:4b", sizeBytes: 3_000_000_000, sizeVramBytes: 3_100_000_000, contextLength: 4096, expiresAt: nil)]
+        let snapshot = StatusMenu.ContextMenuSnapshot(
+            config: AppConfig(),
+            aiUnifiedStatus: .attachedExternal(hotCount: 1, vramBytes: 3_100_000_000),
+            aiHostURL: "http://127.0.0.1:11434",
+            aiHotModels: hot
+        )
+        let menu = StatusMenu.buildContextMenu(snapshot: snapshot, target: nil)
+        assertCleanSeparatorsAndAutoenable(in: menu)
+        let aiItem = try #require(item(titled: L("AI 工作台"), in: menu))
+        #expect(aiItem.badge?.stringValue == L("%ld 常驻", 1))
+        let sub = try #require(aiItem.submenu)
+        let extNotice = try #require(item(titled: L("外部服务运行中（不接管停止）"), in: sub))
+        #expect(extNotice.isEnabled == false)
+        let unloadAll = try #require(item(titled: L("卸载全部常驻模型（释放显存）"), in: sub))
+        #expect(unloadAll.isEnabled == true)
+    }
+
+    @Test func downloadsSubmenuBadgesSpeedLimitAndTooltipSummaryWork() throws {
+        var speedConfig = AppConfig()
+        speedConfig.downloads.speedLimitEnabled = true
+        speedConfig.downloads.speedLimitMBps = 12
+
+        let activeSnapshot = StatusMenu.ContextMenuSnapshot(
+            config: speedConfig,
+            downloadEngineState: .aria2Running(version: "1.37.0"),
+            downloadActiveCount: 2,
+            downloadPausedCount: 1,
+            downloadFailedCount: 1,
+            downloadSpeedBytesPerSec: 12 * 1024 * 1024,
+            downloadActiveConnections: 8,
+            downloadActiveItems: [
+                .init(title: "qwen3.5-9b-Q4_K_M.gguf", progressPercent: 42, etaText: "1m 10s"),
+                .init(title: "sensevoice-small.tar.bz2", progressPercent: 67, etaText: "5s"),
+            ]
+        )
+        let activeMenu = StatusMenu.buildContextMenu(snapshot: activeSnapshot, target: nil)
+        assertCleanSeparatorsAndAutoenable(in: activeMenu)
+        let dlItem = try #require(item(titled: L("下载中心"), in: activeMenu))
+        #expect(dlItem.badge?.stringValue == L("%ld 进行中", 2))
+        let dlSub = try #require(dlItem.submenu)
+        #expect(item(titled: L("暂停全部"), in: dlSub)?.isEnabled == true)
+        #expect(item(titled: L("继续全部"), in: dlSub)?.isEnabled == true)
+        let limitItem = try #require(item(titled: L("限速模式（%ld MB/s）", 12), in: dlSub))
+        #expect(limitItem.state == .on)
+
+        let failedSnapshot = StatusMenu.ContextMenuSnapshot(
+            config: AppConfig(),
+            downloadEngineState: .nativeFallback(reason: nil),
+            downloadActiveCount: 0,
+            downloadPausedCount: 0,
+            downloadFailedCount: 1
+        )
+        let failedMenu = StatusMenu.buildContextMenu(snapshot: failedSnapshot, target: nil)
+        let failedItem = try #require(item(titled: L("下载中心"), in: failedMenu))
+        #expect(failedItem.badge?.stringValue == L("%ld 失败", 1))
+        let failedSub = try #require(failedItem.submenu)
+        #expect(item(titled: L("暂停全部"), in: failedSub)?.isEnabled == false)
+        #expect(item(titled: L("继续全部"), in: failedSub)?.isEnabled == false)
+
+        let idleMenu = StatusMenu.buildContextMenu(snapshot: .init(config: AppConfig()), target: nil)
+        let idleItem = try #require(item(titled: L("下载中心"), in: idleMenu))
+        #expect(idleItem.badge == nil)
+
+        #expect(StatusMenu.downloadToolTipLine(activeCount: 0, speedBytesPerSec: 1024, primaryTitle: "a.bin", primaryProgressPercent: 50) == nil)
+        let tip = try #require(StatusMenu.downloadToolTipLine(
+            activeCount: 2,
+            speedBytesPerSec: 10 * 1024 * 1024,
+            primaryTitle: "super-long-model-name-qwen3.5.gguf",
+            primaryProgressPercent: 42
+        ))
+        #expect(tip.contains("…"))
+        #expect(tip.contains("42%"))
+        #expect(!tip.contains("\n"))
     }
 }

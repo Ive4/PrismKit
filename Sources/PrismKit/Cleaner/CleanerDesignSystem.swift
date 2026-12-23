@@ -12,6 +12,7 @@ extension CleanerModule {
         case .devCache: .cyan
         case .chat: .green
         case .largeFiles: .pink
+        case .appUpdate: .blue
         case .uninstall: .red
         case .installer: .orange
         case .purge: .indigo
@@ -106,76 +107,32 @@ extension GitWorktreeStatus {
 
 // MARK: - 玻璃胶囊与浮动提示
 
-@available(macOS 26.0, *)
-private func makeCleanerGlass(tint: Color? = nil, interactive: Bool = false) -> Glass {
-    var glass: Glass = .regular
-    if let tint {
-        glass = glass.tint(tint)
-    }
-    if interactive {
-        glass = glass.interactive()
-    }
-    return glass
-}
-
-private struct CleanerGlassShapeModifier<S: InsettableShape>: ViewModifier {
-    let shape: S
-    var tint: Color? = nil
-    var interactive = false
-    @Environment(\.colorScheme) private var colorScheme
-
-    func body(content: Content) -> some View {
-        if #available(macOS 26.0, *), ScreenshotRenderMode.shouldUseLiquidGlass {
-            content
-                .glassEffect(makeCleanerGlass(tint: tint, interactive: interactive), in: shape)
-        } else {
-            let isDark = colorScheme == .dark
-            content
-                .background(shape.fill(.ultraThinMaterial))
-                .overlay {
-                    if let tint {
-                        shape.fill(tint).allowsHitTesting(false)
-                    }
-                }
-                .overlay {
-                    shape.strokeBorder(
-                        LinearGradient(
-                            colors: [
-                                Color.white.opacity(isDark ? 0.24 : 0.78),
-                                Color.white.opacity(isDark ? 0.06 : 0.16),
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 0.75
-                    )
-                    .allowsHitTesting(false)
-                }
-        }
-    }
-}
+private typealias CleanerGlassShapeModifier<S: InsettableShape> = PrismGlassSurfaceModifier<S>
 
 struct CleanerFloatingToast: View {
     let message: String
     var actionTitle: String? = nil
     var action: (() -> Void)? = nil
+    var symbol: String = "info.circle.fill"
+    var tint: Color = .mint
+    var lineLimit: Int = 1
     var onDismiss: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         let isDark = colorScheme == .dark
-        let tint = isDark ? Color.black.opacity(0.32) : Color.white.opacity(0.62)
+        let glassTint = isDark ? Color.black.opacity(0.32) : Color.white.opacity(0.62)
 
         HStack(spacing: 8) {
-            Image(systemName: "info.circle.fill")
+            Image(systemName: symbol)
                 .font(.system(size: 12.5))
-                .foregroundStyle(.mint)
+                .foregroundStyle(tint)
 
             Text(message)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.primary)
-                .lineLimit(1)
+                .lineLimit(lineLimit)
                 .truncationMode(.middle)
 
             if let actionTitle, let action {
@@ -187,15 +144,15 @@ struct CleanerFloatingToast: View {
             if let onDismiss {
                 Button(action: onDismiss) {
                     Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .semibold))
-                        .frame(width: 18, height: 18)
+                        .font(.system(size: 12, weight: .medium))
+                        .frame(width: 24, height: 24)
                 }
-                .buttonStyle(HoverIconStyle())
+                .buttonStyle(HoverIconStyle(size: .compact))
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .modifier(CleanerGlassShapeModifier(shape: Capsule(), tint: tint, interactive: true))
+        .modifier(CleanerGlassShapeModifier(shape: Capsule(), tint: glassTint, interactive: true))
         .shadow(color: Color.black.opacity(isDark ? 0.32 : 0.12), radius: 10, y: 4)
     }
 }
@@ -303,15 +260,17 @@ struct CleanerHeroStage<Footer: View>: View {
                             .padding(.vertical, 3)
                     }
                     .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.roundedRectangle(radius: 8))
                     .tint(tint)
-                    .controlSize(.large)
                     .nativeButtonHover()
+                    .controlSize(.large)
                     .disabled(primaryDisabled)
 
                     if let secondaryTitle, let secondaryAction {
                         Button(secondaryTitle, action: secondaryAction)
-                            .controlSize(.large)
+                            .buttonBorderShape(.roundedRectangle(radius: 8))
                             .nativeButtonHover()
+                            .controlSize(.large)
                     }
                 }
                 .padding(.top, 2)
@@ -570,14 +529,16 @@ struct CleanerCompletionStage: View {
                 HStack(spacing: 10) {
                     Button(primaryTitle, action: primaryAction)
                         .buttonStyle(.borderedProminent)
+                        .buttonBorderShape(.roundedRectangle(radius: 8))
                         .tint(tint)
-                        .controlSize(.large)
                         .nativeButtonHover()
+                        .controlSize(.large)
 
                     if let secondaryTitle, let secondaryAction {
                         Button(secondaryTitle, action: secondaryAction)
-                            .controlSize(.large)
+                            .buttonBorderShape(.roundedRectangle(radius: 8))
                             .nativeButtonHover()
+                            .controlSize(.large)
                     }
                 }
                 .padding(.top, 2)
@@ -625,25 +586,13 @@ struct CleanerCompletionStage: View {
 
 struct CleanerActionBar<Content: View>: View {
     @ViewBuilder let content: () -> Content
-    @Environment(\.colorScheme) private var colorScheme
 
     init(@ViewBuilder content: @escaping () -> Content) {
         self.content = content
     }
 
     var body: some View {
-        let palette = SettingsPalette(colorScheme)
-        VStack(spacing: 0) {
-            Rectangle()
-                .fill(palette.sidebarSeparator)
-                .frame(height: 0.5)
-            HStack(spacing: 10) {
-                content()
-            }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 11)
-            .background(.bar)
-        }
+        PrismActionBar(content: content)
     }
 }
 
@@ -753,33 +702,9 @@ struct CleanerDiskMiniGauge: View {
 struct CleanerSearchBar: View {
     @Binding var text: String
     let placeholder: String
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let palette = SettingsPalette(colorScheme)
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-            TextField(placeholder, text: $text)
-                .textFieldStyle(.plain)
-                .font(.system(size: 12.5))
-            if !text.isEmpty {
-                Button {
-                    text = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 5)
-        .background(shape.fill(palette.searchFieldFill))
-        .overlay(shape.strokeBorder(palette.searchFieldBorder, lineWidth: 0.75))
+        PrismSearchField(text: $text, placeholder: placeholder)
     }
 }
 
@@ -811,14 +736,20 @@ struct CleanerDeletionModeMenu: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(mode == .trash ? Color.mint : Color.orange)
                 Text(mode.title)
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.system(size: 9))
                     .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4.5)
+            .frame(minHeight: 26)
             .background(Capsule().fill(Color.primary.opacity(0.06)))
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            )
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
@@ -891,12 +822,21 @@ struct CleanerModuleHeader: View {
     }
 }
 
-// MARK: - 独立终端日志弹窗（仅订阅 CleanerLogStore）
+// MARK: - 独立终端日志弹窗（同时承接清理与升级日志）
 
 struct CleanerTerminalLogSheet: View {
-    @ObservedObject var logStore: CleanerLogStore
+    @ObservedObject var cleanerLogStore: CleanerLogStore
+    @ObservedObject var appUpdateLogStore: AppUpdateLogStore
+    @Binding var activeTab: CleanerTerminalLogTab
     @Binding var isPresented: Bool
     @Environment(\.colorScheme) private var colorScheme
+
+    private var activeText: String {
+        switch activeTab {
+        case .cleaner: cleanerLogStore.text
+        case .appUpdate: appUpdateLogStore.text
+        }
+    }
 
     var body: some View {
         let palette = SettingsPalette(colorScheme)
@@ -904,29 +844,45 @@ struct CleanerTerminalLogSheet: View {
             HStack(spacing: 10) {
                 Image(systemName: "terminal.fill")
                     .foregroundStyle(.secondary)
-                Text(L("Mole 终端日志"))
+                Text(L("运行日志"))
                     .font(.headline)
+
+                Picker("", selection: $activeTab) {
+                    ForEach(CleanerTerminalLogTab.allCases) { tab in
+                        Text(tab.title).tag(tab)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 176)
+
                 Spacer()
                 Button(L("复制日志")) {
-                    logStore.copy()
+                    switch activeTab {
+                    case .cleaner: cleanerLogStore.copy()
+                    case .appUpdate: appUpdateLogStore.copy()
+                    }
                 }
-                .controlSize(.small)
                 .nativeButtonHover()
-                .disabled(logStore.text.isEmpty)
+                .controlSize(.small)
+                .disabled(activeText.isEmpty)
 
                 Button(L("清空")) {
-                    logStore.clear()
+                    switch activeTab {
+                    case .cleaner: cleanerLogStore.clear()
+                    case .appUpdate: appUpdateLogStore.clear()
+                    }
                 }
-                .controlSize(.small)
                 .nativeButtonHover()
-                .disabled(logStore.text.isEmpty)
+                .controlSize(.small)
+                .disabled(activeText.isEmpty)
 
                 Button(L("关闭")) {
                     isPresented = false
                 }
                 .keyboardShortcut(.cancelAction)
-                .controlSize(.small)
                 .nativeButtonHover()
+                .controlSize(.small)
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
@@ -935,7 +891,7 @@ struct CleanerTerminalLogSheet: View {
                 .fill(palette.sidebarSeparator)
                 .frame(height: 0.5)
 
-            if logStore.text.isEmpty {
+            if activeText.isEmpty {
                 VStack(spacing: 8) {
                     Spacer()
                     Image(systemName: "terminal")
@@ -949,7 +905,7 @@ struct CleanerTerminalLogSheet: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
-                    Text(verbatim: logStore.text)
+                    Text(verbatim: activeText)
                         .font(.system(size: 11.5, design: .monospaced))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .textSelection(.enabled)
@@ -957,7 +913,7 @@ struct CleanerTerminalLogSheet: View {
                 }
             }
         }
-        .frame(width: 680, height: 440)
+        .frame(width: 700, height: 460)
         .background(palette.canvasBackground)
     }
 }
@@ -1019,6 +975,51 @@ enum CleanerFilePickers {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         configStore.config.cleaner.customMolePath = url.path
         controller.probeMole(customPath: url.path)
+    }
+
+    @MainActor
+    static func chooseCustomBrewExecutable(configStore: ConfigStore, controller: AppUpdateController) {
+        let panel = NSOpenPanel()
+        panel.title = L("选择 brew 可执行文件")
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+        panel.directoryURL = URL(fileURLWithPath: "/opt/homebrew/bin")
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        configStore.config.appUpdate.customBrewPath = url.path
+        controller.probeToolchains(configStore: configStore)
+    }
+
+    @MainActor
+    static func chooseCustomMiseExecutable(configStore: ConfigStore, controller: AppUpdateController) {
+        let panel = NSOpenPanel()
+        panel.title = L("选择 mise 可执行文件")
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+        let localBin = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin")
+        panel.directoryURL = FileManager.default.fileExists(atPath: localBin.path)
+            ? localBin
+            : URL(fileURLWithPath: "/opt/homebrew/bin")
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        configStore.config.appUpdate.customMisePath = url.path
+        controller.probeToolchains(configStore: configStore)
+    }
+
+    @MainActor
+    static func chooseCustomMasExecutable(configStore: ConfigStore, controller: AppUpdateController) {
+        let panel = NSOpenPanel()
+        panel.title = L("选择 mas 可执行文件")
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+        panel.directoryURL = URL(fileURLWithPath: "/opt/homebrew/bin")
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        configStore.config.appUpdate.customMasPath = url.path
+        controller.probeToolchains(configStore: configStore)
     }
 
     @MainActor

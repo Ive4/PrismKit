@@ -79,6 +79,8 @@ enum SystemQuickAction: String, CaseIterable, Hashable, Sendable {
     case startCaptureTranslate
     case openPhoneShare
     case openCleaner
+    case openAppUpdate
+    case openArchiveWorkbench
 }
 
 @MainActor
@@ -91,6 +93,8 @@ struct SystemActionDependencies {
     var startCaptureTranslate: () -> Void
     var openPhoneShare: () -> Void
     var openCleaner: () -> Void
+    var openAppUpdate: () -> Void = {}
+    var openArchiveWorkbench: () -> Void = {}
     var startScrollCapture: () -> Void = {}
     var startColorPicker: () -> Void = {}
     var startRecording: () -> Void = {}
@@ -161,6 +165,12 @@ enum SystemActionExecutor {
         case .openCleaner:
             beforeModal?()
             dependencies?.openCleaner()
+        case .openAppUpdate:
+            beforeModal?()
+            dependencies?.openAppUpdate()
+        case .openArchiveWorkbench:
+            beforeModal?()
+            dependencies?.openArchiveWorkbench()
         }
     }
 

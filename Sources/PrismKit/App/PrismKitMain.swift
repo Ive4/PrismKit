@@ -20,6 +20,11 @@ enum PrismKitMain {
             signal(SIGPIPE, SIG_IGN)
             ContentExtractor.runWorker()
         }
+        if CommandLine.arguments.contains(VoiceWorkerCLI.workerArgument) {
+            signal(SIGTERM, SIG_DFL)
+            signal(SIGPIPE, SIG_IGN)
+            VoiceWorkerCLI.run(arguments: CommandLine.arguments)
+        }
         if let request = ContentExtractor.helperRequest(in: CommandLine.arguments) {
             // 主程序忽略了 SIGTERM（见 AppDelegate），子进程会继承；恢复默认，超时时才结束得了
             signal(SIGTERM, SIG_DFL)

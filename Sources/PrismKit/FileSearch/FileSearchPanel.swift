@@ -370,6 +370,12 @@ final class FileSearchController {
             FileSearchAppLaunchers.openInEditor(url, app: app)
         case .phoneShare:
             PhoneSharePresenter.show(fileURL: url)
+        case .compressWithPrismKit:
+            guard ConfigStore.shared.config.archive.enabled else { return }
+            ArchiveWindowController.shared.show(opening: [url])
+        case .openInArchiveWorkbench:
+            guard ConfigStore.shared.config.archive.enabled else { return }
+            ArchiveWindowController.shared.show(opening: [url])
         case .goToFolder, .trash:
             break
         }
@@ -568,8 +574,10 @@ final class FileSearchController {
                 appConfig.enhancements.presentationModeEnabled
             case .openPhoneShare:
                 appConfig.clipboard.phoneShareEnabled
-            case .openCleaner:
+            case .openCleaner, .openAppUpdate:
                 appConfig.cleaner.enabled
+            case .openArchiveWorkbench:
+                appConfig.archive.enabled
             case .lockScreen, .toggleDarkMode, .toggleDesktopIcons, .emptyTrash,
                  .restartFinder, .ejectExternalDrives, .toggleKeepAwake, .toggleMicMute:
                 true
@@ -1023,7 +1031,8 @@ enum FileSearchScope: Int, CaseIterable, Identifiable {
 /// 对一条结果做的事：Enter、Ctrl+Enter、右键菜单和结果右边的按钮里的。
 enum FileAction {
     case open, goToFolder, reveal, openWith(URL), copy, copyPath, copyShellPath
-    case openInTerminal(AppLauncherOption), openInEditor(AppLauncherOption), phoneShare, trash
+    case openInTerminal(AppLauncherOption), openInEditor(AppLauncherOption), phoneShare
+    case compressWithPrismKit, openInArchiveWorkbench, trash
 }
 
 /// 结果右边的按钮：定位（在访达中显示）、复制、删除（移到废纸篓）
@@ -3518,6 +3527,17 @@ enum FileContextMenu {
         menu.addItem(ActionMenuItem(L("复制 Shell 转义路径"), symbol: "terminal") { perform(.copyShellPath) })
         if !result.isDirectory {
             menu.addItem(ActionMenuItem(L("扫码传手机"), symbol: "qrcode") { perform(.phoneShare) })
+        }
+        if ConfigStore.shared.config.archive.enabled {
+            if ArchiveFormat.detect(from: url, isDirectory: result.isDirectory) != nil {
+                menu.addItem(ActionMenuItem(L("在 PrismKit 压缩工作台中打开"), symbol: "doc.zipper") {
+                    perform(.openInArchiveWorkbench)
+                })
+            } else {
+                menu.addItem(ActionMenuItem(L("使用 PrismKit 压缩…"), symbol: "doc.zipper") {
+                    perform(.compressWithPrismKit)
+                })
+            }
         }
         menu.addItem(.separator())
         menu.addItem(ActionMenuItem(L("移到废纸篓"), symbol: "trash") { perform(.trash) })

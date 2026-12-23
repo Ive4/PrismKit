@@ -335,7 +335,6 @@ final class TranslationController {
         TranslationServicesProvider.shared.onTranslate = { [weak self] text in
             self?.show(text: text)
         }
-        NSApp.servicesProvider = enableContext ? TranslationServicesProvider.shared : nil
     }
 
     func toggle() {
@@ -460,19 +459,17 @@ struct TranslationView: View {
             }
             .labelsHidden()
             .pickerStyle(.menu)
-            .controlSize(.small)
-            .frame(maxWidth: 112)
+            .controlSize(.regular)
+            .frame(maxWidth: 120)
 
             Button {
                 model.swapLanguages()
             } label: {
                 Image(systemName: "arrow.left.arrow.right")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 24, height: 24)
-                    .contentShape(Rectangle())
+                    .font(.system(size: 12.5, weight: .medium))
+                    .frame(width: 28, height: 28)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(HoverIconStyle(size: .row))
             .help(L("互换源语种与目标语种"))
 
             Picker("", selection: $model.targetLanguage) {
@@ -482,8 +479,8 @@ struct TranslationView: View {
             }
             .labelsHidden()
             .pickerStyle(.menu)
-            .controlSize(.small)
-            .frame(maxWidth: 112)
+            .controlSize(.regular)
+            .frame(maxWidth: 120)
 
             Spacer(minLength: 4)
 
@@ -518,24 +515,21 @@ struct TranslationView: View {
                 model.togglePinned()
             } label: {
                 Image(systemName: model.isPinned ? "pin.fill" : "pin")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(model.isPinned ? Color.accentColor : Color.secondary)
-                    .frame(width: 26, height: 26)
-                    .contentShape(Rectangle())
+                    .frame(width: 28, height: 28)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(HoverIconStyle(size: .row))
             .help(model.isPinned ? L("取消钉住窗口") : L("钉住窗口（失去焦点不关闭）"))
 
             Button {
                 model.onClose()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 24, height: 24)
-                    .contentShape(Rectangle())
+                    .font(.system(size: 12.5, weight: .medium))
+                    .frame(width: 28, height: 28)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(HoverIconStyle(size: .row))
             .help(L("关闭（Esc）"))
         }
         .padding(.horizontal, 14)
@@ -583,10 +577,12 @@ struct TranslationView: View {
                     model.triggerTranslationNow()
                 } label: {
                     Text(L("翻译"))
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: 12.5, weight: .semibold))
                 }
-                .controlSize(.small)
                 .buttonStyle(.borderedProminent)
+                .nativeButtonHover()
+                .controlSize(.regular)
+                .frame(minHeight: 28)
                 .disabled(model.sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.isTranslating)
             }
             .padding(.horizontal, 14)
@@ -622,10 +618,12 @@ struct TranslationView: View {
                                     model.triggerTranslationNow()
                                 } label: {
                                     Label(L("重试"), systemImage: "arrow.clockwise")
-                                        .font(.system(size: 11.5))
+                                        .font(.system(size: 12.5))
                                 }
-                                .controlSize(.small)
                                 .buttonStyle(.bordered)
+                                .nativeButtonHover()
+                                .controlSize(.regular)
+                                .frame(minHeight: 28)
 
                                 settingsErrorActionButton
                             }
@@ -690,10 +688,12 @@ struct TranslationView: View {
                     model.speakTranslation()
                 } label: {
                     Label(L("朗读"), systemImage: "speaker.wave.2")
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 12.5))
                 }
-                .controlSize(.small)
                 .buttonStyle(.bordered)
+                .nativeButtonHover()
+                .controlSize(.regular)
+                .frame(minHeight: 28)
                 .disabled(model.result == nil)
 
                 Button {
@@ -701,10 +701,12 @@ struct TranslationView: View {
                 } label: {
                     Label(model.copiedFeedback ? L("已复制") : L("复制译文"),
                           systemImage: model.copiedFeedback ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 12.5))
                 }
-                .controlSize(.small)
                 .buttonStyle(.bordered)
+                .nativeButtonHover()
+                .controlSize(.regular)
+                .frame(minHeight: 28)
                 .disabled(model.result == nil)
             }
             .padding(.horizontal, 14)

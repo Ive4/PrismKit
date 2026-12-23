@@ -1033,8 +1033,8 @@ struct ClipboardPanelView: View {
                     model.query = ""
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 13.5))
-                        .frame(width: 20, height: 20)
+                        .font(.system(size: 12.5))
+                        .frame(width: 22, height: 22)
                 }
                 .buttonStyle(HoverIconStyle())
                 .help(L("清空搜索"))
@@ -1056,8 +1056,8 @@ struct ClipboardPanelView: View {
     private var pinWindowButton: some View {
         Button { model.toggleWindowPin() } label: {
             Image(systemName: model.isWindowPinned ? "pin.fill" : "pin")
-                .font(.system(size: 11.5, weight: .medium))
-                .frame(width: 26, height: 26)
+                .font(.system(size: 12.5, weight: .medium))
+                .frame(width: 28, height: 28)
         }
         .buttonStyle(.clipboardTool(active: model.isWindowPinned))
         .help(model.isWindowPinned ? L("取消钉住窗口（⌘T）") : L("钉住窗口以便连续粘贴（⌘T）"))
@@ -1086,13 +1086,13 @@ struct ClipboardPanelView: View {
                     } label: {
                         Circle()
                             .fill(noteColor.color)
-                            .frame(width: 11, height: 11)
+                            .frame(width: 12, height: 12)
                             .overlay {
                                 if selected {
                                     Circle().strokeBorder(Color.primary.opacity(0.85), lineWidth: 1.5).padding(-2.5)
                                 }
                             }
-                            .frame(width: 16, height: 16)
+                            .frame(width: 20, height: 20)
                     }
                     .buttonStyle(.plain)
                     .help(noteColor.title)
@@ -1172,7 +1172,7 @@ struct ClipboardPanelView: View {
                 Image(systemName: "line.3.horizontal.decrease")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(active ? AnyShapeStyle(Color.white) : AnyShapeStyle(hovering ? .primary : .secondary))
-                    .frame(width: 26, height: 26)
+                    .frame(width: 28, height: 28)
                     .background(
                         shape.fill(
                             active
@@ -1197,8 +1197,8 @@ struct ClipboardPanelView: View {
                 HStack(spacing: 6) {
                     Button { model.selectGroup(nil) } label: {
                         Image(systemName: "chevron.left")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .frame(width: 24, height: 24)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .frame(width: 28, height: 28)
                     }
                     .buttonStyle(.clipboardTool())
                     .help(L("返回全部分类"))

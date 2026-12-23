@@ -59,6 +59,9 @@ final class PerformancePopoverModel: ObservableObject {
     @Published var expandedSensors = false
     @Published var expandedListeningPorts = false
     @Published var cleanerEnabled = true
+    @Published var aiCenterEnabled = true
+    @Published var downloadsEnabled = true
+    @Published var archiveEnabled = true
     @Published var copiedTextID: String?
     @Published var pendingForceQuitID: String?
     @Published var pendingTerminatePortID: String?
@@ -308,23 +311,16 @@ private struct PopoverTabHeightsKey: PreferenceKey {
 }
 
 private struct PopoverPalette {
-    let isDark: Bool
+    private let base: PrismPopoverPalette
 
     init(_ colorScheme: ColorScheme) {
-        self.isDark = colorScheme == .dark
+        self.base = PrismPopoverPalette(colorScheme)
     }
 
-    var primaryText: Color {
-        isDark ? Color.white.opacity(0.95) : Color.black.opacity(0.88)
-    }
-
-    var secondaryText: Color {
-        isDark ? Color.white.opacity(0.72) : Color.black.opacity(0.58)
-    }
-
-    var tertiaryText: Color {
-        isDark ? Color.white.opacity(0.56) : Color.black.opacity(0.46)
-    }
+    var isDark: Bool { base.isDark }
+    var primaryText: Color { base.primaryText }
+    var secondaryText: Color { base.secondaryText }
+    var tertiaryText: Color { base.tertiaryText }
 
     var selectedTabText: Color {
         isDark ? Color.white : Color.black.opacity(0.92)
@@ -346,29 +342,12 @@ private struct PopoverPalette {
         isDark ? Color.white.opacity(0.18) : Color.white.opacity(0.62)
     }
 
-    var controlGlassTint: Color? {
-        isDark ? Color.white.opacity(0.10) : nil
-    }
-
-    var toastTint: Color {
-        isDark ? Color.black.opacity(0.32) : Color.white.opacity(0.58)
-    }
-
-    var subTileFill: Color {
-        isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.045)
-    }
-
-    var trackFill: Color {
-        isDark ? Color.white.opacity(0.13) : Color.black.opacity(0.08)
-    }
-
-    var rowHoverFill: Color {
-        isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.06)
-    }
-
-    var dividerColor: Color {
-        isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.09)
-    }
+    var controlGlassTint: Color? { base.controlGlassTint }
+    var toastTint: Color { base.toastTint }
+    var subTileFill: Color { base.subTileFill }
+    var trackFill: Color { base.trackFill }
+    var rowHoverFill: Color { base.rowHoverFill }
+    var dividerColor: Color { base.dividerColor }
 
     var chartGridColor: Color {
         isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.08)
@@ -389,14 +368,28 @@ struct PerformancePopoverView: View {
     @ObservedObject var monitor: PerformanceMonitor
     @ObservedObject var state: AppState
     @ObservedObject var model: PerformancePopoverModel
+    @ObservedObject private var downloadController = DownloadWorkbenchController.shared
     let onOpenSettings: (SettingsTab?) -> Void
     let onOpenCleaner: () -> Void
+    var onOpenAIWorkbench: () -> Void = {}
+    var onOpenDownloads: () -> Void = {}
+    var onOpenArchive: () -> Void = {}
     let onDismiss: () -> Void
     @Namespace private var tabNamespace
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var palette: PopoverPalette { PopoverPalette(colorScheme) }
+
+    private var hasQuickLaunchActivity: Bool {
+        let hasActiveDownloads = downloadController.activeCount > 0
+        let hasHotAIModels = AIWorkbenchController.isInstantiated && !AIWorkbenchController.shared.runningModels.isEmpty
+        return (model.downloadsEnabled && hasActiveDownloads) || (model.aiCenterEnabled && hasHotAIModels)
+    }
+
+    private var quickLaunchDotColor: Color {
+        downloadController.activeCount > 0 ? .cyan : .purple
+    }
 
     private var effectiveEffectLevel: PerformanceEffectLevel {
         reduceMotion ? .off : monitor.effectLevel
@@ -525,6 +518,27 @@ struct PerformancePopoverView: View {
         }
     }
 
+    enum PopoverHeaderAction: String, CaseIterable, Equatable, Sendable {
+        case quickLaunch
+        case activityMonitor
+        case settings
+    }
+
+    static func headerActions(
+        aiCenterEnabled: Bool,
+        downloadsEnabled: Bool = true,
+        cleanerEnabled: Bool,
+        archiveEnabled: Bool = true
+    ) -> [PopoverHeaderAction] {
+        var actions: [PopoverHeaderAction] = []
+        if aiCenterEnabled || downloadsEnabled || cleanerEnabled || archiveEnabled {
+            actions.append(.quickLaunch)
+        }
+        actions.append(.activityMonitor)
+        actions.append(.settings)
+        return actions
+    }
+
     private var headerBar: some View {
         HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
@@ -547,39 +561,94 @@ struct PerformancePopoverView: View {
 
             LiquidGlassGroup(spacing: 6) {
                 HStack(spacing: 6) {
-                    if model.cleanerEnabled {
-                        PopoverHeaderCircleButton(
-                            symbol: "bubbles.and.sparkles",
-                            symbolColor: .mint,
-                            tint: palette.controlGlassTint,
-                            helpText: L("打开系统清理"),
-                            effectLevel: effectiveEffectLevel
-                        ) {
-                            onDismiss()
-                            onOpenCleaner()
+                    ForEach(
+                        Self.headerActions(
+                            aiCenterEnabled: model.aiCenterEnabled,
+                            downloadsEnabled: model.downloadsEnabled,
+                            cleanerEnabled: model.cleanerEnabled,
+                            archiveEnabled: model.archiveEnabled
+                        ),
+                        id: \.self
+                    ) { action in
+                        switch action {
+                        case .quickLaunch:
+                            Menu {
+                                if model.aiCenterEnabled {
+                                    Button {
+                                        onDismiss()
+                                        onOpenAIWorkbench()
+                                    } label: {
+                                        Label(L("AI 工作台"), systemImage: "cpu.fill")
+                                    }
+                                }
+                                if model.downloadsEnabled {
+                                    Button {
+                                        onDismiss()
+                                        onOpenDownloads()
+                                    } label: {
+                                        Label(L("下载中心"), systemImage: "arrow.down.circle.fill")
+                                    }
+                                }
+                                if model.cleanerEnabled {
+                                    Button {
+                                        onDismiss()
+                                        onOpenCleaner()
+                                    } label: {
+                                        Label(L("清理与升级"), systemImage: "sparkles.rectangle.stack")
+                                    }
+                                }
+                                if model.archiveEnabled {
+                                    Button {
+                                        onDismiss()
+                                        onOpenArchive()
+                                    } label: {
+                                        Label(L("压缩与解压"), systemImage: "doc.zipper")
+                                    }
+                                }
+                            } label: {
+                                ZStack(alignment: .topTrailing) {
+                                    Image(systemName: "square.grid.2x2")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(palette.primaryText)
+                                        .frame(width: 26, height: 26)
+                                        .contentShape(Circle())
+                                        .modifier(LiquidGlassShapeModifier(shape: Circle(), tint: palette.controlGlassTint, interactive: true))
+                                    if hasQuickLaunchActivity {
+                                        Circle()
+                                            .fill(quickLaunchDotColor)
+                                            .frame(width: 6, height: 6)
+                                            .offset(x: -1, y: 1)
+                                    }
+                                }
+                            }
+                            .menuStyle(.borderlessButton)
+                            .menuIndicator(.hidden)
+                            .fixedSize()
+                            .help(L("工作台快启"))
+                            .accessibilityLabel(L("工作台快启"))
+                        case .activityMonitor:
+                            PopoverHeaderCircleButton(
+                                symbol: "waveform.path.ecg",
+                                symbolColor: palette.primaryText,
+                                tint: palette.controlGlassTint,
+                                helpText: L("打开活动监视器"),
+                                effectLevel: effectiveEffectLevel
+                            ) {
+                                onDismiss()
+                                NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))
+                            }
+                        case .settings:
+                            PopoverHeaderCircleButton(
+                                symbol: "gearshape",
+                                symbolColor: palette.primaryText,
+                                tint: palette.controlGlassTint,
+                                helpText: L("打开监控设置"),
+                                effectLevel: effectiveEffectLevel
+                            ) {
+                                onDismiss()
+                                onOpenSettings(.performance)
+                            }
                         }
-                    }
-
-                    PopoverHeaderCircleButton(
-                        symbol: "waveform.path.ecg",
-                        symbolColor: palette.primaryText,
-                        tint: palette.controlGlassTint,
-                        helpText: L("打开活动监视器"),
-                        effectLevel: effectiveEffectLevel
-                    ) {
-                        onDismiss()
-                        NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))
-                    }
-
-                    PopoverHeaderCircleButton(
-                        symbol: "gearshape",
-                        symbolColor: palette.primaryText,
-                        tint: palette.controlGlassTint,
-                        helpText: L("打开监控设置"),
-                        effectLevel: effectiveEffectLevel
-                    ) {
-                        onDismiss()
-                        onOpenSettings(.performance)
                     }
                 }
             }
@@ -658,13 +727,29 @@ struct PerformancePopoverView: View {
     private func tabContent(for tab: PerformancePopoverTab) -> some View {
         switch tab {
         case .overview:
-            OverviewTabView(monitor: monitor, model: model)
+            OverviewTabView(
+                monitor: monitor,
+                model: model,
+                downloadController: downloadController,
+                onOpenDownloads: {
+                    onDismiss()
+                    onOpenDownloads()
+                }
+            )
         case .processor:
             ProcessorTabView(monitor: monitor, model: model)
         case .memory:
             MemoryTabView(monitor: monitor, model: model)
         case .network:
-            NetworkTabView(monitor: monitor, model: model)
+            NetworkTabView(
+                monitor: monitor,
+                model: model,
+                downloadController: downloadController,
+                onOpenDownloads: {
+                    onDismiss()
+                    onOpenDownloads()
+                }
+            )
         case .hardware:
             HardwareTabView(
                 monitor: monitor,
@@ -712,9 +797,50 @@ private struct PopoverTabScrollPage<Content: View>: View {
 
 // MARK: - Overview Tab
 
+private struct PopoverActiveDownloadStrip: View {
+    let activeCount: Int
+    let bytesPerSec: Double
+    let onTap: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var palette: PopoverPalette { PopoverPalette(colorScheme) }
+
+    private var summaryText: String {
+        if bytesPerSec > 0 {
+            return L("下载中 · %ld 项 · ↓ %@/s", activeCount, CleanerByteFormatter.format(Int64(bytesPerSec)))
+        }
+        return L("下载中 · %ld 项", activeCount)
+    }
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(PrismContrastColor.cyan(colorScheme))
+                Text(summaryText)
+                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(palette.primaryText)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(palette.secondaryText)
+            }
+            .padding(.horizontal, 11)
+            .frame(height: 34)
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .modifier(PopoverCardModifier(interactive: true, cornerRadius: 12))
+    }
+}
+
 private struct OverviewTabView: View {
     @ObservedObject var monitor: PerformanceMonitor
     @ObservedObject var model: PerformancePopoverModel
+    @ObservedObject var downloadController: DownloadWorkbenchController
+    let onOpenDownloads: () -> Void
     @ObservedObject private var fanControl = FanControlManager.shared
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.performanceEffectLevel) private var effectLevel
@@ -753,6 +879,13 @@ private struct OverviewTabView: View {
             .fixedSize(horizontal: false, vertical: true)
 
             networkOverviewCard(snapshot: snapshot, detail: detail, points: points)
+            if downloadController.activeCount > 0 {
+                PopoverActiveDownloadStrip(
+                    activeCount: downloadController.activeCount,
+                    bytesPerSec: downloadController.effectiveSpeedBytesPerSec,
+                    onTap: onOpenDownloads
+                )
+            }
             hardwareSummaryStrip(snapshot: snapshot, detail: detail)
             ProcessRankingCard(
                 monitor: monitor,
@@ -1622,6 +1755,8 @@ private struct MemoryTabView: View {
 private struct NetworkTabView: View {
     @ObservedObject var monitor: PerformanceMonitor
     @ObservedObject var model: PerformancePopoverModel
+    @ObservedObject var downloadController: DownloadWorkbenchController
+    let onOpenDownloads: () -> Void
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.performanceEffectLevel) private var effectLevel
 
@@ -1633,6 +1768,14 @@ private struct NetworkTabView: View {
         let points = monitor.detailHistory.points
 
         VStack(spacing: 10) {
+            if downloadController.activeCount > 0 {
+                PopoverActiveDownloadStrip(
+                    activeCount: downloadController.activeCount,
+                    bytesPerSec: downloadController.effectiveSpeedBytesPerSec,
+                    onTap: onOpenDownloads
+                )
+            }
+
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     HStack(spacing: 5) {
@@ -1804,8 +1947,8 @@ private struct NetworkTabView: View {
                         monitor.refreshListeningPortsNow()
                     } label: {
                         Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .frame(width: 20, height: 20)
+                            .font(.system(size: 12, weight: .medium))
+                            .frame(width: 24, height: 24)
                     }
                     .buttonStyle(PopoverHoverIconStyle())
                     .help(L("刷新监听端口"))
@@ -1870,8 +2013,8 @@ private struct NetworkTabView: View {
                             }
                         } label: {
                             Image(systemName: "arrow.up.right.square")
-                                .font(.system(size: 10.5))
-                                .frame(width: 18, height: 18)
+                                .font(.system(size: 12, weight: .medium))
+                                .frame(width: 24, height: 24)
                         }
                         .buttonStyle(PopoverHoverIconStyle(hoverColor: .cyan))
                         .help(L("在浏览器中打开 %@", entry.localURLString))
@@ -1881,9 +2024,9 @@ private struct NetworkTabView: View {
                             model.markCopied("port-\(entry.id)", value: entry.localURLString)
                         } label: {
                             Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
-                                .font(.system(size: 10))
+                                .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(isCopied ? .green : palette.secondaryText)
-                                .frame(width: 18, height: 18)
+                                .frame(width: 24, height: 24)
                         }
                         .buttonStyle(PopoverHoverIconStyle())
                         .help(L("复制地址"))
@@ -1907,8 +2050,8 @@ private struct NetworkTabView: View {
                                 model.armPortTerminate(for: entry.id)
                             } label: {
                                 Image(systemName: "xmark.circle")
-                                    .font(.system(size: 10.5))
-                                    .frame(width: 18, height: 18)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .frame(width: 24, height: 24)
                             }
                             .buttonStyle(PopoverHoverIconStyle(hoverColor: .red))
                             .help(L("结束进程 %@", entry.processName))
@@ -2407,7 +2550,7 @@ private struct HardwareTabView: View {
                         onOpenCleaner()
                     } label: {
                         HStack(spacing: 3) {
-                            Image(systemName: "bubbles.and.sparkles")
+                            Image(systemName: "sparkles.rectangle.stack")
                                 .font(.system(size: 9.5, weight: .semibold))
                             Text(L("去清理"))
                                 .font(.system(size: 10.5, weight: .medium))
@@ -2418,7 +2561,7 @@ private struct HardwareTabView: View {
                         .background(Capsule().fill(Color.mint.opacity(palette.isDark ? 0.16 : 0.12)))
                     }
                     .buttonStyle(.plain)
-                    .help(L("打开系统清理"))
+                    .help(L("打开清理与升级"))
                 }
             }
 
@@ -2457,8 +2600,8 @@ private struct HardwareTabView: View {
                                     ejectVolume(volume)
                                 } label: {
                                     Image(systemName: "eject.fill")
-                                        .font(.system(size: 10))
-                                        .frame(width: 20, height: 20)
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .frame(width: 24, height: 24)
                                 }
                                 .buttonStyle(PopoverHoverIconStyle(hoverColor: .orange))
                                 .disabled(ejecting)
@@ -2467,10 +2610,9 @@ private struct HardwareTabView: View {
                             }
                         }
 
-                        ProgressView(value: volume.usedPercent, total: 100)
+                        ProgressView(value: volume.usedPercent, total: 100).controlSize(.mini)
                             .progressViewStyle(.linear)
                             .tint(volume.usedPercent >= 90 ? .red : .blue)
-                            .controlSize(.mini)
                             .animation(effectLevel == .vivid ? .easeOut(duration: 0.30) : nil, value: volume.usedPercent)
 
                         if model.inspectingBlockerVolumeIDs.contains(volume.id) {
@@ -2524,8 +2666,8 @@ private struct HardwareTabView: View {
                     model.volumeBlockersByID.removeValue(forKey: volume.id)
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 9, weight: .semibold))
-                        .frame(width: 16, height: 16)
+                        .font(.system(size: 11, weight: .semibold))
+                        .frame(width: 24, height: 24)
                 }
                 .buttonStyle(PopoverHoverIconStyle())
                 .help(L("关闭"))
@@ -2559,8 +2701,8 @@ private struct HardwareTabView: View {
                         revealBlocker(blocker)
                     } label: {
                         Image(systemName: "folder")
-                            .font(.system(size: 10))
-                            .frame(width: 18, height: 18)
+                            .font(.system(size: 12, weight: .medium))
+                            .frame(width: 24, height: 24)
                     }
                     .buttonStyle(PopoverHoverIconStyle())
                     .help(L("在访达中显示"))
@@ -2572,10 +2714,11 @@ private struct HardwareTabView: View {
                                 terminateBlocker(blocker, for: volume)
                             }
                             .buttonStyle(.plain)
-                            .font(.system(size: 9.5, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .frame(minHeight: 24)
                             .modifier(LiquidGlassShapeModifier(shape: Capsule(), tint: .red.opacity(0.82), interactive: true))
                             .help(L("确认结束进程 %@", blocker.name))
                         } else {
@@ -2583,8 +2726,8 @@ private struct HardwareTabView: View {
                                 model.armBlockerTerminate(for: blocker.pid)
                             } label: {
                                 Image(systemName: "xmark.circle")
-                                    .font(.system(size: 10))
-                                    .frame(width: 18, height: 18)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .frame(width: 24, height: 24)
                             }
                             .buttonStyle(PopoverHoverIconStyle(hoverColor: .red))
                             .help(L("结束进程 %@", blocker.name))
@@ -3020,8 +3163,8 @@ private struct AppNetworkTrafficRowView: View {
                             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
                         } label: {
                             Image(systemName: "folder")
-                                .font(.system(size: 10.5))
-                                .frame(width: 18, height: 18)
+                                .font(.system(size: 12, weight: .medium))
+                                .frame(width: 24, height: 24)
                         }
                         .buttonStyle(PopoverHoverIconStyle())
                         .help(L("在访达中显示"))
@@ -3129,8 +3272,8 @@ private struct ProcessRowView: View {
                                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
                                 } label: {
                                     Image(systemName: "folder")
-                                        .font(.system(size: 10.5))
-                                        .frame(width: 18, height: 18)
+                                        .font(.system(size: 12, weight: .medium))
+                                        .frame(width: 24, height: 24)
                                 }
                                 .buttonStyle(PopoverHoverIconStyle())
                                 .help(L("在访达中显示"))
@@ -3154,8 +3297,8 @@ private struct ProcessRowView: View {
                                         terminateProcess(force: false)
                                     } label: {
                                         Image(systemName: "xmark.circle")
-                                            .font(.system(size: 11))
-                                            .frame(width: 18, height: 18)
+                                            .font(.system(size: 12, weight: .medium))
+                                            .frame(width: 24, height: 24)
                                     }
                                     .buttonStyle(PopoverHoverIconStyle(hoverColor: .red))
                                     .help(L("退出 %@", group.name))
@@ -3242,17 +3385,23 @@ private struct CopyPillButton: View {
         } label: {
             HStack(spacing: 4) {
                 Text(text)
-                    .font(.system(size: 10.5))
+                    .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(palette.primaryText)
                     .monospacedDigit()
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                    .font(.system(size: 9))
+                    .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(copied ? .green : palette.secondaryText)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3.5)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .frame(minHeight: 24)
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.12), lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            )
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -3306,9 +3455,9 @@ private struct PopoverHeaderCircleButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 11.5, weight: .semibold))
+                .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(symbolColor)
-                .frame(width: 26, height: 26)
+                .frame(width: 28, height: 28)
                 .contentShape(Circle())
                 .modifier(LiquidGlassShapeModifier(shape: Circle(), tint: tint, interactive: true))
         }
@@ -3321,13 +3470,27 @@ private struct PopoverHeaderCircleButton: View {
 private struct PopoverHoverIconStyle: ButtonStyle {
     var hoverColor: Color? = nil
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
         let palette = PopoverPalette(colorScheme)
+        let isDark = colorScheme == .dark
         HoverReader { hovering in
+            let backdrop: Color = {
+                guard hovering else { return .clear }
+                if let hoverColor {
+                    return hoverColor.opacity(isDark ? 0.22 : 0.14)
+                }
+                return Color.primary.opacity(isDark ? 0.11 : 0.075)
+            }()
             configuration.label
                 .foregroundStyle(hovering ? (hoverColor ?? palette.primaryText) : palette.secondaryText)
-                .opacity(configuration.isPressed ? 0.6 : 1)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(backdrop)
+                )
+                .opacity(isEnabled ? (configuration.isPressed ? 0.65 : 1.0) : 0.42)
+                .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
                 .contentShape(Rectangle())
         }
     }

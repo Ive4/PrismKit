@@ -39,10 +39,10 @@ struct CleanerAnalyzeView: View {
                 controller.navigateAnalyzeUp()
             } label: {
                 Image(systemName: "chevron.left")
-                    .font(.system(size: 12, weight: .semibold))
-                    .frame(width: 26, height: 26)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .frame(width: 30, height: 30)
             }
-            .buttonStyle(HoverIconStyle())
+            .buttonStyle(HoverIconStyle(size: .toolbar))
             .disabled(!canGoUp)
             .help(L("返回上一级"))
 
@@ -108,10 +108,10 @@ struct CleanerAnalyzeView: View {
                 }
             } label: {
                 Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 12))
-                    .frame(width: 26, height: 26)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .frame(width: 30, height: 30)
             }
-            .buttonStyle(HoverIconStyle())
+            .buttonStyle(HoverIconStyle(size: .toolbar))
             .help(L("重新分析当前目录"))
         }
     }
@@ -403,20 +403,20 @@ struct CleanerAnalyzeView: View {
                     )
                 } label: {
                     Image(systemName: "questionmark.circle")
-                        .font(.system(size: 11.5))
-                        .frame(width: 22, height: 22)
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 28, height: 28)
                 }
-                .buttonStyle(HoverIconStyle(color: .blue))
+                .buttonStyle(HoverIconStyle(color: .blue, size: .row))
                 .help(L("查询用途与清理建议"))
 
                 Button {
                     controller.revealInFinder(entry.path)
                 } label: {
                     Image(systemName: "folder")
-                        .font(.system(size: 11.5))
-                        .frame(width: 22, height: 22)
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 28, height: 28)
                 }
-                .buttonStyle(HoverIconStyle())
+                .buttonStyle(HoverIconStyle(size: .row))
                 .help(L("在访达中显示"))
 
                 if isSafeToRemove {
@@ -435,10 +435,10 @@ struct CleanerAnalyzeView: View {
                             controller.requestTrashAnalyzeEntry(entry, configStore: configStore)
                         } label: {
                             Image(systemName: "trash")
-                                .font(.system(size: 11.5))
-                                .frame(width: 22, height: 22)
+                                .font(.system(size: 13, weight: .medium))
+                                .frame(width: 28, height: 28)
                         }
-                        .buttonStyle(HoverIconStyle(color: .red))
+                        .buttonStyle(HoverIconStyle(color: .red, size: .row))
                         .help(configStore.config.cleaner.deletionMode == .trash ? L("移入废纸篓") : L("永久删除"))
                     }
                 }

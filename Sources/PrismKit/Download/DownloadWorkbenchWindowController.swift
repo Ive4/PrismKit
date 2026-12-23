@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: MIT
+
+import AppKit
+import SwiftUI
+
+@MainActor
+final class DownloadWorkbenchWindowController: NSObject, NSWindowDelegate {
+    static let shared = DownloadWorkbenchWindowController()
+    static let windowID = NSUserInterfaceItemIdentifier("PrismKitDownloadWorkbench")
+    static let selectTaskNotification = Notification.Name("PrismKitDownloadSelectTask")
+    static let openNewDownloadNotification = Notification.Name("PrismKitDownloadOpenNew")
+    static let focusSearchNotification = Notification.Name("PrismKitDownloadFocusSearch")
+    static let selectGroupNotification = Notification.Name("PrismKitDownloadSelectGroup")
+    static let closeInspectorNotification = Notification.Name("PrismKitDownloadCloseInspector")
+    static let pasteURLNotification = Notification.Name("PrismKitDownloadPasteURL")
+
+    private var window: NSWindow?
+    private var keyMonitor: Any?
+    var onOpenSettings: ((SettingsItem.ID?) -> Void)?
+    var isVisible: Bool { window?.isVisible == true }
+
+    deinit {
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
+    }
+
+    func show(
+        selectedTaskID: UUID? = nil,
+        openNewDownload: Bool = false,
+        initialURLs: [String] = [],
+        at pointer: CGPoint = NSEvent.mouseLocation
+    ) {
+        let controller = DownloadWorkbenchController.shared
+        if AIWorkbenchController.isInstantiated {
+            controller.syncModelJobs(AIWorkbenchController.shared.downloadJobs)
+        }
+        controller.refreshEngineStatus()
+
+        var center = false
+        if window == nil {
+            let root = DownloadWorkbenchView(
+                controller: controller,
+                configStore: ConfigStore.shared,
+                onOpenSettings: { [weak self] item in self?.onOpenSettings?(item) }
+            )
+            let host = NSHostingController(rootView: root)
+            host.sizingOptions = []
+            let created = NSWindow(contentViewController: host)
+            created.identifier = Self.windowID
+            created.setFrameAutosaveName("DownloadWorkbenchWindow")
+            created.title = L("下载中心")
+            created.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+            created.titlebarAppearsTransparent = true
+            created.titleVisibility = .hidden
+            created.minSize = NSSize(width: 880, height: 560)
+            center = !created.setFrameUsingName("DownloadWorkbenchWindow")
+            if center {
+                created.setContentSize(NSSize(width: 1040, height: 660))
+            }
+            created.isReleasedWhenClosed = false
+            created.delegate = self
+            window = created
+            installKeyboardShortcuts(for: created)
+        }
+
+        guard let window else { return }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        WindowPlacement.place(window, on: WindowPlacement.pointerScreen(at: pointer), centered: center)
+        Foreground.bring(window)
+        controller.setWindowVisible(true)
+
+        if let selectedTaskID {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: Self.selectTaskNotification, object: selectedTaskID)
+            }
+        }
+        if openNewDownload || !initialURLs.isEmpty {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: Self.openNewDownloadNotification, object: initialURLs)
+            }
+        }
+    }
+
+    func closeIfVisible() {
+        window?.close()
+    }
+
+    private func installKeyboardShortcuts(for window: NSWindow) {
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak window] event in
+            guard let window, event.window === window else { return event }
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+
+            if flags.isEmpty && event.keyCode == 53 {
+                NotificationCenter.default.post(name: Self.closeInspectorNotification, object: nil)
+                return nil
+            }
+            guard flags == .command, let ch = event.charactersIgnoringModifiers?.lowercased() else {
+                return event
+            }
+            switch ch {
+            case "n":
+                NotificationCenter.default.post(name: Self.openNewDownloadNotification, object: [String]())
+                return nil
+            case "f":
+                NotificationCenter.default.post(name: Self.focusSearchNotification, object: nil)
+                return nil
+            case "v":
+                if window.firstResponder is NSTextView {
+                    return event
+                }
+                NotificationCenter.default.post(name: Self.pasteURLNotification, object: nil)
+                return nil
+            case ".":
+                NotificationCenter.default.post(name: Self.closeInspectorNotification, object: nil)
+                return nil
+            case "1":
+                NotificationCenter.default.post(name: Self.selectGroupNotification, object: DownloadSidebarGroup.all)
+                return nil
+            case "2":
+                NotificationCenter.default.post(name: Self.selectGroupNotification, object: DownloadSidebarGroup.active)
+                return nil
+            case "3":
+                NotificationCenter.default.post(name: Self.selectGroupNotification, object: DownloadSidebarGroup.modelsAndSystem)
+                return nil
+            case "4":
+                NotificationCenter.default.post(name: Self.selectGroupNotification, object: DownloadSidebarGroup.completed)
+                return nil
+            default:
+                return event
+            }
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === window else { return }
+        DownloadWorkbenchController.shared.setWindowVisible(false)
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
+        }
+        window?.delegate = nil
+        window?.contentViewController = nil
+        window = nil
+    }
+}

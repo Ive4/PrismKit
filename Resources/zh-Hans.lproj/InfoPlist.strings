@@ -2,4 +2,6 @@
 "CFBundleName" = "PrismKit";
 "NSAppleEventsUsageDescription" = "用于读取你在打开或存储面板中选择的访达窗口所在的文件夹。";
 "CFBundleDisplayName" = "PrismKit";
-"NSLocalNetworkUsageDescription" = "开启跨设备剪贴板共享后，用于在局域网内发现并加密连接你的其他 PrismKit 和 Win顺 电脑。";
+"NSLocalNetworkUsageDescription" = "开启跨设备剪贴板共享或 AI 记忆与会话局域网加密同步后，用于在局域网内发现并加密连接你的其他 PrismKit 和 Win顺 电脑。";
+"NSMicrophoneUsageDescription" = "用于按住快捷键时录制你的语音并在本机转写为文字。";
+"NSSpeechRecognitionUsageDescription" = "用于使用苹果系统自带的语音识别功能将你的语音转写为文字（默认优先使用本机离线识别）。";

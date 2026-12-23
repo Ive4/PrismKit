@@ -333,7 +333,8 @@ struct DisplaySettingsView: View {
                     }
                 }
                 .menuStyle(.borderedButton)
-                .controlSize(.small)
+                .controlSize(.regular)
+                .frame(minHeight: 28)
                 .fixedSize()
             }
             .settingsAnchor(isFirstExternal ? .displayInputSource : nil)
@@ -420,8 +421,9 @@ struct DisplaySettingsView: View {
                     }
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
-                    .controlSize(.small)
                     .nativeButtonHover()
+                    .controlSize(.regular)
+                    .frame(minHeight: 28)
                     .disabled(model.displays.isEmpty)
                 }
             }
@@ -448,16 +450,18 @@ struct DisplaySettingsView: View {
                             Button(L("应用")) {
                                 applyProfile(profile)
                             }
-                            .controlSize(.small)
                             .nativeButtonHover()
+                            .controlSize(.regular)
+                            .frame(minHeight: 28)
 
                             Button {
                                 deleteProfile(profile)
                             } label: {
                                 Image(systemName: "trash")
-                                    .font(.system(size: 12))
+                                    .font(.system(size: 13, weight: .medium))
+                                    .frame(width: 28, height: 28)
                             }
-                            .buttonStyle(HoverIconStyle(color: .red))
+                            .buttonStyle(HoverIconStyle(color: .red, size: .row))
                             .help(L("删除方案"))
                             .accessibilityLabel(L("删除方案"))
                         }
