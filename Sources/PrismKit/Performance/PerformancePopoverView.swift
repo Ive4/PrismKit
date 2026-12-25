@@ -58,10 +58,7 @@ final class PerformancePopoverModel: ObservableObject {
     @Published var processSort: ProcessSortMode = .cpu
     @Published var expandedSensors = false
     @Published var expandedListeningPorts = false
-    @Published var cleanerEnabled = true
-    @Published var aiCenterEnabled = true
     @Published var downloadsEnabled = true
-    @Published var archiveEnabled = true
     @Published var copiedTextID: String?
     @Published var pendingForceQuitID: String?
     @Published var pendingTerminatePortID: String?
@@ -370,10 +367,7 @@ struct PerformancePopoverView: View {
     @ObservedObject var model: PerformancePopoverModel
     @ObservedObject private var downloadController = DownloadWorkbenchController.shared
     let onOpenSettings: (SettingsTab?) -> Void
-    let onOpenCleaner: () -> Void
-    var onOpenAIWorkbench: () -> Void = {}
     var onOpenDownloads: () -> Void = {}
-    var onOpenArchive: () -> Void = {}
     let onDismiss: () -> Void
     @Namespace private var tabNamespace
     @Environment(\.colorScheme) private var colorScheme
@@ -381,14 +375,8 @@ struct PerformancePopoverView: View {
 
     private var palette: PopoverPalette { PopoverPalette(colorScheme) }
 
-    private var hasQuickLaunchActivity: Bool {
-        let hasActiveDownloads = downloadController.activeCount > 0
-        let hasHotAIModels = AIWorkbenchController.isInstantiated && !AIWorkbenchController.shared.runningModels.isEmpty
-        return (model.downloadsEnabled && hasActiveDownloads) || (model.aiCenterEnabled && hasHotAIModels)
-    }
-
-    private var quickLaunchDotColor: Color {
-        downloadController.activeCount > 0 ? .cyan : .purple
+    private var hasActiveDownloads: Bool {
+        model.downloadsEnabled && downloadController.activeCount > 0
     }
 
     private var effectiveEffectLevel: PerformanceEffectLevel {
@@ -519,20 +507,15 @@ struct PerformancePopoverView: View {
     }
 
     enum PopoverHeaderAction: String, CaseIterable, Equatable, Sendable {
-        case quickLaunch
+        case downloads
         case activityMonitor
         case settings
     }
 
-    static func headerActions(
-        aiCenterEnabled: Bool,
-        downloadsEnabled: Bool = true,
-        cleanerEnabled: Bool,
-        archiveEnabled: Bool = true
-    ) -> [PopoverHeaderAction] {
+    static func headerActions(downloadsEnabled: Bool) -> [PopoverHeaderAction] {
         var actions: [PopoverHeaderAction] = []
-        if aiCenterEnabled || downloadsEnabled || cleanerEnabled || archiveEnabled {
-            actions.append(.quickLaunch)
+        if downloadsEnabled {
+            actions.append(.downloads)
         }
         actions.append(.activityMonitor)
         actions.append(.settings)
@@ -562,70 +545,22 @@ struct PerformancePopoverView: View {
             LiquidGlassGroup(spacing: 6) {
                 HStack(spacing: 6) {
                     ForEach(
-                        Self.headerActions(
-                            aiCenterEnabled: model.aiCenterEnabled,
-                            downloadsEnabled: model.downloadsEnabled,
-                            cleanerEnabled: model.cleanerEnabled,
-                            archiveEnabled: model.archiveEnabled
-                        ),
+                        Self.headerActions(downloadsEnabled: model.downloadsEnabled),
                         id: \.self
                     ) { action in
                         switch action {
-                        case .quickLaunch:
-                            Menu {
-                                if model.aiCenterEnabled {
-                                    Button {
-                                        onDismiss()
-                                        onOpenAIWorkbench()
-                                    } label: {
-                                        Label(L("AI 工作台"), systemImage: "cpu.fill")
-                                    }
-                                }
-                                if model.downloadsEnabled {
-                                    Button {
-                                        onDismiss()
-                                        onOpenDownloads()
-                                    } label: {
-                                        Label(L("下载中心"), systemImage: "arrow.down.circle.fill")
-                                    }
-                                }
-                                if model.cleanerEnabled {
-                                    Button {
-                                        onDismiss()
-                                        onOpenCleaner()
-                                    } label: {
-                                        Label(L("清理与升级"), systemImage: "sparkles.rectangle.stack")
-                                    }
-                                }
-                                if model.archiveEnabled {
-                                    Button {
-                                        onDismiss()
-                                        onOpenArchive()
-                                    } label: {
-                                        Label(L("压缩与解压"), systemImage: "doc.zipper")
-                                    }
-                                }
-                            } label: {
-                                ZStack(alignment: .topTrailing) {
-                                    Image(systemName: "square.grid.2x2")
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                        .foregroundStyle(palette.primaryText)
-                                        .frame(width: 26, height: 26)
-                                        .contentShape(Circle())
-                                        .modifier(LiquidGlassShapeModifier(shape: Circle(), tint: palette.controlGlassTint, interactive: true))
-                                    if hasQuickLaunchActivity {
-                                        Circle()
-                                            .fill(quickLaunchDotColor)
-                                            .frame(width: 6, height: 6)
-                                            .offset(x: -1, y: 1)
-                                    }
-                                }
+                        case .downloads:
+                            PopoverHeaderCircleButton(
+                                symbol: "arrow.down.circle",
+                                symbolColor: palette.primaryText,
+                                tint: palette.controlGlassTint,
+                                helpText: L("打开下载中心"),
+                                effectLevel: effectiveEffectLevel,
+                                badgeColor: hasActiveDownloads ? .cyan : nil
+                            ) {
+                                onDismiss()
+                                onOpenDownloads()
                             }
-                            .menuStyle(.borderlessButton)
-                            .menuIndicator(.hidden)
-                            .fixedSize()
-                            .help(L("工作台快启"))
-                            .accessibilityLabel(L("工作台快启"))
                         case .activityMonitor:
                             PopoverHeaderCircleButton(
                                 symbol: "waveform.path.ecg",
@@ -757,10 +692,6 @@ struct PerformancePopoverView: View {
                 onOpenBatterySettings: {
                     onDismiss()
                     onOpenSettings(.battery)
-                },
-                onOpenCleaner: {
-                    onDismiss()
-                    onOpenCleaner()
                 }
             )
         }
@@ -807,7 +738,7 @@ private struct PopoverActiveDownloadStrip: View {
 
     private var summaryText: String {
         if bytesPerSec > 0 {
-            return L("下载中 · %ld 项 · ↓ %@/s", activeCount, CleanerByteFormatter.format(Int64(bytesPerSec)))
+            return L("下载中 · %ld 项 · ↓ %@/s", activeCount, PrismByteFormatter.format(Int64(bytesPerSec)))
         }
         return L("下载中 · %ld 项", activeCount)
     }
@@ -2117,7 +2048,6 @@ private struct HardwareTabView: View {
     @ObservedObject private var configStore = ConfigStore.shared
     @ObservedObject private var chargingManager = ChargingManager.shared
     let onOpenBatterySettings: () -> Void
-    let onOpenCleaner: () -> Void
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.performanceEffectLevel) private var effectLevel
 
@@ -2544,24 +2474,6 @@ private struct HardwareTabView: View {
                         .font(.system(size: 10.5))
                         .foregroundStyle(palette.secondaryText)
                         .monospacedDigit()
-                }
-                if model.cleanerEnabled {
-                    Button {
-                        onOpenCleaner()
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "sparkles.rectangle.stack")
-                                .font(.system(size: 9.5, weight: .semibold))
-                            Text(L("去清理"))
-                                .font(.system(size: 10.5, weight: .medium))
-                        }
-                        .foregroundStyle(.mint)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(Color.mint.opacity(palette.isDark ? 0.16 : 0.12)))
-                    }
-                    .buttonStyle(.plain)
-                    .help(L("打开清理与升级"))
                 }
             }
 
@@ -3450,16 +3362,25 @@ private struct PopoverHeaderCircleButton: View {
     let tint: Color?
     let helpText: String
     let effectLevel: PerformanceEffectLevel
+    var badgeColor: Color? = nil
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(symbolColor)
-                .frame(width: 28, height: 28)
-                .contentShape(Circle())
-                .modifier(LiquidGlassShapeModifier(shape: Circle(), tint: tint, interactive: true))
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: symbol)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(symbolColor)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Circle())
+                    .modifier(LiquidGlassShapeModifier(shape: Circle(), tint: tint, interactive: true))
+                if let badgeColor {
+                    Circle()
+                        .fill(badgeColor)
+                        .frame(width: 6, height: 6)
+                        .offset(x: -1, y: 1)
+                }
+            }
         }
         .buttonStyle(PopoverCircleButtonStyle(effectLevel: effectLevel))
         .help(helpText)

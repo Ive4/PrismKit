@@ -2,8 +2,6 @@
 
 import AppKit
 import ApplicationServices
-import AVFoundation
-import Speech
 
 /// 系统权限：
 /// - 辅助功能：改写按键、模拟粘贴、查询光标位置
@@ -43,53 +41,6 @@ enum Permissions {
 
     static func openFullDiskAccessSettings() {
         open("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
-    }
-
-    static var microphoneGranted: Bool {
-        AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
-    }
-
-    static var microphoneStatus: AVAuthorizationStatus {
-        AVCaptureDevice.authorizationStatus(for: .audio)
-    }
-
-    static func requestMicrophone() async -> Bool {
-        let status = AVCaptureDevice.authorizationStatus(for: .audio)
-        switch status {
-        case .authorized: return true
-        case .notDetermined:
-            return await AVCaptureDevice.requestAccess(for: .audio)
-        case .denied, .restricted:
-            return false
-        @unknown default:
-            return false
-        }
-    }
-
-    static func openMicrophoneSettings() {
-        open("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
-    }
-
-    static var speechRecognitionStatus: SFSpeechRecognizerAuthorizationStatus {
-        SFSpeechRecognizer.authorizationStatus()
-    }
-
-    static var speechRecognitionGranted: Bool {
-        SFSpeechRecognizer.authorizationStatus() == .authorized
-    }
-
-    static func requestSpeechRecognition() async -> SFSpeechRecognizerAuthorizationStatus {
-        let status = SFSpeechRecognizer.authorizationStatus()
-        guard status == .notDetermined else { return status }
-        return await withCheckedContinuation { continuation in
-            SFSpeechRecognizer.requestAuthorization { updated in
-                continuation.resume(returning: updated)
-            }
-        }
-    }
-
-    static func openSpeechRecognitionSettings() {
-        open("x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition")
     }
 
     /// 无弹窗探测是否具备“完全磁盘访问权限”（检查受 TCC 保护的 ~/Library/Safari 或 ~/Library/Mail）。

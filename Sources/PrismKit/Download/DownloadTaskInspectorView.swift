@@ -8,7 +8,6 @@ struct DownloadTaskInspectorView: View {
     @ObservedObject var controller: DownloadWorkbenchController
     let onClose: () -> Void
     let onRequestDelete: (DownloadTaskRecord) -> Void
-    let onOpenInAIWorkbench: (DownloadTaskRecord) -> Void
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
@@ -57,7 +56,7 @@ struct DownloadTaskInspectorView: View {
                                     )
                                     if task.engineKind != .aria2 {
                                         PrismBadgePill(
-                                            text: task.engineKind == .ollamaNative ? "Ollama" : L("原生通道"),
+                                            text: L("原生通道"),
                                             textColor: DownloadContrastColor.warningText(colorScheme),
                                             bgTint: .orange
                                         )
@@ -80,14 +79,6 @@ struct DownloadTaskInspectorView: View {
                                     } else {
                                         NSWorkspace.shared.open(url.deletingLastPathComponent())
                                     }
-                                }
-                                .nativeButtonHover()
-                                .controlSize(.regular)
-                                .frame(minHeight: 28)
-                            }
-                            if task.taskKind == .llmModel && task.status == .completed {
-                                Button(L("在 AI 工作台试聊")) {
-                                    onOpenInAIWorkbench(task)
                                 }
                                 .nativeButtonHover()
                                 .controlSize(.regular)
@@ -154,10 +145,10 @@ struct DownloadTaskInspectorView: View {
                         )
 
                         pipelineRow(
-                            symbol: task.status == .completed || task.status == .verifying || task.status == .importing
+                            symbol: task.status == .completed || task.status == .verifying
                                 ? "checkmark.circle.fill"
                                 : (task.status == .active ? "circle.inset.filled" : "circle"),
-                            color: task.status == .completed || task.status == .verifying || task.status == .importing
+                            color: task.status == .completed || task.status == .verifying
                                 ? DownloadContrastColor.successText(colorScheme)
                                 : (task.status == .active ? DownloadContrastColor.primaryLinkText(colorScheme) : .secondary),
                             text: L("下载分片（%@）", pct)
@@ -184,21 +175,11 @@ struct DownloadTaskInspectorView: View {
                             }
                         } else {
                             pipelineRow(
-                                symbol: task.status == .verifying ? "circle.inset.filled" : (task.status == .importing || task.status == .completed ? "checkmark.circle.fill" : "circle"),
+                                symbol: task.status == .verifying ? "circle.inset.filled" : (task.status == .completed ? "checkmark.circle.fill" : "circle"),
                                 color: task.status == .verifying
                                     ? DownloadContrastColor.primaryLinkText(colorScheme)
-                                    : (task.status == .importing || task.status == .completed ? DownloadContrastColor.successText(colorScheme) : .secondary),
+                                    : (task.status == .completed ? DownloadContrastColor.successText(colorScheme) : .secondary),
                                 text: task.status == .verifying ? L("正在校验 SHA-256…") : L("SHA-256 校验")
-                            )
-                        }
-
-                        if task.taskKind == .llmModel {
-                            pipelineRow(
-                                symbol: task.status == .completed ? "checkmark.circle.fill" : (task.status == .importing ? "circle.inset.filled" : "circle"),
-                                color: task.status == .completed
-                                    ? DownloadContrastColor.successText(colorScheme)
-                                    : (task.status == .importing ? DownloadContrastColor.modelPurpleText(colorScheme) : .secondary),
-                                text: task.status == .importing ? L("正在注册到本地 Ollama…") : L("注册到本地 Ollama")
                             )
                         }
 
@@ -246,28 +227,14 @@ struct DownloadTaskInspectorView: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
 
                                 HStack(spacing: 8) {
-                                    if task.errorCode == "insufficient_disk" {
-                                        Button(L("前往清理与升级")) {
-                                            CleanerWindowController.shared.show()
-                                        }
-                                        .nativeButtonHover()
-                                        .controlSize(.regular)
-                                        .frame(minHeight: 28)
-                                    } else if let code = task.errorCode?.lowercased(), code.contains("sha") || code.contains("checksum") {
-                                        Button(L("清理分片并重新下载")) {
+                                    if let code = task.errorCode?.lowercased(), code.contains("sha") || code.contains("checksum") {
+                                        Button(L("重下")) {
                                             Task {
                                                 await controller.deleteTask(task.taskID, mode: .moveToTrash)
                                                 if let url = URL(string: task.sanitizedURL), url.scheme?.hasPrefix("http") == true {
                                                     controller.addManualDownloads(urls: [url])
                                                 }
                                             }
-                                        }
-                                        .nativeButtonHover()
-                                        .controlSize(.regular)
-                                        .frame(minHeight: 28)
-                                    } else if let code = task.errorCode?.lowercased(), code.contains("ollama") || code.contains("import") {
-                                        Button(L("保留文件重试注册")) {
-                                            Task { await controller.resumeTask(task.taskID) }
                                         }
                                         .nativeButtonHover()
                                         .controlSize(.regular)
@@ -310,7 +277,7 @@ struct DownloadTaskInspectorView: View {
 
                             Spacer()
 
-                            Button(L("复制诊断信息")) {
+                            Button(L("复制诊断")) {
                                 let pb = NSPasteboard.general
                                 pb.clearContents()
                                 pb.setString(controller.diagnosticSummary(for: task), forType: .string)
@@ -385,7 +352,6 @@ struct DownloadTaskInspectorView: View {
     private var progressTint: Color {
         switch task.status {
         case .completed: .green
-        case .importing: .purple
         case .paused: .secondary
         case .failed: .red
         default: .accentColor
@@ -396,18 +362,17 @@ struct DownloadTaskInspectorView: View {
         switch task.engineKind {
         case .aria2: "aria2c JSON-RPC"
         case .nativeURLSession: L("原生 URLSession 通道")
-        case .ollamaNative: "Ollama /api/pull"
         }
     }
 
     private var speedSummary: String {
-        task.bytesPerSec > 0 ? "\(CleanerByteFormatter.format(Int64(task.bytesPerSec)))/s" : "0 B/s"
+        task.bytesPerSec > 0 ? "\(PrismByteFormatter.format(Int64(task.bytesPerSec)))/s" : "0 B/s"
     }
 
     private func sizeProgressSummary(pct: String) -> String {
         if task.totalBytes > 0 {
-            return "\(CleanerByteFormatter.format(task.completedBytes)) / \(CleanerByteFormatter.format(task.totalBytes)) · \(pct)"
+            return "\(PrismByteFormatter.format(task.completedBytes)) / \(PrismByteFormatter.format(task.totalBytes)) · \(pct)"
         }
-        return "\(CleanerByteFormatter.format(task.completedBytes)) · \(task.statusText ?? "")"
+        return "\(PrismByteFormatter.format(task.completedBytes)) · \(task.statusText ?? "")"
     }
 }

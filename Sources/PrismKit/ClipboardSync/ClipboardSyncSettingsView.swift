@@ -215,7 +215,7 @@ struct ClipboardSyncSettingsSections: View {
                 Text(L("同局域网设备会自动出现；跨网段直接输 IP 即可配对。加第 3、4 台电脑只需连组内任意一台。"))
                     .settingsFooter()
                 Spacer(minLength: 8)
-                Button(L("复制邀请码")) {
+                Button(L("复制码")) {
                     let code = sync.makeInviteCode()
                     onCopyInviteCode(code)
                     ui.show(L("已复制邀请码，在另一台电脑的 Win顺 或 PrismKit 粘贴连接即可"))
@@ -254,7 +254,7 @@ struct ClipboardSyncSettingsSections: View {
             }
             HStack(spacing: 8) {
                 if pairing.direction == .incoming {
-                    Button(L("确认一致并允许")) {
+                    Button(L("确认允许")) {
                         sync.approveActivePairing()
                         ui.show(L("已允许“%@”加入共享", pairing.peerDeviceName))
                     }
@@ -422,7 +422,7 @@ struct ClipboardSyncSettingsSections: View {
             if !config.allowPairingRequests {
                 HStack(spacing: 8) {
                     if sync.isPairingWindowOpen {
-                        Button(L("关闭临时配对窗口")) { sync.closePairingWindow() }
+                        Button(L("关闭配对")) { sync.closePairingWindow() }
                             .nativeButtonHover()
                             .controlSize(.regular)
                             .frame(minHeight: 28)
@@ -430,7 +430,7 @@ struct ClipboardSyncSettingsSections: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
-                        Button(L("临时开放配对 2 分钟")) {
+                        Button(L("开放配对")) {
                             sync.openPairingWindow()
                             ui.show(L("已临时开放配对 2 分钟"))
                         }
@@ -503,7 +503,7 @@ struct ClipboardSyncSettingsSections: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
-                Button(L("打开缓存目录")) {
+                Button(L("缓存目录")) {
                     try? sync.cacheManager.ensureRootDirectory()
                     NSWorkspace.shared.activateFileViewerSelecting([sync.cacheManager.rootDirectory])
                 }
@@ -525,7 +525,7 @@ struct ClipboardSyncSettingsSections: View {
 
         HStack {
             Spacer()
-            Button(L("重置群组密钥…"), role: .destructive) {
+            Button(L("重置密钥"), role: .destructive) {
                 confirmResetGroup()
             }
             .nativeButtonHover()

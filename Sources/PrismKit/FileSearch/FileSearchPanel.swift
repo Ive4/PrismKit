@@ -574,8 +574,6 @@ final class FileSearchController {
                 appConfig.enhancements.presentationModeEnabled
             case .openPhoneShare:
                 appConfig.clipboard.phoneShareEnabled
-            case .openCleaner, .openAppUpdate:
-                appConfig.cleaner.enabled
             case .openArchiveWorkbench:
                 appConfig.archive.enabled
             case .lockScreen, .toggleDarkMode, .toggleDesktopIcons, .emptyTrash,

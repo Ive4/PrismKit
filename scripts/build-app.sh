@@ -91,37 +91,17 @@ else
     build_finder_ext "$(uname -m)" "$EXT_APP/Contents/MacOS/PrismKitFinderSync"
 fi
 
-# 可选随包内嵌 prism-ai Rust Sidecar（无 Rust/Cargo 环境自动跳过，确保纯 swift build 正常通过）
-AI_SIDECAR_SRC="${PRISMKIT_AI_SIDECAR:-$ROOT/../prism-ai/target/release/prism-ai}"
-AI_HELPER_DST=""
-if [[ -f "$AI_SIDECAR_SRC" && -x "$AI_SIDECAR_SRC" ]]; then
-    mkdir -p "$APP/Contents/Helpers"
-    AI_HELPER_DST="$APP/Contents/Helpers/prism-ai"
-    cp "$AI_SIDECAR_SRC" "$AI_HELPER_DST"
-    chmod 755 "$AI_HELPER_DST"
-    echo "已内嵌 AI Sidecar：$AI_HELPER_DST"
-fi
-
 IDENTITIES="$(security find-identity -p codesigning "$KEYCHAIN" 2>/dev/null || true)"
 if [[ -f "$KEYCHAIN" ]] && grep -qF "$IDENTITY" <<< "$IDENTITIES"; then
     security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
-    # Inside-Out 逐层签名：Helpers -> PlugIns -> 主 .app
-    if [[ -n "$AI_HELPER_DST" ]]; then
-        codesign --force --sign "$IDENTITY" --keychain "$KEYCHAIN" --timestamp=none --options runtime "$AI_HELPER_DST"
-    fi
+    # Inside-Out 逐层签名：PlugIns -> 主 .app
     codesign --force --sign "$IDENTITY" --keychain "$KEYCHAIN" --timestamp=none --entitlements "$EXT_ENT" "$EXT_APP"
     codesign --force --sign "$IDENTITY" --keychain "$KEYCHAIN" --timestamp=none "$APP"
 else
     echo "警告：没有找到开发证书，改用临时签名。这样每次重新编译后都要重新授权。" >&2
     echo "      运行一次 scripts/dev-cert.sh 可以解决。" >&2
-    if [[ -n "$AI_HELPER_DST" ]]; then
-        codesign --force --sign - "$AI_HELPER_DST"
-    fi
     codesign --force --sign - --entitlements "$EXT_ENT" "$EXT_APP"
     codesign --force --sign - "$APP"
-fi
-if [[ -n "$AI_HELPER_DST" ]]; then
-    codesign --verify --strict "$AI_HELPER_DST"
 fi
 codesign --verify --strict "$EXT_APP"
 codesign --verify --strict "$APP"

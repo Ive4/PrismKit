@@ -781,75 +781,6 @@ struct DisplayConfig: Codable, Equatable {
     }
 }
 
-enum CleanerDeletionMode: String, Codable, CaseIterable, Identifiable, Sendable {
-    case trash
-    case permanent
-
-    var id: Self { self }
-
-    var title: String {
-        switch self {
-        case .trash: L("移入废纸篓")
-        case .permanent: L("永久删除")
-        }
-    }
-
-    var subtitle: String {
-        switch self {
-        case .trash: L("先移入废纸篓，误删可恢复")
-        case .permanent: L("立即彻底删除，不可恢复")
-        }
-    }
-}
-
-struct CleanerHistoryEntry: Codable, Equatable, Identifiable, Sendable {
-    let id: String
-    let date: Date
-    let module: String
-    let summary: String
-    let removedItems: Int
-    let freedBytes: Int64
-    let failedCount: Int
-    let deletionMode: CleanerDeletionMode
-}
-
-struct CleanerConfig: Codable, Equatable {
-    /// 启用系统清理入口与工作台。
-    var enabled = true
-    /// 全局打开系统清理工作台快捷键。
-    var openShortcut: WinShortcut?
-    var customMolePath = ""
-    var totalFreedBytes: Int64 = 0
-    var lastCleanedAt: Date?
-    var deletionMode: CleanerDeletionMode = .trash
-    var recentRuns: [CleanerHistoryEntry] = []
-
-    init() {}
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        let d = CleanerConfig()
-        enabled = c.value(.enabled, default: d.enabled)
-        openShortcut = try? c.decodeIfPresent(WinShortcut.self, forKey: .openShortcut)
-        customMolePath = c.value(.customMolePath, default: d.customMolePath)
-        totalFreedBytes = max(0, c.value(.totalFreedBytes, default: d.totalFreedBytes))
-        lastCleanedAt = try? c.decodeIfPresent(Date.self, forKey: .lastCleanedAt)
-        deletionMode = c.value(.deletionMode, default: d.deletionMode)
-        recentRuns = c.value(.recentRuns, default: d.recentRuns)
-    }
-
-    mutating func recordRun(_ entry: CleanerHistoryEntry) {
-        recentRuns.insert(entry, at: 0)
-        if recentRuns.count > 50 {
-            recentRuns = Array(recentRuns.prefix(50))
-        }
-        if entry.freedBytes > 0 {
-            totalFreedBytes += entry.freedBytes
-        }
-        lastCleanedAt = entry.date
-    }
-}
-
 struct ArchiveConfig: Codable, Equatable {
     var enabled = true
     var openShortcut: WinShortcut?
@@ -899,38 +830,6 @@ struct ArchiveConfig: Codable, Equatable {
         if recentArchives.count > 20 {
             recentArchives = Array(recentArchives.prefix(20))
         }
-    }
-}
-
-struct AppUpdateConfig: Codable, Equatable {
-    var enabled = true
-    var openShortcut: WinShortcut?
-    var customBrewPath = ""
-    var customMisePath = ""
-    var customMasPath = ""
-    var includeGreedyCasks = true
-    var miseIncludeBump = false
-    var syncBrewBeforeCheck = false
-    var manualCaskOverrides: [String: String] = [:]
-    var ignoredCaskVersions: [String: String] = [:]
-    var lastCheckedAt: Date?
-
-    init() {}
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        let d = AppUpdateConfig()
-        enabled = c.value(.enabled, default: d.enabled)
-        openShortcut = try? c.decodeIfPresent(WinShortcut.self, forKey: .openShortcut)
-        customBrewPath = c.value(.customBrewPath, default: d.customBrewPath)
-        customMisePath = c.value(.customMisePath, default: d.customMisePath)
-        customMasPath = c.value(.customMasPath, default: d.customMasPath)
-        includeGreedyCasks = c.value(.includeGreedyCasks, default: d.includeGreedyCasks)
-        miseIncludeBump = c.value(.miseIncludeBump, default: d.miseIncludeBump)
-        syncBrewBeforeCheck = c.value(.syncBrewBeforeCheck, default: d.syncBrewBeforeCheck)
-        manualCaskOverrides = c.value(.manualCaskOverrides, default: d.manualCaskOverrides)
-        ignoredCaskVersions = c.value(.ignoredCaskVersions, default: d.ignoredCaskVersions)
-        lastCheckedAt = try? c.decodeIfPresent(Date.self, forKey: .lastCheckedAt)
     }
 }
 
@@ -1433,13 +1332,9 @@ struct AppConfig: Codable, Equatable {
     var statusTrio = StatusTrioConfig()
     var charging = ChargingConfig()
     var enhancements = SystemEnhancementsConfig()
-    var cleaner = CleanerConfig()
     var archive = ArchiveConfig()
-    var appUpdate = AppUpdateConfig()
     var display = DisplayConfig()
     var general = GeneralConfig()
-    var voiceInput = VoiceInputConfig()
-    var aiCenter = AICenterConfig()
     var downloads = DownloadConfig()
 
     init() {}
@@ -1460,13 +1355,9 @@ struct AppConfig: Codable, Equatable {
         statusTrio = c.value(.statusTrio, default: StatusTrioConfig())
         charging = c.value(.charging, default: ChargingConfig())
         enhancements = c.value(.enhancements, default: SystemEnhancementsConfig())
-        cleaner = c.value(.cleaner, default: CleanerConfig())
         archive = c.value(.archive, default: ArchiveConfig())
-        appUpdate = c.value(.appUpdate, default: AppUpdateConfig())
         display = c.value(.display, default: DisplayConfig())
         general = c.value(.general, default: GeneralConfig())
-        voiceInput = c.value(.voiceInput, default: VoiceInputConfig())
-        aiCenter = c.value(.aiCenter, default: AICenterConfig())
         downloads = c.value(.downloads, default: DownloadConfig())
     }
 }

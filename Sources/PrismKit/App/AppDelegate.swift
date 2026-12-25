@@ -51,18 +51,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return controller
     }
 
-    @MainActor private func ensureVoiceInput() -> VoiceInputController {
-        let voice = VoiceInputController.shared
-        voice.onOpenSettings = { [weak self] in
-            self?.refreshPermissionsNow()
-            self?.settingsWindow.show(tab: .voiceInput)
-        }
-        voice.onNotifyClipboardOwnWrite = { [weak self] in
-            self?._clipboard?.noteExternalOwnPasteboardWrite()
-        }
-        return voice
-    }
-
     @MainActor private func ensureFileSearch() -> FileSearchController {
         if let existing = _fileSearch { return existing }
         let controller = FileSearchController(configStore: configStore)
@@ -113,14 +101,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             openPhoneShare: { [weak self] in
                 guard self?.configStore.config.clipboard.phoneShareEnabled == true else { return }
                 PhoneSharePresenter.showReceiveFromPhone()
-            },
-            openCleaner: { [weak self] in
-                guard self?.configStore.config.cleaner.enabled == true else { return }
-                CleanerWindowController.shared.show()
-            },
-            openAppUpdate: { [weak self] in
-                guard self?.configStore.config.cleaner.enabled == true else { return }
-                CleanerWindowController.shared.show(section: .module(.appUpdate))
             },
             openArchiveWorkbench: { [weak self] in
                 guard self?.configStore.config.archive.enabled == true else { return }
@@ -324,13 +304,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self?.ensureTranslation().show()
                 }
             },
-            openVoiceInput: { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self, self.configStore.config.voiceInput.enabled else { return }
-                    self._clipboard?.hide()
-                    self.ensureVoiceInput().handleToggle()
-                }
-            },
             capture: { [weak self] mode in
                 MainActor.assumeIsolated {
                     guard let self, self.isCaptureModeEnabled(mode) else { return }
@@ -456,12 +429,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.settingsWindow.show(tab: .archive)
             }
         }
-        AIWorkbenchWindowController.shared.onOpenSettings = { [weak self] in
-            MainActor.assumeIsolated {
-                self?.refreshPermissionsNow()
-                self?.settingsWindow.show(tab: .aiCenter)
-            }
-        }
         DownloadWorkbenchWindowController.shared.onOpenSettings = { [weak self] item in
             MainActor.assumeIsolated {
                 self?.refreshPermissionsNow()
@@ -501,10 +468,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // 匿名装机报告（自测和授权引导测试已经在上面返回了）
         InstallReport.start()
-
-        if configStore.config.voiceInput.enabled && configStore.config.voiceInput.prewarmModelOnLaunch {
-            ensureVoiceInput().scheduleIdleWarmupIfNeeded(delaySeconds: 3.5)
-        }
 
         let clipboardNeedsSetup = configStore.config.clipboard.enabled && state.pasteboardAccess != .allowed
         if !state.allGood || clipboardNeedsSetup {
@@ -550,8 +513,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if ContentIndex.isSharedInstantiated { ContentIndex.shared.prepareForQuit() }
         SpotlightContentSearch.shared.cancelAll()
         ContentExtractor.terminateAllHelpers()
-        if CleanerController.isInstantiated { CleanerController.shared.cancelAll() }
-        if AppUpdateController.isInstantiated { AppUpdateController.shared.cancelAll() }
         if ArchiveController.isInstantiated {
             MainActor.assumeIsolated {
                 ArchiveController.shared.cancelAllTasks()
@@ -560,16 +521,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         MainActor.assumeIsolated {
-            if VoiceInputController.isInstantiated {
-                VoiceInputController.shared.shutdown()
-            }
             if DownloadWorkbenchController.isInstantiated {
                 DownloadWorkbenchController.shared.shutdownSync()
             } else if DownloadEngineService.isInstantiated {
                 DownloadEngineService.shared.shutdownSync()
-            }
-            if AIWorkbenchController.isInstantiated {
-                AIWorkbenchController.shared.shutdownSync()
             }
         }
         _clipboard?.stopSync()
@@ -648,15 +603,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .openSettings:
             refreshPermissionsNow()
             settingsWindow.show()
-        case .openCleaner:
-            guard configStore.config.cleaner.enabled else { return }
-            CleanerWindowController.shared.show()
         case .openArchive:
             guard configStore.config.archive.enabled else { return }
             ArchiveWindowController.shared.show()
-        case .openAIWorkbench:
-            guard configStore.config.aiCenter.enabled else { return }
-            AIWorkbenchWindowController.shared.show()
         case .openDownloadWorkbench:
             guard configStore.config.downloads.enabled else { return }
             DownloadWorkbenchWindowController.shared.show()
@@ -699,14 +648,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DisplayExternalController.shared.toggleMute(displayID: displayID)
         case .expandSnippet(let itemID, let triggerLength):
             ensureClipboard().expandSnippet(itemID: itemID, triggerLength: triggerLength)
-        case .voiceInputHoldStart:
-            ensureVoiceInput().handleHoldStart()
-        case .voiceInputHoldEnd:
-            ensureVoiceInput().handleHoldEnd()
-        case .voiceInputToggle:
-            ensureVoiceInput().handleToggle()
-        case .voiceInputCancel:
-            ensureVoiceInput().cancelActiveSession()
         }
     }
 
@@ -726,20 +667,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
            PresentationModeManager.shared.isActive {
             PresentationModeManager.shared.deactivate()
         }
-        if !config.cleaner.enabled {
-            CleanerWindowController.shared.closeIfVisible()
-        }
         if !config.archive.enabled {
             ArchiveWindowController.shared.closeIfVisible()
         }
-        if !config.aiCenter.enabled {
-            AIWorkbenchWindowController.shared.closeIfVisible()
-        }
         if !config.downloads.enabled {
             DownloadWorkbenchWindowController.shared.closeIfVisible()
-        }
-        if VoiceInputController.isInstantiated {
-            VoiceInputController.shared.applyConfig(config.voiceInput)
         }
         if DownloadWorkbenchController.isInstantiated {
             DownloadWorkbenchController.shared.applyConfig(config.downloads)
@@ -804,16 +736,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         _screenCapture?.releaseIdleMemory()
         CaptureMark.clearCaches()
-        if CleanerController.isInstantiated && !CleanerWindowController.shared.isVisible {
-            CleanerController.shared.releaseUIStateIfIdle()
-        }
         if DisplayScalingModel.isInstantiated {
             DisplayScalingModel.shared.releaseIdleCache()
         }
         PerformanceMonitor.shared.releaseIdleMemory()
-        if VoiceInputController.isInstantiated {
-            VoiceInputController.shared.releaseIdleMemory()
-        }
         statusMenu?.releaseIdleMemory()
         statusTrioItem?.releaseIdleMemory()
         AppInfo.clearIconCache()
@@ -984,11 +910,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func pollPermissions() {
         let before = (state.accessibilityGranted, state.inputMonitoringGranted)
         state.refreshPermissions()
-        MainActor.assumeIsolated {
-            if VoiceInputController.isInstantiated {
-                VoiceInputController.shared.refreshPermissions()
-            }
-        }
 
         let after = (state.accessibilityGranted, state.inputMonitoringGranted)
         if before != after {

@@ -38,7 +38,6 @@ final class DownloadWorkbenchController: ObservableObject {
     private let persistenceURL: URL
     private var activeManualTasks: [UUID: Task<Void, Never>] = [:]
     private var rawManualURLs: [UUID: URL] = [:]
-    private var modelJobTaskIDs: [String: UUID] = [:]
     private var toastClearTask: Task<Void, Never>?
     private var lastProgressPushAt: TimeInterval = 0
 
@@ -51,9 +50,6 @@ final class DownloadWorkbenchController: ObservableObject {
 
     var onAttachAria2ToCore: (@Sendable (Aria2RPCEndpoint) async -> Void)?
     var onDetachAria2FromCore: (@Sendable () async -> Void)?
-    var onPauseModelJob: ((String) async -> Void)?
-    var onResumeModelJob: ((String) async -> Void)?
-    var onCancelModelJob: ((String) async -> Void)?
 
     var activeCount: Int {
         tasks.filter { $0.status.isActive }.count
@@ -146,7 +142,7 @@ final class DownloadWorkbenchController: ObservableObject {
                 self.globalSpeedBytesPerSec = stat.downloadSpeedBytes
                 self.activeConnections = active.reduce(0) { $0 + $1.connections }
                 for snap in active {
-                    if let idx = self.tasks.firstIndex(where: { $0.aria2GID == snap.gid && $0.originKind != .aiModel }) {
+                    if let idx = self.tasks.firstIndex(where: { $0.aria2GID == snap.gid }) {
                         self.tasks[idx].completedBytes = snap.completedLength
                         if snap.totalLength > 0 {
                             self.tasks[idx].totalBytes = max(snap.totalLength, snap.completedLength)
@@ -167,7 +163,7 @@ final class DownloadWorkbenchController: ObservableObject {
         records.map { original in
             var copy = original
             copy.sanitizedURL = DownloadRedactor.sanitizeURLString(copy.sanitizedURL)
-            if copy.originKind != .aiModel && copy.status.isActive {
+            if copy.status.isActive {
                 copy.status = policy == .keepPaused ? .paused : .queued
                 copy.bytesPerSec = 0
                 copy.etaSeconds = nil
@@ -188,7 +184,7 @@ final class DownloadWorkbenchController: ObservableObject {
     }
 
     private func savePersistedTasks() {
-        let sanitised = tasks.filter { $0.originKind != .aiModel }.map { item -> DownloadTaskRecord in
+        let sanitised = tasks.map { item -> DownloadTaskRecord in
             var copy = item
             copy.sanitizedURL = DownloadRedactor.sanitizeURLString(copy.sanitizedURL)
             if let err = copy.errorMessage {
@@ -378,7 +374,6 @@ final class DownloadWorkbenchController: ObservableObject {
             let record = DownloadTaskRecord(
                 taskID: taskID,
                 aria2GID: nil,
-                modelJobID: nil,
                 originKind: .userManual,
                 taskKind: Self.inferTaskKind(for: finalName),
                 title: finalName,
@@ -526,11 +521,7 @@ final class DownloadWorkbenchController: ObservableObject {
     // MARK: - Task Controls
 
     func pauseTask(_ taskID: UUID) async {
-        guard let task = tasks.first(where: { $0.taskID == taskID }) else { return }
-        if task.originKind == .aiModel, let jobID = task.modelJobID {
-            await onPauseModelJob?(jobID)
-            return
-        }
+        guard tasks.contains(where: { $0.taskID == taskID }) else { return }
         activeManualTasks[taskID]?.cancel()
         activeManualTasks[taskID] = nil
         updateTask(taskID) {
@@ -545,10 +536,6 @@ final class DownloadWorkbenchController: ObservableObject {
 
     func resumeTask(_ taskID: UUID) async {
         guard let task = tasks.first(where: { $0.taskID == taskID }) else { return }
-        if task.originKind == .aiModel, let jobID = task.modelJobID {
-            await onResumeModelJob?(jobID)
-            return
-        }
         guard let url = rawManualURLs[taskID] ?? URL(string: task.sanitizedURL) else {
             lastError = L("该任务链接包含已脱敏的签名参数，请重新添加下载。")
             return
@@ -563,12 +550,6 @@ final class DownloadWorkbenchController: ObservableObject {
 
     func deleteTask(_ taskID: UUID, mode: DownloadDeletionMode) async {
         guard let task = tasks.first(where: { $0.taskID == taskID }) else { return }
-        if task.originKind == .aiModel, let jobID = task.modelJobID {
-            await onCancelModelJob?(jobID)
-            tasks.removeAll { $0.taskID == taskID }
-            modelJobTaskIDs.removeValue(forKey: jobID)
-            return
-        }
         if let active = activeManualTasks[taskID] {
             updateTask(taskID) { $0.status = .cancelled }
             active.cancel()
@@ -599,102 +580,8 @@ final class DownloadWorkbenchController: ObservableObject {
     }
 
     func clearCompleted() {
-        tasks.removeAll { $0.status.isTerminal && $0.originKind != .aiModel }
+        tasks.removeAll { $0.status.isTerminal }
         savePersistedTasks()
-    }
-
-    // MARK: - Bidirectional Sync with AIWorkbenchController
-
-    func syncModelJobs(_ jobs: [AIModelDownloadJob]) {
-        let now = Date()
-        var activeIDs = Set<String>()
-        for job in jobs {
-            activeIDs.insert(job.id)
-            let taskID = UUID(uuidString: job.id) ?? modelJobTaskIDs[job.id] ?? UUID()
-            modelJobTaskIDs[job.id] = taskID
-
-            let status: DownloadTaskStatus = {
-                switch job.state {
-                case .queued: .queued
-                case .pulling: .active
-                case .verifying: .verifying
-                case .importing: .importing
-                case .paused: .paused
-                case .completed: .completed
-                case .cancelled: .cancelled
-                case .failed: .failed
-                }
-            }()
-            let eng: DownloadEngineKind = {
-                switch job.engine {
-                case "aria2": .aria2
-                case "reqwest": .nativeURLSession
-                default: job.mode == .ollamaNative ? .ollamaNative : .nativeURLSession
-                }
-            }()
-            let sourceLabel: String = {
-                switch job.source {
-                case .huggingface: "Hugging Face"
-                case .modelscope: L("魔搭")
-                case .ollama: "Ollama"
-                case .local: L("本地")
-                }
-            }()
-
-            let safeTotalBytes = job.totalBytes > 0 ? max(job.totalBytes, job.completedBytes) : job.totalBytes
-            if let idx = tasks.firstIndex(where: { $0.modelJobID == job.id }) {
-                tasks[idx].status = status
-                tasks[idx].engineKind = eng
-                tasks[idx].statusText = job.statusText
-                tasks[idx].completedBytes = job.completedBytes
-                tasks[idx].totalBytes = safeTotalBytes
-                tasks[idx].bytesPerSec = job.bytesPerSec
-                tasks[idx].etaSeconds = job.etaSeconds
-                tasks[idx].connections = job.connections ?? (status == .active ? 1 : 0)
-                tasks[idx].bitfield = job.bitfield
-                tasks[idx].numPieces = job.numPieces ?? 0
-                tasks[idx].resumable = job.resumable ?? (job.mode == .mirrorDirectImport)
-                tasks[idx].errorCode = job.errorCode
-                tasks[idx].errorMessage = job.errorMessage.map { DownloadRedactor.redact($0) }
-                tasks[idx].aria2GID = job.aria2GID
-                tasks[idx].childFileCount = job.fileCount ?? 1
-                tasks[idx].completedFileCount = status == .completed ? (job.fileCount ?? 1) : (job.currentFileIndex ?? 0)
-                tasks[idx].updatedAt = now
-            } else {
-                let record = DownloadTaskRecord(
-                    taskID: taskID,
-                    aria2GID: job.aria2GID,
-                    modelJobID: job.id,
-                    originKind: .aiModel,
-                    taskKind: .llmModel,
-                    title: job.pullRef,
-                    sourceLabel: sourceLabel,
-                    sanitizedURL: job.pullRef,
-                    destinationPath: "",
-                    engineKind: eng,
-                    status: status,
-                    statusText: job.statusText,
-                    completedBytes: job.completedBytes,
-                    totalBytes: safeTotalBytes,
-                    bytesPerSec: job.bytesPerSec,
-                    etaSeconds: job.etaSeconds,
-                    connections: job.connections ?? (status == .active ? 1 : 0),
-                    bitfield: job.bitfield,
-                    numPieces: job.numPieces ?? 0,
-                    expectedSHA256: nil,
-                    verifiedSHA256: nil,
-                    resumable: job.resumable ?? (job.mode == .mirrorDirectImport),
-                    errorCode: job.errorCode,
-                    errorMessage: job.errorMessage.map { DownloadRedactor.redact($0) },
-                    createdAt: now,
-                    updatedAt: now,
-                    childFileCount: job.fileCount ?? 1,
-                    completedFileCount: status == .completed ? (job.fileCount ?? 1) : (job.currentFileIndex ?? 0)
-                )
-                tasks.insert(record, at: 0)
-            }
-        }
-        tasks.removeAll { $0.originKind == .aiModel && ($0.modelJobID.map { !activeIDs.contains($0) } ?? false) }
     }
 
     func shutdownSync() {
@@ -734,8 +621,6 @@ final class DownloadWorkbenchController: ObservableObject {
 
     private static func inferTaskKind(for filename: String) -> DownloadTaskKind {
         let lower = filename.lowercased()
-        if lower.hasSuffix(".gguf") { return .llmModel }
-        if lower.hasSuffix(".onnx") { return .voiceModel }
         if lower.hasSuffix(".dmg") || lower.hasSuffix(".pkg") { return .systemComponent }
         return .genericFile
     }

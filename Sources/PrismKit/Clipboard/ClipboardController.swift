@@ -597,11 +597,6 @@ final class ClipboardController {
         _ = replacePasteboard(with: [pbItem])
     }
 
-    /// 供语音输入等模块在写入临时粘贴数据并还原后通知剪贴板监听跳过本次计数。
-    func noteExternalOwnPasteboardWrite() {
-        watcher.noteOwnWrite()
-    }
-
     private func handleRemoteEvent(_ event: RemoteClipboardEvent) {
         let cfg = configStore.config.clipboard
         guard cfg.enabled else { return }

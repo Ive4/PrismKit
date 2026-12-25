@@ -8,7 +8,6 @@ struct DownloadSettingsView: View {
     @ObservedObject var controller: DownloadWorkbenchController
     @ObservedObject var configStore: ConfigStore
     let otherShortcuts: [WinShortcut]
-    @EnvironmentObject private var selection: SettingsSelection
     @Environment(\.colorScheme) private var colorScheme
 
     private var detectedBinary: Aria2DetectedBinary? {
@@ -23,21 +22,10 @@ struct DownloadSettingsView: View {
         config.proxyMode == .custom && config.customProxyURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("socks")
     }
 
-    private var hfMirrorSubtitle: String {
-        switch configStore.config.aiCenter.hfMirrorMode {
-        case .official: "https://huggingface.co"
-        case .hfMirror: "https://hf-mirror.com"
-        case .custom:
-            configStore.config.aiCenter.customHFMirrorURL.isEmpty
-                ? L("自定义镜像（未填写）")
-                : configStore.config.aiCenter.customHFMirrorURL
-        }
-    }
-
     var body: some View {
         SettingsScrollPage(
             tab: .downloads,
-            subtitle: L("轻量 aria2 共享下载引擎，加速大模型、语音模型与日常文件"),
+            subtitle: L("轻量 aria2 共享下载引擎，加速日常文件与应用更新"),
             heroAnchor: .downloadsEnabled
         ) {
             Toggle("", isOn: $config.enabled)
@@ -51,17 +39,17 @@ struct DownloadSettingsView: View {
                     symbol: "arrow.down.circle.fill",
                     symbolColor: .cyan,
                     title: L("下载中心"),
-                    subtitle: L("统一管理大模型、语音模型、应用更新与文件下载")
+                    subtitle: L("统一管理日常文件与应用更新下载")
                 ) {
                     HStack(spacing: 8) {
-                        Button(L("新建下载…")) {
+                        Button(L("新建")) {
                             DownloadWorkbenchWindowController.shared.show(openNewDownload: true)
                         }
                         .nativeButtonHover()
                         .controlSize(.regular)
                         .frame(minHeight: 28)
 
-                        Button(L("打开下载中心…")) {
+                        Button(L("打开")) {
                             DownloadWorkbenchWindowController.shared.show()
                         }
                         .buttonStyle(.borderedProminent)
@@ -92,7 +80,7 @@ struct DownloadSettingsView: View {
                                 dotColor: .orange,
                                 tint: DownloadContrastColor.warningText(colorScheme)
                             )
-                            Button(L("复制 brew install aria2")) {
+                            Button(L("复制命令")) {
                                 let pb = NSPasteboard.general
                                 pb.clearContents()
                                 pb.setString("brew install aria2", forType: .string)
@@ -132,7 +120,7 @@ struct DownloadSettingsView: View {
                             .controlSize(.regular)
                             .frame(minHeight: 28)
                         }
-                        Button(L("选择…")) {
+                        Button(L("选择")) {
                             chooseCustomAria2Path()
                         }
                         .nativeButtonHover()
@@ -155,8 +143,7 @@ struct DownloadSettingsView: View {
 
             // Card 2: Directory & Speed Limit
             SettingsCard(
-                title: L("默认下载目录与限速"),
-                footer: L("大模型与语音模型仍存入各自模块专属目录，不受默认下载目录影响。")
+                title: L("默认下载目录与限速")
             ) {
                 SettingsRow(
                     symbol: "folder.fill",
@@ -171,7 +158,7 @@ struct DownloadSettingsView: View {
                         .nativeButtonHover()
                         .controlSize(.regular)
                         .frame(minHeight: 28)
-                        Button(L("更改…")) {
+                        Button(L("更改")) {
                             chooseDefaultDirectory()
                         }
                         .nativeButtonHover()
@@ -250,29 +237,13 @@ struct DownloadSettingsView: View {
                         title: L("检测到系统配置了 SOCKS5 代理（%@）", socks),
                         subtitle: L("aria2c 原生仅支持 HTTP/HTTPS 代理，已自动跳过直连，可改为 HTTP 端口。")
                     ) {
-                        Button(L("改填 HTTP…")) {
+                        Button(L("填 HTTP")) {
                             config.proxyMode = .custom
                         }
                         .nativeButtonHover()
                         .controlSize(.regular)
                         .frame(minHeight: 28)
                     }
-                }
-
-                SettingsCardDivider()
-
-                SettingsRow(
-                    symbol: "arrow.left.arrow.right",
-                    symbolColor: .teal,
-                    title: L("模型镜像源联动"),
-                    subtitle: hfMirrorSubtitle
-                ) {
-                    Button(L("前往 AI 中心调整…")) {
-                        selection.reveal(.aiCenterMirrors, in: .aiCenter)
-                    }
-                    .nativeButtonHover()
-                    .controlSize(.regular)
-                    .frame(minHeight: 28)
                 }
 
                 SettingsCardDivider()
@@ -412,9 +383,6 @@ struct DownloadSettingsView: View {
 
     private func syncConfig() {
         controller.applyConfig(config)
-        if AIWorkbenchController.isInstantiated {
-            Task { await AIWorkbenchController.shared.pushRuntimeConfigToCore() }
-        }
     }
 
     private func chooseCustomAria2Path() {

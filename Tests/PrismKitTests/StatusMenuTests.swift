@@ -69,11 +69,8 @@ struct StatusMenuTests {
             L("剪贴板历史"),
             L("文件搜索"),
             L("翻译"),
-            L("语音输入"),
-            L("AI 工作台"),
             L("下载中心"),
             L("手机互传"),
-            L("清理与升级"),
             L("压缩与解压"),
             L("快捷控制"),
             L("防休眠"),
@@ -112,10 +109,6 @@ struct StatusMenuTests {
             L("监控设置…"),
             L("状态三合一设置…"),
         ])
-
-        let aiSub = try #require(item(titled: L("AI 工作台"), in: menu)?.submenu)
-        #expect(item(titled: L("打开 AI 工作台…"), in: aiSub) != nil)
-        #expect(item(titled: L("AI 中心设置…"), in: aiSub) != nil)
 
         let dlSub = try #require(item(titled: L("下载中心"), in: menu)?.submenu)
         #expect(item(titled: L("打开下载中心…"), in: dlSub) != nil)
@@ -170,10 +163,7 @@ struct StatusMenuTests {
         config.clipboard.phoneShareEnabled = false
         config.fileSearch.enabled = false
         config.translation.enabled = false
-        config.voiceInput.enabled = false
-        config.aiCenter.enabled = false
         config.downloads.enabled = false
-        config.cleaner.enabled = false
         config.archive.enabled = false
         config.enhancements.presentationModeEnabled = false
         config.performance.enabled = false
@@ -335,25 +325,6 @@ struct StatusMenuTests {
         #expect(sectionHeaders(in: standaloneMonitorSub).isEmpty)
         #expect(item(titled: L("取消静音"), in: standaloneMonitorSub) == nil)
         #expect(item(titled: L("关闭 Wi-Fi"), in: standaloneMonitorSub) == nil)
-    }
-
-    @Test func aiWorkbenchSubmenuShowsHotBadgeAndProtectsExternalService() throws {
-        let hot = [AIRunningModelState(name: "qwen3.5:4b", sizeBytes: 3_000_000_000, sizeVramBytes: 3_100_000_000, contextLength: 4096, expiresAt: nil)]
-        let snapshot = StatusMenu.ContextMenuSnapshot(
-            config: AppConfig(),
-            aiUnifiedStatus: .attachedExternal(hotCount: 1, vramBytes: 3_100_000_000),
-            aiHostURL: "http://127.0.0.1:11434",
-            aiHotModels: hot
-        )
-        let menu = StatusMenu.buildContextMenu(snapshot: snapshot, target: nil)
-        assertCleanSeparatorsAndAutoenable(in: menu)
-        let aiItem = try #require(item(titled: L("AI 工作台"), in: menu))
-        #expect(aiItem.badge?.stringValue == L("%ld 常驻", 1))
-        let sub = try #require(aiItem.submenu)
-        let extNotice = try #require(item(titled: L("外部服务运行中（不接管停止）"), in: sub))
-        #expect(extNotice.isEnabled == false)
-        let unloadAll = try #require(item(titled: L("卸载全部常驻模型（释放显存）"), in: sub))
-        #expect(unloadAll.isEnabled == true)
     }
 
     @Test func downloadsSubmenuBadgesSpeedLimitAndTooltipSummaryWork() throws {

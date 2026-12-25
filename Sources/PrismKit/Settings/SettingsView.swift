@@ -222,20 +222,6 @@ struct SettingsView: View {
                 inputSwitcher: InputSourceSwitcher.shared,
                 state: state
             )
-        case .voiceInput:
-            VoiceInputSettingsView(
-                config: $configStore.config.voiceInput,
-                controller: VoiceInputController.shared,
-                state: state,
-                otherShortcuts: configStore.config.otherGlobalShortcuts(excluding: .voiceInputToggle)
-            )
-        case .aiCenter:
-            AICenterSettingsView(
-                config: $configStore.config.aiCenter,
-                controller: AIWorkbenchController.shared,
-                configStore: configStore,
-                otherShortcuts: configStore.config.otherGlobalShortcuts(excluding: .openAIWorkbench)
-            )
         case .downloads:
             DownloadSettingsView(
                 config: $configStore.config.downloads,
@@ -256,9 +242,7 @@ struct SettingsView: View {
                 config: $configStore.config.performance,
                 monitor: PerformanceMonitor.shared,
                 menuBarIconHidden: $configStore.config.general.hideMenuBarIcon,
-                cleanerEnabled: configStore.config.cleaner.enabled,
                 statusTrioConfig: $configStore.config.statusTrio,
-                onOpenCleanerSettings: { selection.reveal(.cleanerEnabled, in: .cleaner) },
                 onOpenStatusTrioSettings: { selection.tab = .statusTrio },
                 windowVisible: selection.windowVisible
             )
@@ -277,14 +261,6 @@ struct SettingsView: View {
                 performanceConfig: configStore.config.performance,
                 onOpenPerformanceSettings: { selection.tab = .performance },
                 windowVisible: selection.windowVisible
-            )
-        case .cleaner:
-            CleanerSettingsPageView(
-                config: $configStore.config.cleaner,
-                controller: CleanerController.shared,
-                appUpdateConfig: $configStore.config.appUpdate,
-                appUpdateController: AppUpdateController.shared,
-                otherShortcuts: configStore.config.otherGlobalShortcuts(excluding: .openCleaner)
             )
         case .keepAwake:
             KeepAwakeSettingsView(

@@ -62,7 +62,7 @@ struct BatteryChargingSettingsView: View {
                             symbol: "gearshape.2",
                             title: L("系统原生已开启 %ld%% 充电上限", nativeLimit),
                             detail: L("若希望由 PrismKit 控制更低上限或航行区间，可在“系统设置 › 电池”关闭原生上限；若系统已将电量稳定维持在目标值附近，PrismKit 会优先保持电源直供。"),
-                            primaryTitle: L("电池设置…"),
+                            primaryTitle: L("电池设置"),
                             primaryAction: {
                                 StatusTrioBatteryController.openBatterySystemSettings()
                             }
@@ -74,7 +74,7 @@ struct BatteryChargingSettingsView: View {
                             tone: .warning,
                             symbol: "lock.shield",
                             title: err,
-                            primaryTitle: manager.helperInstalled ? nil : L("授权并启用"),
+                            primaryTitle: manager.helperInstalled ? nil : L("授权启用"),
                             primaryAction: manager.helperInstalled ? nil : {
                                 manager.authorizeHelperIfNeeded(configStore: configStore)
                             }
@@ -201,7 +201,7 @@ struct BatteryChargingSettingsView: View {
                         title: L("临时充满中"),
                         subtitle: L("充满至 100% 或拔掉电源后，将自动恢复为“%@”", config.previousNonTopUpMode.title)
                     ) {
-                        Button(L("立即恢复原模式")) {
+                        Button(L("恢复模式")) {
                             manager.selectMode(config.previousNonTopUpMode, configStore: configStore)
                         }
                         .nativeButtonHover()
@@ -317,7 +317,7 @@ struct BatteryChargingSettingsView: View {
                         )
 
                         if manager.helperInstalled {
-                            Button(L("卸载并恢复默认")) {
+                            Button(L("卸载恢复")) {
                                 manager.uninstallHelper(configStore: configStore) { _ in }
                             }
                             .nativeButtonHover()
@@ -336,7 +336,7 @@ struct BatteryChargingSettingsView: View {
                     title: L("系统电池设置"),
                     subtitle: L("在 macOS 系统设置中管理电池健康度、优化充电与低电量模式")
                 ) {
-                    Button(L("打开系统电池设置…")) {
+                    Button(L("系统设置")) {
                         StatusTrioBatteryController.openBatterySystemSettings()
                     }
                     .nativeButtonHover()

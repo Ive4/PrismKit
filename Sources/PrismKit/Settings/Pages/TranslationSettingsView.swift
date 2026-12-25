@@ -66,6 +66,7 @@ struct TranslationSettingsView: View {
         OpenAIPreset(name: "DeepSeek", baseURL: "https://api.deepseek.com/v1", model: "deepseek-chat"),
         OpenAIPreset(name: L("硅基流动"), baseURL: "https://api.siliconflow.cn/v1", model: "Qwen/Qwen2.5-7B-Instruct"),
         OpenAIPreset(name: "Ollama", baseURL: "http://127.0.0.1:11434/v1", model: "qwen2.5:7b"),
+        OpenAIPreset(name: "Strata", baseURL: "http://127.0.0.1:8080/v1", model: "strata"),
     ]
 
     var body: some View {
@@ -330,7 +331,7 @@ struct TranslationSettingsView: View {
             title: L("开放平台控制台"),
             subtitle: L("前往服务商控制台创建应用并获取密钥")
         ) {
-            Button(L("前往申请")) {
+            Button(L("申请")) {
                 NSWorkspace.shared.open(url)
             }
             .nativeButtonHover()

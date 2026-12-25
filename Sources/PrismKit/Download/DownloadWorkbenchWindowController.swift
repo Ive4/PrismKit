@@ -32,9 +32,6 @@ final class DownloadWorkbenchWindowController: NSObject, NSWindowDelegate {
         at pointer: CGPoint = NSEvent.mouseLocation
     ) {
         let controller = DownloadWorkbenchController.shared
-        if AIWorkbenchController.isInstantiated {
-            controller.syncModelJobs(AIWorkbenchController.shared.downloadJobs)
-        }
         controller.refreshEngineStatus()
 
         var center = false
@@ -124,9 +121,6 @@ final class DownloadWorkbenchWindowController: NSObject, NSWindowDelegate {
                 NotificationCenter.default.post(name: Self.selectGroupNotification, object: DownloadSidebarGroup.active)
                 return nil
             case "3":
-                NotificationCenter.default.post(name: Self.selectGroupNotification, object: DownloadSidebarGroup.modelsAndSystem)
-                return nil
-            case "4":
                 NotificationCenter.default.post(name: Self.selectGroupNotification, object: DownloadSidebarGroup.completed)
                 return nil
             default:

@@ -3,69 +3,6 @@
 import AppKit
 import CoreGraphics
 
-/// 纯状态机：保护长按修饰键语音输入，在按下其他键或组合修饰键时及时取消以免把快捷键当成听写。
-struct VoiceHoldGuard: Equatable {
-    enum Action: Equatable {
-        case none
-        case scheduleStart(token: UInt64)
-        case emitStart
-        case emitEnd
-        case emitCancel
-    }
-
-    private(set) var keyCode: CGKeyCode?
-    private(set) var started = false
-    private(set) var token: UInt64 = 0
-
-    mutating func handleTargetModifierDown(_ targetKeyCode: CGKeyCode, otherModifiersPresent: Bool) -> Action {
-        if otherModifiersPresent {
-            return handleOtherModifierOrKey()
-        }
-        guard keyCode == nil else { return .none }
-        keyCode = targetKeyCode
-        started = false
-        token &+= 1
-        return .scheduleStart(token: token)
-    }
-
-    mutating func handleTimerFired(expectedToken: UInt64, targetKeyCode: CGKeyCode) -> Action {
-        guard token == expectedToken, keyCode == targetKeyCode, !started else {
-            return .none
-        }
-        started = true
-        return .emitStart
-    }
-
-    mutating func handleTargetModifierUp() -> Action {
-        guard keyCode != nil else { return .none }
-        let wasStarted = started
-        keyCode = nil
-        started = false
-        token &+= 1
-        return wasStarted ? .emitEnd : .none
-    }
-
-    mutating func handleOtherModifierOrKey() -> Action {
-        guard keyCode != nil else { return .none }
-        let wasStarted = started
-        keyCode = nil
-        started = false
-        token &+= 1
-        return wasStarted ? .emitCancel : .none
-    }
-
-    mutating func reset(emitEndIfStarted: Bool) -> Action {
-        let wasStarted = started
-        keyCode = nil
-        started = false
-        token &+= 1
-        if wasStarted && emitEndIfStarted {
-            return .emitEnd
-        }
-        return .none
-    }
-}
-
 /// 在事件拦截线程上处理全局热键与双击 Ctrl，其余按键原样透传。
 final class KeyboardEngine {
     private let config: Locked<AppConfig>
@@ -80,15 +17,6 @@ final class KeyboardEngine {
     private var activeKeys: [CGKeyCode: KeyAction] = [:]
     /// 连按两下 Ctrl 呼出文件搜索（F1）
     private var doubleControl = DoubleTapDetector()
-    /// 语音输入：长按修饰键计时与组合键防误触（EventTap 线程与延迟回调共用，须加锁保护）
-    private struct VoiceHoldState {
-        var guardState = VoiceHoldGuard()
-        var timer: DispatchWorkItem?
-    }
-    private let voiceHoldState = Locked(VoiceHoldState())
-    /// 语音输入：双击修饰键检测
-    private var voiceDoubleTapKey: VoiceModifierKey?
-    private var voiceDoubleTapState: (phase: Int, firstDown: TimeInterval, firstUp: TimeInterval, secondDown: TimeInterval) = (0, 0, 0, 0)
     /// 最近一次同步到 environment.keyboardLayout 的值，避免每次按键都获取写锁。
     private var lastPublishedLayout: KeyboardLayoutKind?
     /// 防误触退出守卫（拦截单次 ⌘Q）。
@@ -100,152 +28,7 @@ final class KeyboardEngine {
     /// 滚轮缩放或鼠标按键打断连按 Ctrl，避免 Ctrl+滚轮误呼出文件搜索。
     func cancelDoubleControl() {
         _ = doubleControl.feed(.other, at: 0)
-        cancelVoiceHoldAndDoubleTap()
         snippetBuffer.reset()
-    }
-
-    private func cancelVoiceHoldAndDoubleTap(emitEndIfStarted: Bool = true) {
-        let action = voiceHoldState.update { state -> VoiceHoldGuard.Action in
-            state.timer?.cancel()
-            state.timer = nil
-            return state.guardState.reset(emitEndIfStarted: emitEndIfStarted)
-        }
-        if action == .emitEnd {
-            DispatchQueue.main.async { [onCommand] in onCommand(.voiceInputHoldEnd) }
-        }
-        voiceDoubleTapState = (0, 0, 0, 0)
-    }
-
-    private func handleOtherKeyOrModifierForVoiceHold() {
-        let action = voiceHoldState.update { state -> VoiceHoldGuard.Action in
-            let result = state.guardState.handleOtherModifierOrKey()
-            state.timer?.cancel()
-            state.timer = nil
-            return result
-        }
-        if action == .emitCancel {
-            DispatchQueue.main.async { [onCommand] in onCommand(.voiceInputCancel) }
-        }
-    }
-
-    private func watchVoiceModifier(_ event: CGEvent, appConfig: AppConfig) {
-        let cfg = appConfig.voiceInput
-        guard cfg.enabled else {
-            cancelVoiceHoldAndDoubleTap()
-            return
-        }
-        let keyCode = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
-        let now = ProcessInfo.processInfo.systemUptime
-
-        switch cfg.triggerMode {
-        case .holdModifier:
-            let target = cfg.holdModifier
-            guard keyCode == target.keyCode else {
-                // 按下其他修饰键时取消计时或静默中止已启动的录音，避免 ⌘⇧4 / ⌘⌥I 误变听写。
-                handleOtherKeyOrModifierForVoiceHold()
-                return
-            }
-            let others = event.flags.intersection(target.otherModifierFlags)
-            let isDown = event.flags.contains(target.flag)
-            if isDown {
-                var scheduledWork: DispatchWorkItem?
-                var immediateAction: VoiceHoldGuard.Action = .none
-                voiceHoldState.update { state in
-                    let result = state.guardState.handleTargetModifierDown(
-                        target.keyCode,
-                        otherModifiersPresent: !others.isEmpty
-                    )
-                    switch result {
-                    case .scheduleStart(let expectedToken):
-                        let work = DispatchWorkItem { [weak self, onCommand] in
-                            guard let self else { return }
-                            let fire = self.voiceHoldState.update { inner -> VoiceHoldGuard.Action in
-                                let action = inner.guardState.handleTimerFired(
-                                    expectedToken: expectedToken,
-                                    targetKeyCode: target.keyCode
-                                )
-                                if action == .emitStart {
-                                    inner.timer = nil
-                                }
-                                return action
-                            }
-                            if fire == .emitStart {
-                                DispatchQueue.main.async { onCommand(.voiceInputHoldStart) }
-                            }
-                        }
-                        state.timer?.cancel()
-                        state.timer = work
-                        scheduledWork = work
-                    case .emitCancel:
-                        state.timer?.cancel()
-                        state.timer = nil
-                        immediateAction = .emitCancel
-                    default:
-                        break
-                    }
-                }
-                if immediateAction == .emitCancel {
-                    DispatchQueue.main.async { [onCommand] in onCommand(.voiceInputCancel) }
-                } else if let scheduledWork {
-                    DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.16, execute: scheduledWork)
-                }
-            } else {
-                let action = voiceHoldState.update { state -> VoiceHoldGuard.Action in
-                    state.timer?.cancel()
-                    state.timer = nil
-                    return state.guardState.handleTargetModifierUp()
-                }
-                if action == .emitEnd {
-                    DispatchQueue.main.async { [onCommand] in onCommand(.voiceInputHoldEnd) }
-                }
-            }
-
-        case .doubleTapModifier:
-            let target = cfg.doubleTapModifier
-            if voiceDoubleTapKey != target {
-                voiceDoubleTapKey = target
-                voiceDoubleTapState = (0, 0, 0, 0)
-            }
-            guard keyCode == target.keyCode else {
-                voiceDoubleTapState = (0, 0, 0, 0)
-                return
-            }
-            let down = event.flags.contains(target.flag)
-            let others = event.flags.intersection(target.otherModifierFlags)
-            guard others.isEmpty else {
-                voiceDoubleTapState = (0, 0, 0, 0)
-                return
-            }
-            let maxPress: TimeInterval = 0.35
-            let maxGap: TimeInterval = 0.4
-            switch (voiceDoubleTapState.phase, down) {
-            case (0, true):
-                voiceDoubleTapState = (1, now, 0, 0)
-            case (1, false):
-                if now - voiceDoubleTapState.firstDown <= maxPress {
-                    voiceDoubleTapState = (2, voiceDoubleTapState.firstDown, now, 0)
-                } else {
-                    voiceDoubleTapState = (0, 0, 0, 0)
-                }
-            case (2, true):
-                if now - voiceDoubleTapState.firstUp <= maxGap {
-                    voiceDoubleTapState = (3, voiceDoubleTapState.firstDown, voiceDoubleTapState.firstUp, now)
-                } else {
-                    voiceDoubleTapState = (1, now, 0, 0)
-                }
-            case (3, false):
-                let hit = (now - voiceDoubleTapState.secondDown) <= maxPress
-                voiceDoubleTapState = (0, 0, 0, 0)
-                if hit && AppCatalog.kind(of: environment.current.get(), userExcluded: []) != .excluded {
-                    DispatchQueue.main.async { [onCommand] in onCommand(.voiceInputToggle) }
-                }
-            default:
-                voiceDoubleTapState = down ? (1, now, 0, 0) : (0, 0, 0, 0)
-            }
-
-        case .toggleShortcut:
-            break
-        }
     }
 
     init(config: Locked<AppConfig>, environment: FrontAppTracker, onCommand: @escaping (SystemCommand) -> Void) {
@@ -309,7 +92,6 @@ final class KeyboardEngine {
         if type == .flagsChanged {
             if !environment.captureActive.get() {
                 watchDoubleControl(event, appConfig: appConfig)
-                watchVoiceModifier(event, appConfig: appConfig)
             }
             return Unmanaged.passUnretained(event)
         }
@@ -318,21 +100,6 @@ final class KeyboardEngine {
         let isDown = type == .keyDown
         if isDown {
             _ = doubleControl.feed(.other, at: 0)
-            voiceDoubleTapState = (0, 0, 0, 0)
-        }
-
-        // 录音、识别或切窗提示激活时，无修饰 Esc 立即取消。
-        if isDown,
-           environment.voiceInputActive.get(),
-           keyCode == KeyCode.escape,
-           event.flags.intersection(.modifierKeys).isEmpty {
-            cancelVoiceHoldAndDoubleTap(emitEndIfStarted: false)
-            DispatchQueue.main.async { [onCommand] in onCommand(.voiceInputCancel) }
-            return nil
-        }
-
-        if isDown {
-            handleOtherKeyOrModifierForVoiceHold()
         }
 
         if !isDown {
@@ -444,12 +211,8 @@ final class KeyboardEngine {
                 captureEnabled: appConfig.capture.enabled,
                 screenPinsEnabled: appConfig.capture.enableScreenPins,
                 presentationModeEnabled: appConfig.enhancements.presentationModeEnabled,
-                cleanerEnabled: appConfig.cleaner.enabled,
-                openCleanerShortcut: appConfig.cleaner.openShortcut,
                 archiveEnabled: appConfig.archive.enabled,
                 openArchiveShortcut: appConfig.archive.openShortcut,
-                aiCenterEnabled: appConfig.aiCenter.enabled,
-                openAIWorkbenchShortcut: appConfig.aiCenter.openShortcut,
                 downloadsEnabled: appConfig.downloads.enabled,
                 openDownloadWorkbenchShortcut: appConfig.downloads.openShortcut,
                 searchPanelActive: searchPanelActive,
@@ -457,10 +220,7 @@ final class KeyboardEngine {
                 recordingShortcut: appConfig.recording.shortcut,
                 scrollCaptureEnabled: appConfig.capture.enableScrollingCapture,
                 scrollCaptureShortcut: appConfig.capture.scrollCaptureShortcut,
-                colorPickerShortcut: appConfig.capture.colorPickerShortcut,
-                voiceInputEnabled: appConfig.voiceInput.enabled,
-                voiceInputTriggerMode: appConfig.voiceInput.triggerMode,
-                voiceInputToggleShortcut: appConfig.voiceInput.toggleShortcut
+                colorPickerShortcut: appConfig.capture.colorPickerShortcut
             )
             action = mapper.action(keyCode: keyCode, flags: event.flags, context: context)
         }

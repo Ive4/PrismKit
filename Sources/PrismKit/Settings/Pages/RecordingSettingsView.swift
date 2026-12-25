@@ -44,7 +44,7 @@ struct RecordingSettingsView: View {
                     subtitle: L("快速选择屏幕区域或直接录制当前屏幕")
                 ) {
                     HStack(spacing: 6) {
-                        Button(L("选择区域录制")) {
+                        Button(L("区域录制")) {
                             NotificationCenter.default.post(
                                 name: .startRecording,
                                 object: nil,
@@ -190,7 +190,7 @@ struct RecordingSettingsView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .help(path.isEmpty ? L("未设置默认目录，停止录制时弹出保存对话框") : path)
-                Button(L("选择…")) {
+                Button(L("选择")) {
                     let panel = NSOpenPanel()
                     panel.canChooseFiles = false
                     panel.canChooseDirectories = true

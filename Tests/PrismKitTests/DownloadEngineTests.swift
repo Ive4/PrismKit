@@ -202,13 +202,12 @@ struct DownloadEngineTests {
         let dlShortcut = WinShortcut(keyCode: KeyCode.d, modifiers: [.ctrl, .alt])
         cfg.downloads.openShortcut = dlShortcut
         #expect(!cfg.otherGlobalShortcuts(excluding: .openDownloadWorkbench).contains(dlShortcut))
-        #expect(cfg.otherGlobalShortcuts(excluding: .openAIWorkbench).contains(dlShortcut))
+        #expect(cfg.otherGlobalShortcuts(excluding: .openArchive).contains(dlShortcut))
 
         // Bitfield sampling
         let record = DownloadTaskRecord(
             taskID: UUID(),
             aria2GID: "abc",
-            modelJobID: nil,
             originKind: .userManual,
             taskKind: .genericFile,
             title: "file.bin",
@@ -300,14 +299,6 @@ struct DownloadEngineTests {
         #expect(okURL?.scheme == "https")
     }
 
-    @Test func huggingFaceRoutingPreservesThresholdsAndSafetyGates() {
-        #expect(!HuggingFaceDownloader.shouldUseSharedEngine(forPath: "tokens.txt", expectedSize: 500_000))
-        #expect(!HuggingFaceDownloader.shouldUseSharedEngine(forPath: "model.onnx", expectedSize: 5 * 1024 * 1024))
-        #expect(HuggingFaceDownloader.shouldUseSharedEngine(forPath: "model.int8.onnx", expectedSize: 20 * 1024 * 1024))
-        #expect(HuggingFaceDownloader.isValidRepoID("csukuangfj/sherpa-onnx-sense-voice"))
-        #expect(!HuggingFaceDownloader.isValidRepoID("../evil/repo"))
-    }
-
     @MainActor @Test func monotonicTotalBytesAndSyncModelJobsClampUndersizedTotals() async throws {
         // Pure helper checks
         #expect(DownloadEngineService.monotonicTotalBytes(total: 100, completed: 150) == 150)
@@ -358,88 +349,6 @@ struct DownloadEngineTests {
         for (done, total) in snapshot {
             #expect(total >= done, "reported total \(total) < done \(done)")
         }
-
-        // syncModelJobs clamps undersized totalBytes on both insert and update paths
-        let ctrl = DownloadWorkbenchController(
-            engine: service,
-            persistenceURL: tmpDir.appendingPathComponent("tasks.json")
-        )
-        let oversized = AIModelDownloadJob(
-            id: UUID().uuidString,
-            pullRef: "modelscope.cn/unsloth/Muse-Glimmer-1.5-30B-GGUF:UD-Q4_K_XL",
-            source: .modelscope,
-            mode: .mirrorDirectImport,
-            state: .pulling,
-            statusText: "Downloading",
-            completedBytes: 16_452_716_156,
-            totalBytes: 15_686_273_120,
-            bytesPerSec: 1_000,
-            etaSeconds: nil,
-            errorMessage: nil,
-            engine: "reqwest",
-            connections: 1,
-            resumable: true,
-            errorCode: nil,
-            aria2GID: nil,
-            bitfield: nil,
-            numPieces: nil,
-            fileCount: 2,
-            currentFileIndex: 1
-        )
-        ctrl.syncModelJobs([oversized])
-        #expect(ctrl.tasks.count == 1)
-        #expect(ctrl.tasks[0].totalBytes == 16_452_716_156)
-
-        let updatedOversized = AIModelDownloadJob(
-            id: oversized.id,
-            pullRef: oversized.pullRef,
-            source: oversized.source,
-            mode: oversized.mode,
-            state: .pulling,
-            statusText: "Downloading",
-            completedBytes: 17_000_000_000,
-            totalBytes: 15_686_273_120,
-            bytesPerSec: 1_000,
-            etaSeconds: nil,
-            errorMessage: nil,
-            engine: "reqwest",
-            connections: 1,
-            resumable: true,
-            errorCode: nil,
-            aria2GID: nil,
-            bitfield: nil,
-            numPieces: nil,
-            fileCount: 2,
-            currentFileIndex: 1
-        )
-        ctrl.syncModelJobs([updatedOversized])
-        #expect(ctrl.tasks[0].totalBytes == 17_000_000_000)
-
-        let unknownTotal = AIModelDownloadJob(
-            id: UUID().uuidString,
-            pullRef: "hf.co/Test/Unknown:Q4_K_M",
-            source: .huggingface,
-            mode: .mirrorDirectImport,
-            state: .pulling,
-            statusText: nil,
-            completedBytes: 500,
-            totalBytes: 0,
-            bytesPerSec: 0,
-            etaSeconds: nil,
-            errorMessage: nil,
-            engine: "reqwest",
-            connections: 1,
-            resumable: true,
-            errorCode: nil,
-            aria2GID: nil,
-            bitfield: nil,
-            numPieces: nil,
-            fileCount: 1,
-            currentFileIndex: 0
-        )
-        ctrl.syncModelJobs([oversized, unknownTotal])
-        let unkRecord = ctrl.tasks.first { $0.modelJobID == unknownTotal.id }
-        #expect(unkRecord?.totalBytes == 0)
     }
 }
 

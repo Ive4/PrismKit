@@ -69,7 +69,7 @@ struct ArchiveWorkbenchView: View {
             }
 
             if let err = controller.saveErrorMessage {
-                CleanerFloatingToast(
+                PrismFloatingToast(
                     message: err,
                     symbol: "exclamationmark.triangle.fill",
                     tint: .red,
@@ -87,7 +87,7 @@ struct ArchiveWorkbenchView: View {
                     case .error: return .red
                     }
                 }()
-                CleanerFloatingToast(
+                PrismFloatingToast(
                     message: toast.message,
                     actionTitle: toast.actionTitle,
                     action: {
@@ -420,7 +420,7 @@ struct ArchiveWorkbenchView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
-                Button(L("一键安装官方 7zz")) {
+                Button(L("安装 7zz")) {
                     Task { await controller.installOfficialEngine() }
                 }
                 .buttonStyle(.borderedProminent)
@@ -472,7 +472,7 @@ struct ArchiveWorkbenchView: View {
                         .foregroundStyle(.red)
                         .lineLimit(2)
                 } else if let out = recent.outputURL {
-                    Button(L("在访达中显示")) {
+                    Button(L("访达")) {
                         NSWorkspace.shared.activateFileViewerSelecting([out])
                     }
                     .font(.system(size: 11.5, weight: .medium))
@@ -522,17 +522,17 @@ struct ArchiveWorkbenchView: View {
                 searchFocused: $searchFocused
             )
         } else {
-            CleanerHeroStage(
+            PrismHeroStage(
                 symbol: "doc.zipper",
                 tint: .indigo,
                 title: L("压缩与解压工作台"),
                 subtitle: L("拖拽压缩包到此预览、局部提取或加密打包，支持 7z、ZIP、RAR、TAR、TGZ 等主流格式"),
                 highlights: [
-                    CleanerHeroHighlight(symbol: "eye", text: L("空格快速预览")),
-                    CleanerHeroHighlight(symbol: "lock.shield", text: L("AES-256 加密")),
-                    CleanerHeroHighlight(symbol: "arrow.up.bin", text: L("智能防覆盖解压")),
+                    PrismHeroHighlight(symbol: "eye", text: L("空格快速预览")),
+                    PrismHeroHighlight(symbol: "lock.shield", text: L("AES-256 加密")),
+                    PrismHeroHighlight(symbol: "arrow.up.bin", text: L("智能防覆盖解压")),
                 ],
-                primaryTitle: L("打开压缩包…"),
+                primaryTitle: L("打开"),
                 primarySymbol: "folder",
                 primaryAction: { windowController.presentOpenPanel() },
                 secondaryTitle: L("新建归档"),
@@ -623,18 +623,18 @@ private struct ArchiveSidebarTabRow: View {
         .onHover(perform: onHoverChanged)
         .contextMenu {
             if tab.isDiskImage {
-                Button(L("在访达挂载打开")) {
+                Button(L("挂载打开")) {
                     Task { await ArchiveController.shared.openDMGInFinder(tabID: tab.id) }
                 }
-                Button(L("卸载并关闭")) {
+                Button(L("卸载关闭")) {
                     Task { await ArchiveController.shared.ejectDMG(tabID: tab.id, closeTab: true) }
                 }
                 if let url = tab.archiveURL {
                     Divider()
-                    Button(L("在访达中显示")) {
+                    Button(L("访达")) {
                         NSWorkspace.shared.activateFileViewerSelecting([url])
                     }
-                    Button(L("将原 DMG 移入废纸篓"), role: .destructive) {
+                    Button(L("删原 DMG"), role: .destructive) {
                         Task { await ArchiveController.shared.trashSourceDMG(tabID: tab.id) }
                     }
                 }
@@ -930,42 +930,42 @@ private struct ActiveArchiveCanvasHostView: View {
 
             // Overflow Menu (infrequent actions tucked cleanly)
             Menu {
-                Button(L("打开压缩包…")) { windowController.presentOpenPanel() }
+                Button(L("打开")) { windowController.presentOpenPanel() }
                 if tab.isDiskImage {
                     Divider()
-                    Button(L("在访达挂载打开")) {
+                    Button(L("挂载打开")) {
                         Task { await controller.openDMGInFinder(tabID: tab.id) }
                     }
-                    Button(L("提取全部…")) {
+                    Button(L("提取全部")) {
                         windowController.presentExtractFolderPanel(for: tab, entryPaths: nil)
                     }
-                    Button(L("卸载并关闭")) {
+                    Button(L("卸载关闭")) {
                         Task { await controller.ejectDMG(tabID: tab.id, closeTab: true) }
                     }
                     Divider()
-                    Button(L("将原 DMG 移入废纸篓"), role: .destructive) {
+                    Button(L("删原 DMG"), role: .destructive) {
                         Task { await controller.trashSourceDMG(tabID: tab.id) }
                     }
                 } else {
                     if !tab.isReadOnly {
-                        Button(L("添加文件…")) {
+                        Button(L("添加文件")) {
                             windowController.presentAddFilesPanel(for: tab.id, intoFolder: tab.currentFolderPath)
                         }
-                        Button(L("新建包内文件夹…")) {
+                        Button(L("新建目录")) {
                             uiState.newFolderName = ""
                             uiState.showNewFolderSheet = true
                         }
                     }
                     if tab.archiveURL != nil {
                         Divider()
-                        Button(L("解压到自定目录…")) {
+                        Button(L("解压到")) {
                             let paths = tab.selectedEntryPaths.isEmpty ? nil : Array(tab.selectedEntryPaths)
                             windowController.presentExtractFolderPanel(for: tab, entryPaths: paths)
                         }
-                        Button(L("校验完整性")) {
+                        Button(L("校验")) {
                             Task { await controller.testTabArchive(id: tab.id) }
                         }
-                        Button(L("另存为…")) {
+                        Button(L("另存为")) {
                             windowController.triggerSave(for: tab, forceSaveAs: true)
                         }
                     }
@@ -977,7 +977,7 @@ private struct ActiveArchiveCanvasHostView: View {
                     }
                 }
                 Divider()
-                Button(L("系统默认与右键设置…")) {
+                Button(L("系统设置")) {
                     windowController.onOpenSettings?()
                 }
             } label: {
@@ -996,7 +996,7 @@ private struct ActiveArchiveCanvasHostView: View {
                     Button {
                         Task { await controller.openDMGInFinder(tabID: tab.id) }
                     } label: {
-                        Label(L("在访达挂载打开"), systemImage: "arrow.up.forward.square")
+                        Label(L("挂载打开"), systemImage: "arrow.up.forward.square")
                             .font(.system(size: 12.5, weight: .medium))
                     }
                     .buttonStyle(.bordered)
@@ -1016,7 +1016,7 @@ private struct ActiveArchiveCanvasHostView: View {
                     Button {
                         windowController.presentExtractFolderPanel(for: tab, entryPaths: nil)
                     } label: {
-                        Label(L("提取全部…"), systemImage: "arrow.up.bin.fill")
+                        Label(L("提取全部"), systemImage: "arrow.up.bin.fill")
                             .font(.system(size: 12.5, weight: .semibold))
                     }
                     .buttonStyle(.borderedProminent)
@@ -1088,7 +1088,7 @@ private struct ActiveArchiveCanvasHostView: View {
                     Button {
                         windowController.triggerSave(for: tab, forceSaveAs: false)
                     } label: {
-                        Label(L("立即打包"), systemImage: "shippingbox.fill")
+                        Label(L("打包"), systemImage: "shippingbox.fill")
                             .font(.system(size: 12.5, weight: .semibold))
                     }
                     .buttonStyle(.borderedProminent)
@@ -1104,20 +1104,20 @@ private struct ActiveArchiveCanvasHostView: View {
 
     private var dropOnboardingHero: some View {
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        return CleanerHeroStage(
+        return PrismHeroStage(
             symbol: "doc.zipper",
             tint: .indigo,
             title: L("拖拽压缩包到此浏览，或拖入文件开始打包"),
             subtitle: L("支持 7z、ZIP、RAR、TAR、TGZ、TXZ、XZ、ISO 等主流格式"),
             highlights: [
-                CleanerHeroHighlight(symbol: "eye", text: L("空格快速预览")),
-                CleanerHeroHighlight(symbol: "lock.shield", text: L("AES-256 加密")),
-                CleanerHeroHighlight(symbol: "pencil.and.outline", text: L("暂存改完再保存")),
+                PrismHeroHighlight(symbol: "eye", text: L("空格快速预览")),
+                PrismHeroHighlight(symbol: "lock.shield", text: L("AES-256 加密")),
+                PrismHeroHighlight(symbol: "pencil.and.outline", text: L("暂存改完再保存")),
             ],
-            primaryTitle: L("添加待压缩文件…"),
+            primaryTitle: L("添加文件"),
             primarySymbol: "plus.circle.fill",
             primaryAction: { windowController.presentAddFilesPanel(for: tab.id, intoFolder: "") },
-            secondaryTitle: L("打开已有压缩包…"),
+            secondaryTitle: L("打开归档"),
             secondaryAction: { windowController.presentOpenPanel() }
         ) {
             EmptyView()
@@ -1434,7 +1434,7 @@ private struct ActiveArchiveCanvasHostView: View {
             }
             .buttonStyle(.hoverLink)
             .font(.system(size: 12))
-            Button(L("立即保存")) {
+            Button(L("保存")) {
                 windowController.triggerSave(for: tab, forceSaveAs: false)
             }
             .buttonStyle(.borderedProminent)
@@ -1712,7 +1712,7 @@ private struct ActiveArchiveCanvasHostView: View {
                                 title: L("当前格式仅支持只读浏览"),
                                 subtitle: L("提取内容并重新打包为可编辑的 7z 或 ZIP 归档")
                             ) {
-                                Button(L("提取并另存为…")) {
+                                Button(L("另存为")) {
                                     tab.selectedFormat = .zip
                                     windowController.triggerSave(for: tab, forceSaveAs: true)
                                 }
@@ -1728,7 +1728,7 @@ private struct ActiveArchiveCanvasHostView: View {
                             title: L("校验归档完整性"),
                             subtitle: tab.lastTestSummary ?? L("使用 7zz 校验压缩包内部文件是否损坏")
                         ) {
-                            Button(L("立即校验")) {
+                            Button(L("校验")) {
                                 Task { await controller.testTabArchive(id: tab.id) }
                             }
                             .controlSize(.small)
@@ -1773,7 +1773,7 @@ private struct ActiveArchiveCanvasHostView: View {
                 .keyboardShortcut(.cancelAction)
                 .nativeButtonHover()
                 .controlSize(.regular)
-                Button(tab.isDiskImage ? L("解锁并挂载") : L("解锁")) {
+                Button(tab.isDiskImage ? L("解锁挂载") : L("解锁")) {
                     tab.password = uiState.passwordDraft
                     uiState.passwordDraft = ""
                     tab.needsPassword = false
@@ -2093,16 +2093,16 @@ private struct ArchiveFileRowView: View {
             .contextMenu {
                 switch node.nodeKind {
                 case .macAppBundle:
-                    Button(L("安装到应用程序"), action: onInstallApp)
-                    Button(L("直接试运行"), action: onTryRunApp)
-                    Button(L("仅提取到…"), action: onExtract)
-                    Button(L("查看应用信息与签名"), action: onInspectApp)
+                    Button(L("安装应用"), action: onInstallApp)
+                    Button(L("试运行"), action: onTryRunApp)
+                    Button(L("提取"), action: onExtract)
+                    Button(L("签名详情"), action: onInspectApp)
                     Divider()
                     Button(L("显示包内容"), action: onShowAppContents)
                 case .macInstallerPackage:
-                    Button(L("运行安装器"), action: onRunInstaller)
-                    Button(L("查看安装清单"), action: onInspectPkg)
-                    Button(L("仅提取到…"), action: onExtract)
+                    Button(L("运行安装"), action: onRunInstaller)
+                    Button(L("安装清单"), action: onInspectPkg)
+                    Button(L("提取"), action: onExtract)
                 case .applicationsSymlink:
                     Button(L("打开目录")) {
                         NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications", isDirectory: true))
@@ -2112,7 +2112,7 @@ private struct ArchiveFileRowView: View {
                         Button(L("空格快速预览"), action: onPreview)
                     }
                     if canExtract {
-                        Button(tab.isDiskImage ? L("仅提取到…") : L("解压此项到…"), action: onExtract)
+                        Button(tab.isDiskImage ? L("提取") : L("解压到"), action: onExtract)
                     }
                 }
                 if !isReadOnly {

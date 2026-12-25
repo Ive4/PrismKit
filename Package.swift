@@ -7,14 +7,8 @@ let package = Package(
     name: "PrismKit",
     platforms: [.macOS(.v14)],
     targets: [
-        .target(
-            name: "CSherpaOnnxABI",
-            path: "Sources/CSherpaOnnxABI",
-            publicHeadersPath: "include"
-        ),
         .executableTarget(
             name: "PrismKit",
-            dependencies: ["CSherpaOnnxABI"],
             path: "Sources/PrismKit",
             exclude: [],
             linkerSettings: [

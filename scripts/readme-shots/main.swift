@@ -4,9 +4,9 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-// README 截图：用假数据渲染设置窗口、剪贴板面板、文件搜索、翻译、系统清理、性能浮窗和状态三合一，不碰真实配置与数据。
+// README 截图：用假数据渲染设置窗口、剪贴板面板、文件搜索、翻译、性能浮窗和状态三合一，不碰真实配置与数据。
 // 由 scripts/readme-shots.sh 编译运行。
-// 用法：shots <输出目录> <light|dark> <zh|en> [settings|display|panel|search|translation|cleaner|performance|status-trio] -AppleLanguages "(en)"
+// 用法：shots <输出目录> <light|dark> <zh|en> [settings|display|panel|search|translation|performance|status-trio] -AppleLanguages "(en)"
 
 /// 截图时假装程序在前台：开关、分段控件按激活的样子画，又不用真的抢走焦点。
 final class ActiveApp: NSApplication {
@@ -369,71 +369,6 @@ if wants("search") { MainActor.assumeIsolated { renderFileSearch() } }
 }
 if wants("translation") { MainActor.assumeIsolated { renderTranslation() } }
 
-// MARK: - 系统清理工作台
-
-@MainActor func renderCleaner() {
-    let controller = CleanerController.shared
-    let disk = CleanerDiskSummary(volumeName: "Macintosh HD", totalBytes: 1_000_000_000_000, availableBytes: 342_800_000_000)
-
-    let junkItems: [MolePreviewItem] = en ? [
-        MolePreviewItem(id: "clean-xcode", section: "Developer", title: "Xcode DerivedData & Logs", path: "~/Library/Developer/Xcode/DerivedData", sizeText: "4.82 GB", estimatedBytes: 4_820_000_000),
-        MolePreviewItem(id: "clean-safari", section: "Browsers", title: "Browser Media & WebKit Caches", path: "~/Library/Caches/com.apple.Safari", sizeText: "1.46 GB", estimatedBytes: 1_460_000_000),
-        MolePreviewItem(id: "clean-apps", section: "User Caches", title: "App Temp & Diagnostic Logs", path: "~/Library/Caches/PrismKitDemo", sizeText: "980 MB", estimatedBytes: 980_000_000),
-    ] : [
-        MolePreviewItem(id: "clean-xcode", section: "开发与构建", title: "Xcode 派生数据与构建日志", path: "~/Library/Developer/Xcode/DerivedData", sizeText: "4.82 GB", estimatedBytes: 4_820_000_000),
-        MolePreviewItem(id: "clean-safari", section: "浏览器缓存", title: "浏览器媒体与网页资源缓存", path: "~/Library/Caches/com.apple.Safari", sizeText: "1.46 GB", estimatedBytes: 1_460_000_000),
-        MolePreviewItem(id: "clean-apps", section: "应用缓存", title: "应用临时文件与诊断日志", path: "~/Library/Caches/PrismKitDemo", sizeText: "980 MB", estimatedBytes: 980_000_000),
-    ]
-    let devItems: [DevCacheItem] = [
-        DevCacheItem(id: "dev-rust", ecosystem: .rust, ruleID: "cargo-registry", title: "Cargo Registry Cache", subtitle: "Cargo crates", path: "~/.cargo/registry", displayPath: "~/.cargo/registry", sizeText: "1.85 GB", estimatedBytes: 1_850_000_000, recommendation: .recommended),
-        DevCacheItem(id: "dev-node", ecosystem: .nodejs, ruleID: "pnpm-store", title: "pnpm Content Store", subtitle: "pnpm store", path: "~/Library/pnpm/store", displayPath: "~/Library/pnpm/store", sizeText: "1.42 GB", estimatedBytes: 1_420_000_000, recommendation: .recommended),
-        DevCacheItem(id: "dev-python", ecosystem: .python, ruleID: "uv-cache", title: "uv & pip Wheel Cache", subtitle: "Python cache", path: "~/.cache/uv", displayPath: "~/.cache/uv", sizeText: "960 MB", estimatedBytes: 960_000_000, recommendation: .recommended),
-    ]
-    let installerItems: [MoleInstallerItem] = [
-        MoleInstallerItem(id: "inst-1", name: "Xcode_16.3.xip", path: "~/Downloads/Xcode_16.3.xip", sourceLabel: en ? "Downloads" : "下载", sizeText: "1.65 GB", estimatedBytes: 1_650_000_000, modifiedAt: now.addingTimeInterval(-86400 * 14)),
-        MoleInstallerItem(id: "inst-2", name: "Figma-124.5.dmg", path: "~/Downloads/Figma-124.5.dmg", sourceLabel: en ? "Downloads" : "下载", sizeText: "360 MB", estimatedBytes: 360_000_000, modifiedAt: now.addingTimeInterval(-86400 * 7)),
-    ]
-    let optimize = MoleOptimizePreview(
-        systemSummary: "macOS · Apple Silicon",
-        diagnosisLines: [],
-        sections: [
-            MoleOptimizeSection(title: en ? "QuickLook & Icon Cache" : "缩略图与图标缓存", items: ["qlmanage -r"]),
-            MoleOptimizeSection(title: en ? "DNS & Network Cache" : "DNS 与网络缓存", items: ["dscacheutil -flushcache"]),
-        ],
-        rawOutput: ""
-    )
-
-    controller.showPreview(
-        moleVersion: "Mole 1.12.0",
-        diskSummary: disk,
-        molePreview: MolePreviewResult(items: junkItems, estimatedTotalBytes: 7_260_000_000, rawOutput: "", skippedSystemCount: 0),
-        devCacheItems: devItems,
-        installerItems: installerItems,
-        optimizePreview: optimize
-    )
-
-    let size = NSSize(width: 960, height: 720)
-    let root = CleanerWindowView(configStore: config, controller: controller)
-        .environment(\.controlActiveState, .key)
-    let win = ActiveWindow(contentRect: NSRect(origin: .zero, size: size),
-                           styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-                           backing: .buffered, defer: false)
-    win.appearance = appearance
-    win.titlebarAppearsTransparent = true
-    win.titleVisibility = .hidden
-    win.contentViewController = NSHostingController(rootView: root)
-    win.setContentSize(size)
-    win.setFrameOrigin(NSPoint(x: -4000, y: 0))
-    win.orderFrontRegardless()
-    win.makeKey()
-    win.makeMain()
-    pump(1.0)
-    let rep = capture(win.contentView!.superview!)
-    win.orderOut(nil)
-    save(rep, "cleaner-\(suffix).png", radius: 16)
-}
-if wants("cleaner") { MainActor.assumeIsolated { renderCleaner() } }
-
 // MARK: - 性能监控浮窗
 
 @MainActor func renderPerformancePopover() {
@@ -504,7 +439,6 @@ if wants("cleaner") { MainActor.assumeIsolated { renderCleaner() } }
     let model = PerformancePopoverModel()
     model.isPresented = true
     model.needsScrolling = false
-    model.cleanerEnabled = true
 
     let width = PerformancePopoverView.panelWidth
     let cardBg = dark ? Color(red: 0.14, green: 0.15, blue: 0.18).opacity(0.92) : Color(red: 0.96, green: 0.97, blue: 0.99).opacity(0.92)
@@ -514,7 +448,6 @@ if wants("cleaner") { MainActor.assumeIsolated { renderCleaner() } }
         state: state,
         model: model,
         onOpenSettings: { _ in },
-        onOpenCleaner: {},
         onDismiss: {}
     )
     .background(cardBg)

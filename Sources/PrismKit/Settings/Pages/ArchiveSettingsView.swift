@@ -66,7 +66,7 @@ struct ArchiveSettingsPageView: View {
                     title: L("压缩与解压工作台"),
                     subtitle: L("支持 7z、ZIP、RAR、TAR、TGZ、TXZ、XZ 等格式预览与打包")
                 ) {
-                    Button(L("打开压缩工作台…")) {
+                    Button(L("打开")) {
                         ArchiveWindowController.shared.show()
                     }
                     .buttonStyle(.borderedProminent)
@@ -112,7 +112,7 @@ struct ArchiveSettingsPageView: View {
                             ProgressView(value: controller.engineInstallProgress)
                                 .frame(width: 72)
                         } else {
-                            Button(L("一键安装 7zz")) {
+                            Button(L("安装 7zz")) {
                                 Task { await controller.installOfficialEngine() }
                             }
                             .buttonStyle(.borderedProminent)
@@ -149,7 +149,7 @@ struct ArchiveSettingsPageView: View {
                             .controlSize(.regular)
                             .frame(minHeight: 28)
                         }
-                        Button(L("选择…")) {
+                        Button(L("选择")) {
                             chooseEngineBinary()
                         }
                         .nativeButtonHover()
@@ -196,7 +196,7 @@ struct ArchiveSettingsPageView: View {
                         title: L("固定解压目录"),
                         subtitle: config.customExtractDirectory.isEmpty ? L("未选择目录") : config.customExtractDirectory
                     ) {
-                        Button(L("选择目录…")) {
+                        Button(L("选择")) {
                             chooseCustomExtractDirectory()
                         }
                         .nativeButtonHover()
@@ -354,7 +354,7 @@ struct ArchiveSettingsPageView: View {
                             dotColor: integration.status.finderExtensionEnabled ? .green : .orange,
                             tint: integration.status.finderExtensionEnabled ? .green : .orange
                         )
-                        Button(integration.status.finderExtensionEnabled ? L("管理扩展…") : L("启用右键扩展")) {
+                        Button(integration.status.finderExtensionEnabled ? L("管理扩展") : L("启用扩展")) {
                             ArchiveSystemIntegration.openFinderExtensionSettings()
                             integration.refresh()
                         }

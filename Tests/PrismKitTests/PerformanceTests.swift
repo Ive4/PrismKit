@@ -1288,14 +1288,15 @@ struct PerformanceTests {
         }
     }
 
-    @Test @MainActor func popoverTabSelectionDirectionAndCleanerCallback() {
+    @Test @MainActor func popoverTabSelectionDirectionAndHeaderActions() {
         _ = NSApplication.shared
-        var cleanerOpened = false
+        #expect(PerformancePopoverView.headerActions(downloadsEnabled: true) == [.downloads, .activityMonitor, .settings])
+        #expect(PerformancePopoverView.headerActions(downloadsEnabled: false) == [.activityMonitor, .settings])
+
         let controller = PerformancePopoverController(
             monitor: PerformanceMonitor(),
             state: AppState(),
-            onOpenSettings: { _ in },
-            onOpenCleaner: { cleanerOpened = true }
+            onOpenSettings: { _ in }
         )
 
         controller.model.selectTab(.hardware, animated: false)
@@ -1318,7 +1319,6 @@ struct PerformanceTests {
             #expect(!controller.isVisible)
             #expect(!controller.model.isPresented)
         }
-        #expect(!cleanerOpened)
     }
 
     @Test func samplingPlanCollectsOnlyVisibleScopeAndSortMode() {

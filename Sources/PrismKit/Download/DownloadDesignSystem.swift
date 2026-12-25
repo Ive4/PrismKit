@@ -11,8 +11,6 @@ enum DownloadContrastColor {
     static func successText(_ scheme: ColorScheme) -> Color { PrismContrastColor.success(scheme) }
     static func warningText(_ scheme: ColorScheme) -> Color { PrismContrastColor.warning(scheme) }
     static func dangerText(_ scheme: ColorScheme) -> Color { PrismContrastColor.danger(scheme) }
-    static func modelPurpleText(_ scheme: ColorScheme) -> Color { PrismContrastColor.purple(scheme) }
-    static func voiceTealText(_ scheme: ColorScheme) -> Color { PrismContrastColor.teal(scheme) }
 }
 
 typealias DownloadGlassSurfaceModifier<S: InsettableShape> = PrismGlassSurfaceModifier<S>
@@ -44,10 +42,6 @@ enum DownloadFormatters {
 
     static func iconInfo(for task: DownloadTaskRecord) -> (symbol: String, tint: Color) {
         switch task.taskKind {
-        case .llmModel:
-            return ("cpu.fill", .purple)
-        case .voiceModel:
-            return ("waveform.and.mic", .teal)
         case .systemComponent:
             return ("arrow.triangle.2.circlepath", .blue)
         case .genericFile:
@@ -66,15 +60,6 @@ enum DownloadFormatters {
 
     static func sourceBadgeColors(for label: String, scheme: ColorScheme) -> (fg: Color, tint: Color) {
         let lower = label.lowercased()
-        if lower.contains("hugging") || lower.contains("hf") {
-            return (DownloadContrastColor.modelPurpleText(scheme), .purple)
-        }
-        if label == L("魔搭") || lower.contains("modelscope") {
-            return (DownloadContrastColor.voiceTealText(scheme), .teal)
-        }
-        if lower.contains("ollama") {
-            return (DownloadContrastColor.primaryLinkText(scheme), .blue)
-        }
         if lower.contains("github") {
             return (.secondary, .secondary)
         }
@@ -131,90 +116,6 @@ struct DownloadSegmentedProgressBar: View {
     }
 }
 
-// MARK: - Inline 3-Stage Micro-Pipeline for LLM Models
-
-struct DownloadLLMStagePipeline: View {
-    let task: DownloadTaskRecord
-    var onRetryImport: (() -> Void)? = nil
-    @Environment(\.colorScheme) private var colorScheme
-
-    private enum StepState {
-        case pending, active, completed, failed
-    }
-
-    var body: some View {
-        let pct = Int((task.progressFraction * 100).rounded())
-        let states = stepStates
-        HStack(spacing: 6) {
-            stepItem(
-                title: states.download == .active ? "\(L("① 下载分片")) \(pct)%" : L("① 下载分片"),
-                state: states.download
-            )
-            Image(systemName: "arrow.right")
-                .font(.system(size: 8.5, weight: .semibold))
-                .foregroundStyle(.tertiary)
-            stepItem(title: L("② SHA-256 校验"), state: states.verify)
-            Image(systemName: "arrow.right")
-                .font(.system(size: 8.5, weight: .semibold))
-                .foregroundStyle(.tertiary)
-            stepItem(title: L("③ 导入 Ollama"), state: states.ollama)
-
-            if states.ollama == .failed, let onRetryImport {
-                Button(L("重试注册"), action: onRetryImport)
-                    .buttonStyle(.hoverLink)
-                    .font(.system(size: 11.5, weight: .semibold))
-            }
-            Spacer(minLength: 0)
-        }
-    }
-
-    private var stepStates: (download: StepState, verify: StepState, ollama: StepState) {
-        switch task.status {
-        case .queued, .paused:
-            return (task.completedBytes > 0 ? .active : .pending, .pending, .pending)
-        case .active:
-            return (.active, .pending, .pending)
-        case .verifying:
-            return (.completed, .active, .pending)
-        case .importing:
-            return (.completed, .completed, .active)
-        case .completed:
-            return (.completed, .completed, .completed)
-        case .failed:
-            let code = (task.errorCode ?? "").lowercased()
-            if code.contains("ollama") || code.contains("import") || code.contains("create") {
-                return (.completed, .completed, .failed)
-            }
-            if code.contains("sha") || code.contains("checksum") || code.contains("digest") {
-                return (.completed, .failed, .pending)
-            }
-            return (.failed, .pending, .pending)
-        case .cancelled:
-            return (.pending, .pending, .pending)
-        }
-    }
-
-    private func stepItem(title: String, state: StepState) -> some View {
-        let (symbol, color): (String, Color) = {
-            switch state {
-            case .pending: ("circle", .secondary)
-            case .active: ("circle.inset.filled", DownloadContrastColor.primaryLinkText(colorScheme))
-            case .completed: ("checkmark.circle.fill", DownloadContrastColor.successText(colorScheme))
-            case .failed: ("xmark.circle.fill", DownloadContrastColor.dangerText(colorScheme))
-            }
-        }()
-        return HStack(spacing: 3) {
-            Image(systemName: symbol)
-                .font(.system(size: 9.5, weight: .semibold))
-                .foregroundStyle(color)
-            Text(title)
-                .font(.system(size: 10.5, weight: state == .active ? .semibold : .medium).monospacedDigit())
-                .foregroundStyle(state == .pending ? .secondary : color)
-                .lineLimit(1)
-        }
-    }
-}
-
 // MARK: - Cross-Module Shared Download Engine Caption
 
 struct SharedDownloadEngineCaption: View {
@@ -224,7 +125,7 @@ struct SharedDownloadEngineCaption: View {
 
     var body: some View {
         let speedText = snapshot.bytesPerSec > 0
-            ? " · \(CleanerByteFormatter.format(Int64(snapshot.bytesPerSec)))/s"
+            ? " · \(PrismByteFormatter.format(Int64(snapshot.bytesPerSec)))/s"
             : ""
         let label: String = {
             switch snapshot.engineKind {
@@ -232,8 +133,6 @@ struct SharedDownloadEngineCaption: View {
                 return L("aria2 加速中 · %ld 连接%@", max(1, snapshot.connections), speedText)
             case .nativeURLSession:
                 return L("系统原生通道下载中…%@", speedText)
-            case .ollamaNative:
-                return L("Ollama 原生通道下载中…%@", speedText)
             }
         }()
 
@@ -256,7 +155,7 @@ struct SharedDownloadEngineCaption: View {
                 onOpenDownloads(snapshot.taskID)
             } label: {
                 HStack(spacing: 3) {
-                    Text(L("在下载中心查看"))
+                    Text(L("去查看"))
                     Image(systemName: "arrow.up.forward.app")
                         .font(.system(size: 9.5, weight: .semibold))
                 }
@@ -289,7 +188,7 @@ struct DownloadDiagnosticLogSheet: View {
 
                 Spacer()
 
-                Button(L("复制诊断信息")) {
+                Button(L("复制诊断")) {
                     let pb = NSPasteboard.general
                     pb.clearContents()
                     pb.setString(DownloadRedactor.redact(logText), forType: .string)

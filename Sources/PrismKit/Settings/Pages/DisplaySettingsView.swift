@@ -325,7 +325,7 @@ struct DisplaySettingsView: View {
                 title: L("输入信号源"),
                 subtitle: L("通过 DDC/CI 一键切换外接显示器信号源")
             ) {
-                Menu(L("切换信号源")) {
+                Menu(L("信号源")) {
                     ForEach(DisplayInputSource.allCases) { source in
                         Button(source.title) {
                             DisplayExternalController.shared.switchInputSource(source, displayID: display.id)
@@ -416,7 +416,7 @@ struct DisplaySettingsView: View {
                             saveCurrentProfile()
                         }
 
-                    Button(L("保存当前布局")) {
+                    Button(L("保存布局")) {
                         saveCurrentProfile()
                     }
                     .lineLimit(1)

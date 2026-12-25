@@ -33,7 +33,7 @@ struct GeneralSettingsView: View {
                 )
             } else {
                 // 一项一项带着用户去“系统设置”里打开，每开好一项自动进入下一项
-                Button(L("一键授权")) {
+                Button(L("授权")) {
                     PermissionGuide.shared.start(missingPermissions, state: state)
                 }
                 .buttonStyle(.borderedProminent)
@@ -45,7 +45,7 @@ struct GeneralSettingsView: View {
                     tone: .warning,
                     symbol: "exclamationmark.triangle.fill",
                     title: L("已经授权但还没生效，请重新启动 PrismKit。"),
-                    primaryTitle: L("重新启动 PrismKit"),
+                    primaryTitle: L("重启"),
                     primaryAction: { AppState.relaunch() }
                 )
             }
@@ -86,7 +86,7 @@ struct GeneralSettingsView: View {
                     Text(L("在“系统设置 → 隐私与安全性”里打开 PrismKit 的开关，一般马上生效。"))
                     if !state.allGood {
                         Spacer()
-                        Button(L("重新启动 PrismKit")) { AppState.relaunch() }
+                        Button(L("重启")) { AppState.relaunch() }
                             .buttonStyle(.hoverLink)
                     }
                 }
@@ -161,9 +161,9 @@ struct GeneralSettingsView: View {
             ) {
                 SettingsRow(symbol: "doc.badge.gearshape", title: L("配置备份与迁移")) {
                     HStack(spacing: 8) {
-                        Button(L("导出配置…"), action: exportConfigBackup)
+                        Button(L("导出"), action: exportConfigBackup)
                             .nativeButtonHover()
-                        Button(L("导入配置…"), action: importConfigBackup)
+                        Button(L("导入"), action: importConfigBackup)
                             .nativeButtonHover()
                     }
                 }
@@ -220,11 +220,11 @@ struct GeneralSettingsView: View {
 
             SettingsCard {
                 HStack {
-                    Button(L("重新启动 PrismKit")) { AppState.relaunch() }
+                    Button(L("重启")) { AppState.relaunch() }
                         .nativeButtonHover()
                         .settingsAnchor(.relaunch)
                     Spacer()
-                    Button(L("退出 PrismKit"), role: .destructive) { NSApp.terminate(nil) }
+                    Button(L("退出"), role: .destructive) { NSApp.terminate(nil) }
                         .nativeButtonHover()
                         .settingsAnchor(.quitApp)
                 }

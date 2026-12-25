@@ -41,7 +41,7 @@ struct CaptureSettingsView: View {
                     }
 
                     CaptureActionFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                        quickStartButton(L("开始截图"), mode: .image)
+                        quickStartButton(L("截图"), mode: .image)
                         quickStartButton(L("长截图"), mode: .scroll)
                             .disabled(!capture.enableScrollingCapture)
                         quickStartButton(L("屏幕取字"), mode: .text)
@@ -102,7 +102,7 @@ struct CaptureSettingsView: View {
                         title: L("截图翻译"),
                         subtitle: L("需先在“翻译”页开启翻译功能")
                     ) {
-                        Button(L("前往开启")) {
+                        Button(L("开启")) {
                             selection.reveal(.translationEnabled, in: .translation)
                         }
                         .nativeButtonHover()
@@ -197,7 +197,7 @@ struct CaptureSettingsView: View {
                     title: L("录屏与 GIF"),
                     subtitle: L("已拆分为独立功能页，支持区域与全屏录制 MP4 / GIF")
                 ) {
-                    Button(L("前往设置")) {
+                    Button(L("设置")) {
                         selection.reveal(.recordingEnabled, in: .recording)
                     }
                     .nativeButtonHover()
@@ -377,7 +377,7 @@ struct CaptureSettingsView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .help(path.isEmpty ? L("未设置默认目录，按 ⌘S 时弹出保存对话框") : path)
-                Button(L("选择…")) {
+                Button(L("选择")) {
                     let panel = NSOpenPanel()
                     panel.canChooseFiles = false
                     panel.canChooseDirectories = true

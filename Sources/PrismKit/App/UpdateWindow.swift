@@ -161,19 +161,21 @@ struct UpdateView: View {
         HStack(spacing: 10) {
             if let release = updater.available {
                 if !updater.isSkipped(release) {
-                    Button(L("跳过这个版本")) {
+                    Button(L("跳过版本")) {
                         updater.skip(release)
                         close()
                     }
                     .buttonStyle(HoverLinkStyle(color: .secondary))
                     .font(.callout)
+                    .help(L("跳过这个版本"))
                 }
                 Spacer()
                 if updater.problem != nil {
-                    Button(L("前往 GitHub 下载")) { updater.installManually() }
+                    Button(L("前往下载")) { updater.installManually() }
                         .nativeButtonHover()
                         .controlSize(.regular)
                         .frame(minHeight: 28)
+                        .help(L("前往 GitHub 下载"))
                     Button(L("重试")) {
                         if updater.lastCheckFailed { updater.check(manual: true) } else { updater.install() }
                     }
@@ -188,19 +190,21 @@ struct UpdateView: View {
                         .nativeButtonHover()
                         .controlSize(.regular)
                         .frame(minHeight: 28)
-                    Button(L("立即更新")) { updater.install() }
+                    Button(L("更新")) { updater.install() }
                         .keyboardShortcut(.defaultAction)
                         .buttonStyle(.borderedProminent)
                         .nativeButtonHover()
                         .controlSize(.regular)
                         .frame(minHeight: 28)
+                        .help(L("立即更新"))
                 }
             } else if updater.problem != nil {
                 Spacer()
-                Button(L("前往 GitHub 下载")) { updater.installManually() }
+                Button(L("前往下载")) { updater.installManually() }
                     .nativeButtonHover()
                     .controlSize(.regular)
                     .frame(minHeight: 28)
+                    .help(L("前往 GitHub 下载"))
                 Button(L("重试")) { updater.check(manual: true) }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
@@ -261,9 +265,10 @@ private struct ReleaseNotesBox: View {
                         .strokeBorder(Color.primary.opacity(0.08))
                 )
             }
-            Button(L("查看完整更新说明")) { NSWorkspace.shared.open(release.pageURL) }
+            Button(L("更新说明")) { NSWorkspace.shared.open(release.pageURL) }
                 .buttonStyle(.hoverLink)
                 .font(.callout)
+                .help(L("查看完整更新说明"))
         }
     }
 

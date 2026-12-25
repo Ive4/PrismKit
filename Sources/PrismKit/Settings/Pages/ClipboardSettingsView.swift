@@ -128,7 +128,7 @@ struct ClipboardSettingsView: View {
                     title: L("从手机接收或扫码互传"),
                     subtitle: L("打开临时二维码与网页入口，将手机文字、照片或文件传到 Mac")
                 ) {
-                    Button(L("打开手机互传…")) {
+                    Button(L("手机互传")) {
                         NotificationCenter.default.post(name: .openPhoneShare, object: nil)
                     }
                     .nativeButtonHover()
@@ -350,9 +350,9 @@ struct ClipboardSettingsView: View {
 
             SettingsRow(symbol: "archivebox", title: L("备份与还原")) {
                 HStack(spacing: 8) {
-                    Button(L("导出备份…"), action: exportBackup)
+                    Button(L("导出"), action: exportBackup)
                         .nativeButtonHover()
-                    Button(L("还原备份…"), action: restoreBackup)
+                    Button(L("还原"), action: restoreBackup)
                         .nativeButtonHover()
                 }
             }
@@ -376,13 +376,13 @@ struct ClipboardSettingsView: View {
             SettingsCardDivider()
 
             HStack {
-                Button(L("在 Finder 中显示")) {
+                Button(L("访达")) {
                     NSWorkspace.shared.activateFileViewerSelecting([store.directory])
                 }
                 .nativeButtonHover()
                 .settingsAnchor(.showInFinder)
                 Spacer()
-                Button(L("清空历史…"), role: .destructive, action: confirmClear)
+                Button(L("清空"), role: .destructive, action: confirmClear)
                     .nativeButtonHover()
                     .disabled(store.items.allSatisfy(\.isProtected))
                     .settingsAnchor(.clearHistory)

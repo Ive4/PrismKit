@@ -85,12 +85,14 @@ struct SettingsSearchTests {
         #expect(SettingsItem.search("贴靠助手").isEmpty)
         #expect(SettingsItem.search("指针速度").isEmpty)
         #expect(SettingsItem.search("鼠标侧键").isEmpty)
+        #expect(SettingsItem.search("语音输入").isEmpty)
+        #expect(SettingsItem.search("voice input").isEmpty)
     }
 
     @Test func groupsCoverAllSettingsTabs() {
         let grouped = SettingsGroup.allCases.flatMap(\.tabs)
         #expect(SettingsGroup.allCases.count == 3)
-        #expect(SettingsTab.settings.count == 20)
+        #expect(SettingsTab.settings.count == 17)
         #expect(grouped == SettingsTab.settings)
         #expect(Set(grouped) == Set(SettingsTab.settings))
     }
@@ -113,12 +115,7 @@ struct SettingsSearchTests {
         #expect(SettingsItem.all.first { $0.id == .presentationMode }?.tab == .presentationMode)
         #expect(SettingsItem.all.first { $0.id == .presentationModeShortcut }?.tab == .presentationMode)
 
-        #expect(finds("系统清理", .cleanerEnabled))
-        #expect(finds("清理与升级", .cleanerEnabled))
-        #expect(SettingsItem.all.first { $0.id == .cleanerEnabled }?.tab == .cleaner)
-        #expect(SettingsItem.all.first { $0.id == .cleanerShortcut }?.tab == .cleaner)
-        #expect(SettingsItem.all.first { $0.id == .cleanerDeletionMode }?.tab == .cleaner)
-        #expect(SettingsItem.all.first { $0.id == .cleanerEngine }?.tab == .cleaner)
+        #expect(SettingsItem.search("系统清理").isEmpty)
 
         #expect(first("防误触") == .quitGuard)
         #expect(SettingsItem.all.first { $0.id == .quitGuard }?.tab == .quitGuard)
@@ -132,14 +129,12 @@ struct SettingsSearchTests {
         let recording = WinShortcut(keyCode: KeyCode.r, modifiers: [.ctrl, .alt])
         let micMute = WinShortcut(keyCode: KeyCode.m, modifiers: [.ctrl, .alt])
         let settings = WinShortcut(keyCode: KeyCode.comma, modifiers: [.ctrl, .alt])
-        let cleaner = WinShortcut(keyCode: KeyCode.f, modifiers: [.ctrl, .alt])
         config.keyboard.captureShortcut = capture
         config.capture.scrollCaptureShortcut = scroll
         config.capture.colorPickerShortcut = colorPicker
         config.recording.shortcut = recording
         config.enhancements.toggleMicMuteShortcut = micMute
         config.general.openSettingsShortcut = settings
-        config.cleaner.openShortcut = cleaner
 
         let excludingOpenSettings = config.otherGlobalShortcuts(excluding: .openSettings)
         #expect(excludingOpenSettings.contains(capture))
@@ -147,7 +142,6 @@ struct SettingsSearchTests {
         #expect(excludingOpenSettings.contains(colorPicker))
         #expect(excludingOpenSettings.contains(recording))
         #expect(excludingOpenSettings.contains(micMute))
-        #expect(excludingOpenSettings.contains(cleaner))
         #expect(!excludingOpenSettings.contains(settings))
 
         let excludingMicMute = config.otherGlobalShortcuts(excluding: .toggleMicMute)
@@ -156,17 +150,7 @@ struct SettingsSearchTests {
         #expect(excludingMicMute.contains(colorPicker))
         #expect(excludingMicMute.contains(recording))
         #expect(excludingMicMute.contains(settings))
-        #expect(excludingMicMute.contains(cleaner))
         #expect(!excludingMicMute.contains(micMute))
-
-        let excludingOpenCleaner = config.otherGlobalShortcuts(excluding: .openCleaner)
-        #expect(excludingOpenCleaner.contains(capture))
-        #expect(excludingOpenCleaner.contains(scroll))
-        #expect(excludingOpenCleaner.contains(colorPicker))
-        #expect(excludingOpenCleaner.contains(recording))
-        #expect(excludingOpenCleaner.contains(micMute))
-        #expect(excludingOpenCleaner.contains(settings))
-        #expect(!excludingOpenCleaner.contains(cleaner))
 
         let excludingRecording = config.otherGlobalShortcuts(excluding: .startRecording)
         #expect(excludingRecording.contains(capture))
@@ -204,11 +188,8 @@ struct SettingsSearchTests {
     }
 
     @Test func newFeatureDiscoverySearchTargets() {
-        #expect(SettingsItem.search("系统清理").contains { $0.tab == .cleaner })
-        #expect(SettingsItem.search("清理与升级").contains { $0.tab == .cleaner })
-        #expect(SettingsItem.search("应用升级").contains { $0.tab == .cleaner })
-        #expect(SettingsItem.search("mise").contains { $0.tab == .cleaner })
-        #expect(SettingsItem.search("Homebrew").contains { $0.tab == .cleaner })
+        #expect(SettingsItem.search("系统清理").isEmpty)
+        #expect(SettingsItem.search("应用升级").isEmpty)
         #expect(SettingsItem.search("演示模式").contains { $0.tab == .presentationMode })
         #expect(SettingsItem.search("手机互传").contains { $0.id == .clipboardPhoneShare && $0.tab == .clipboard })
         #expect(SettingsItem.search("悬停预览").contains { $0.id == .clipboardHoverPreview && $0.tab == .clipboard })
@@ -228,9 +209,8 @@ struct SettingsSearchTests {
         #expect(SettingsItem.search("控制浮窗").contains { $0.id == .statusTrioPopoverEnabled && $0.tab == .statusTrio })
         #expect(SettingsItem.search("滚轮调节音量").contains { $0.id == .statusTrioScrollVolume && $0.tab == .statusTrio })
         #expect(SettingsItem.search("充电模式").contains { $0.id == .chargingMode && $0.tab == .battery })
-        #expect(SettingsItem.search("AI 工作台").contains { $0.tab == .aiCenter })
-        #expect(SettingsItem.search("Ollama").contains { $0.id == .aiCenterEngine && $0.tab == .aiCenter })
-        #expect(SettingsItem.search("hf-mirror").contains { $0.id == .aiCenterMirrors && $0.tab == .aiCenter })
+        #expect(SettingsItem.search("AI 工作台").isEmpty)
+        #expect(SettingsItem.search("本地模型").isEmpty)
         #expect(SettingsItem.search("下载工具").contains { $0.id == .downloadsEnabled && $0.tab == .downloads })
         #expect(SettingsItem.search("aria2").contains { $0.id == .downloadsEngine && $0.tab == .downloads })
         #expect(SettingsItem.search("默认下载目录").contains { $0.id == .downloadsDirectory && $0.tab == .downloads })

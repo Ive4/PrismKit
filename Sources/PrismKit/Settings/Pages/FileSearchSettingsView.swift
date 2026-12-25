@@ -28,7 +28,7 @@ struct FileSearchSettingsView: View {
                     symbol: "exclamationmark.triangle.fill",
                     title: L("搜不到“%@”里的文件", index.deniedFolders.joined(separator: L("、"))),
                     detail: L("系统询问时选了“不允许”。到“隐私与安全性 → 文件与文件夹”里给 PrismKit 打开，再重新建立索引。"),
-                    primaryTitle: L("打开系统设置"),
+                    primaryTitle: L("系统设置"),
                     primaryAction: {
                         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders") {
                             NSWorkspace.shared.open(url)
@@ -101,7 +101,7 @@ struct FileSearchSettingsView: View {
                         title: L("内联快捷翻译（fy）"),
                         subtitle: L("需先在“翻译”页开启翻译功能")
                     ) {
-                        Button(L("前往开启")) {
+                        Button(L("开启")) {
                             selection.reveal(.translationEnabled, in: .translation)
                         }
                         .nativeButtonHover()
@@ -229,7 +229,7 @@ struct FileSearchSettingsView: View {
                             .font(.callout)
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
-                        Button(L("重新建立索引")) {
+                        Button(L("重建索引")) {
                             config.activated = true
                             index.rebuildOrStart(ignoreDriveCache: true)
                             index.pollNetworkLocations(forceRefresh: true)
@@ -260,7 +260,7 @@ struct FileSearchSettingsView: View {
                 SettingsCardDivider()
 
                 SettingsRow(symbol: "folder.badge.plus", title: L("自定义搜索目录")) {
-                    Button(L("添加搜索目录…"), action: addLocation)
+                    Button(L("添加目录"), action: addLocation)
                         .nativeButtonHover()
                         .controlSize(.regular)
                         .frame(minHeight: 28)

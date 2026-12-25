@@ -122,10 +122,7 @@ final class PerformancePopoverController {
     private let monitor: PerformanceMonitor
     private let state: AppState
     private let onOpenSettings: (SettingsTab?) -> Void
-    private let onOpenCleaner: () -> Void
-    private let onOpenAIWorkbench: () -> Void
     private let onOpenDownloads: () -> Void
-    private let onOpenArchive: () -> Void
     let model = PerformancePopoverModel()
 
     private var panel: PerformancePopoverPanel?
@@ -156,18 +153,12 @@ final class PerformancePopoverController {
         monitor: PerformanceMonitor = .shared,
         state: AppState,
         onOpenSettings: @escaping (SettingsTab?) -> Void,
-        onOpenCleaner: (() -> Void)? = nil,
-        onOpenAIWorkbench: (() -> Void)? = nil,
-        onOpenDownloads: (() -> Void)? = nil,
-        onOpenArchive: (() -> Void)? = nil
+        onOpenDownloads: (() -> Void)? = nil
     ) {
         self.monitor = monitor
         self.state = state
         self.onOpenSettings = onOpenSettings
-        self.onOpenCleaner = onOpenCleaner ?? { CleanerWindowController.shared.show() }
-        self.onOpenAIWorkbench = onOpenAIWorkbench ?? { AIWorkbenchWindowController.shared.show() }
         self.onOpenDownloads = onOpenDownloads ?? { DownloadWorkbenchWindowController.shared.show() }
-        self.onOpenArchive = onOpenArchive ?? { ArchiveWindowController.shared.show() }
 
         Publishers.MergeMany(
             model.$measuredHeaderHeight.map { _ in () }.eraseToAnyPublisher(),
@@ -404,10 +395,7 @@ final class PerformancePopoverController {
             state: state,
             model: model,
             onOpenSettings: onOpenSettings,
-            onOpenCleaner: onOpenCleaner,
-            onOpenAIWorkbench: onOpenAIWorkbench,
             onOpenDownloads: onOpenDownloads,
-            onOpenArchive: onOpenArchive,
             onDismiss: { [weak self] in
                 self?.close(animated: true)
             }

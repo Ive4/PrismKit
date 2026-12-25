@@ -832,3 +832,47 @@ enum ArchiveAppBundleInspector {
         )
     }
 }
+
+private enum AppVersionComparator {
+    static func normalizedCoreVersion(_ raw: String) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("v") || text.hasPrefix("V") {
+            text = String(text.dropFirst())
+        }
+        if let comma = text.firstIndex(of: ",") {
+            text = String(text[..<comma])
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func compare(_ lhs: String, _ rhs: String) -> ComparisonResult {
+        guard let leftParts = numericComponents(lhs),
+              let rightParts = numericComponents(rhs) else {
+            return .orderedSame
+        }
+        let maxCount = max(leftParts.count, rightParts.count)
+        for idx in 0 ..< maxCount {
+            let l = idx < leftParts.count ? leftParts[idx] : 0
+            let r = idx < rightParts.count ? rightParts[idx] : 0
+            if l < r { return .orderedAscending }
+            if l > r { return .orderedDescending }
+        }
+        return .orderedSame
+    }
+
+    private static func numericComponents(_ raw: String) -> [Int]? {
+        let core = normalizedCoreVersion(raw)
+        guard !core.isEmpty, core.lowercased() != "latest" else { return nil }
+        // Split on "." and extract leading digits of each segment (handles suffixes like "1.2.3-beta1" or "1.2.3b").
+        let rawSegments = core.split(separator: ".", omittingEmptySubsequences: true)
+        guard !rawSegments.isEmpty else { return nil }
+        var nums: [Int] = []
+        nums.reserveCapacity(rawSegments.count)
+        for seg in rawSegments {
+            let digits = seg.prefix { $0.isASCII && $0.isNumber }
+            guard !digits.isEmpty, let value = Int(digits) else { return nil }
+            nums.append(value)
+        }
+        return nums
+    }
+}

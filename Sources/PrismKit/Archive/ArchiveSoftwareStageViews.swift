@@ -163,7 +163,7 @@ struct ArchiveSoftwareStageCard: View {
             Text(L("已检测到一个或多个 macOS 软件"))
                 .font(.system(size: 12.5, weight: .medium))
             Spacer()
-            Button(L("展开安装卡片")) {
+            Button(L("展开安装")) {
                 withAnimation(.easeInOut(duration: 0.18)) {
                     stageState.isStageCollapsed = false
                 }
@@ -212,7 +212,7 @@ struct ArchiveSoftwareStageCard: View {
                 Button {
                     Task { await controller.openDMGInFinder(tabID: tab.id) }
                 } label: {
-                    Label(L("在访达挂载打开"), systemImage: "arrow.up.forward.square")
+                    Label(L("挂载打开"), systemImage: "arrow.up.forward.square")
                 }
                 .buttonStyle(.bordered)
                 .nativeButtonHover()
@@ -578,7 +578,7 @@ struct ArchiveSoftwareStageCard: View {
                             Button {
                                 Task { await controller.trashSourceDMG(tabID: tab.id) }
                             } label: {
-                                Label(L("将原 DMG 移入废纸篓"), systemImage: "trash")
+                                Label(L("删原 DMG"), systemImage: "trash")
                             }
                             .buttonStyle(.bordered)
                             .nativeButtonHover()
@@ -586,7 +586,7 @@ struct ArchiveSoftwareStageCard: View {
                             .help(L("将先卸载只读镜像卷，再把原 DMG 移入废纸篓"))
                         }
 
-                        Button(L("在访达中显示")) {
+                        Button(L("访达")) {
                             NSWorkspace.shared.activateFileViewerSelecting([targetURL])
                         }
                         .buttonStyle(.hoverLink)
@@ -660,7 +660,7 @@ struct ArchiveSoftwareStageCard: View {
                     Button {
                         Task { await controller.trialRunApp(tabID: tab.id, appRelativePath: app.relativePath) }
                     } label: {
-                        Label(L("直接试运行"), systemImage: "play.fill")
+                        Label(L("试运行"), systemImage: "play.fill")
                     }
                     .buttonStyle(.bordered)
                     .nativeButtonHover()
@@ -669,7 +669,7 @@ struct ArchiveSoftwareStageCard: View {
                     Button {
                         windowController.presentExtractFolderPanel(for: tab, entryPaths: [app.relativePath])
                     } label: {
-                        Label(L("仅提取到…"), systemImage: "arrow.up.bin")
+                        Label(L("提取"), systemImage: "arrow.up.bin")
                     }
                     .buttonStyle(.bordered)
                     .nativeButtonHover()
@@ -678,7 +678,7 @@ struct ArchiveSoftwareStageCard: View {
                     Button {
                         tab.appDetailSheet = app
                     } label: {
-                        Label(L("查看签名与详情"), systemImage: "info.circle")
+                        Label(L("签名详情"), systemImage: "info.circle")
                     }
                     .buttonStyle(.bordered)
                     .nativeButtonHover()
@@ -689,7 +689,7 @@ struct ArchiveSoftwareStageCard: View {
                     Button {
                         Task { await controller.trialRunApp(tabID: tab.id, appRelativePath: app.relativePath) }
                     } label: {
-                        Label(L("直接试运行"), systemImage: "play.fill")
+                        Label(L("试运行"), systemImage: "play.fill")
                     }
                     .buttonStyle(.bordered)
                     .nativeButtonHover()
@@ -698,7 +698,7 @@ struct ArchiveSoftwareStageCard: View {
                     Button {
                         windowController.presentExtractFolderPanel(for: tab, entryPaths: [app.relativePath])
                     } label: {
-                        Label(L("仅提取到…"), systemImage: "arrow.up.bin")
+                        Label(L("提取"), systemImage: "arrow.up.bin")
                     }
                     .buttonStyle(.bordered)
                     .nativeButtonHover()
@@ -821,7 +821,7 @@ struct ArchiveSoftwareStageCard: View {
             Button {
                 windowController.presentExtractFolderPanel(for: tab, entryPaths: [pkg.relativePath])
             } label: {
-                Label(L("仅提取到…"), systemImage: "arrow.up.bin")
+                Label(L("提取"), systemImage: "arrow.up.bin")
             }
             .buttonStyle(.bordered)
             .nativeButtonHover()
@@ -830,7 +830,7 @@ struct ArchiveSoftwareStageCard: View {
             Button {
                 Task { await controller.inspectPkgPayload(tabID: tab.id, pkgRelativePath: pkg.relativePath) }
             } label: {
-                Label(L("查看安装清单"), systemImage: "list.bullet.rectangle")
+                Label(L("安装清单"), systemImage: "list.bullet.rectangle")
             }
             .buttonStyle(.bordered)
             .nativeButtonHover()
@@ -841,7 +841,7 @@ struct ArchiveSoftwareStageCard: View {
             Button {
                 Task { await controller.runPkgInstaller(tabID: tab.id, pkgRelativePath: pkg.relativePath) }
             } label: {
-                Label(L("运行安装器"), systemImage: "play.circle.fill")
+                Label(L("运行安装"), systemImage: "play.circle.fill")
             }
             .buttonStyle(.borderedProminent)
             .nativeButtonHover()
@@ -1223,7 +1223,7 @@ struct ArchiveAppInspectorSheet: View {
                     .nativeButtonHover()
                     .controlSize(.regular)
 
-                Button(L("安装到应用程序"), action: onInstall)
+                Button(L("安装应用"), action: onInstall)
                     .buttonStyle(.borderedProminent)
                     .nativeButtonHover()
                     .controlSize(.regular)
@@ -1304,7 +1304,7 @@ struct ArchiveAppInstallConflictSheet: View {
                     .controlSize(.regular)
 
                 if prompt.isDestinationNotWritable {
-                    Button(L("安装到 ~/Applications")) {
+                    Button(L("装用户区")) {
                         onResolve(userApps, .overwriteUpgrade, false)
                     }
                     .buttonStyle(.borderedProminent)
@@ -1319,14 +1319,14 @@ struct ArchiveAppInstallConflictSheet: View {
                     .controlSize(.regular)
 
                     if prompt.isRunning {
-                        Button(L("退出应用并继续")) {
+                        Button(L("退并继续")) {
                             onResolve(prompt.destinationDir, .overwriteUpgrade, true)
                         }
                         .buttonStyle(.borderedProminent)
                         .nativeButtonHover()
                         .controlSize(.regular)
                     } else if case .downgrade = prompt.comparison {
-                        Button(L("仍要降级覆盖")) {
+                        Button(L("降级覆盖")) {
                             onResolve(prompt.destinationDir, .overwriteUpgrade, false)
                         }
                         .buttonStyle(.borderedProminent)
@@ -1466,7 +1466,7 @@ struct ArchiveDMGSLASheet: View {
                     .keyboardShortcut(.cancelAction)
                     .nativeButtonHover()
                     .controlSize(.regular)
-                Button(L("同意并挂载"), action: onAgree)
+                Button(L("同意挂载"), action: onAgree)
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
                     .nativeButtonHover()

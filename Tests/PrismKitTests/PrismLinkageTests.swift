@@ -170,7 +170,6 @@ struct PrismLinkageTests {
 
         let presentShortcut = WinShortcut(keyCode: KeyCode.s, modifiers: [.ctrl, .shift])
         let pinsShortcut = WinShortcut(keyCode: KeyCode.f, modifiers: [.ctrl, .shift])
-        let cleanerShortcut = WinShortcut(keyCode: KeyCode.m, modifiers: [.ctrl, .shift])
 
         let enabledCtx = KeyContext(
             appKind: .normal,
@@ -180,9 +179,7 @@ struct PrismLinkageTests {
             translationEnabled: true,
             captureEnabled: true,
             screenPinsEnabled: true,
-            presentationModeEnabled: true,
-            cleanerEnabled: true,
-            openCleanerShortcut: cleanerShortcut
+            presentationModeEnabled: true
         )
         #expect(mapper.action(keyCode: KeyCode.a, flags: [.maskControl, .maskShift], context: enabledCtx) != .pass)
         #expect(
@@ -193,10 +190,6 @@ struct PrismLinkageTests {
             mapper.action(keyCode: KeyCode.f, flags: [.maskControl, .maskShift], context: enabledCtx)
             == .command(.toggleAllPins)
         )
-        #expect(
-            mapper.action(keyCode: KeyCode.m, flags: [.maskControl, .maskShift], context: enabledCtx)
-            == .command(.openCleaner)
-        )
 
         let disabledCtx = KeyContext(
             appKind: .normal,
@@ -206,14 +199,11 @@ struct PrismLinkageTests {
             translationEnabled: true,
             captureEnabled: false,
             screenPinsEnabled: false,
-            presentationModeEnabled: false,
-            cleanerEnabled: false,
-            openCleanerShortcut: cleanerShortcut
+            presentationModeEnabled: false
         )
         #expect(mapper.action(keyCode: KeyCode.a, flags: [.maskControl, .maskShift], context: disabledCtx) == .pass)
         #expect(mapper.action(keyCode: KeyCode.s, flags: [.maskControl, .maskShift], context: disabledCtx) == .pass)
         #expect(mapper.action(keyCode: KeyCode.f, flags: [.maskControl, .maskShift], context: disabledCtx) == .pass)
-        #expect(mapper.action(keyCode: KeyCode.m, flags: [.maskControl, .maskShift], context: disabledCtx) == .pass)
     }
 
     // MARK: - 4. 全局快捷短语校验、匹配缓冲与持久化
@@ -891,15 +881,6 @@ struct PrismLinkageTests {
         #expect(decodedPerf == perf)
         let legacyPerf = try JSONDecoder().decode(PerformanceConfig.self, from: Data("{}".utf8))
         #expect(legacyPerf.showListeningPorts == true)
-
-        var cleaner = CleanerConfig()
-        cleaner.enabled = false
-        cleaner.openShortcut = WinShortcut(keyCode: KeyCode.m, modifiers: [.ctrl, .shift])
-        let decodedCleaner = try JSONDecoder().decode(CleanerConfig.self, from: JSONEncoder().encode(cleaner))
-        #expect(decodedCleaner == cleaner)
-        let legacyCleaner = try JSONDecoder().decode(CleanerConfig.self, from: Data("{}".utf8))
-        #expect(legacyCleaner.enabled == true)
-        #expect(legacyCleaner.openShortcut == nil)
     }
 
     @Test func systemFeatureSearchRespectsDiscoveryAndActionFilters() {
@@ -912,16 +893,6 @@ struct PrismLinkageTests {
         let lockWithoutActions = SystemFeature.search("锁屏", browse: false, includeSettingsAndUtilities: false, includeActions: false)
         #expect(!lockWithActions.isEmpty)
         #expect(lockWithoutActions.isEmpty)
-
-        let cleanerDefault = SystemFeature.search("系统清理", browse: false, includeSettingsAndUtilities: true, includeActions: true)
-        let cleanerBlocked = SystemFeature.search(
-            "系统清理",
-            browse: false,
-            includeSettingsAndUtilities: true,
-            includeActions: true,
-            allowedAction: { $0 != .openCleaner }
-        )
-        #expect(cleanerBlocked.count < cleanerDefault.count)
 
         let shareDefault = SystemFeature.search("手机互传", browse: false, includeSettingsAndUtilities: true, includeActions: true)
         let shareBlocked = SystemFeature.search(

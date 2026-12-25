@@ -34,7 +34,7 @@ enum DownloadEngineError: LocalizedError, Equatable, Sendable {
     var errorDescription: String? {
         switch self {
         case .insufficientDisk(let required, let available):
-            L("磁盘空间不足：至少需要 %@，当前可用 %@。", CleanerByteFormatter.format(required), CleanerByteFormatter.format(available))
+            L("磁盘空间不足：至少需要 %@，当前可用 %@。", PrismByteFormatter.format(required), PrismByteFormatter.format(available))
         case .httpStatus(let code):
             L("下载失败（HTTP %ld）。", code)
         case .invalidURL:

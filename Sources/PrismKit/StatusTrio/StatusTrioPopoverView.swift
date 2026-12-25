@@ -292,7 +292,7 @@ struct StatusTrioPopoverView: View {
             Text(L("未启用任何控制面板模块"))
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(palette.primaryText)
-            Button(L("前往状态三合一设置")) {
+            Button(L("打开设置")) {
                 onDismiss()
                 onOpenSettings(.statusTrio)
             }
@@ -701,7 +701,7 @@ struct StatusTrioPopoverView: View {
 
             HStack {
                 Spacer()
-                Button(L("Wi-Fi 设置…")) {
+                Button(L("Wi-Fi")) {
                     onDismiss()
                     StatusTrioNetworkController.openWiFiSystemSettings()
                 }
@@ -911,7 +911,7 @@ struct StatusTrioPopoverView: View {
                     .padding(.vertical, 2)
                     .background(palette.subTileFill, in: Capsule())
                 Spacer()
-                Button(L("蓝牙设置…")) {
+                Button(L("蓝牙")) {
                     onDismiss()
                     StatusTrioBluetoothController.openBluetoothSystemSettings()
                 }
@@ -1085,7 +1085,7 @@ struct StatusTrioPopoverView: View {
                     metaChip(L("低电量模式"), tint: .yellow)
                 }
                 Spacer(minLength: 0)
-                Button(L("电池设置…")) {
+                Button(L("电池")) {
                     onDismiss()
                     StatusTrioBatteryController.openBatterySystemSettings()
                 }

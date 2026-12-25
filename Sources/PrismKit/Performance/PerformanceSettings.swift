@@ -16,9 +16,7 @@ struct PerformanceSettings: View {
     @Binding var config: PerformanceConfig
     let monitor: PerformanceMonitor
     @Binding var menuBarIconHidden: Bool
-    var cleanerEnabled: Bool = true
     @Binding var statusTrioConfig: StatusTrioConfig
-    var onOpenCleanerSettings: () -> Void = {}
     var onOpenStatusTrioSettings: () -> Void = {}
     var windowVisible = true
     @StateObject private var dragState = MetricDragState()
@@ -62,7 +60,7 @@ struct PerformanceSettings: View {
                         title: L("已融入状态三合一图标"),
                         subtitle: L("可在下方“菜单栏显示”中拖拽或用箭头调整它在监控栏中的顺序")
                     ) {
-                        Button(L("前往设置")) {
+                        Button(L("设置")) {
                             onOpenStatusTrioSettings()
                         }
                         .nativeButtonHover()
@@ -229,39 +227,12 @@ struct PerformanceSettings: View {
                     title: L("活动监视器"),
                     subtitle: L("查看各进程完整的 CPU、内存、能耗与网络详情")
                 ) {
-                    Button(L("打开活动监视器")) {
+                    Button(L("监视器")) {
                         NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))
                     }
                     .nativeButtonHover()
                     .controlSize(.regular)
                     .frame(minHeight: 28)
-                }
-
-                SettingsCardDivider()
-
-                SettingsRow(
-                    symbol: "sparkles.rectangle.stack.fill",
-                    symbolColor: .mint,
-                    title: L("清理与升级"),
-                    subtitle: cleanerEnabled
-                        ? L("在监控浮窗右上角与“硬件”页也可快速直达清理与升级工作台")
-                        : L("需先在“清理与升级”页开启功能")
-                ) {
-                    if cleanerEnabled {
-                        Button(L("打开清理与升级…")) {
-                            CleanerWindowController.shared.show()
-                        }
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
-                    } else {
-                        Button(L("前往开启")) {
-                            onOpenCleanerSettings()
-                        }
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
-                    }
                 }
             }
         }

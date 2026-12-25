@@ -118,10 +118,6 @@ extension SystemFeature {
               keywords: "Capture Translate|Screen Translate|Screenshot Translate|截图翻译|屏幕翻译|框选翻译", subjects: "截图翻译|屏幕翻译|capture translate|screen translate", needs: "开始|翻译|translate|capture"),
         .init(title: "手机互传（扫码收发）", destination: .action(.openPhoneShare), symbol: "qrcode",
               keywords: "Phone Share|LAN Share|QR Share|手机互传|扫码传文件|手机传图|扫码收发", subjects: "手机互传|扫码收发|phone share|qr share", needs: "打开|连接|互传|open|share"),
-        .init(title: "打开清理与升级", destination: .action(.openCleaner), symbol: "sparkles.rectangle.stack",
-              keywords: "Cleaner & Updates|System Cleaner|Disk Cleanup|Open Cleaner|清理与升级|系统清理|磁盘清理|垃圾清理", subjects: "清理与升级|系统清理|磁盘清理|cleaner", needs: "打开|清理|升级|open|clean|update"),
-        .init(title: "打开应用升级", destination: .action(.openAppUpdate), symbol: "arrow.triangle.2.circlepath",
-              keywords: "App Updates|Software Update|Homebrew|brew|cask|mise|应用升级|软件更新|升级应用|转为brew|迁移brew", subjects: "应用升级|软件更新|brew|mise", needs: "打开|升级|更新|检查|转换|open|update|upgrade"),
         .init(title: "打开压缩工作台", destination: .action(.openArchiveWorkbench), symbol: "doc.zipper",
               keywords: "Archive|7zip|7z|Zip|Extract|Compress|BetterZip|压缩|解压|压缩包|压缩工作台", subjects: "压缩工作台|压缩与解压|压缩包|archive|7zip", needs: "打开|压缩|解压|open|extract|compress"),
     ]

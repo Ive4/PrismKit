@@ -92,7 +92,7 @@ struct NewDownloadSheet: View {
                             .truncationMode(.middle)
                     }
                     Spacer(minLength: 8)
-                    Button(L("一键填入")) {
+                    Button(L("填入")) {
                         if st.urlsText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             st.urlsText = clip
                         } else {
@@ -169,7 +169,7 @@ struct NewDownloadSheet: View {
                             RoundedRectangle(cornerRadius: 6, style: .continuous)
                                 .fill(palette.nestedCardFill)
                         )
-                    Button(L("更改…")) {
+                    Button(L("更改")) {
                         chooseDirectory()
                     }
                     .nativeButtonHover()
@@ -223,7 +223,7 @@ struct NewDownloadSheet: View {
                 .buttonStyle(.plain)
 
                 if st.showMagnetSection {
-                    Text(L("Magnet / BT 下载将在 Phase 2 支持，当前仅开放 HTTP(S) 直链与模型分片下载。"))
+                    Text(L("Magnet / BT 下载将在 Phase 2 支持，当前仅开放 HTTP(S) 直链下载。"))
                         .font(.system(size: 11))
                         .foregroundStyle(DownloadContrastColor.warningText(colorScheme))
                         .padding(9)
@@ -238,10 +238,6 @@ struct NewDownloadSheet: View {
             Rectangle().fill(palette.divider).frame(height: 0.5)
 
             HStack(spacing: 10) {
-                Text(L("若需下载大模型，推荐从「AI 工作台」选择内存适配档位。"))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
                 Spacer(minLength: 8)
                 Button(L("取消")) {
                     isPresented = false
@@ -250,7 +246,7 @@ struct NewDownloadSheet: View {
                 .controlSize(.regular)
                 .frame(minHeight: 28)
 
-                Button(validURLs.count > 1 ? L("开始下载 (%ld)", validURLs.count) : L("开始下载")) {
+                Button(validURLs.count > 1 ? L("下载 (%ld)", validURLs.count) : L("下载")) {
                     let connOverride = st.connectionsChoice > 0 ? st.connectionsChoice : nil
                     let nameOverride = (validURLs.count == 1 && !st.customFilename.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         ? st.customFilename

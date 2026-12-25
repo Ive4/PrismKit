@@ -1066,7 +1066,7 @@ struct ExcludedAppsCardContent: View {
                 title: title,
                 subtitle: subtitle
             ) {
-                Button(L("添加应用…"), action: addApp)
+                Button(L("添加"), action: addApp)
                     .nativeButtonHover()
                     .controlSize(.regular)
                     .frame(minHeight: 28)

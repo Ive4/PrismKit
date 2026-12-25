@@ -12,6 +12,8 @@ enum PrismLayout {
     static let stageCornerRadius: CGFloat = 16
     static let inspectorWidth: CGFloat = 320
     static let inspectorInlineMinWidth: CGFloat = 980
+    static let modelInspectorWidth: CGFloat = 340
+    static let modelInspectorInlineMinWidth: CGFloat = 1000
     static let sidebarRowCornerRadius: CGFloat = 9
     static let sidebarHeaderIconSize: CGFloat = 26
     static let sidebarRowIconSize: CGFloat = 22
@@ -422,16 +424,21 @@ struct PrismActionBar<Content: View>: View {
 
 struct PrismInspectorSplit<Main: View, Inspector: View>: View {
     @Binding var isPresented: Bool
+    var inspectorWidth: CGFloat = PrismLayout.inspectorWidth
+    var inlineMinWidth: CGFloat = PrismLayout.inspectorInlineMinWidth
     @ViewBuilder let main: () -> Main
     @ViewBuilder let inspector: () -> Inspector
     @Environment(\.colorScheme) private var colorScheme
 
-    private let inlineThreshold = PrismLayout.inspectorInlineMinWidth
-        - PrismLayout.sidebarWidth
-        - PrismLayout.canvasPadding * 2
+    private var inlineThreshold: CGFloat {
+        inlineMinWidth
+            - PrismLayout.sidebarWidth
+            - PrismLayout.canvasPadding * 2
+    }
 
     var body: some View {
         let palette = SettingsPalette(colorScheme)
+        let isWideModel = inspectorWidth >= 340
         GeometryReader { geo in
             let canInline = geo.size.width >= inlineThreshold
             HStack(spacing: 0) {
@@ -442,7 +449,7 @@ struct PrismInspectorSplit<Main: View, Inspector: View>: View {
                         .fill(palette.divider)
                         .frame(width: 0.5)
                     inspector()
-                        .frame(width: PrismLayout.inspectorWidth)
+                        .frame(width: inspectorWidth)
                         .frame(maxHeight: .infinity)
                         .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
@@ -454,7 +461,7 @@ struct PrismInspectorSplit<Main: View, Inspector: View>: View {
                 set: { if !$0 { isPresented = false } }
             )) {
                 inspector()
-                    .frame(width: 520, height: 480)
+                    .frame(width: isWideModel ? 540 : 520, height: isWideModel ? 500 : 480)
                     .background(palette.canvasBackground)
             }
         }
@@ -707,7 +714,7 @@ private struct OptionalGlassCircleModifier: ViewModifier {
 
 enum PrismChipSize {
     case regular  // minHeight 26pt — Skill/MCP 部署胶囊、筛选芯片
-    case compact  // minHeight 24pt — 浮窗复制芯片、工具链可点击安装胶囊、VoiceHUD 动作胶囊
+    case compact  // minHeight 24pt — 浮窗复制芯片、工具链可点击安装胶囊
 
     var minHeight: CGFloat {
         switch self {
@@ -812,5 +819,228 @@ struct PrismChipButton: View {
         }
         .buttonStyle(.plain)
         .help(helpText ?? "")
+    }
+}
+
+// MARK: - 字节格式化、浮动提示与空态 Hero 舞台
+
+enum PrismByteFormatter {
+    private static let formatter = Locked<ByteCountFormatter>({
+        let f = ByteCountFormatter()
+        f.countStyle = .file
+        f.allowedUnits = [.useTB, .useGB, .useMB, .useKB, .useBytes]
+        f.isAdaptive = true
+        return f
+    }())
+
+    static func format(_ bytes: Int64) -> String {
+        guard bytes >= 0 else { return "—" }
+        return formatter.withLock { $0.string(fromByteCount: bytes) }
+    }
+}
+
+struct PrismFloatingToast: View {
+    let message: String
+    var actionTitle: String? = nil
+    var action: (() -> Void)? = nil
+    var symbol: String = "info.circle.fill"
+    var tint: Color = .mint
+    var lineLimit: Int = 1
+    var onDismiss: (() -> Void)? = nil
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let glassTint = isDark ? Color.black.opacity(0.32) : Color.white.opacity(0.62)
+
+        HStack(spacing: 8) {
+            Image(systemName: symbol)
+                .font(.system(size: 12.5))
+                .foregroundStyle(tint)
+
+            Text(message)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.primary)
+                .lineLimit(lineLimit)
+                .truncationMode(.middle)
+
+            if let actionTitle, let action {
+                Button(actionTitle, action: action)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .buttonStyle(.hoverLink)
+            }
+
+            if let onDismiss {
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .medium))
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(HoverIconStyle(size: .compact))
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .modifier(PrismGlassSurfaceModifier(shape: Capsule(), tint: glassTint, interactive: true))
+        .shadow(color: Color.black.opacity(isDark ? 0.32 : 0.12), radius: 10, y: 4)
+    }
+}
+
+struct PrismHeroHighlight: Identifiable {
+    let id = UUID()
+    let symbol: String
+    let text: String
+}
+
+struct PrismHeroStage<Footer: View>: View {
+    let symbol: String
+    let tint: Color
+    let title: String
+    let subtitle: String
+    var highlights: [PrismHeroHighlight] = []
+    let primaryTitle: String
+    var primarySymbol: String = "sparkle.magnifyingglass"
+    var primaryDisabled: Bool = false
+    let primaryAction: () -> Void
+    var secondaryTitle: String? = nil
+    var secondaryAction: (() -> Void)? = nil
+    @ViewBuilder let footer: () -> Footer
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    init(
+        symbol: String,
+        tint: Color,
+        title: String,
+        subtitle: String,
+        highlights: [PrismHeroHighlight] = [],
+        primaryTitle: String,
+        primarySymbol: String = "sparkle.magnifyingglass",
+        primaryDisabled: Bool = false,
+        primaryAction: @escaping () -> Void,
+        secondaryTitle: String? = nil,
+        secondaryAction: (() -> Void)? = nil,
+        @ViewBuilder footer: @escaping () -> Footer
+    ) {
+        self.symbol = symbol
+        self.tint = tint
+        self.title = title
+        self.subtitle = subtitle
+        self.highlights = highlights
+        self.primaryTitle = primaryTitle
+        self.primarySymbol = primarySymbol
+        self.primaryDisabled = primaryDisabled
+        self.primaryAction = primaryAction
+        self.secondaryTitle = secondaryTitle
+        self.secondaryAction = secondaryAction
+        self.footer = footer
+    }
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        VStack(spacing: 0) {
+            Spacer(minLength: 24)
+
+            VStack(spacing: 18) {
+                ZStack {
+                    Circle()
+                        .fill(tint.opacity(isDark ? 0.28 : 0.16))
+                        .frame(width: 96, height: 96)
+                        .blur(radius: 18)
+                    IconBadge(symbol: symbol, tint: tint, size: 62)
+                }
+
+                VStack(spacing: 6) {
+                    Text(title)
+                        .font(.title2.weight(.semibold))
+                    Text(subtitle)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 440)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if !highlights.isEmpty {
+                    HStack(spacing: 8) {
+                        ForEach(highlights) { item in
+                            HStack(spacing: 5) {
+                                Image(systemName: item.symbol)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(tint)
+                                Text(item.text)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(Color.primary.opacity(isDark ? 0.065 : 0.045)))
+                        }
+                    }
+                }
+
+                HStack(spacing: 12) {
+                    Button(action: primaryAction) {
+                        Label(primaryTitle, systemImage: primarySymbol)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 3)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.roundedRectangle(radius: 8))
+                    .tint(tint)
+                    .nativeButtonHover()
+                    .controlSize(.large)
+                    .disabled(primaryDisabled)
+
+                    if let secondaryTitle, let secondaryAction {
+                        Button(secondaryTitle, action: secondaryAction)
+                            .buttonBorderShape(.roundedRectangle(radius: 8))
+                            .nativeButtonHover()
+                            .controlSize(.large)
+                    }
+                }
+                .padding(.top, 2)
+
+                footer()
+            }
+            .frame(maxWidth: 560)
+
+            Spacer(minLength: 28)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.horizontal, 28)
+    }
+}
+
+extension PrismHeroStage where Footer == EmptyView {
+    init(
+        symbol: String,
+        tint: Color,
+        title: String,
+        subtitle: String,
+        highlights: [PrismHeroHighlight] = [],
+        primaryTitle: String,
+        primarySymbol: String = "sparkle.magnifyingglass",
+        primaryDisabled: Bool = false,
+        primaryAction: @escaping () -> Void,
+        secondaryTitle: String? = nil,
+        secondaryAction: (() -> Void)? = nil
+    ) {
+        self.init(
+            symbol: symbol,
+            tint: tint,
+            title: title,
+            subtitle: subtitle,
+            highlights: highlights,
+            primaryTitle: primaryTitle,
+            primarySymbol: primarySymbol,
+            primaryDisabled: primaryDisabled,
+            primaryAction: primaryAction,
+            secondaryTitle: secondaryTitle,
+            secondaryAction: secondaryAction,
+            footer: { EmptyView() }
+        )
     }
 }

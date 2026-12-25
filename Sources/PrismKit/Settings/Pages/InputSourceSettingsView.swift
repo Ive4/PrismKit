@@ -116,7 +116,7 @@ struct InputSourceSettingsView: View {
                     title: L("按应用固定输入法规则"),
                     subtitle: L("例如让终端、代码编辑器始终使用英文，聊天软件始终使用中文")
                 ) {
-                    Button(L("添加应用…")) {
+                    Button(L("添加")) {
                         chooseAppForInputRule()
                     }
                     .nativeButtonHover()

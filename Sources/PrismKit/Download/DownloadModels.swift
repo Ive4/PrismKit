@@ -116,23 +116,33 @@ struct DownloadConfig: Codable, Equatable, Sendable {
 
 enum DownloadOriginKind: String, Codable, Equatable, Sendable {
     case userManual = "user_manual"
-    case aiModel = "ai_model"
-    case voiceONNX = "voice_onnx"
     case appUpdate = "app_update"
     case archive7zz = "archive_7zz"
+
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = DownloadOriginKind(rawValue: raw) ?? .userManual
+    }
 }
 
 enum DownloadTaskKind: String, Codable, Equatable, Sendable {
-    case llmModel
-    case voiceModel
     case systemComponent
     case genericFile
+
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = DownloadTaskKind(rawValue: raw) ?? .genericFile
+    }
 }
 
 enum DownloadEngineKind: String, Codable, Equatable, Sendable {
     case aria2
     case nativeURLSession = "native_url_session"
-    case ollamaNative = "ollama_native"
+
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = DownloadEngineKind(rawValue: raw) ?? .nativeURLSession
+    }
 }
 
 enum DownloadTaskStatus: String, Codable, Equatable, Sendable {
@@ -140,14 +150,18 @@ enum DownloadTaskStatus: String, Codable, Equatable, Sendable {
     case active
     case paused
     case verifying
-    case importing
     case completed
     case failed
     case cancelled
 
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = DownloadTaskStatus(rawValue: raw) ?? .cancelled
+    }
+
     var isActive: Bool {
         switch self {
-        case .queued, .active, .verifying, .importing: true
+        case .queued, .active, .verifying: true
         default: false
         }
     }
@@ -183,7 +197,6 @@ struct DownloadTaskRecord: Codable, Equatable, Identifiable, Sendable {
     var id: UUID { taskID }
     let taskID: UUID
     var aria2GID: String?
-    var modelJobID: String?
     let originKind: DownloadOriginKind
     let taskKind: DownloadTaskKind
     var title: String

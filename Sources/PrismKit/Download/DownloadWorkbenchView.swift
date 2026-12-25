@@ -7,7 +7,6 @@ import UniformTypeIdentifiers
 enum DownloadSidebarGroup: String, CaseIterable, Identifiable {
     case all
     case active
-    case modelsAndSystem
     case completed
 
     var id: Self { self }
@@ -16,7 +15,6 @@ enum DownloadSidebarGroup: String, CaseIterable, Identifiable {
         switch self {
         case .all: L("全部")
         case .active: L("下载中")
-        case .modelsAndSystem: L("模型与系统")
         case .completed: L("已完成")
         }
     }
@@ -25,7 +23,6 @@ enum DownloadSidebarGroup: String, CaseIterable, Identifiable {
         switch self {
         case .all: "tray.full.fill"
         case .active: "arrow.down.circle.fill"
-        case .modelsAndSystem: "cpu.fill"
         case .completed: "checkmark.circle.fill"
         }
     }
@@ -34,7 +31,6 @@ enum DownloadSidebarGroup: String, CaseIterable, Identifiable {
         switch self {
         case .all: .cyan
         case .active: .blue
-        case .modelsAndSystem: .purple
         case .completed: .green
         }
     }
@@ -93,8 +89,6 @@ struct DownloadWorkbenchView: View {
                 break
             case .active:
                 if !task.status.isActive && task.status != .paused { return false }
-            case .modelsAndSystem:
-                if task.taskKind == .genericFile { return false }
             case .completed:
                 if task.status != .completed { return false }
             }
@@ -168,7 +162,7 @@ struct DownloadWorkbenchView: View {
             }
 
             if let toast = controller.toast {
-                CleanerFloatingToast(
+                PrismFloatingToast(
                     message: toast.message,
                     actionTitle: toast.actionTitle,
                     action: toast.action,
@@ -206,7 +200,7 @@ struct DownloadWorkbenchView: View {
             titleVisibility: .visible
         ) {
             if let task = ui.pendingDeleteTask {
-                Button(L("仅移除记录")) {
+                Button(L("移除记录")) {
                     Task {
                         await controller.deleteTask(task.taskID, mode: .recordOnly)
                         if ui.selectedTaskID == task.taskID {
@@ -216,7 +210,7 @@ struct DownloadWorkbenchView: View {
                     }
                 }
                 if !task.destinationPath.isEmpty {
-                    Button(L("同时移入废纸篓"), role: .destructive) {
+                    Button(L("删含文件"), role: .destructive) {
                         Task {
                             await controller.deleteTask(task.taskID, mode: .moveToTrash)
                             if ui.selectedTaskID == task.taskID {
@@ -384,7 +378,6 @@ struct DownloadWorkbenchView: View {
         switch group {
         case .all: controller.tasks.count
         case .active: controller.tasks.filter { $0.status.isActive || $0.status == .paused }.count
-        case .modelsAndSystem: controller.tasks.filter { $0.taskKind != .genericFile }.count
         case .completed: controller.tasks.filter { $0.status == .completed }.count
         }
     }
@@ -436,10 +429,10 @@ struct DownloadWorkbenchView: View {
                             Task { await controller.resumeAll() }
                         }
                     }
-                    Button(L("清理已完成记录")) {
+                    Button(L("清已完成")) {
                         controller.clearCompleted()
                     }
-                    .disabled(!controller.tasks.contains { $0.status.isTerminal && $0.originKind != .aiModel })
+                    .disabled(!controller.tasks.contains { $0.status.isTerminal })
 
                     Divider()
 
@@ -459,10 +452,10 @@ struct DownloadWorkbenchView: View {
 
                     Divider()
 
-                    Button(L("打开默认下载目录")) {
+                    Button(L("下载目录")) {
                         NSWorkspace.shared.open(config.resolvedDirectoryURL)
                     }
-                    Button(L("查看引擎日志…")) {
+                    Button(L("引擎日志")) {
                         ui.isLogSheetPresented = true
                     }
                 } label: {
@@ -500,8 +493,7 @@ struct DownloadWorkbenchView: View {
                                 task: task,
                                 controller: controller,
                                 onClose: { ui.isInspectorPresented = false },
-                                onRequestDelete: { ui.pendingDeleteTask = $0 },
-                                onOpenInAIWorkbench: { openModelInAIWorkbench($0) }
+                                onRequestDelete: { ui.pendingDeleteTask = $0 }
                             )
                         }
                     }
@@ -520,8 +512,8 @@ struct DownloadWorkbenchView: View {
                 tint: DownloadContrastColor.dangerText(colorScheme),
                 bg: Color.red.opacity(colorScheme == .dark ? 0.13 : 0.08),
                 text: diskTask.errorMessage ?? L("磁盘空间不足，请清理后重试。"),
-                primaryTitle: L("前往清理与升级"),
-                primaryAction: { CleanerWindowController.shared.show() },
+                primaryTitle: L("下载目录"),
+                primaryAction: { NSWorkspace.shared.open(config.resolvedDirectoryURL) },
                 secondaryTitle: nil,
                 secondaryAction: nil,
                 onDismiss: nil
@@ -532,7 +524,7 @@ struct DownloadWorkbenchView: View {
                 tint: DownloadContrastColor.warningText(colorScheme),
                 bg: Color.orange.opacity(colorScheme == .dark ? 0.12 : 0.08),
                 text: L("检测到仅配置了 SOCKS5 代理（%@），aria2c 暂不支持，已自动回退原生下载。", socks),
-                primaryTitle: L("代理设置…"),
+                primaryTitle: L("代理"),
                 primaryAction: { onOpenSettings(.downloadsProxy) },
                 secondaryTitle: nil,
                 secondaryAction: nil,
@@ -543,15 +535,15 @@ struct DownloadWorkbenchView: View {
                 symbol: "bolt.circle",
                 tint: DownloadContrastColor.downloadAccentText(colorScheme),
                 bg: Color.cyan.opacity(colorScheme == .dark ? 0.12 : 0.07),
-                text: L("当前使用原生单连接下载；安装 aria2 可开启多线程分片提速（推荐大模型下载）。"),
-                primaryTitle: L("复制 brew install aria2"),
+                text: L("当前使用原生单连接下载；安装 aria2 可开启多线程分片提速。"),
+                primaryTitle: L("复制命令"),
                 primaryAction: {
                     let pb = NSPasteboard.general
                     pb.clearContents()
                     pb.setString("brew install aria2", forType: .string)
                     controller.showToast(L("已复制命令，请在终端粘贴执行"), symbol: "checkmark.circle.fill", tint: .green)
                 },
-                secondaryTitle: L("选择已有 aria2c…"),
+                secondaryTitle: L("选路径"),
                 secondaryAction: { chooseAria2Binary() },
                 onDismiss: { ui.isAria2HintDismissed = true }
             )
@@ -606,15 +598,15 @@ struct DownloadWorkbenchView: View {
     @ViewBuilder
     private func taskContent(palette: SettingsPalette) -> some View {
         if isAllEmptyHero {
-            CleanerHeroStage(
+            PrismHeroStage(
                 symbol: "arrow.down.circle.fill",
                 tint: .cyan,
                 title: L("轻量级共享下载中心"),
-                subtitle: L("统一加速大模型分片、语音模型、应用更新与日常直链，空闲自动释放进程。"),
+                subtitle: L("统一加速应用更新与日常直链下载，空闲自动释放进程。"),
                 highlights: [
-                    CleanerHeroHighlight(symbol: "bolt.fill", text: L("多线程分片提速")),
-                    CleanerHeroHighlight(symbol: "arrow.clockwise.circle", text: L("断点续传")),
-                    CleanerHeroHighlight(symbol: "cpu.fill", text: L("模型与更新共用")),
+                    PrismHeroHighlight(symbol: "bolt.fill", text: L("多线程分片提速")),
+                    PrismHeroHighlight(symbol: "arrow.clockwise.circle", text: L("断点续传")),
+                    PrismHeroHighlight(symbol: "arrow.triangle.2.circlepath", text: L("应用更新共用")),
                 ],
                 primaryTitle: L("新建下载"),
                 primarySymbol: "plus",
@@ -632,7 +624,7 @@ struct DownloadWorkbenchView: View {
                 Text(ui.searchText.isEmpty ? L("当前分组暂无任务") : L("没有匹配的下载任务"))
                     .font(.callout.weight(.medium))
                     .foregroundStyle(.secondary)
-                Button(ui.searchText.isEmpty ? L("查看全部") : L("清除筛选")) {
+                Button(ui.searchText.isEmpty ? L("全部") : L("清除筛选")) {
                     if ui.searchText.isEmpty {
                         ui.selectedGroup = .all
                     } else {
@@ -694,7 +686,7 @@ struct DownloadWorkbenchView: View {
                         Spacer(minLength: 6)
 
                         if task.status == .active && task.bytesPerSec > 0 {
-                            Text("\(CleanerByteFormatter.format(Int64(task.bytesPerSec)))/s")
+                            Text("\(PrismByteFormatter.format(Int64(task.bytesPerSec)))/s")
                                 .font(.system(size: 12, weight: .semibold).monospacedDigit())
                                 .foregroundStyle(.primary)
                         } else if hovering || showAlwaysActions {
@@ -707,7 +699,7 @@ struct DownloadWorkbenchView: View {
                         segments: segments,
                         fillTint: rowProgressTint(task),
                         height: 4,
-                        isIndeterminate: (task.status == .active && task.totalBytes == 0) || task.status == .verifying || task.status == .importing,
+                        isIndeterminate: (task.status == .active && task.totalBytes == 0) || task.status == .verifying,
                         palette: palette
                     )
 
@@ -718,16 +710,6 @@ struct DownloadWorkbenchView: View {
                             .lineLimit(1)
                             .truncationMode(.tail)
                         Spacer(minLength: 0)
-                    }
-
-                    if task.taskKind == .llmModel {
-                        DownloadLLMStagePipeline(
-                            task: task,
-                            onRetryImport: {
-                                Task { await controller.resumeTask(task.taskID) }
-                            }
-                        )
-                        .padding(.top, 1)
                     }
                 }
             }
@@ -786,14 +768,6 @@ struct DownloadWorkbenchView: View {
                 .help(L("继续"))
                 .accessibilityLabel(L("继续"))
             } else if task.status == .failed {
-                if task.errorCode == "insufficient_disk" {
-                    Button(L("前往清理与升级")) {
-                        CleanerWindowController.shared.show()
-                    }
-                    .nativeButtonHover()
-                    .controlSize(.regular)
-                    .frame(minHeight: 28)
-                }
                 Button {
                     Task { await controller.resumeTask(task.taskID) }
                 } label: {
@@ -805,14 +779,6 @@ struct DownloadWorkbenchView: View {
                 .help(L("重试"))
                 .accessibilityLabel(L("重试"))
             } else if task.status == .completed {
-                if task.taskKind == .llmModel {
-                    Button(L("在 AI 工作台试聊")) {
-                        openModelInAIWorkbench(task)
-                    }
-                    .nativeButtonHover()
-                    .controlSize(.regular)
-                    .frame(minHeight: 28)
-                }
                 if !task.destinationPath.isEmpty {
                     Button {
                         revealInFinder(task)
@@ -861,24 +827,20 @@ struct DownloadWorkbenchView: View {
         } else if task.status == .failed {
             Button(L("重试")) { Task { await controller.resumeTask(task.taskID) } }
         }
-        Button(L("查看详情")) {
+        Button(L("详情")) {
             ui.selectedTaskID = task.taskID
             ui.isInspectorPresented = true
         }
         if !task.destinationPath.isEmpty {
             Button(L("访达定位")) { revealInFinder(task) }
         }
-        if task.taskKind == .llmModel && task.status == .completed {
-            Button(L("在 AI 工作台试聊")) { openModelInAIWorkbench(task) }
-        }
         Divider()
-        Button(L("删除任务…"), role: .destructive) { ui.pendingDeleteTask = task }
+        Button(L("删除"), role: .destructive) { ui.pendingDeleteTask = task }
     }
 
     private func rowProgressTint(_ task: DownloadTaskRecord) -> Color {
         switch task.status {
         case .completed: .green
-        case .importing: .purple
         case .paused: .secondary.opacity(0.45)
         case .failed: .red
         case .cancelled: .secondary.opacity(0.30)
@@ -889,8 +851,8 @@ struct DownloadWorkbenchView: View {
     private func rowMetaText(_ task: DownloadTaskRecord) -> String {
         let pct = String(format: "%.1f%%", task.progressFraction * 100.0)
         let sizeText = task.totalBytes > 0
-            ? "\(CleanerByteFormatter.format(task.completedBytes)) / \(CleanerByteFormatter.format(task.totalBytes))"
-            : CleanerByteFormatter.format(task.completedBytes)
+            ? "\(PrismByteFormatter.format(task.completedBytes)) / \(PrismByteFormatter.format(task.totalBytes))"
+            : PrismByteFormatter.format(task.completedBytes)
         switch task.status {
         case .queued:
             return L("排队中")
@@ -907,14 +869,12 @@ struct DownloadWorkbenchView: View {
             return "\(sizeText) · \(pct) · \(L("已暂停（断点已保留）"))"
         case .verifying:
             return "\(sizeText) · \(L("正在校验 SHA-256…"))"
-        case .importing:
-            return "\(sizeText) · \(L("正在注册到本地 Ollama…"))"
         case .completed:
             let rel = DownloadFormatters.relativeTimeText(task.updatedAt)
             if task.verifiedSHA256 != nil {
-                return "\(CleanerByteFormatter.format(max(task.totalBytes, task.completedBytes))) · \(L("SHA-256 已校验")) · \(rel)"
+                return "\(PrismByteFormatter.format(max(task.totalBytes, task.completedBytes))) · \(L("SHA-256 已校验")) · \(rel)"
             }
-            return "\(CleanerByteFormatter.format(max(task.totalBytes, task.completedBytes))) · \(rel)"
+            return "\(PrismByteFormatter.format(max(task.totalBytes, task.completedBytes))) · \(rel)"
         case .failed:
             return "\(L("下载失败")) · \(task.errorMessage ?? L("请查看诊断详情"))"
         case .cancelled:
@@ -931,13 +891,6 @@ struct DownloadWorkbenchView: View {
         } else {
             NSWorkspace.shared.open(url.deletingLastPathComponent())
         }
-    }
-
-    private func openModelInAIWorkbench(_ task: DownloadTaskRecord) {
-        if AIWorkbenchController.isInstantiated {
-            AIWorkbenchController.shared.openInBenchmark(task.title)
-        }
-        AIWorkbenchWindowController.shared.show(domain: .localModels, segment: .benchmark)
     }
 
     private func chooseAria2Binary() {
@@ -965,7 +918,7 @@ struct DownloadWorkbenchView: View {
                 L("已粘贴链接，立即开始下载？"),
                 symbol: "link",
                 tint: .cyan,
-                actionTitle: L("立即下载"),
+                actionTitle: L("下载"),
                 action: {
                     controller.addManualDownloads(urls: [single])
                 }
@@ -1073,7 +1026,7 @@ private struct DownloadSidebarEnginePod: View {
                     .lineLimit(1)
             }
 
-            Text(active > 0 ? "↓ \(CleanerByteFormatter.format(Int64(max(0, speed))))/s" : L("无活跃下载"))
+            Text(active > 0 ? "↓ \(PrismByteFormatter.format(Int64(max(0, speed))))/s" : L("无活跃下载"))
                 .font(.system(size: 13, weight: .semibold).monospacedDigit())
                 .foregroundStyle(active > 0 ? .primary : .secondary)
 

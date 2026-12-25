@@ -409,7 +409,7 @@ final class ArchiveWindowController: NSObject, NSWindowDelegate {
         alert.informativeText = L("关闭工作台将丢失未保存的增删改操作，是否放弃改动并关闭？")
         alert.alertStyle = .warning
         alert.addButton(withTitle: L("继续编辑"))
-        alert.addButton(withTitle: L("放弃改动并关闭"))
+        alert.addButton(withTitle: L("放弃关闭"))
         let res = alert.runModal()
         if res == .alertSecondButtonReturn {
             for tab in dirtyTabs {
