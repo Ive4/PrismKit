@@ -65,6 +65,7 @@ final class DownloadWorkbenchWindowController: NSObject, NSWindowDelegate {
         }
 
         guard let window else { return }
+        StandaloneWindowCoordinator.shared.register(window)
         if window.isMiniaturized { window.deminiaturize(nil) }
         WindowPlacement.place(window, on: WindowPlacement.pointerScreen(at: pointer), centered: center)
         Foreground.bring(window)
@@ -146,7 +147,7 @@ final class DownloadWorkbenchWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
-        guard (notification.object as? NSWindow) === window else { return }
+        guard let closing = notification.object as? NSWindow, closing === window else { return }
         DownloadWorkbenchController.shared.setWindowVisible(false)
         if let monitor = keyMonitor {
             NSEvent.removeMonitor(monitor)
@@ -155,6 +156,7 @@ final class DownloadWorkbenchWindowController: NSObject, NSWindowDelegate {
         window?.delegate = nil
         window?.contentViewController = nil
         window = nil
+        StandaloneWindowCoordinator.shared.unregister(closing)
         MemoryReclaimer.scheduleRelief()
     }
 }

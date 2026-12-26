@@ -683,6 +683,230 @@ struct PrismLinkageTests {
         #expect(pinLockedFlag.get())
     }
 
+    @Test func phoneShareDirectScanAndMultiItemBidirectionalSync() async throws {
+        // 1. JS <-> Swift interop with empty PIN (default scan-to-connect mode)
+        let context = try #require(JSContext())
+        var jsException: String?
+        context.exceptionHandler = { _, exc in
+            jsException = exc?.toString()
+        }
+        context.evaluateScript(PhoneShareCrypto.inlineJS)
+        context.evaluateScript("""
+        function testDeriveKeyEmptyPin(qrArr, token) {
+          return Array.prototype.slice.call(psDeriveKey(new Uint8Array(qrArr), '', token));
+        }
+        """)
+        let qrKey = PhoneShareCrypto.makeQRKey()
+        let token = "direct_tok_01"
+        let swiftKey = PhoneShareCrypto.deriveSessionKey(qrKey: qrKey, pin: "", token: token)
+        let swiftKeyBytes = swiftKey.withUnsafeBytes { Array($0) }
+        let jsKeyVal = context.objectForKeyedSubscript("testDeriveKeyEmptyPin").call(withArguments: [
+            qrKey.map(Int.init),
+            token,
+        ])
+        #expect(jsException == nil)
+        let jsKeyBytes = try #require(jsKeyVal?.toArray() as? [Int]).map(UInt8.init)
+        #expect(jsKeyBytes == swiftKeyBytes)
+
+        // 2. Direct connect server (pin = "", requireMacApproval = false)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PrismLinkageDirectShare-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let server = PhoneShareHTTPServer(
+            payload: .receiveOnly,
+            token: token,
+            qrKey: qrKey,
+            pin: "",
+            requireMacApproval: false,
+            downloadsDirectory: tempDir
+        )
+        #expect(!server.requiresPIN)
+        let outgoingUpdates = Locked<[[PhoneShareOutgoingItem]]>([])
+        server.onOutgoingItemsChanged = { list in
+            outgoingUpdates.update { $0.append(list) }
+        }
+        let port: UInt16 = try await withCheckedThrowingContinuation { cont in
+            server.start { cont.resume(with: $0) }
+        }
+        defer { server.stop() }
+
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.finishTasksAndInvalidate() }
+
+        // Challenge reports requirePin = false
+        var chReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/\(token)/challenge")!)
+        chReq.httpMethod = "POST"
+        let (chData, chResp) = try await session.data(for: chReq)
+        #expect((chResp as? HTTPURLResponse)?.statusCode == 200)
+        let chObj = try #require(try JSONSerialization.jsonObject(with: chData) as? [String: Any])
+        #expect((chObj["requirePin"] as? Bool) == false)
+        let challenge = try #require(chObj["challenge"] as? String)
+
+        // Auth immediately approves without PIN or Mac prompt
+        var authReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/\(token)/auth")!)
+        authReq.httpMethod = "POST"
+        authReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        authReq.httpBody = try JSONSerialization.data(withJSONObject: [
+            "challenge": challenge,
+            "proof": PhoneShareCrypto.authProof(sessionKey: swiftKey, challenge: challenge, token: token),
+            "device": "iPhone Direct",
+        ])
+        let (authData, authResp) = try await session.data(for: authReq)
+        #expect((authResp as? HTTPURLResponse)?.statusCode == 200)
+        let authObj = try #require(try JSONSerialization.jsonObject(with: authData) as? [String: Any])
+        #expect((authObj["status"] as? String) == "approved")
+        let sid = try #require(authObj["sessionId"] as? String)
+
+        // Dynamically enqueue a text snippet and binary payload while connected
+        let binaryPayload = Data((0..<512).map { UInt8($0 & 0xFF) })
+        server.addPayload(.text("双向文本 123"))
+        server.addPayload(.data(binaryPayload, filename: "demo.bin", mimeType: "application/octet-stream"))
+        for _ in 0..<40 where (outgoingUpdates.get().last?.count ?? 0) < 2 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        // Fetch encrypted /items list
+        var itemsReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/\(token)/items")!)
+        itemsReq.setValue(sid, forHTTPHeaderField: "X-Session")
+        let (sealedItems, itemsResp) = try await session.data(for: itemsReq)
+        #expect((itemsResp as? HTTPURLResponse)?.statusCode == 200)
+        let plainItems = try PhoneShareCrypto.open(
+            sealedItems,
+            key: swiftKey,
+            aad: PhoneShareCrypto.aadItems(token: token, sessionID: sid)
+        )
+        let itemsObj = try #require(try JSONSerialization.jsonObject(with: plainItems) as? [String: Any])
+        let items = try #require(itemsObj["items"] as? [[String: Any]])
+        #expect(items.count == 2)
+        #expect((items[0]["filename"] as? String) == "demo.bin")
+        #expect((items[1]["inlineText"] as? String) == "双向文本 123")
+
+        // Download encrypted item chunk by itemID
+        let binID = try #require(items[0]["id"] as? String)
+        var chunkReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/\(token)/item/\(binID)/chunk/0")!)
+        chunkReq.setValue(sid, forHTTPHeaderField: "X-Session")
+        let (sealedChunk, chunkResp) = try await session.data(for: chunkReq)
+        #expect((chunkResp as? HTTPURLResponse)?.statusCode == 200)
+        let plainChunk = try PhoneShareCrypto.open(
+            sealedChunk,
+            key: swiftKey,
+            aad: PhoneShareCrypto.aadItemChunk(token: token, sessionID: sid, itemID: binID, index: 0, isFinal: true)
+        )
+        #expect(plainChunk == binaryPayload)
+
+        // Remove one item and confirm revision/list update
+        server.removeOutgoingItem(binID)
+        for _ in 0..<40 where (outgoingUpdates.get().last?.count ?? 0) != 1 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let (sealedItemsAfter, _) = try await session.data(for: itemsReq)
+        let plainAfter = try PhoneShareCrypto.open(
+            sealedItemsAfter,
+            key: swiftKey,
+            aad: PhoneShareCrypto.aadItems(token: token, sessionID: sid)
+        )
+        let afterObj = try #require(try JSONSerialization.jsonObject(with: plainAfter) as? [String: Any])
+        let afterItems = try #require(afterObj["items"] as? [[String: Any]])
+        #expect(afterItems.count == 1)
+        #expect((afterObj["revision"] as? Int ?? 0) > (itemsObj["revision"] as? Int ?? 0))
+    }
+
+    @Test func phoneShareQRAutoCollapseAndCollapsedLock() async throws {
+        // Pure peer-blocking policy checks
+        #expect(!ClipboardPhoneShare.shouldBlockNewPeerWhenCollapsed(
+            qrCollapsed: false,
+            hasApprovedSessions: true,
+            isApprovedPeerIP: false
+        ))
+        #expect(!ClipboardPhoneShare.shouldBlockNewPeerWhenCollapsed(
+            qrCollapsed: true,
+            hasApprovedSessions: false,
+            isApprovedPeerIP: false
+        ))
+        #expect(!ClipboardPhoneShare.shouldBlockNewPeerWhenCollapsed(
+            qrCollapsed: true,
+            hasApprovedSessions: true,
+            isApprovedPeerIP: true
+        ))
+        #expect(ClipboardPhoneShare.shouldBlockNewPeerWhenCollapsed(
+            qrCollapsed: true,
+            hasApprovedSessions: true,
+            isApprovedPeerIP: false
+        ))
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PrismLinkageQRCollapse-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let qrKey = PhoneShareCrypto.makeQRKey()
+        let token = "collapse_tok_01"
+        let swiftKey = PhoneShareCrypto.deriveSessionKey(qrKey: qrKey, pin: "", token: token)
+        let server = PhoneShareHTTPServer(
+            payload: .receiveOnly,
+            token: token,
+            qrKey: qrKey,
+            pin: "",
+            requireMacApproval: false,
+            downloadsDirectory: tempDir
+        )
+        let scannedCount = Locked(0)
+        server.onQRScanned = {
+            scannedCount.update { $0 += 1 }
+        }
+        let port: UInt16 = try await withCheckedThrowingContinuation { cont in
+            server.start { cont.resume(with: $0) }
+        }
+        defer { server.stop() }
+
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.finishTasksAndInvalidate() }
+
+        // HEAD request must NOT trigger onQRScanned
+        var headReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/\(token)")!)
+        headReq.httpMethod = "HEAD"
+        let (_, headResp) = try await session.data(for: headReq)
+        #expect((headResp as? HTTPURLResponse)?.statusCode == 200)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(scannedCount.get() == 0)
+
+        // GET request MUST trigger onQRScanned
+        let (_, getResp) = try await session.data(from: URL(string: "http://127.0.0.1:\(port)/\(token)")!)
+        #expect((getResp as? HTTPURLResponse)?.statusCode == 200)
+        for _ in 0..<40 where scannedCount.get() == 0 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(scannedCount.get() == 1)
+
+        // Authenticate initial client, collapse QR, then verify same-IP refresh still succeeds
+        func authenticate() async throws -> Int {
+            var chReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/\(token)/challenge")!)
+            chReq.httpMethod = "POST"
+            let (chData, _) = try await session.data(for: chReq)
+            let challenge = try #require((try JSONSerialization.jsonObject(with: chData) as? [String: Any])?["challenge"] as? String)
+            var authReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/\(token)/auth")!)
+            authReq.httpMethod = "POST"
+            authReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            authReq.httpBody = try JSONSerialization.data(withJSONObject: [
+                "challenge": challenge,
+                "proof": PhoneShareCrypto.authProof(sessionKey: swiftKey, challenge: challenge, token: token),
+                "device": "iPhone Refresh",
+            ])
+            let (_, authResp) = try await session.data(for: authReq)
+            return (authResp as? HTTPURLResponse)?.statusCode ?? 0
+        }
+
+        #expect(try await authenticate() == 200)
+        server.setQRCollapsed(true)
+        try await Task.sleep(nanoseconds: 30_000_000)
+        #expect(try await authenticate() == 200)
+        server.setQRCollapsed(false)
+        try await Task.sleep(nanoseconds: 30_000_000)
+        #expect(try await authenticate() == 200)
+    }
+
     // MARK: - 6. 文件搜索可执行系统动作
 
     @Test func fileSearchQuickActionsCatalogAndSearch() throws {

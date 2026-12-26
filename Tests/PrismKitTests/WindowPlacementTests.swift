@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+import AppKit
 import CoreGraphics
 import Testing
 @testable import PrismKit
@@ -26,5 +27,27 @@ struct WindowPlacementTests {
 
         let oversized = CGRect(x: -80, y: -770, width: 900, height: 730)
         #expect(WindowPlacement.fittedFrame(oversized, in: area, centered: false) == area)
+    }
+
+    @MainActor @Test func standaloneWindowCoordinatorProtectsRegisteredWindows() {
+        let coord = StandaloneWindowCoordinator.shared
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 240),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        win.hidesOnDeactivate = true
+        win.canHide = true
+
+        coord.register(win)
+        #expect(!win.hidesOnDeactivate)
+        #expect(!win.canHide)
+        #expect(!win.isReleasedWhenClosed)
+        #expect(win.collectionBehavior.contains(.moveToActiveSpace))
+        #expect(coord.activeWindows.contains(where: { $0 === win }))
+
+        coord.unregister(win)
+        #expect(!coord.activeWindows.contains(where: { $0 === win }))
     }
 }

@@ -93,9 +93,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             installKeyboardShortcuts(for: window)
         }
         if let window {
-            if window.isMiniaturized { window.deminiaturize(nil) }
-            WindowPlacement.place(window, on: screen, centered: center)
-            Foreground.bring(window)
+            MainActor.assumeIsolated {
+                StandaloneWindowCoordinator.shared.register(window)
+                if window.isMiniaturized { window.deminiaturize(nil) }
+                WindowPlacement.place(window, on: screen, centered: center)
+                Foreground.bring(window)
+            }
             onVisibilityChanged?(true)
         }
     }
@@ -123,13 +126,16 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
-        guard (notification.object as? NSWindow) === window else { return }
+        guard let closing = notification.object as? NSWindow, closing === window else { return }
         tearDownWindowResources()
         selection.windowVisible = false
         selection.clearSearch()
         window?.delegate = nil
         window?.contentViewController = nil
         window = nil
+        MainActor.assumeIsolated {
+            StandaloneWindowCoordinator.shared.unregister(closing)
+        }
         onVisibilityChanged?(false)
         AppInfo.clearIconCache()
         if DisplayScalingModel.isInstantiated {

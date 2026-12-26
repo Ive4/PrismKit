@@ -350,7 +350,10 @@ final class StatusTrioPopoverController {
             configStore: configStore,
             service: service,
             model: model,
-            onOpenSettings: onOpenSettings,
+            onOpenSettings: { [weak self] tab in
+                self?.close(animated: false)
+                self?.onOpenSettings(tab)
+            },
             onDismiss: { [weak self] in
                 self?.close(animated: true)
             }

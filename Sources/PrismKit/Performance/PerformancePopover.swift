@@ -409,8 +409,14 @@ final class PerformancePopoverController {
             monitor: monitor,
             state: state,
             model: model,
-            onOpenSettings: onOpenSettings,
-            onOpenDownloads: onOpenDownloads,
+            onOpenSettings: { [weak self] tab in
+                self?.close(animated: false)
+                self?.onOpenSettings(tab)
+            },
+            onOpenDownloads: { [weak self] in
+                self?.close(animated: false)
+                self?.onOpenDownloads()
+            },
             onDismiss: { [weak self] in
                 self?.close(animated: true)
             }

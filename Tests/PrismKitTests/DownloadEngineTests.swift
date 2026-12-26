@@ -134,6 +134,7 @@ struct DownloadEngineTests {
         #expect(conf.contains("rpc-listen-all=false"))
         #expect(conf.contains("rpc-allow-origin-all=false"))
         #expect(conf.contains("file-allocation=none"))
+        #expect(conf.contains("content-disposition-default-utf8=true"))
         #expect(conf.contains("no-proxy=127.0.0.1,localhost,::1"))
 
         try Aria2SidecarManager.writeOwnerOnlyFile(at: confURL, contents: Data(conf.utf8))
@@ -603,6 +604,143 @@ struct DownloadEngineTests {
             result: EngineDownloadResult(fileURL: tmpDir.appendingPathComponent("7z.tar.xz"), engineKind: .nativeURLSession, bytesWritten: 1000, httpStatus: 200)
         )
         #expect(controller.tasks.first { $0.taskID == extID }?.status == .completed)
+    }
+
+    @MainActor @Test func remoteFilenameParsingAndNativeDownloadResolution() async throws {
+        // 1. RFC 5987 filename* takes priority over plain filename
+        let rfc5987 = #"attachment; filename="fallback.bin"; filename*=UTF-8''%E4%B8%AD%E6%96%87%20%E6%8A%A5%E5%91%8A.dmg"#
+        #expect(DownloadRemoteFilename.parseContentDisposition(rfc5987) == "中文 报告.dmg")
+
+        // 2. HTTPURLResponse ISO-8859-1 mojibake UTF-8 filename recovery
+        let rawUTF8 = #"attachment; filename="测试报告 v2.pdf""#
+        let latin1Mojibake = String(rawUTF8.utf8.map { Character(UnicodeScalar($0)) })
+        #expect(DownloadRemoteFilename.parseContentDisposition(latin1Mojibake) == "测试报告 v2.pdf")
+
+        // 3. RFC 2047 encoded-word filename
+        let b64 = Data("季度总结.zip".utf8).base64EncodedString()
+        let rfc2047 = "attachment; filename=\"=?UTF-8?B?\(b64)?=\""
+        #expect(DownloadRemoteFilename.parseContentDisposition(rfc2047) == "季度总结.zip")
+
+        // 4. Query embedded filenames (S3/OSS & Qiniu)
+        let s3 = URL(string: "https://bucket.example/obj?response-content-disposition=attachment%3B%20filename%2A%3DUTF-8%27%27hello%2520world.pkg")!
+        #expect(DownloadRemoteFilename.parseQueryEmbeddedFilename(s3) == "hello world.pkg")
+        let qiniu = URL(string: "https://cdn.example/hash123?attname=Release-1.0.tar.gz")!
+        #expect(DownloadRemoteFilename.parseQueryEmbeddedFilename(qiniu) == "Release-1.0.tar.gz")
+
+        // 5. Redirect final URL overrides generic endpoint name
+        let resolvedRedirect = DownloadRemoteFilename.resolve(
+            originalURL: URL(string: "https://example.com/releases/latest/download")!,
+            finalURL: URL(string: "https://cdn.example.com/files/PrismKit-2.0.dmg")!,
+            contentDisposition: nil,
+            suggestedFilename: "download",
+            fallback: "download"
+        )
+        #expect(resolvedRedirect == "PrismKit-2.0.dmg")
+
+        // 6. Path traversal sanitization
+        #expect(DownloadRemoteFilename.sanitize("../../etc/passwd") == "passwd")
+
+        // 7. Native URLSession download uses Content-Disposition filename and avoids overwriting existing file
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockHeadURLProtocol.self]
+        let mockSession = URLSession(configuration: cfg)
+        let bodyData = Data("remote-file-body".utf8)
+        MockHeadURLProtocol.handler = { req in
+            let resp = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: [
+                    "Content-Length": "\(bodyData.count)",
+                    "Content-Disposition": rfc5987,
+                ]
+            )!
+            return (resp, bodyData)
+        }
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("PrismKitRemoteName-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        // Pre-create collision file to verify auto-rename instead of overwrite
+        try Data("existing".utf8).write(to: tmpDir.appendingPathComponent("中文 报告.dmg"))
+
+        var dlCfg = DownloadConfig()
+        dlCfg.enabled = false
+        dlCfg.defaultDirectory = tmpDir.path
+        let service = DownloadEngineService(configProvider: { dlCfg }, nativeSession: mockSession)
+        let metaLock = NSLock()
+        var metadataUpdates: [(String?, String?)] = []
+
+        let result = try await service.downloadFile(
+            EngineDownloadRequest(
+                taskID: UUID(),
+                uris: [URL(string: "https://example.com/api/download")!],
+                destinationURL: tmpDir.appendingPathComponent("download"),
+                originKind: .userManual,
+                expectedSize: 0,
+                expectedSHA256: nil,
+                prefersRemoteFilename: true
+            ),
+            onMetadata: { title, path, _, _ in
+                metaLock.withLock {
+                    metadataUpdates.append((title, path))
+                }
+            }
+        )
+        #expect(result.fileURL.lastPathComponent == "中文 报告 (1).dmg")
+        #expect(result.resolvedTitle == "中文 报告 (1).dmg")
+        #expect(try Data(contentsOf: result.fileURL) == bodyData)
+        #expect(try Data(contentsOf: tmpDir.appendingPathComponent("中文 报告.dmg")) == Data("existing".utf8))
+        #expect(metaLock.withLock { metadataUpdates.first?.0 } == "中文 报告 (1).dmg")
+
+        // 8. Controller defaults prefersRemoteFilename = true when customFilename is nil
+        let storeURL = tmpDir.appendingPathComponent("tasks.json")
+        let ctrl = DownloadWorkbenchController(engine: service, persistenceURL: storeURL)
+        let added = ctrl.addManualDownloads(
+            urls: [URL(string: "https://example.com/api/download")!],
+            destinationDirectory: tmpDir
+        )
+        #expect(added.count == 1)
+        #expect(added[0].prefersRemoteFilename == true)
+        let targetID = added[0].taskID
+        for _ in 0..<40 {
+            if ctrl.tasks.first(where: { $0.taskID == targetID })?.status == .completed { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let finished = try #require(ctrl.tasks.first(where: { $0.taskID == targetID }))
+        #expect(finished.status == .completed)
+        #expect(finished.title == "中文 报告 (2).dmg")
+        #expect(URL(fileURLWithPath: finished.destinationPath).lastPathComponent == "中文 报告 (2).dmg")
+        #expect(finished.prefersRemoteFilename == false)
+    }
+
+    @Test func downloadTaskRecordDecodesLegacyJSONWithoutRemoteFilenameFlag() throws {
+        let legacyJSON = """
+        {
+          "taskID": "00000000-0000-0000-0000-000000000001",
+          "originKind": "user_manual",
+          "taskKind": "genericFile",
+          "title": "legacy.bin",
+          "sourceLabel": "直链",
+          "sanitizedURL": "https://example.com/legacy.bin",
+          "destinationPath": "/tmp/legacy.bin",
+          "engineKind": "native_url_session",
+          "status": "completed",
+          "completedBytes": 12,
+          "totalBytes": 12,
+          "bytesPerSec": 0,
+          "connections": 0,
+          "numPieces": 0,
+          "resumable": true,
+          "createdAt": 0,
+          "updatedAt": 0,
+          "childFileCount": 1,
+          "completedFileCount": 1
+        }
+        """
+        let decoded = try JSONDecoder().decode(DownloadTaskRecord.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.title == "legacy.bin")
+        #expect(decoded.prefersRemoteFilename == false)
     }
 }
 

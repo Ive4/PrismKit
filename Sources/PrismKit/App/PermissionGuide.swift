@@ -213,7 +213,9 @@ final class PermissionGuide {
         Log.app.notice("授权引导：全部完成")
         stop()
         if let window = NSApp.windows.first(where: { $0.identifier == SettingsWindowController.windowID && $0.isVisible }) {
-            Foreground.bring(window)
+            MainActor.assumeIsolated {
+                Foreground.bring(window)
+            }
         }
     }
 

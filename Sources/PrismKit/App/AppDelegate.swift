@@ -567,8 +567,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !SelfTest.isRequested { _clipboard?.store.saveNow() }
     }
 
-    /// 再次打开程序（例如在“应用程序”里双击）时显示设置窗口。
+    /// 再次打开程序（例如在“应用程序”里双击或点击程序坞图标）时优先恢复已打开的独立窗口，否则显示设置窗口。
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if MainActor.assumeIsolated({ StandaloneWindowCoordinator.shared.restoreOpenWindows() }) {
+            return true
+        }
         refreshPermissionsNow()
         settingsWindow.show()
         return true

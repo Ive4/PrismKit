@@ -147,6 +147,7 @@ final class ArchiveWindowController: NSObject, NSWindowDelegate {
         }
 
         if let window {
+            StandaloneWindowCoordinator.shared.register(window)
             if window.isMiniaturized { window.deminiaturize(nil) }
             WindowPlacement.place(window, on: WindowPlacement.pointerScreen(at: pointer), centered: center)
             Foreground.bring(window)
@@ -163,13 +164,18 @@ final class ArchiveWindowController: NSObject, NSWindowDelegate {
         panel.allowsMultipleSelection = true
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
-        panel.begin { response in
+        let completion: (NSApplication.ModalResponse) -> Void = { response in
             guard response == .OK else { return }
             Task { @MainActor in
                 for url in panel.urls {
                     ArchiveController.shared.openArchive(url: url)
                 }
             }
+        }
+        if let window, window.isVisible {
+            panel.beginSheetModal(for: window, completionHandler: completion)
+        } else {
+            panel.begin(completionHandler: completion)
         }
     }
 
@@ -179,11 +185,16 @@ final class ArchiveWindowController: NSObject, NSWindowDelegate {
         panel.allowsMultipleSelection = true
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
-        panel.begin { response in
+        let completion: (NSApplication.ModalResponse) -> Void = { response in
             guard response == .OK else { return }
             Task { @MainActor in
                 ArchiveController.shared.stageAdditions(panel.urls, intoFolder: folder, tabID: tabID)
             }
+        }
+        if let window, window.isVisible {
+            panel.beginSheetModal(for: window, completionHandler: completion)
+        } else {
+            panel.begin(completionHandler: completion)
         }
     }
 
@@ -192,7 +203,7 @@ final class ArchiveWindowController: NSObject, NSWindowDelegate {
         panel.title = L("保存压缩包")
         let baseName = tab.archiveURL.map { ArchiveFormat.archiveBaseName(for: $0) } ?? L("归档")
         panel.nameFieldStringValue = "\(baseName).\(tab.selectedFormat.primaryExtension)"
-        panel.begin { response in
+        let completion: (NSApplication.ModalResponse) -> Void = { response in
             guard response == .OK, let url = panel.url else { return }
             Task { @MainActor in
                 do {
@@ -209,6 +220,11 @@ final class ArchiveWindowController: NSObject, NSWindowDelegate {
                 }
             }
         }
+        if let window, window.isVisible {
+            panel.beginSheetModal(for: window, completionHandler: completion)
+        } else {
+            panel.begin(completionHandler: completion)
+        }
     }
 
     func presentExtractFolderPanel(for tab: ArchiveTabSession, entryPaths: [String]?) {
@@ -218,7 +234,7 @@ final class ArchiveWindowController: NSObject, NSWindowDelegate {
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
         panel.allowsMultipleSelection = false
-        panel.begin { response in
+        let completion: (NSApplication.ModalResponse) -> Void = { response in
             guard response == .OK, let folder = panel.url else { return }
             Task { @MainActor in
                 await ArchiveController.shared.extractEntries(
@@ -228,6 +244,11 @@ final class ArchiveWindowController: NSObject, NSWindowDelegate {
                     preset: nil
                 )
             }
+        }
+        if let window, window.isVisible {
+            panel.beginSheetModal(for: window, completionHandler: completion)
+        } else {
+            panel.begin(completionHandler: completion)
         }
     }
 
@@ -429,7 +450,7 @@ final class ArchiveWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
-        guard (notification.object as? NSWindow) === window else { return }
+        guard let closing = notification.object as? NSWindow, closing === window else { return }
         tearDownKeyboardMonitor()
         if let panel = QLPreviewPanel.shared(), panel.isVisible {
             panel.orderOut(nil)
@@ -440,6 +461,7 @@ final class ArchiveWindowController: NSObject, NSWindowDelegate {
         window?.delegate = nil
         window?.contentViewController = nil
         window = nil
+        StandaloneWindowCoordinator.shared.unregister(closing)
         MemoryReclaimer.scheduleRelief()
     }
 }

@@ -42,6 +42,7 @@ final class ClipboardImageLightbox {
         created.isOpaque = false
         created.backgroundColor = .clear
         created.hasShadow = true
+        created.hidesOnDeactivate = false
         created.isReleasedWhenClosed = false
         created.collectionBehavior = [.transient, .ignoresCycle, .fullScreenAuxiliary]
         created.appearance = owner.effectiveAppearance

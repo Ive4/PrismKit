@@ -135,6 +135,7 @@ private final class HoverPreviewPanel: NSPanel {
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
+        hidesOnDeactivate = false
         ignoresMouseEvents = false
         isReleasedWhenClosed = false
         collectionBehavior = [.transient, .ignoresCycle, .fullScreenAuxiliary]

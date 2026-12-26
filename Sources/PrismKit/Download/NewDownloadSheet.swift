@@ -295,7 +295,7 @@ struct NewDownloadSheet: View {
                         Text(L("文件名"))
                             .font(.system(size: 12, weight: .medium))
                             .frame(width: 66, alignment: .leading)
-                        TextField(L("留空则自动识别（仅单条链接可用）"), text: $st.customFilename)
+                        TextField(L("留空则自动使用远程文件名"), text: $st.customFilename)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12))
                     }
@@ -458,7 +458,14 @@ struct NewDownloadSheet: View {
         panel.allowsMultipleSelection = false
         panel.canCreateDirectories = true
         panel.directoryURL = effectiveDirectory
-        if panel.runModal() == .OK, let url = panel.url {
+        if let hostWindow = NSApp.keyWindow ?? NSApp.mainWindow, hostWindow.isVisible {
+            panel.beginSheetModal(for: hostWindow) { [weak st] response in
+                guard response == .OK, let url = panel.url else { return }
+                Task { @MainActor in
+                    st?.customDirectory = url
+                }
+            }
+        } else if panel.runModal() == .OK, let url = panel.url {
             st.customDirectory = url
         }
     }
@@ -469,12 +476,23 @@ struct NewDownloadSheet: View {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
         panel.allowedContentTypes = [UTType(filenameExtension: "torrent") ?? .data]
-        if panel.runModal() == .OK {
+        let appendSelection: () -> Void = { [weak st] in
+            guard let st else { return }
             for url in panel.urls where url.pathExtension.lowercased() == "torrent" {
                 if !st.selectedTorrentFiles.contains(url) {
                     st.selectedTorrentFiles.append(url)
                 }
             }
+        }
+        if let hostWindow = NSApp.keyWindow ?? NSApp.mainWindow, hostWindow.isVisible {
+            panel.beginSheetModal(for: hostWindow) { response in
+                guard response == .OK else { return }
+                Task { @MainActor in
+                    appendSelection()
+                }
+            }
+        } else if panel.runModal() == .OK {
+            appendSelection()
         }
     }
 

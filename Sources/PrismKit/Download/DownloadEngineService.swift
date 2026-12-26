@@ -18,6 +18,7 @@ struct EngineDownloadRequest: Sendable {
     var headers: [String: String] = [:]
     var torrentData: Data? = nil
     var existingAria2GID: String? = nil
+    var prefersRemoteFilename: Bool = false
 
     var isMagnet: Bool {
         uris.contains { DownloadRedactor.isMagnetURI($0.absoluteString) }
@@ -491,6 +492,12 @@ final class DownloadEngineService: @unchecked Sendable {
                             completedFiles = snap.completedFileCount
                             if let firstPath = snap.filePaths.first, !firstPath.isEmpty {
                                 resolvedPath = firstPath
+                                if !request.isBitTorrent {
+                                    let leaf = URL(fileURLWithPath: firstPath).lastPathComponent
+                                    if !leaf.isEmpty {
+                                        resolvedTitle = leaf
+                                    }
+                                }
                             } else if let btName = resolvedTitle {
                                 resolvedPath = dir.appendingPathComponent(btName).path
                             }
@@ -532,14 +539,19 @@ final class DownloadEngineService: @unchecked Sendable {
                                 try? await sidecar.removeDownloadResult(endpoint: ep, gid: currentGID)
                             }
                             let finalURL: URL = {
-                                if request.isBitTorrent, let resolvedPath, !resolvedPath.isEmpty {
-                                    return URL(fileURLWithPath: resolvedPath)
+                                if let resolvedPath, !resolvedPath.isEmpty {
+                                    if request.isBitTorrent || FileManager.default.fileExists(atPath: resolvedPath) {
+                                        return URL(fileURLWithPath: resolvedPath)
+                                    }
                                 }
                                 if request.isBitTorrent, let resolvedTitle, !resolvedTitle.isEmpty {
                                     return dir.appendingPathComponent(resolvedTitle)
                                 }
                                 return request.destinationURL
                             }()
+                            if !request.isBitTorrent && resolvedTitle == nil {
+                                resolvedTitle = finalURL.lastPathComponent
+                            }
                             let size = Int64((try? finalURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
                             let finalBytes = size > 0 ? size : max(snap.totalLength, snap.completedLength)
                             var verifiedHash: String?
@@ -558,7 +570,7 @@ final class DownloadEngineService: @unchecked Sendable {
                                 httpStatus: 200,
                                 verifiedSHA256: verifiedHash,
                                 resolvedTitle: resolvedTitle,
-                                resolvedDestinationURL: request.isBitTorrent ? finalURL : nil,
+                                resolvedDestinationURL: finalURL,
                                 totalFileCount: totalFiles,
                                 completedFileCount: max(completedFiles, totalFiles)
                             )
@@ -619,6 +631,7 @@ final class DownloadEngineService: @unchecked Sendable {
             request,
             expectedSHA256: normalizedExpectedSHA,
             onStatusText: onStatusText,
+            onMetadata: onMetadata,
             onVerifying: onVerifying,
             onProgress: onProgress
         )
@@ -632,17 +645,18 @@ final class DownloadEngineService: @unchecked Sendable {
         expectedSHA256: String?,
         httpProxy: String?
     ) async throws -> String {
+        let useRemoteName = !request.isBitTorrent && request.prefersRemoteFilename
         let opts = Aria2URIOptions(
             directory: directory,
-            filename: request.isBitTorrent ? nil : request.destinationURL.lastPathComponent,
+            filename: (request.isBitTorrent || useRemoteName) ? nil : request.destinationURL.lastPathComponent,
             split: connections,
             maxConnectionsPerServer: connections,
             minSplitSize: request.minSplitSize,
             checksumSHA256: request.isBitTorrent ? nil : expectedSHA256,
             httpProxy: httpProxy,
             continueDownload: request.allowResume,
-            allowOverwrite: true,
-            autoFileRenaming: false,
+            allowOverwrite: !useRemoteName,
+            autoFileRenaming: useRemoteName,
             headers: request.isBitTorrent ? [:] : request.headers
         )
         if let torrentData = request.torrentData {
@@ -659,6 +673,7 @@ final class DownloadEngineService: @unchecked Sendable {
         _ request: EngineDownloadRequest,
         expectedSHA256: String?,
         onStatusText: (@Sendable (String) -> Void)?,
+        onMetadata: (@Sendable (String?, String?, Int, Int) -> Void)?,
         onVerifying: (@Sendable () -> Void)?,
         onProgress: (@Sendable (SharedDownloadBadgeSnapshot, Int64, Int64, String?, Int) -> Void)?
     ) async throws -> EngineDownloadResult {
@@ -666,14 +681,15 @@ final class DownloadEngineService: @unchecked Sendable {
             throw DownloadEngineError.invalidURL
         }
         let fm = FileManager.default
-        let dest = request.destinationURL
+        let dir = request.destinationURL.deletingLastPathComponent()
+        let baseDest = request.destinationURL
         let maxRateLimitRetries = 3
 
         var attempt = 0
         while true {
             var existingBytes: Int64 = 0
-            if request.allowResume && fm.fileExists(atPath: dest.path) {
-                existingBytes = Int64((try? dest.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            if request.allowResume && !request.prefersRemoteFilename && fm.fileExists(atPath: baseDest.path) {
+                existingBytes = Int64((try? baseDest.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
             }
 
             var urlReq = URLRequest(url: url)
@@ -700,34 +716,51 @@ final class DownloadEngineService: @unchecked Sendable {
                 }
                 throw DownloadEngineError.rateLimited(429)
             }
-            if status == 416 && request.expectedSize > 0 && existingBytes >= request.expectedSize {
+            if status == 416 && !request.prefersRemoteFilename && request.expectedSize > 0 && existingBytes >= request.expectedSize {
                 var verifiedHash: String?
                 if let expectedSHA256 {
                     onVerifying?()
-                    let actual = try await Self.computeSHA256(of: dest)
+                    let actual = try await Self.computeSHA256(of: baseDest)
                     if actual != expectedSHA256 {
                         throw DownloadEngineError.checksumMismatch(expected: expectedSHA256, actual: actual)
                     }
                     verifiedHash = actual
                 }
                 return EngineDownloadResult(
-                    fileURL: dest,
+                    fileURL: baseDest,
                     engineKind: .nativeURLSession,
                     bytesWritten: existingBytes,
                     httpStatus: 206,
-                    verifiedSHA256: verifiedHash
+                    verifiedSHA256: verifiedHash,
+                    resolvedTitle: baseDest.lastPathComponent,
+                    resolvedDestinationURL: baseDest
                 )
             }
             guard (200..<300).contains(status) else {
                 throw DownloadEngineError.httpStatus(status)
             }
 
-            let append = status == 206 && existingBytes > 0
+            let resolvedDest: URL
+            if request.prefersRemoteFilename {
+                let remoteName = DownloadRemoteFilename.resolve(
+                    originalURL: url,
+                    finalURL: httpResp?.url,
+                    contentDisposition: httpResp?.value(forHTTPHeaderField: "Content-Disposition"),
+                    suggestedFilename: httpResp?.suggestedFilename,
+                    fallback: baseDest.lastPathComponent
+                )
+                resolvedDest = Self.uniqueDestinationURL(in: dir, preferredName: remoteName)
+                onMetadata?(resolvedDest.lastPathComponent, resolvedDest.path, 1, 0)
+            } else {
+                resolvedDest = baseDest
+            }
+
+            let append = !request.prefersRemoteFilename && status == 206 && existingBytes > 0
             if !append {
                 existingBytes = 0
-                fm.createFile(atPath: dest.path, contents: nil)
+                fm.createFile(atPath: resolvedDest.path, contents: nil)
             }
-            let handle = try FileHandle(forWritingTo: dest)
+            let handle = try FileHandle(forWritingTo: resolvedDest)
             defer { try? handle.close() }
             if append {
                 try handle.seekToEnd()
@@ -787,7 +820,7 @@ final class DownloadEngineService: @unchecked Sendable {
             var verifiedHash: String?
             if let expectedSHA256 {
                 onVerifying?()
-                let actual = try await Self.computeSHA256(of: dest)
+                let actual = try await Self.computeSHA256(of: resolvedDest)
                 if actual != expectedSHA256 {
                     throw DownloadEngineError.checksumMismatch(expected: expectedSHA256, actual: actual)
                 }
@@ -810,13 +843,38 @@ final class DownloadEngineService: @unchecked Sendable {
                 0
             )
             return EngineDownloadResult(
-                fileURL: dest,
+                fileURL: resolvedDest,
                 engineKind: .nativeURLSession,
                 bytesWritten: written,
                 httpStatus: status,
-                verifiedSHA256: verifiedHash
+                verifiedSHA256: verifiedHash,
+                resolvedTitle: resolvedDest.lastPathComponent,
+                resolvedDestinationURL: resolvedDest
             )
         }
+    }
+
+    static func uniqueDestinationURL(in dir: URL, preferredName: String) -> URL {
+        let safe = DownloadRemoteFilename.sanitize(preferredName)
+        let fm = FileManager.default
+        let candidate = dir.appendingPathComponent(safe, isDirectory: false)
+        if !fm.fileExists(atPath: candidate.path) && !fm.fileExists(atPath: "\(candidate.path).aria2") {
+            return candidate
+        }
+        let ns = safe as NSString
+        let ext = ns.pathExtension
+        let stem = ext.isEmpty ? safe : ns.deletingPathExtension
+        for idx in 1...999 {
+            let nextName = ext.isEmpty ? "\(stem) (\(idx))" : "\(stem) (\(idx)).\(ext)"
+            let url = dir.appendingPathComponent(nextName, isDirectory: false)
+            if !fm.fileExists(atPath: url.path) && !fm.fileExists(atPath: "\(url.path).aria2") {
+                return url
+            }
+        }
+        let fallback = ext.isEmpty
+            ? "\(stem)-\(UUID().uuidString.prefix(6))"
+            : "\(stem)-\(UUID().uuidString.prefix(6)).\(ext)"
+        return dir.appendingPathComponent(fallback, isDirectory: false)
     }
 
     // MARK: - Non-Destructive Deletion Helper
@@ -824,9 +882,20 @@ final class DownloadEngineService: @unchecked Sendable {
     static func deleteTaskFiles(at path: String, mode: DownloadDeletionMode) throws {
         guard mode == .moveToTrash else { return }
         let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.standardizedFileURL.path
+        let downloadsDir = fm.urls(for: .downloadsDirectory, in: .userDomainMask).first?.standardizedFileURL.path
+        let configuredDir = ConfigStore.shared.snapshot.get().downloads.resolvedDirectoryURL.standardizedFileURL.path
+        let tempDir = fm.temporaryDirectory.standardizedFileURL.path
+        let protectedDirs = Set([home, downloadsDir, configuredDir, tempDir, "/"].compactMap { $0 })
+
         let targets = [path, "\(path).aria2", "\(path).part"]
         for item in targets where fm.fileExists(atPath: item) {
-            let url = URL(fileURLWithPath: item)
+            let url = URL(fileURLWithPath: item).standardizedFileURL
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue,
+               protectedDirs.contains(url.path) {
+                continue
+            }
             var trashed: NSURL?
             try fm.trashItem(at: url, resultingItemURL: &trashed)
         }

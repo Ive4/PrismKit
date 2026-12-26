@@ -256,6 +256,7 @@ final class TranslationPanel: NSPanel {
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
+        hidesOnDeactivate = false
         level = .floating
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         standardWindowButton(.closeButton)?.isHidden = true
@@ -889,6 +890,7 @@ final class TranslationRightClickBubble {
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = true
+        p.hidesOnDeactivate = false
         p.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 1)
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         p.contentView = NSHostingView(rootView: RightClickTranslatePill { [weak self] in

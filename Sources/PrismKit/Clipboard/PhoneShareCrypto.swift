@@ -133,6 +133,14 @@ enum PhoneShareCrypto {
         "ps1|dl|\(token)|\(sessionID)|\(index)|\(isFinal ? 1 : 0)"
     }
 
+    static func aadItems(token: String, sessionID: String) -> String {
+        "ps1|items|\(token)|\(sessionID)"
+    }
+
+    static func aadItemChunk(token: String, sessionID: String, itemID: String, index: Int, isFinal: Bool) -> String {
+        "ps1|item-dl|\(token)|\(sessionID)|\(itemID)|\(index)|\(isFinal ? 1 : 0)"
+    }
+
     static func aadUploadText(token: String, sessionID: String) -> String {
         "ps1|up-text|\(token)|\(sessionID)"
     }

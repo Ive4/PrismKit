@@ -26,6 +26,7 @@ private struct ManualTaskLaunchParams {
     let headers: [String: String]
     let expectedSHA256: String?
     let existingAria2GID: String?
+    let prefersRemoteFilename: Bool
 }
 
 @MainActor
@@ -135,7 +136,8 @@ final class DownloadWorkbenchController: ObservableObject {
                                 maxConnections: nil,
                                 headers: [:],
                                 expectedSHA256: record.expectedSHA256,
-                                existingAria2GID: record.aria2GID
+                                existingAria2GID: record.aria2GID,
+                                prefersRemoteFilename: record.prefersRemoteFilename
                             ),
                             autoPump: false
                         )
@@ -193,6 +195,20 @@ final class DownloadWorkbenchController: ObservableObject {
                         if !snap.filePaths.isEmpty {
                             self.tasks[idx].childFileCount = max(1, snap.filePaths.count)
                             self.tasks[idx].completedFileCount = snap.completedFileCount
+                            if self.tasks[idx].prefersRemoteFilename,
+                               let firstPath = snap.filePaths.first,
+                               !firstPath.isEmpty,
+                               (snap.completedLength > 0 || snap.totalLength > 0) {
+                                let leaf = URL(fileURLWithPath: firstPath).lastPathComponent
+                                if !leaf.isEmpty {
+                                    self.tasks[idx].title = leaf
+                                    if !self.tasks[idx].isBitTorrentLike {
+                                        self.tasks[idx].taskKind = Self.inferTaskKind(for: leaf)
+                                    }
+                                }
+                                self.tasks[idx].destinationPath = firstPath
+                                self.tasks[idx].prefersRemoteFilename = false
+                            }
                         }
                     }
                 }
@@ -566,18 +582,25 @@ final class DownloadWorkbenchController: ObservableObject {
             let taskID = UUID()
             let finalName: String
             let destURL: URL
+            let prefersRemote: Bool
             if isMagnet {
                 finalName = Self.magnetDisplayTitle(from: url)
                 destURL = dir
+                prefersRemote = false
             } else {
+                let explicitCustom = (urls.count == 1)
+                    ? customFilename?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    : nil
+                let hasExplicitName = (explicitCustom?.isEmpty == false)
                 let preferredName: String
-                if urls.count == 1, let custom = customFilename?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
-                    preferredName = custom.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "..", with: "")
+                if hasExplicitName, let explicitCustom {
+                    preferredName = DownloadRemoteFilename.sanitize(explicitCustom)
+                    prefersRemote = false
                 } else {
-                    let leaf = url.lastPathComponent
-                    preferredName = leaf.isEmpty || leaf == "/" ? "download-\(taskID.uuidString.prefix(8))" : leaf
+                    preferredName = DownloadRemoteFilename.placeholderTitle(for: url, taskID: taskID)
+                    prefersRemote = true
                 }
-                destURL = Self.uniqueDestinationURL(in: dir, preferredName: preferredName, allowExisting: customFilename != nil)
+                destURL = Self.uniqueDestinationURL(in: dir, preferredName: preferredName, allowExisting: hasExplicitName)
                 finalName = destURL.lastPathComponent
             }
 
@@ -609,7 +632,8 @@ final class DownloadWorkbenchController: ObservableObject {
                 createdAt: now,
                 updatedAt: now,
                 childFileCount: 1,
-                completedFileCount: 0
+                completedFileCount: 0,
+                prefersRemoteFilename: prefersRemote
             )
             rawManualURLs[taskID] = url
             if !headers.isEmpty && !isMagnet {
@@ -627,7 +651,8 @@ final class DownloadWorkbenchController: ObservableObject {
                     maxConnections: maxConnectionsOverride,
                     headers: isMagnet ? [:] : headers,
                     expectedSHA256: isMagnet ? nil : normalizedSHA,
-                    existingAria2GID: nil
+                    existingAria2GID: nil,
+                    prefersRemoteFilename: prefersRemote
                 ),
                 autoPump: false
             )
@@ -707,7 +732,8 @@ final class DownloadWorkbenchController: ObservableObject {
                     maxConnections: maxConnectionsOverride,
                     headers: [:],
                     expectedSHA256: nil,
-                    existingAria2GID: nil
+                    existingAria2GID: nil,
+                    prefersRemoteFilename: false
                 ),
                 autoPump: false
             )
@@ -767,7 +793,8 @@ final class DownloadWorkbenchController: ObservableObject {
             allowSessionSave: !isSigned,
             headers: params.headers,
             torrentData: params.torrentData,
-            existingAria2GID: params.existingAria2GID
+            existingAria2GID: params.existingAria2GID,
+            prefersRemoteFilename: params.prefersRemoteFilename
         )
         activeManualTasks[taskID]?.cancel()
         activeManualTasks[taskID] = Task { @MainActor [weak self] in
@@ -808,9 +835,15 @@ final class DownloadWorkbenchController: ObservableObject {
                             self.updateTask(taskID) {
                                 if let btName, !btName.isEmpty {
                                     $0.title = btName
+                                    if !$0.isBitTorrentLike {
+                                        $0.taskKind = Self.inferTaskKind(for: btName)
+                                    }
                                 }
                                 if let resolvedPath, !resolvedPath.isEmpty {
                                     $0.destinationPath = resolvedPath
+                                    if !$0.isBitTorrentLike && ($0.completedBytes > 0 || $0.totalBytes > 0 || FileManager.default.fileExists(atPath: resolvedPath)) {
+                                        $0.prefersRemoteFilename = false
+                                    }
                                 }
                                 $0.childFileCount = max(1, totalFiles)
                                 $0.completedFileCount = completedFiles
@@ -853,10 +886,14 @@ final class DownloadWorkbenchController: ObservableObject {
                     $0.engineKind = result.engineKind
                     if let resolvedTitle = result.resolvedTitle, !resolvedTitle.isEmpty {
                         $0.title = resolvedTitle
+                        if !$0.isBitTorrentLike {
+                            $0.taskKind = Self.inferTaskKind(for: resolvedTitle)
+                        }
                     }
                     if let finalPath, !finalPath.isEmpty {
                         $0.destinationPath = finalPath
                     }
+                    $0.prefersRemoteFilename = false
                     $0.completedBytes = result.bytesWritten
                     if $0.totalBytes == 0 || result.bytesWritten > $0.totalBytes {
                         $0.totalBytes = result.bytesWritten
@@ -1099,7 +1136,8 @@ final class DownloadWorkbenchController: ObservableObject {
                     maxConnections: nil,
                     headers: [:],
                     expectedSHA256: nil,
-                    existingAria2GID: task.aria2GID
+                    existingAria2GID: task.aria2GID,
+                    prefersRemoteFilename: false
                 )
             )
             return
@@ -1130,7 +1168,8 @@ final class DownloadWorkbenchController: ObservableObject {
                 maxConnections: engine.currentConfig().maxConnectionsPerServer,
                 headers: rawHeadersByID[taskID] ?? [:],
                 expectedSHA256: task.expectedSHA256,
-                existingAria2GID: task.aria2GID
+                existingAria2GID: task.aria2GID,
+                prefersRemoteFilename: task.prefersRemoteFilename
             )
         )
     }
@@ -1173,7 +1212,7 @@ final class DownloadWorkbenchController: ObservableObject {
             return
         }
         let expected = task.expectedSHA256
-        let customName = DownloadRedactor.isMagnetURI(url.absoluteString) ? nil : task.title
+        let customName = (DownloadRedactor.isMagnetURI(url.absoluteString) || task.prefersRemoteFilename) ? nil : task.title
         await deleteTask(taskID, mode: .moveToTrash)
         addManualDownloads(
             urls: [url],

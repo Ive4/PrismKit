@@ -414,6 +414,7 @@ final class ClipboardController {
         )
         editorPanel.title = L("编辑图片标注")
         editorPanel.level = .floating
+        editorPanel.hidesOnDeactivate = false
         editorPanel.isReleasedWhenClosed = false
         editorPanel.minSize = CGSize(width: 440, height: 300)
         let editor = LongCaptureEditor(

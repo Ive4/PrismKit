@@ -33,21 +33,28 @@ final class UpdateWindowController: NSObject, NSWindowDelegate {
             self.window = window
         }
         guard let window else { return }
-        if activate || !window.isVisible {
-            WindowPlacement.place(window, on: WindowPlacement.pointerScreen(at: pointer), centered: center)
-        }
-        if activate {
-            Foreground.bring(window)
-        } else if !window.isVisible {
-            window.orderFrontRegardless()
+        MainActor.assumeIsolated {
+            StandaloneWindowCoordinator.shared.register(window)
+            if activate || !window.isVisible {
+                WindowPlacement.place(window, on: WindowPlacement.pointerScreen(at: pointer), centered: center)
+            }
+            if activate {
+                Foreground.bring(window)
+            } else if !window.isVisible {
+                window.orderFrontRegardless()
+                StandaloneWindowCoordinator.shared.syncActivationPolicy()
+            }
         }
     }
 
     func windowWillClose(_ notification: Notification) {
-        guard (notification.object as? NSWindow) === window else { return }
+        guard let closing = notification.object as? NSWindow, closing === window else { return }
         window?.delegate = nil
         window?.contentViewController = nil
         window = nil
+        MainActor.assumeIsolated {
+            StandaloneWindowCoordinator.shared.unregister(closing)
+        }
     }
 }
 

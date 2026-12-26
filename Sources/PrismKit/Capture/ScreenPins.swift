@@ -618,6 +618,7 @@ final class ScreenPinPanel: NSPanel {
         let panel = NSPanel(contentRect: editorRect, styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         panel.title = L("编辑贴图标注")
         panel.level = .floating
+        panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
         panel.minSize = CGSize(width: 440, height: 300)
         let editor = LongCaptureEditor(
