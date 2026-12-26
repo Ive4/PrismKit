@@ -15,7 +15,7 @@ final class ClipboardController {
     ]
     private static let panelWidthKey = "clipboard.panelListWidth"
     private static let panelHeightKey = "clipboard.panelHeight"
-    private static let idleTearDownDelay: TimeInterval = 120
+    private static let idleTearDownDelay: TimeInterval = 60
 
     let store: ClipboardStore
     let sync: ClipboardSyncService
@@ -461,7 +461,7 @@ final class ClipboardController {
     private func floatText(_ item: ClipboardItem) {
         let cap = configStore.config.capture
         guard cap.enabled, cap.enableScreenPins else { return }
-        guard item.kind == .text, !item.isMasked, let text = item.text, !text.isEmpty else {
+        guard item.kind == .text, !item.isMasked, let text = store.fullText(for: item), !text.isEmpty else {
             NSSound.beep()
             return
         }
@@ -851,6 +851,7 @@ final class ClipboardController {
         panel.contentView = nil
         panel.close()
         _panel = nil
+        MemoryReclaimer.scheduleRelief()
     }
 
     /// 系统内存压力触发时清理闲置剪贴板缓存。
@@ -905,7 +906,7 @@ final class ClipboardController {
               item.isProtected,
               let trigger = item.snippetTrigger,
               !trigger.isEmpty,
-              let rawText = item.text else { return }
+              let rawText = store.fullText(for: item) else { return }
 
         let expanded: String
         if cfg.enableSnippetVariables && ClipboardSnippetExpander.containsPlaceholders(rawText) {
@@ -993,19 +994,21 @@ final class ClipboardController {
            !item.isMasked,
            item.isProtected,
            configStore.config.clipboard.enableSnippetVariables,
-           let rawText = item.text,
+           let rawText = store.fullText(for: item),
            ClipboardSnippetExpander.containsPlaceholders(rawText) {
             let currentClipboard = pasteboard.string(forType: .string)
             let safeClipboard = (currentClipboard == rawText) ? nil : currentClipboard
             let expanded = ClipboardSnippetExpander.expand(rawText, clipboard: safeClipboard)
             if expanded != rawText {
                 effectiveItem.text = expanded
+                effectiveItem.textFile = nil
+                effectiveItem.textByteCount = nil
                 effectiveItem.extraFiles = [:]
             }
         }
 
         if let host {
-            guard effectiveItem.kind == .text, let text = effectiveItem.text else {
+            guard effectiveItem.kind == .text, let text = store.fullText(for: effectiveItem) else {
                 model.showFeedback(L("文件搜索框只能粘贴文字"))
                 return
             }
@@ -1192,7 +1195,7 @@ final class ClipboardController {
         var pendingProvider: LazyTIFFProvider?
         switch item.kind {
         case .text:
-            pbItem.setString(item.text ?? "", forType: .string)
+            pbItem.setString(store.fullText(for: item) ?? "", forType: .string)
             for (type, data) in store.extraData(for: item) {
                 pbItem.setData(data, forType: NSPasteboard.PasteboardType(type))
             }
@@ -1284,7 +1287,13 @@ final class ClipboardController {
         }
         model.onSendToDevice = { [weak self] item, targetDeviceID in
             guard let self else { return }
-            self.sync.sendHistoryItem(item, store: self.store, targetDeviceID: targetDeviceID)
+            var sendItem = item
+            if sendItem.kind == .text, sendItem.textFile != nil, let full = self.store.fullText(for: sendItem) {
+                sendItem.text = full
+                sendItem.textFile = nil
+                sendItem.textByteCount = nil
+            }
+            self.sync.sendHistoryItem(sendItem, store: self.store, targetDeviceID: targetDeviceID)
             if let targetDeviceID,
                let peer = self.sync.connectedPeers.first(where: { $0.deviceID == targetDeviceID }) {
                 self.model.showFeedback(L("已发送到 %@", peer.deviceName))
@@ -1310,7 +1319,7 @@ final class ClipboardController {
     // MARK: - 智能转换、二维码识别、压缩与扫码传手机
 
     private func applyTransform(_ item: ClipboardItem, kind: ClipboardTransformKind, pasteAfter: Bool) {
-        guard item.kind == .text, !item.isMasked, let text = item.text,
+        guard item.kind == .text, !item.isMasked, let text = store.fullText(for: item),
               let result = ClipboardTransforms.apply(kind, to: text) else {
             model.showFeedback(L("无法执行此转换"))
             return
@@ -1318,6 +1327,8 @@ final class ClipboardController {
         if pasteAfter {
             var transformed = item
             transformed.text = result
+            transformed.textFile = nil
+            transformed.textByteCount = nil
             transformed.extraFiles = [:]
             paste(transformed, usedIDs: [item.id], expandSnippets: false)
         } else {
@@ -1332,7 +1343,7 @@ final class ClipboardController {
     }
 
     private func replaceWithTransform(_ item: ClipboardItem, kind: ClipboardTransformKind) {
-        guard item.kind == .text, !item.isMasked, let text = item.text,
+        guard item.kind == .text, !item.isMasked, let text = store.fullText(for: item),
               let result = ClipboardTransforms.apply(kind, to: text) else {
             model.showFeedback(L("无法执行此转换"))
             return
@@ -1371,7 +1382,7 @@ final class ClipboardController {
             return
         }
         if item.kind == .text {
-            guard let text = item.text, !text.isEmpty else {
+            guard let text = store.fullText(for: item), !text.isEmpty else {
                 NSSound.beep()
                 return
             }
@@ -1551,7 +1562,7 @@ final class ClipboardController {
         guard var combined = items.first else { return }
         let sep = configStore.config.clipboard.batchSeparator.value
         let parts: [String] = items.compactMap { item in
-            if item.kind == .text { return item.text }
+            if item.kind == .text { return store.fullText(for: item) }
             if item.kind == .files, let urls = item.fileURLs, !urls.isEmpty {
                 return urls.map(\.path).joined(separator: sep)
             }
@@ -1568,6 +1579,8 @@ final class ClipboardController {
         }
         combined.kind = .text
         combined.text = parts.joined(separator: sep)
+        combined.textFile = nil
+        combined.textByteCount = nil
         combined.extraFiles = [:]
         paste(combined, usedIDs: items.map(\.id))
     }
@@ -1865,7 +1878,8 @@ final class ClipboardController {
                 item: item,
                 imageURL: self.store.imageURL(for: item),
                 cache: self.model.previews,
-                fileTextSnippet: snippet
+                fileTextSnippet: snippet,
+                fullText: item.kind == .text ? self.store.fullText(for: item) : nil
             )
         }
     }

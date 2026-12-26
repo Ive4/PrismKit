@@ -440,4 +440,14 @@ struct ChargingControlTests {
         )
         #expect(sleepReset == .resetToSystem)
     }
+
+    @Test func backupPollingCadenceMatchesSettingsVisibility() {
+        let visible = ChargingManager.backupPollingCadence(settingsVisible: true)
+        #expect(visible.interval == 5.0)
+        #expect(visible.tolerance == 1.0)
+
+        let hidden = ChargingManager.backupPollingCadence(settingsVisible: false)
+        #expect(hidden.interval == 60.0)
+        #expect(hidden.tolerance == 15.0)
+    }
 }

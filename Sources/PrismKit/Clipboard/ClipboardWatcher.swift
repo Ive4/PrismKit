@@ -20,10 +20,8 @@ final class ClipboardWatcher {
     private var lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
     private var onBattery = PowerSource.isOnBattery()
     private var paused: Bool { asleep || screenAsleep || screenLocked || sessionInactive }
-    private var observers: [NSObjectProtocol] = []
-    private var distributedObservers: [NSObjectProtocol] = []
-    private var powerObserver: NSObjectProtocol?
-    private var powerSourceObserver: PowerSourceObserver?
+    private var lifecycleToken: UUID?
+    private var registeredExternalPolling = false
     private var lastChangeCount: Int
     /// 本程序自己写进剪贴板时的计数，看到它就不再记录。
     private var ownChangeCount: Int?
@@ -70,21 +68,31 @@ final class ClipboardWatcher {
     deinit {
         timer?.invalidate()
         quickCheckWork?.cancel()
-        powerSourceObserver?.stop()
-        observers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
-        distributedObservers.forEach { DistributedNotificationCenter.default().removeObserver($0) }
-        if let powerObserver { NotificationCenter.default.removeObserver(powerObserver) }
+        if let token = lifecycleToken {
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    SystemLifecycleMonitor.shared.removeObserver(token)
+                }
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        SystemLifecycleMonitor.shared.removeObserver(token)
+                    }
+                }
+            }
+        }
+        if registeredExternalPolling {
+            CaptureClipboard.general.setExternalPasteboardPollingActive(false)
+        }
     }
 
     func start() {
         guard !running else { return }
         running = true
-        asleep = false
-        screenAsleep = false
-        screenLocked = false
-        sessionInactive = false
-        lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
-        onBattery = PowerSource.isOnBattery()
+        if pasteboard === NSPasteboard.general, !registeredExternalPolling {
+            registeredExternalPolling = true
+            CaptureClipboard.general.setExternalPasteboardPollingActive(true)
+        }
         lastChangeCount = pasteboard.changeCount
         installObservers()
         scheduleTimer()
@@ -100,15 +108,13 @@ final class ClipboardWatcher {
         timer = nil
         quickCheckWork?.cancel()
         quickCheckWork = nil
-        powerSourceObserver?.stop()
-        powerSourceObserver = nil
-        observers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
-        observers = []
-        distributedObservers.forEach { DistributedNotificationCenter.default().removeObserver($0) }
-        distributedObservers = []
-        if let powerObserver {
-            NotificationCenter.default.removeObserver(powerObserver)
-            self.powerObserver = nil
+        if let token = lifecycleToken {
+            lifecycleToken = nil
+            SystemLifecycleMonitor.shared.removeObserver(token)
+        }
+        if registeredExternalPolling {
+            registeredExternalPolling = false
+            CaptureClipboard.general.setExternalPasteboardPollingActive(false)
         }
     }
 
@@ -157,8 +163,7 @@ final class ClipboardWatcher {
         }
     }
 
-    private func handlePowerStateChange() {
-        let nowLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+    private func handlePowerStateChange(_ nowLowPower: Bool) {
         guard nowLowPower != lowPowerMode else { return }
         lowPowerMode = nowLowPower
         if running, !paused, timer != nil {
@@ -178,48 +183,43 @@ final class ClipboardWatcher {
         }
     }
 
+    private func handleLifecycleEvent(_ event: SystemLifecycleMonitor.Event) {
+        switch event {
+        case .willSleep:
+            setLifecycleFlag { $0.asleep = true }
+        case .didWake:
+            setLifecycleFlag { $0.asleep = false }
+        case .screensDidSleep:
+            setLifecycleFlag { $0.screenAsleep = true }
+        case .screensDidWake:
+            setLifecycleFlag { $0.screenAsleep = false }
+        case .sessionDidResignActive:
+            setLifecycleFlag { $0.sessionInactive = true }
+        case .sessionDidBecomeActive:
+            setLifecycleFlag { $0.sessionInactive = false }
+        case .screenLocked:
+            setLifecycleFlag { $0.screenLocked = true }
+        case .screenUnlocked:
+            setLifecycleFlag { $0.screenLocked = false }
+        case .lowPowerModeChanged(let enabled):
+            handlePowerStateChange(enabled)
+        case .powerSourceChanged(let battery):
+            handlePowerSourceChange(battery)
+        }
+    }
+
     private func installObservers() {
-        guard observers.isEmpty else { return }
-        let center = NSWorkspace.shared.notificationCenter
-        observers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.setLifecycleFlag { $0.asleep = true } }
-        })
-        observers.append(center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.setLifecycleFlag { $0.asleep = false } }
-        })
-        observers.append(center.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.setLifecycleFlag { $0.screenAsleep = true } }
-        })
-        observers.append(center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.setLifecycleFlag { $0.screenAsleep = false } }
-        })
-        observers.append(center.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.setLifecycleFlag { $0.sessionInactive = true } }
-        })
-        observers.append(center.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.setLifecycleFlag { $0.sessionInactive = false } }
-        })
-        let distributed = DistributedNotificationCenter.default()
-        distributedObservers.append(distributed.addObserver(
-            forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.setLifecycleFlag { $0.screenLocked = true } }
-        })
-        distributedObservers.append(distributed.addObserver(
-            forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.setLifecycleFlag { $0.screenLocked = false } }
-        })
-        powerObserver = NotificationCenter.default.addObserver(
-            forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.handlePowerStateChange() }
+        guard lifecycleToken == nil else { return }
+        let monitor = SystemLifecycleMonitor.shared
+        lifecycleToken = monitor.addObserver { [weak self] event in
+            self?.handleLifecycleEvent(event)
         }
-        if powerSourceObserver == nil {
-            powerSourceObserver = PowerSourceObserver { [weak self] battery in
-                MainActor.assumeIsolated { self?.handlePowerSourceChange(battery) }
-            }
-        }
+        asleep = monitor.asleep
+        screenAsleep = monitor.screenAsleep
+        screenLocked = monitor.screenLocked
+        sessionInactive = monitor.sessionInactive
+        lowPowerMode = monitor.lowPowerMode
+        onBattery = monitor.onBattery
     }
 
     /// 复制后立刻呼出面板或切换应用时，先收下这次复制，不等下一轮计时器。

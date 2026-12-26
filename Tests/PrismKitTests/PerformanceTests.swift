@@ -2174,4 +2174,21 @@ struct PerformanceTests {
         #expect(FanControlManager.classifyOsascriptFailure(stderr: "execution error: User canceled. (-128)") == .cancelled)
         #expect(FanControlManager.classifyOsascriptFailure(stderr: "launchctl failed: 5") == .installFailed)
     }
+
+    @Test func memoryProcessCandidateSelectionCapsAtConfiguredLimit() {
+        #expect(SystemDetailSampler.maxMemoryProcessCandidates == 96)
+
+        let overLimit = Array(0..<150)
+        let capped = SystemDetailSampler.selectMemoryProcessCandidates(overLimit)
+        #expect(capped.count == SystemDetailSampler.maxMemoryProcessCandidates)
+        #expect(Array(capped) == Array(0..<96))
+
+        let exact = Array(0..<96)
+        #expect(Array(SystemDetailSampler.selectMemoryProcessCandidates(exact)) == exact)
+
+        let underLimit = Array(0..<32)
+        #expect(Array(SystemDetailSampler.selectMemoryProcessCandidates(underLimit)) == underLimit)
+
+        #expect(SystemDetailSampler.selectMemoryProcessCandidates(overLimit, limit: -5).isEmpty)
+    }
 }

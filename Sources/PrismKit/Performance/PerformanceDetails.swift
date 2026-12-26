@@ -845,9 +845,21 @@ final class SystemDetailSampler {
     }
 
     private var previousCoreCounters: [CPUCounters]?
+    static let maxMemoryProcessCandidates = 96
+
+    static func selectMemoryProcessCandidates<T>(
+        _ sorted: [T],
+        limit: Int = maxMemoryProcessCandidates
+    ) -> ArraySlice<T> {
+        sorted.prefix(max(0, limit))
+    }
+
     private var previousProcessSamples: [ProcessIdentity: PreviousProcessSample] = [:]
     private var previousProcessSampleUptime: TimeInterval?
     private var pathCache: [ProcessIdentity: CachedProcessPath] = [:]
+    private var pids: [pid_t] = []
+    private var pathBuffer: [CChar] = []
+    private var liveIdentities: Set<ProcessIdentity> = []
 
     private var interfaceMetaCache: [String: InterfaceMeta] = [:]
     private var lastInterfaceMetaAt: TimeInterval = 0
@@ -958,6 +970,11 @@ final class SystemDetailSampler {
         if processMode == .none || processMode == .memoryOnly {
             previousProcessSamples.removeAll()
             previousProcessSampleUptime = nil
+        }
+        if processMode == .none {
+            pids.removeAll(keepingCapacity: false)
+            pathBuffer.removeAll(keepingCapacity: false)
+            liveIdentities.removeAll(keepingCapacity: false)
         }
     }
 
@@ -1579,7 +1596,10 @@ final class SystemDetailSampler {
         let estimatedCount = proc_listallpids(nil, 0)
         guard estimatedCount > 0 else { return ([], [], false) }
 
-        var pids = [pid_t](repeating: 0, count: Int(estimatedCount) + 64)
+        let requiredPIDCount = Int(estimatedCount) + 64
+        if pids.count < requiredPIDCount {
+            pids = [pid_t](repeating: 0, count: requiredPIDCount)
+        }
         let bufferBytes = Int32(pids.count * MemoryLayout<pid_t>.stride)
         let actualCount = pids.withUnsafeMutableBytes { raw in
             proc_listallpids(raw.baseAddress, bufferBytes)
@@ -1605,10 +1625,13 @@ final class SystemDetailSampler {
         if mode == .memoryOnly || canComputeCPU {
             candidates.reserveCapacity(min(count, 256))
         }
-        var liveIdentities: Set<ProcessIdentity> = []
+        liveIdentities.removeAll(keepingCapacity: true)
         liveIdentities.reserveCapacity(count)
 
-        var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        let maxPathLength = Int(MAXPATHLEN)
+        if pathBuffer.count < maxPathLength {
+            pathBuffer = [CChar](repeating: 0, count: maxPathLength)
+        }
 
         func resolveCachedPath(pid: pid_t, identity: ProcessIdentity) -> String? {
             if let cached = pathCache[identity] {
@@ -1618,6 +1641,7 @@ final class SystemDetailSampler {
                 proc_pidpath(pid, buf.baseAddress, UInt32(buf.count))
             }
             if len > 0 {
+                pathBuffer[min(Int(len), pathBuffer.count - 1)] = 0
                 let resolved = String(cString: pathBuffer)
                 pathCache[identity] = CachedProcessPath(
                     exePath: resolved,
@@ -1680,7 +1704,7 @@ final class SystemDetailSampler {
         var rawList: [ProcessAggregator.RawProcessSample] = []
         if mode == .memoryOnly {
             let sorted = candidates.sorted { $0.memoryBytes > $1.memoryBytes }
-            let selected = sorted.prefix(max(48, sorted.prefix(while: { $0.memoryBytes > 0 }).count))
+            let selected = Self.selectMemoryProcessCandidates(sorted)
             rawList.reserveCapacity(selected.count)
             for item in selected {
                 let exePath = runningApps[item.pid]?.bundlePath != nil

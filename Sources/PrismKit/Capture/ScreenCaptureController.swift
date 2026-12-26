@@ -765,6 +765,7 @@ final class ScreenCaptureController: NSObject {
     }
 
     private func tearDownPanels() {
+        let hadPanels = !panels.isEmpty
         hidePanels()
         for panel in panels {
             panel.onResignKey = nil
@@ -773,6 +774,9 @@ final class ScreenCaptureController: NSObject {
             panel.close()
         }
         panels.removeAll()
+        if hadPanels {
+            MemoryReclaimer.scheduleRelief()
+        }
     }
 
     func releaseIdleMemory() {

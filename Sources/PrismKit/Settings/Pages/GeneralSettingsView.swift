@@ -36,8 +36,7 @@ struct GeneralSettingsView: View {
                 Button(L("授权")) {
                     PermissionGuide.shared.start(missingPermissions, state: state)
                 }
-                .buttonStyle(.borderedProminent)
-                .nativeButtonHover()
+                .buttonStyle(.prism(.primary, size: .regular))
             }
         } content: {
             if state.accessibilityGranted && !state.eventTapRunning {
@@ -162,9 +161,9 @@ struct GeneralSettingsView: View {
                 SettingsRow(symbol: "doc.badge.gearshape", title: L("配置备份与迁移")) {
                     HStack(spacing: 8) {
                         Button(L("导出"), action: exportConfigBackup)
-                            .nativeButtonHover()
+                            .buttonStyle(.prism(.secondary, size: .small))
                         Button(L("导入"), action: importConfigBackup)
-                            .nativeButtonHover()
+                            .buttonStyle(.prism(.secondary, size: .small))
                     }
                 }
                 .settingsAnchor(.configBackup)
@@ -221,15 +220,16 @@ struct GeneralSettingsView: View {
             SettingsCard {
                 HStack {
                     Button(L("重启")) { AppState.relaunch() }
-                        .nativeButtonHover()
+                        .buttonStyle(.prism(.secondary, size: .regular))
                         .settingsAnchor(.relaunch)
                     Spacer()
                     Button(L("退出"), role: .destructive) { NSApp.terminate(nil) }
-                        .nativeButtonHover()
+                        .buttonStyle(.prism(.soft, size: .regular))
+                        .foregroundStyle(PrismColors.statusDangerText)
                         .settingsAnchor(.quitApp)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.horizontal, PrismSpacing.medium)
+                .padding(.vertical, PrismSpacing.small)
             }
         }
     }
@@ -314,15 +314,10 @@ private struct UpdateCardRow: View {
                     .controlSize(.small)
             } else if let release = updater.available {
                 Button(L("更新到 %@", release.version)) { UpdateWindowController.shared.show(activate: true) }
-                    .buttonStyle(.borderedProminent)
-                    .nativeButtonHover()
-                    .controlSize(.regular)
-                    .frame(minHeight: 28)
+                    .buttonStyle(.prism(.primary, size: .small))
             } else {
                 Button(L("检查更新")) { updater.check(manual: true) }
-                    .nativeButtonHover()
-                    .controlSize(.regular)
-                    .frame(minHeight: 28)
+                    .buttonStyle(.prism(.secondary, size: .small))
                     .disabled(updater.activity != .none)
             }
         }
@@ -409,10 +404,7 @@ private struct PermissionCardRow: View {
                 )
             } else {
                 Button(actionTitle, action: request)
-                    .buttonStyle(.borderedProminent)
-                    .nativeButtonHover()
-                    .controlSize(.regular)
-                    .frame(minHeight: 28)
+                    .buttonStyle(.prism(.primary, size: .small))
             }
         }
         .padding(.horizontal, 14)

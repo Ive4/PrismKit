@@ -9,6 +9,7 @@ final class DownloadWorkbenchWindowController: NSObject, NSWindowDelegate {
     static let windowID = NSUserInterfaceItemIdentifier("PrismKitDownloadWorkbench")
     static let selectTaskNotification = Notification.Name("PrismKitDownloadSelectTask")
     static let openNewDownloadNotification = Notification.Name("PrismKitDownloadOpenNew")
+    static let openTorrentsNotification = Notification.Name("PrismKitDownloadOpenTorrents")
     static let focusSearchNotification = Notification.Name("PrismKitDownloadFocusSearch")
     static let selectGroupNotification = Notification.Name("PrismKitDownloadSelectGroup")
     static let closeInspectorNotification = Notification.Name("PrismKitDownloadCloseInspector")
@@ -29,6 +30,7 @@ final class DownloadWorkbenchWindowController: NSObject, NSWindowDelegate {
         selectedTaskID: UUID? = nil,
         openNewDownload: Bool = false,
         initialURLs: [String] = [],
+        torrentFiles: [URL] = [],
         at pointer: CGPoint = NSEvent.mouseLocation
     ) {
         let controller = DownloadWorkbenchController.shared
@@ -50,6 +52,7 @@ final class DownloadWorkbenchWindowController: NSObject, NSWindowDelegate {
             created.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
             created.titlebarAppearsTransparent = true
             created.titleVisibility = .hidden
+            created.backgroundColor = NSColor(PrismColors.surfaceBase)
             created.minSize = NSSize(width: 880, height: 560)
             center = !created.setFrameUsingName("DownloadWorkbenchWindow")
             if center {
@@ -75,6 +78,11 @@ final class DownloadWorkbenchWindowController: NSObject, NSWindowDelegate {
         if openNewDownload || !initialURLs.isEmpty {
             DispatchQueue.main.async {
                 NotificationCenter.default.post(name: Self.openNewDownloadNotification, object: initialURLs)
+            }
+        }
+        if !torrentFiles.isEmpty {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: Self.openTorrentsNotification, object: torrentFiles)
             }
         }
     }
@@ -123,10 +131,18 @@ final class DownloadWorkbenchWindowController: NSObject, NSWindowDelegate {
             case "3":
                 NotificationCenter.default.post(name: Self.selectGroupNotification, object: DownloadSidebarGroup.completed)
                 return nil
+            case "4":
+                NotificationCenter.default.post(name: Self.selectGroupNotification, object: DownloadSidebarGroup.failed)
+                return nil
             default:
                 return event
             }
         }
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === window else { return }
+        DownloadWorkbenchController.shared.checkClipboardOnAppActivate()
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -139,5 +155,6 @@ final class DownloadWorkbenchWindowController: NSObject, NSWindowDelegate {
         window?.delegate = nil
         window?.contentViewController = nil
         window = nil
+        MemoryReclaimer.scheduleRelief()
     }
 }

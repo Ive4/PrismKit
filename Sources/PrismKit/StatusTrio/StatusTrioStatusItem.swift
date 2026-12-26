@@ -161,7 +161,6 @@ final class StatusTrioStatusItem: NSObject, NSMenuDelegate {
     private let configStore: ConfigStore
     private let activeMenus: ActiveMenuTracker?
     private let openSettings: (SettingsTab?) -> Void
-    private let service = StatusTrioService.shared
 
     private var item: NSStatusItem?
     private let interactionView = StatusTrioInteractionView()
@@ -171,6 +170,7 @@ final class StatusTrioStatusItem: NSObject, NSMenuDelegate {
     private var scrollAccumulator = StatusTrioScrollAccumulator()
     private var lastRenderKey: RenderKey?
     private var subscriptions: Set<AnyCancellable> = []
+    private var serviceSubscription: AnyCancellable?
     private var screenObserver: NSObjectProtocol?
 
     init(
@@ -258,19 +258,6 @@ final class StatusTrioStatusItem: NSObject, NSMenuDelegate {
             }
             .store(in: &subscriptions)
 
-        Publishers.MergeMany([
-            service.$audio.map { _ in () }.eraseToAnyPublisher(),
-            service.$network.map { _ in () }.eraseToAnyPublisher(),
-            service.$battery.map { _ in () }.eraseToAnyPublisher(),
-            service.$hasBattery.map { _ in () }.eraseToAnyPublisher(),
-            service.$chargingState.map { _ in () }.eraseToAnyPublisher(),
-        ])
-        .receive(on: DispatchQueue.main)
-        .sink { [weak self] in
-            self?.renderIconIfNeeded(force: false)
-        }
-        .store(in: &subscriptions)
-
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil,
@@ -279,6 +266,26 @@ final class StatusTrioStatusItem: NSObject, NSMenuDelegate {
             Task { @MainActor [weak self] in
                 self?.renderIconIfNeeded(force: true)
             }
+        }
+    }
+
+    private func syncServiceSubscription() {
+        if shouldShowStandaloneItem {
+            guard serviceSubscription == nil else { return }
+            let service = StatusTrioService.shared
+            serviceSubscription = Publishers.MergeMany([
+                service.$audio.map { _ in () }.eraseToAnyPublisher(),
+                service.$network.map { _ in () }.eraseToAnyPublisher(),
+                service.$battery.map { _ in () }.eraseToAnyPublisher(),
+                service.$hasBattery.map { _ in () }.eraseToAnyPublisher(),
+                service.$chargingState.map { _ in () }.eraseToAnyPublisher(),
+            ])
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in
+                self?.renderIconIfNeeded(force: false)
+            }
+        } else {
+            serviceSubscription = nil
         }
     }
 
@@ -291,7 +298,12 @@ final class StatusTrioStatusItem: NSObject, NSMenuDelegate {
     }
 
     private func syncEnabledState() {
-        service.apply(enabled: serviceShouldRun)
+        if serviceShouldRun {
+            StatusTrioService.shared.apply(enabled: true)
+        } else if StatusTrioService.isInstantiated {
+            StatusTrioService.shared.apply(enabled: false)
+        }
+        syncServiceSubscription()
         if !config.showsPopoverOnClick {
             popover?.close(animated: false)
         }
@@ -308,7 +320,7 @@ final class StatusTrioStatusItem: NSObject, NSMenuDelegate {
         let initialSize = StatusTrioIconRenderer.iconSize(
             style: config.iconStyle,
             size: config.iconSize,
-            hasBattery: service.hasBattery
+            hasBattery: StatusTrioService.shared.hasBattery
         )
         let created = NSStatusBar.system.statusItem(withLength: ceil(initialSize.width) + 4)
         item = created
@@ -341,7 +353,7 @@ final class StatusTrioStatusItem: NSObject, NSMenuDelegate {
 
     private func renderIconIfNeeded(force: Bool) {
         guard shouldShowStandaloneItem, let item, let button = item.button else { return }
-        let iconState = service.iconState(config: config)
+        let iconState = StatusTrioService.shared.iconState(config: config)
         let tint = currentTint(for: button)
         let scale = StatusTrioIconRenderer.backingScale()
         let key = RenderKey(state: iconState, tint: tint, scale: max(1, Int(scale.rounded())))
@@ -370,6 +382,7 @@ final class StatusTrioStatusItem: NSObject, NSMenuDelegate {
     }
 
     private func syncAccessibility(button: NSStatusBarButton, iconState: StatusTrioIconState) {
+        let service = StatusTrioService.shared
         button.setAccessibilityLabel(L("状态三合一"))
         let netText: String = switch iconState.connectionKind {
         case .wifi:
@@ -398,6 +411,7 @@ final class StatusTrioStatusItem: NSObject, NSMenuDelegate {
     }
 
     private func buildTooltip() -> String {
+        let service = StatusTrioService.shared
         var lines: [String] = [L("状态三合一")]
         let audio = service.audio
         let volPercent = Int((audio.outputVolume * 100).rounded())
@@ -512,6 +526,7 @@ final class StatusTrioStatusItem: NSObject, NSMenuDelegate {
     // MARK: - Context Menu
 
     private func showContextMenu(from button: NSStatusBarButton) {
+        let service = StatusTrioService.shared
         popover?.close(animated: true)
 
         let menu = NSMenu()
@@ -571,8 +586,8 @@ final class StatusTrioStatusItem: NSObject, NSMenuDelegate {
     }
 
     @objc private func menuToggleOutputMute() { toggleMuteWithHUD() }
-    @objc private func menuToggleWiFi() { service.networkController.toggleWiFiPower() }
-    @objc private func menuRefreshAll() { service.refreshAll(includeBluetooth: true) }
+    @objc private func menuToggleWiFi() { StatusTrioService.shared.networkController.toggleWiFiPower() }
+    @objc private func menuRefreshAll() { StatusTrioService.shared.refreshAll(includeBluetooth: true) }
     @objc private func menuOpenSystemWiFi() { StatusTrioNetworkController.openWiFiSystemSettings() }
     @objc private func menuOpenSystemBluetooth() { StatusTrioBluetoothController.openBluetoothSystemSettings() }
     @objc private func menuOpenSystemSound() {

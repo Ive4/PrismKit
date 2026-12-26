@@ -69,10 +69,7 @@ struct ArchiveSettingsPageView: View {
                     Button(L("打开")) {
                         ArchiveWindowController.shared.show()
                     }
-                    .buttonStyle(.borderedProminent)
-                    .nativeButtonHover()
-                    .controlSize(.regular)
-                    .frame(minHeight: 28)
+                    .buttonStyle(.prism(.primary, size: .small))
                 }
 
                 SettingsCardDivider()
@@ -115,18 +112,13 @@ struct ArchiveSettingsPageView: View {
                             Button(L("安装 7zz")) {
                                 Task { await controller.installOfficialEngine() }
                             }
-                            .buttonStyle(.borderedProminent)
-                            .nativeButtonHover()
-                            .controlSize(.regular)
-                            .frame(minHeight: 28)
+                            .buttonStyle(.prism(.primary, size: .small))
                         }
 
                         Button(L("重新检测")) {
                             Task { await controller.refreshEngineAvailability() }
                         }
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
+                        .buttonStyle(.prism(.secondary, size: .small))
                     }
                 }
                 .settingsAnchor(.archiveEngine)
@@ -145,16 +137,12 @@ struct ArchiveSettingsPageView: View {
                                 config.customEnginePath = ""
                                 Task { await controller.refreshEngineAvailability() }
                             }
-                            .nativeButtonHover()
-                            .controlSize(.regular)
-                            .frame(minHeight: 28)
+                            .buttonStyle(.prism(.secondary, size: .small))
                         }
                         Button(L("选择")) {
                             chooseEngineBinary()
                         }
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
+                        .buttonStyle(.prism(.secondary, size: .small))
                     }
                 }
             }
@@ -199,9 +187,7 @@ struct ArchiveSettingsPageView: View {
                         Button(L("选择")) {
                             chooseCustomExtractDirectory()
                         }
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
+                        .buttonStyle(.prism(.secondary, size: .small))
                     }
                 }
 
@@ -272,10 +258,7 @@ struct ArchiveSettingsPageView: View {
                         } label: {
                             Text(integration.status.isFullyAssociated ? L("重新应用") : L("一键设为默认"))
                         }
-                        .buttonStyle(.borderedProminent)
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
+                        .buttonStyle(.prism(.primary, size: .small))
                         .disabled(integration.isApplyingStandard)
                     }
                 }
@@ -313,10 +296,7 @@ struct ArchiveSettingsPageView: View {
                             } label: {
                                 Text(integration.status.isDiskImagesFullyAssociated ? L("重新应用") : L("设为默认"))
                             }
-                            .buttonStyle(.bordered)
-                            .nativeButtonHover()
-                            .controlSize(.regular)
-                            .frame(minHeight: 28)
+                            .buttonStyle(.prism(.secondary, size: .small))
                             .disabled(integration.isApplyingDiskImages)
                         }
                         Toggle("", isOn: Binding(
@@ -358,9 +338,7 @@ struct ArchiveSettingsPageView: View {
                             ArchiveSystemIntegration.openFinderExtensionSettings()
                             integration.refresh()
                         }
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
+                        .buttonStyle(.prism(.secondary, size: .small))
                     }
                 }
 

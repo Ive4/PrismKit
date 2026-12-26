@@ -120,27 +120,15 @@ private struct StatusTrioContentHeightKey: PreferenceKey {
 private typealias TrioPalette = PrismPopoverPalette
 
 private struct TrioCardModifier: ViewModifier {
-    var cornerRadius: CGFloat = 14
-    @Environment(\.colorScheme) private var colorScheme
+    var cornerRadius: CGFloat = PrismRadius.lg
 
     func body(content: Content) -> some View {
-        let isDark = colorScheme == .dark
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         content
-            .background(shape.fill(Color.white.opacity(isDark ? 0.08 : 0.48)))
+            .background(shape.fill(PrismColors.surfaceCard))
             .overlay(
-                shape.strokeBorder(
-                    LinearGradient(
-                        colors: [
-                            Color.white.opacity(isDark ? 0.22 : 0.75),
-                            Color.white.opacity(isDark ? 0.05 : 0.16),
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
-                    lineWidth: 0.75
-                )
-                .allowsHitTesting(false)
+                shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                    .allowsHitTesting(false)
             )
     }
 }
@@ -173,12 +161,9 @@ struct StatusTrioPopoverView: View {
                 VStack(spacing: 10) {
                     headerBar
 
-                    LinearGradient(
-                        colors: [.clear, palette.dividerColor, .clear],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                    .frame(height: 0.75)
+                    Rectangle()
+                        .fill(palette.dividerColor)
+                        .frame(height: 0.5)
 
                     if renderedSections.isEmpty {
                         emptyCard
@@ -209,7 +194,7 @@ struct StatusTrioPopoverView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 11))
-                        .foregroundStyle(palette.secondaryText)
+                        .foregroundStyle(PrismColors.statusSafeText)
                     Text(notice)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(palette.primaryText)
@@ -218,7 +203,13 @@ struct StatusTrioPopoverView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
-                .modifier(PrismGlassSurfaceModifier(shape: Capsule(), tint: palette.toastTint, interactive: false))
+                .background(Capsule(style: .continuous).fill(PrismColors.surfaceRaised))
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(PrismColors.borderStrong, lineWidth: 1)
+                        .allowsHitTesting(false)
+                )
+                .shadow(color: Color.black.opacity(0.08), radius: 8, y: 3)
                 .padding(.horizontal, 14)
                 .padding(.bottom, 10)
                 .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
@@ -227,6 +218,7 @@ struct StatusTrioPopoverView: View {
         .foregroundStyle(palette.primaryText)
         .frame(width: Self.panelWidth)
         .frame(maxHeight: .infinity, alignment: .top)
+        .background(PrismColors.surfaceBase)
         .opacity(reduceMotion || model.isPresented ? 1 : 0)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: model.actionNotice)
     }
@@ -235,14 +227,10 @@ struct StatusTrioPopoverView: View {
 
     private var headerBar: some View {
         HStack(spacing: 8) {
-            ZStack {
-                Circle()
-                    .fill(Color.accentColor.opacity(0.16))
-                    .frame(width: 28, height: 28)
-                Image(systemName: "switch.2")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
-            }
+            Image(systemName: "switch.2")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(PrismColors.textPrimary)
+                .frame(width: 24, height: 24)
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(L("状态三合一"))
@@ -273,13 +261,9 @@ struct StatusTrioPopoverView: View {
     private func headerButton(symbol: String, help: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(palette.primaryText)
-                .frame(width: 28, height: 28)
-                .contentShape(Circle())
-                .modifier(PrismGlassSurfaceModifier(shape: Circle(), tint: palette.controlGlassTint, interactive: true))
+                .font(.system(size: 12, weight: .semibold))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.prism(.secondary, size: .small, width: .square))
         .help(help)
         .accessibilityLabel(help)
     }
@@ -296,9 +280,7 @@ struct StatusTrioPopoverView: View {
                 onDismiss()
                 onOpenSettings(.statusTrio)
             }
-            .buttonStyle(.borderedProminent)
-            .nativeButtonHover()
-            .controlSize(.small)
+            .buttonStyle(.prism(.primary, size: .small))
         }
         .frame(maxWidth: .infinity)
         .padding(16)
@@ -332,7 +314,7 @@ struct StatusTrioPopoverView: View {
             HStack(spacing: 8) {
                 Image(systemName: symbol)
                     .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(audio.isOutputMuted ? Color.orange : Color.accentColor)
+                    .foregroundStyle(audio.isOutputMuted ? PrismColors.statusCheckText : PrismColors.textPrimary)
                     .frame(width: 16)
                 Text(L("音频"))
                     .font(.system(size: 12.5, weight: .semibold))
@@ -341,12 +323,11 @@ struct StatusTrioPopoverView: View {
                     _ = service.audioController.toggleOutputMute()
                 } label: {
                     Text(audio.isOutputMuted ? L("已静音") : "\(volPct)%")
-                        .font(.system(size: 11, weight: .medium))
-                        .monospacedDigit()
-                        .foregroundStyle(audio.isOutputMuted ? Color.orange : palette.secondaryText)
+                        .font(PrismTypography.numbers(11, weight: .medium))
+                        .foregroundStyle(audio.isOutputMuted ? PrismColors.statusCheckText : palette.secondaryText)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .background(palette.subTileFill, in: Capsule())
+                        .background(audio.isOutputMuted ? PrismColors.statusCheckFill : palette.subTileFill, in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .help(audio.isOutputMuted ? L("取消静音") : L("静音输出"))
@@ -358,7 +339,7 @@ struct StatusTrioPopoverView: View {
                 } label: {
                     Image(systemName: symbol)
                         .font(.system(size: 12))
-                        .foregroundStyle(audio.isOutputMuted ? Color.orange : palette.secondaryText)
+                        .foregroundStyle(audio.isOutputMuted ? PrismColors.statusCheckText : palette.secondaryText)
                         .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
@@ -371,6 +352,7 @@ struct StatusTrioPopoverView: View {
                     ),
                     in: 0...1
                 )
+                .tint(PrismColors.actionPrimary)
                 .disabled(!audio.canAdjustVolume)
                 .controlSize(.small)
             }
@@ -389,7 +371,7 @@ struct StatusTrioPopoverView: View {
                     HStack(spacing: 7) {
                         Image(systemName: audio.defaultOutput?.category.symbol ?? "speaker.wave.2")
                             .font(.system(size: 11.5))
-                            .foregroundStyle(audio.isBluetoothOutputActive ? Color.blue : palette.secondaryText)
+                            .foregroundStyle(audio.isBluetoothOutputActive ? PrismColors.statusInfoText : palette.secondaryText)
                             .frame(width: 15)
                         Text(audio.defaultOutput?.name ?? L("无可用输出设备"))
                             .font(.system(size: 11.5, weight: .medium))
@@ -406,7 +388,7 @@ struct StatusTrioPopoverView: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
                     .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
                             .fill(hovering ? palette.rowHoverFill : palette.subTileFill)
                     )
                     .contentShape(Rectangle())
@@ -421,7 +403,7 @@ struct StatusTrioPopoverView: View {
                             symbol: device.category.symbol,
                             name: device.name,
                             selected: device.isDefault,
-                            accent: device.isBluetooth ? .blue : .accentColor
+                            accent: device.isBluetooth ? PrismColors.statusInfoText : PrismColors.textPrimary
                         ) {
                             _ = service.audioController.setDefaultOutputDevice(uid: device.id)
                         }
@@ -437,9 +419,9 @@ struct StatusTrioPopoverView: View {
                 } label: {
                     Image(systemName: audio.isInputMuted ? "mic.slash.fill" : "mic.fill")
                         .font(.system(size: 11))
-                        .foregroundStyle(audio.isInputMuted ? Color.orange : palette.secondaryText)
+                        .foregroundStyle(audio.isInputMuted ? PrismColors.statusCheckText : palette.secondaryText)
                         .frame(width: 24, height: 24)
-                        .background(palette.subTileFill, in: Circle())
+                        .background(audio.isInputMuted ? PrismColors.statusCheckFill : palette.subTileFill, in: Circle())
                 }
                 .buttonStyle(.plain)
                 .disabled(audio.defaultInput == nil)
@@ -452,12 +434,12 @@ struct StatusTrioPopoverView: View {
                         HStack(spacing: 6) {
                             Text(audio.defaultInput?.name ?? L("无可用麦克风"))
                                 .font(.system(size: 11))
-                                .foregroundStyle(audio.isInputMuted ? Color.orange : palette.secondaryText)
+                                .foregroundStyle(audio.isInputMuted ? PrismColors.statusCheckText : palette.secondaryText)
                                 .lineLimit(1)
                             Spacer(minLength: 4)
                             Text(audio.isInputMuted ? L("已闭麦") : L("输入"))
                                 .font(.system(size: 10))
-                                .foregroundStyle(audio.isInputMuted ? Color.orange : palette.tertiaryText)
+                                .foregroundStyle(audio.isInputMuted ? PrismColors.statusCheckText : palette.tertiaryText)
                             Image(systemName: model.audioInputsExpanded ? "chevron.up" : "chevron.down")
                                 .font(.system(size: 9, weight: .semibold))
                                 .foregroundStyle(palette.secondaryText)
@@ -465,7 +447,7 @@ struct StatusTrioPopoverView: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)
                         .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
                                 .fill(hovering ? palette.rowHoverFill : Color.clear)
                         )
                         .contentShape(Rectangle())
@@ -481,7 +463,7 @@ struct StatusTrioPopoverView: View {
                             symbol: "mic.fill",
                             name: device.name,
                             selected: device.isDefault,
-                            accent: .accentColor
+                            accent: PrismColors.textPrimary
                         ) {
                             _ = service.audioController.setDefaultInputDevice(uid: device.id)
                         }
@@ -552,6 +534,7 @@ struct StatusTrioPopoverView: View {
                     ))
                     .labelsHidden()
                     .toggleStyle(.switch)
+                    .tint(PrismColors.actionPrimary)
                     .controlSize(.small)
                     .disabled(net.isTogglingPower)
                     .accessibilityLabel(L("Wi-Fi 开关"))
@@ -613,7 +596,7 @@ struct StatusTrioPopoverView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "location.fill")
                             .font(.system(size: 10.5))
-                            .foregroundStyle(.blue)
+                            .foregroundStyle(PrismColors.statusInfoText)
                         Text(net.locationStatus == .notDetermined
                              ? L("授权定位以显示 Wi-Fi 名称")
                              : L("在系统设置中开启定位以显示 Wi-Fi 名称"))
@@ -627,7 +610,11 @@ struct StatusTrioPopoverView: View {
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
-                    .background(Color.blue.opacity(colorScheme == .dark ? 0.16 : 0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .background(PrismColors.statusInfoFill, in: RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+                            .strokeBorder(PrismColors.statusInfoText.opacity(0.22), lineWidth: 0.5)
+                    )
                 }
                 .buttonStyle(.plain)
             }
@@ -695,7 +682,7 @@ struct StatusTrioPopoverView: View {
             if let err = net.lastError, !err.isEmpty {
                 Text(err)
                     .font(.system(size: 10.5))
-                    .foregroundStyle(.red)
+                    .foregroundStyle(PrismColors.statusDangerText)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
@@ -705,7 +692,7 @@ struct StatusTrioPopoverView: View {
                     onDismiss()
                     StatusTrioNetworkController.openWiFiSystemSettings()
                 }
-                .buttonStyle(.link)
+                .buttonStyle(HoverLinkStyle(color: PrismColors.textSecondary))
                 .font(.system(size: 10.5))
             }
         }
@@ -752,7 +739,7 @@ struct StatusTrioPopoverView: View {
                                     } else if item.isCurrent {
                                         Image(systemName: "checkmark")
                                             .font(.system(size: 10, weight: .semibold))
-                                            .foregroundStyle(Color.accentColor)
+                                            .foregroundStyle(PrismColors.textPrimary)
                                     }
                                 }
                                 .padding(.horizontal, 8)
@@ -777,22 +764,18 @@ struct StatusTrioPopoverView: View {
                                     Button(L("连接")) {
                                         submitPasswordConnect(for: item)
                                     }
-                                    .buttonStyle(.borderedProminent)
-                                    .nativeButtonHover()
-                                    .controlSize(.small)
+                                    .buttonStyle(.prism(.primary, size: .small))
                                     .disabled(model.passwordInput.isEmpty || net.connectingNetworkID != nil)
 
                                     Button(L("取消")) {
                                         model.cancelPasswordPrompt()
                                     }
-                                    .buttonStyle(.bordered)
-                                    .nativeButtonHover()
-                                    .controlSize(.small)
+                                    .buttonStyle(.prism(.secondary, size: .small))
                                 }
                                 if let pwErr = model.passwordError {
                                     Text(pwErr)
                                         .font(.system(size: 10.5))
-                                        .foregroundStyle(.red)
+                                        .foregroundStyle(PrismColors.statusDangerText)
                                 }
                             }
                             .padding(.horizontal, 8)
@@ -851,9 +834,9 @@ struct StatusTrioPopoverView: View {
 
     private func wifiCardColor(for kind: StatusTrioConnectionKind) -> Color {
         switch kind {
-        case .wifi: .blue
-        case .ethernet: .green
-        case .wifiOff, .disconnected: .secondary
+        case .wifi: PrismColors.statusInfoText
+        case .ethernet: PrismColors.statusSafeText
+        case .wifiOff, .disconnected: PrismColors.textSecondary
         }
     }
 
@@ -900,7 +883,7 @@ struct StatusTrioPopoverView: View {
             HStack(spacing: 8) {
                 Image(systemName: "dot.radiowaves.left.and.right")
                     .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(bt.isPoweredOn ? Color.blue : Color.secondary)
+                    .foregroundStyle(bt.isPoweredOn ? PrismColors.statusInfoText : PrismColors.textSecondary)
                     .frame(width: 16)
                 Text(L("蓝牙"))
                     .font(.system(size: 12.5, weight: .semibold))
@@ -915,7 +898,7 @@ struct StatusTrioPopoverView: View {
                     onDismiss()
                     StatusTrioBluetoothController.openBluetoothSystemSettings()
                 }
-                .buttonStyle(.link)
+                .buttonStyle(HoverLinkStyle(color: PrismColors.textSecondary))
                 .font(.system(size: 10.5))
             }
 
@@ -955,7 +938,7 @@ struct StatusTrioPopoverView: View {
             if let err = bt.lastError, !err.isEmpty {
                 Text(err)
                     .font(.system(size: 10.5))
-                    .foregroundStyle(.red)
+                    .foregroundStyle(PrismColors.statusDangerText)
             }
         }
         .padding(11)
@@ -966,7 +949,7 @@ struct StatusTrioPopoverView: View {
         HStack(spacing: 7) {
             Image(systemName: device.kind.symbol)
                 .font(.system(size: 11.5))
-                .foregroundStyle(device.isConnected ? Color.blue : palette.secondaryText)
+                .foregroundStyle(device.isConnected ? PrismColors.statusInfoText : palette.secondaryText)
                 .frame(width: 16)
 
             VStack(alignment: .leading, spacing: 1) {
@@ -977,9 +960,8 @@ struct StatusTrioPopoverView: View {
                 if let batteryText = bluetoothBatteryLabel(device.battery) {
                     let low = (device.battery?.primaryPercent ?? 100) <= 20
                     Text(batteryText)
-                        .font(.system(size: 10))
-                        .monospacedDigit()
-                        .foregroundStyle(low ? Color.red : palette.secondaryText)
+                        .font(PrismTypography.numbers(10, weight: .regular))
+                        .foregroundStyle(low ? PrismColors.statusDangerText : palette.secondaryText)
                         .lineLimit(1)
                 }
             }
@@ -989,23 +971,14 @@ struct StatusTrioPopoverView: View {
             Button {
                 service.bluetoothController.toggleConnection(deviceID: device.id)
             } label: {
-                Group {
-                    if busy {
-                        ProgressView()
-                            .controlSize(.mini)
-                    } else {
-                        Text(device.isConnected ? L("断开") : L("连接"))
-                            .font(.system(size: 10.5, weight: .medium))
-                    }
+                if busy {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Text(device.isConnected ? L("断开") : L("连接"))
                 }
-                .foregroundStyle(device.isConnected ? palette.primaryText : Color.accentColor)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 3.5)
-                .background(
-                    Capsule().fill(device.isConnected ? palette.subTileFill : Color.accentColor.opacity(0.14))
-                )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.prism(device.isConnected ? .secondary : .primary, size: .small))
             .disabled(busy)
         }
         .padding(.horizontal, 6)
@@ -1048,8 +1021,7 @@ struct StatusTrioPopoverView: View {
                     .font(.system(size: 12.5, weight: .semibold))
                 Spacer()
                 Text("\(battery.percent)%")
-                    .font(.system(size: 15, weight: .semibold))
-                    .monospacedDigit()
+                    .font(PrismTypography.numbers(15, weight: .semibold))
                     .foregroundStyle(palette.primaryText)
             }
 
@@ -1057,7 +1029,7 @@ struct StatusTrioPopoverView: View {
                 let fraction = CGFloat(min(100, max(0, battery.percent))) / 100.0
                 ZStack(alignment: .leading) {
                     Capsule()
-                        .fill(palette.trackFill)
+                        .fill(PrismColors.Chart.track)
                     if fraction > 0 {
                         Capsule()
                             .fill(tint)
@@ -1082,20 +1054,20 @@ struct StatusTrioPopoverView: View {
                     metaChip(L("%ld 次循环", cycles))
                 }
                 if battery.isLowPowerMode {
-                    metaChip(L("低电量模式"), tint: .yellow)
+                    metaChip(L("低电量模式"), tint: PrismColors.statusCheckText, fill: PrismColors.statusCheckFill)
                 }
                 Spacer(minLength: 0)
                 Button(L("电池")) {
                     onDismiss()
                     StatusTrioBatteryController.openBatterySystemSettings()
                 }
-                .buttonStyle(.link)
+                .buttonStyle(HoverLinkStyle(color: PrismColors.textSecondary))
                 .font(.system(size: 10.5))
             }
 
             Rectangle()
                 .fill(palette.dividerColor)
-                .frame(height: 0.75)
+                .frame(height: 0.5)
 
             ChargingQuickControlStrip(
                 configStore: configStore,
@@ -1117,45 +1089,44 @@ struct StatusTrioPopoverView: View {
         for battery: BatteryDetails,
         chargingState: StatusTrioChargingVisualState
     ) -> (tint: Color, symbol: String) {
-        let ecoOr: (Color) -> Color = { battery.isLowPowerMode ? .yellow : $0 }
+        let ecoOr: (Color) -> Color = { battery.isLowPowerMode ? PrismColors.statusCheckText : $0 }
         switch chargingState {
         case .heatPaused, .heatWarning:
-            return (.red, "thermometer.sun.fill")
+            return (PrismColors.statusDangerText, "thermometer.sun.fill")
         case .dischargingToLimit:
-            return (.orange, "arrow.down.circle.fill")
+            return (PrismColors.statusCheckText, "arrow.down.circle.fill")
         case .toppingUp:
-            return (ecoOr(.green), "battery.100percent.bolt")
+            return (ecoOr(PrismColors.statusSafeText), "battery.100percent.bolt")
         case .holdingAtLimit:
-            return (ecoOr(.teal), "powerplug.fill")
+            return (ecoOr(PrismColors.statusSafeText), "powerplug.fill")
         case .sailingHolding:
-            return (ecoOr(.cyan), "powerplug.fill")
+            return (ecoOr(PrismColors.statusInfoText), "powerplug.fill")
         case .chargingToLimit, .sailingCharging:
-            return (ecoOr(.green), "battery.100percent.bolt")
+            return (ecoOr(PrismColors.statusSafeText), "battery.100percent.bolt")
         case .system:
             if battery.isCharging {
-                return (ecoOr(.green), "battery.100percent.bolt")
+                return (ecoOr(PrismColors.statusSafeText), "battery.100percent.bolt")
             }
             if battery.externalConnected {
-                return (ecoOr(.mint), "powerplug.fill")
+                return (ecoOr(PrismColors.statusSafeText), "powerplug.fill")
             }
             if battery.isLowPowerMode {
-                return (battery.percent <= 10 ? .red : .yellow, battery.percent <= 10 ? "battery.0" : "leaf.fill")
+                return (battery.percent <= 10 ? PrismColors.statusDangerText : PrismColors.statusCheckText, battery.percent <= 10 ? "battery.0" : "leaf.fill")
             }
             if battery.percent <= 20 {
-                return (.red, "battery.25")
+                return (PrismColors.statusDangerText, "battery.25")
             }
-            return (.accentColor, "battery.100percent")
+            return (PrismColors.textPrimary, "battery.100percent")
         }
     }
 
-    private func metaChip(_ text: String, tint: Color? = nil) -> some View {
+    private func metaChip(_ text: String, tint: Color? = nil, fill: Color? = nil) -> some View {
         Text(text)
-            .font(.system(size: 10))
-            .monospacedDigit()
+            .font(PrismTypography.numbers(10, weight: .regular))
             .foregroundStyle(tint ?? palette.secondaryText)
             .padding(.horizontal, 6)
             .padding(.vertical, 2.5)
-            .background((tint?.opacity(0.14) ?? palette.subTileFill), in: Capsule())
+            .background(fill ?? (tint?.opacity(0.14) ?? palette.subTileFill), in: Capsule())
     }
 }
 
@@ -1166,7 +1137,7 @@ private struct SignalBarsBadge: View {
         HStack(alignment: .bottom, spacing: 1.5) {
             ForEach(1...3, id: \.self) { level in
                 RoundedRectangle(cornerRadius: 1, style: .continuous)
-                    .fill(level <= bars ? Color.primary.opacity(0.85) : Color.primary.opacity(0.22))
+                    .fill(level <= bars ? PrismColors.textPrimary : PrismColors.borderStrong)
                     .frame(width: 2.5, height: CGFloat(level) * 3.0 + 2.0)
             }
         }

@@ -369,14 +369,33 @@ final class Updater: ObservableObject, @unchecked Sendable {
         onSnapshot: (@Sendable (SharedDownloadBadgeSnapshot?) -> Void)? = nil
     ) async throws -> (file: URL, status: Int) {
         let resolvedURL = try await preflightHeadRedirectCheck(url: url, session: session)
+        let taskID = UUID()
+        let displayTitle = url.lastPathComponent.isEmpty ? "PrismKit Update" : url.lastPathComponent
+        let destPlaceholder = directory.appendingPathComponent("\(taskID.uuidString).dmg")
+        let shouldTrackInWorkbench = (engine === DownloadEngineService.shared)
+
+        if shouldTrackInWorkbench {
+            await MainActor.run {
+                DownloadWorkbenchController.shared.beginExternalTask(
+                    taskID: taskID,
+                    originKind: .appUpdate,
+                    title: displayTitle,
+                    sourceLabel: L("应用更新"),
+                    url: resolvedURL ?? url,
+                    destinationPath: destPlaceholder.path,
+                    expectedSize: Int64(expectedSize ?? 0),
+                    expectedSHA256: expectedSHA256
+                )
+            }
+        }
+
         if let resolvedURL, engine.canUseAria2() {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let dmg = directory.appendingPathComponent("\(UUID().uuidString).dmg")
             do {
                 let req = EngineDownloadRequest(
-                    taskID: UUID(),
+                    taskID: taskID,
                     uris: [resolvedURL],
-                    destinationURL: dmg,
+                    destinationURL: destPlaceholder,
                     originKind: .appUpdate,
                     expectedSize: Int64(expectedSize ?? 0),
                     expectedSHA256: expectedSHA256,
@@ -385,24 +404,137 @@ final class Updater: ObservableObject, @unchecked Sendable {
                     allowResume: false,
                     allowSessionSave: false
                 )
-                let result = try await engine.downloadFile(req) { badge, _, _, _, _ in
-                    progress?(badge.progress)
-                    onSnapshot?(badge)
-                }
+                let result = try await engine.downloadFile(
+                    req,
+                    onTaskRegistered: { kind, gid in
+                        if shouldTrackInWorkbench {
+                            Task { @MainActor in
+                                DownloadWorkbenchController.shared.registerExternalTaskEngine(
+                                    taskID: taskID,
+                                    engineKind: kind,
+                                    aria2GID: gid
+                                )
+                            }
+                        }
+                    },
+                    onVerifying: {
+                        if shouldTrackInWorkbench {
+                            Task { @MainActor in
+                                DownloadWorkbenchController.shared.markExternalTaskVerifying(taskID: taskID)
+                            }
+                        }
+                    },
+                    onProgress: { badge, done, total, bitfield, numPieces in
+                        progress?(badge.progress)
+                        onSnapshot?(badge)
+                        if shouldTrackInWorkbench {
+                            Task { @MainActor in
+                                DownloadWorkbenchController.shared.updateExternalTaskProgress(
+                                    taskID: taskID,
+                                    badge: badge,
+                                    completed: done,
+                                    total: total,
+                                    bitfield: bitfield,
+                                    numPieces: numPieces
+                                )
+                            }
+                        }
+                    }
+                )
                 onSnapshot?(nil)
+                if shouldTrackInWorkbench {
+                    await MainActor.run {
+                        DownloadWorkbenchController.shared.finishExternalTask(taskID: taskID, result: result)
+                    }
+                }
                 return (result.fileURL, result.httpStatus)
             } catch is CancellationError {
                 onSnapshot?(nil)
-                try? FileManager.default.removeItem(at: dmg)
+                try? FileManager.default.removeItem(at: destPlaceholder)
+                if shouldTrackInWorkbench {
+                    await MainActor.run {
+                        DownloadWorkbenchController.shared.failExternalTask(
+                            taskID: taskID,
+                            error: CancellationError(),
+                            cancelled: true
+                        )
+                    }
+                }
                 throw CancellationError()
             } catch {
                 onSnapshot?(nil)
-                try? FileManager.default.removeItem(at: dmg)
+                try? FileManager.default.removeItem(at: destPlaceholder)
                 Log.app.warning("aria2 update download failed; falling back to native URLSession: \(DownloadRedactor.redact(error.localizedDescription), privacy: .public)")
             }
         }
-        onSnapshot?(nil)
-        return try await downloadFile(from: url, into: directory, progress: progress)
+
+        if shouldTrackInWorkbench {
+            await MainActor.run {
+                DownloadWorkbenchController.shared.registerExternalTaskEngine(
+                    taskID: taskID,
+                    engineKind: .nativeURLSession,
+                    aria2GID: nil
+                )
+            }
+        }
+
+        do {
+            let nativeResult = try await downloadFile(from: url, into: directory) { fraction in
+                progress?(fraction)
+                let expected = Int64(expectedSize ?? 0)
+                let done = expected > 0 ? Int64((Double(expected) * fraction).rounded()) : 0
+                let badge = SharedDownloadBadgeSnapshot(
+                    taskID: taskID,
+                    engineKind: .nativeURLSession,
+                    connections: 1,
+                    bytesPerSec: 0,
+                    progress: fraction,
+                    resumable: false
+                )
+                onSnapshot?(badge)
+                if shouldTrackInWorkbench {
+                    Task { @MainActor in
+                        DownloadWorkbenchController.shared.updateExternalTaskProgress(
+                            taskID: taskID,
+                            badge: badge,
+                            completed: done,
+                            total: expected,
+                            bitfield: nil,
+                            numPieces: 0
+                        )
+                    }
+                }
+            }
+            onSnapshot?(nil)
+            if shouldTrackInWorkbench {
+                let size = Int64((try? nativeResult.file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                await MainActor.run {
+                    DownloadWorkbenchController.shared.finishExternalTask(
+                        taskID: taskID,
+                        result: EngineDownloadResult(
+                            fileURL: nativeResult.file,
+                            engineKind: .nativeURLSession,
+                            bytesWritten: size,
+                            httpStatus: nativeResult.status
+                        )
+                    )
+                }
+            }
+            return nativeResult
+        } catch {
+            onSnapshot?(nil)
+            if shouldTrackInWorkbench {
+                let isCancelled = (error is CancellationError) || Task.isCancelled
+                await MainActor.run {
+                    DownloadWorkbenchController.shared.failExternalTask(
+                        taskID: taskID,
+                        error: error,
+                        cancelled: isCancelled
+                    )
+                }
+            }
+            throw error
+        }
     }
 
     /// 按顺序试每个地址（镜像在前，原始地址在后）：下载、状态码、大小和 SHA-256 都对才算数，返回下载好的文件。

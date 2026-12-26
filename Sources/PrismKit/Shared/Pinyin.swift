@@ -92,7 +92,8 @@ enum Pinyin {
         return map
     }()
 
-    private static let cache = Locked<[Character: String]>([:])
+    private static let fallbackCacheLimit = 512
+    private static let fallbackCache = Locked<[Character: String]>([:])
 
     static func isHan(_ ch: Character) -> Bool {
         guard let scalar = ch.unicodeScalars.first else { return false }
@@ -107,9 +108,15 @@ enum Pinyin {
     /// 一个汉字的拼音，不带声调，小写。ü 写成 v（和输入法的习惯一致）。
     static func syllable(for ch: Character) -> String {
         if let override = charOverrides[ch] { return override }
-        if let cached = cache.withLock({ $0[ch] }) { return cached }
+        if ch.unicodeScalars.count == 1, let v = ch.unicodeScalars.first?.value,
+           let cached = PinyinTable.lookupBMP(v) {
+            return cached
+        }
+        if let cached = fallbackCache.withLock({ $0[ch] }) { return cached }
         let result = computeSyllable(for: ch)
-        cache.update { $0[ch] = result }
+        fallbackCache.update { map in
+            if map.count < fallbackCacheLimit { map[ch] = result }
+        }
         return result
     }
 
@@ -127,38 +134,52 @@ enum Pinyin {
     }
 
     /// 文字逐字对应的拼音。汉字给出拼音，其他字符原样（小写）。
-    /// 批量查缓存以减少并发扫盘时的锁争用。
+    /// 基本区汉字直接查预生成静态表（O(1) 零锁、零 ICU），仅生僻扩充字回落到有界缓存与 CFStringTransform。
     static func syllables(of chars: [Character]) -> [String] {
         var result = [String](repeating: "", count: chars.count)
         var missingIndices: [Int] = []
-        cache.withLock { map in
-            for i in chars.indices {
-                let ch = chars[i]
-                if !isHan(ch) {
-                    result[i] = String(ch).lowercased()
-                } else if let override = charOverrides[ch] {
-                    result[i] = override
-                } else if let cached = map[ch] {
-                    result[i] = cached
-                } else {
-                    missingIndices.append(i)
-                }
+        for i in chars.indices {
+            let ch = chars[i]
+            if !isHan(ch) {
+                result[i] = String(ch).lowercased()
+            } else if let override = charOverrides[ch] {
+                result[i] = override
+            } else if ch.unicodeScalars.count == 1, let v = ch.unicodeScalars.first?.value,
+                      let mapped = PinyinTable.lookupBMP(v) {
+                result[i] = mapped
+            } else {
+                missingIndices.append(i)
             }
         }
         if !missingIndices.isEmpty {
-            var computed: [Character: String] = [:]
-            for i in missingIndices {
-                let ch = chars[i]
-                if let existing = computed[ch] {
-                    result[i] = existing
-                } else {
-                    let s = computeSyllable(for: ch)
-                    computed[ch] = s
-                    result[i] = s
+            var stillMissing: [Int] = []
+            fallbackCache.withLock { map in
+                for i in missingIndices {
+                    let ch = chars[i]
+                    if let cached = map[ch] {
+                        result[i] = cached
+                    } else {
+                        stillMissing.append(i)
+                    }
                 }
             }
-            cache.update { map in
-                for (ch, s) in computed { map[ch] = s }
+            if !stillMissing.isEmpty {
+                var computed: [Character: String] = [:]
+                for i in stillMissing {
+                    let ch = chars[i]
+                    if let existing = computed[ch] {
+                        result[i] = existing
+                    } else {
+                        let s = computeSyllable(for: ch)
+                        computed[ch] = s
+                        result[i] = s
+                    }
+                }
+                fallbackCache.update { map in
+                    for (ch, s) in computed where map.count < fallbackCacheLimit {
+                        map[ch] = s
+                    }
+                }
             }
         }
         var i = 0

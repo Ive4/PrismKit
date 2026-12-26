@@ -49,7 +49,7 @@ final class FileSearchController {
     private var dialog: FileDialogTarget?
     private var dialogNavigation: Task<Void, Never>?
     private var finderLookup: Task<Void, Never>?
-    private static let idleTearDownDelay: TimeInterval = 120
+    private static let idleTearDownDelay: TimeInterval = 60
     private var idleTearDownWork: DispatchWorkItem?
     init(configStore: ConfigStore) {
         self.configStore = configStore
@@ -324,6 +324,7 @@ final class FileSearchController {
         panel.contentView = nil
         panel.close()
         _panel = nil
+        MemoryReclaimer.scheduleRelief()
     }
 
     /// 系统内存压力或闲置清理时调用：收起时彻底释放搜索瞬态缓存与非激活索引。

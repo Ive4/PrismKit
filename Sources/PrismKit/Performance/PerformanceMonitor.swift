@@ -272,13 +272,8 @@ final class PerformanceMonitor: ObservableObject {
     private var wantsAppNetworkTrafficStream: Bool {
         enabled && menuVisible && !paused && (detailTab == .network || (detailTab == .overview && processSort == .network))
     }
-    private var observers: [NSObjectProtocol] = []
     private var appWorkspaceObservers: [NSObjectProtocol] = []
-    private var distributedObservers: [NSObjectProtocol] = []
-    private var powerObserver: NSObjectProtocol?
-    private var powerSourceObserver: PowerSourceObserver?
-
-    private var lifecycleObserversInstalled = false
+    private var lifecycleToken: UUID?
 
     init(snapshot: PerformanceSnapshot = PerformanceSnapshot()) {
         self.snapshot = snapshot
@@ -287,80 +282,69 @@ final class PerformanceMonitor: ObservableObject {
 
     deinit {
         timer?.cancel()
-        powerSourceObserver?.stop()
         AppNetworkTrafficStream.terminateTrackedProcess(activeAppNetworkPID)
-        for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        if let token = lifecycleToken {
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    SystemLifecycleMonitor.shared.removeObserver(token)
+                }
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        SystemLifecycleMonitor.shared.removeObserver(token)
+                    }
+                }
+            }
+        }
         for observer in appWorkspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
-        for observer in distributedObservers { DistributedNotificationCenter.default().removeObserver(observer) }
-        if let powerObserver { NotificationCenter.default.removeObserver(powerObserver) }
     }
 
     private func installLifecycleObserversIfNeeded() {
-        guard !lifecycleObserversInstalled else { return }
-        lifecycleObserversInstalled = true
-        lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
-        onBattery = PowerSource.isOnBattery()
-
-        let center = NSWorkspace.shared.notificationCenter
-        observers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.setPausedState { $0.asleep = true }
-        })
-        observers.append(center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.setPausedState { $0.asleep = false }
-        })
-        observers.append(center.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.setPausedState { $0.screenAsleep = true }
-        })
-        observers.append(center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.setPausedState { $0.screenAsleep = false }
-        })
-        observers.append(center.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.setPausedState { $0.sessionInactive = true }
-        })
-        observers.append(center.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.setPausedState { $0.sessionInactive = false }
-        })
-        let distributed = DistributedNotificationCenter.default()
-        distributedObservers.append(distributed.addObserver(
-            forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
-        ) { [weak self] _ in
-            self?.setPausedState { $0.screenLocked = true }
-        })
-        distributedObservers.append(distributed.addObserver(
-            forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main
-        ) { [weak self] _ in
-            self?.setPausedState { $0.screenLocked = false }
-        })
-        powerObserver = NotificationCenter.default.addObserver(
-            forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main
-        ) { [weak self] _ in
-            self?.handlePowerStateChange()
-        }
-        let installPowerSource: () -> Void = { [weak self] in
-            guard let self, self.lifecycleObserversInstalled else { return }
-            self.powerSourceObserver = PowerSourceObserver { [weak self] battery in
-                self?.handlePowerSourceChange(battery)
+        guard lifecycleToken == nil else { return }
+        MainActor.assumeIsolated {
+            let monitor = SystemLifecycleMonitor.shared
+            lifecycleToken = monitor.addObserver { [weak self] event in
+                self?.handleLifecycleEvent(event)
             }
+            lowPowerMode = monitor.lowPowerMode
+            onBattery = monitor.onBattery
+            asleep = monitor.asleep
+            screenAsleep = monitor.screenAsleep
+            screenLocked = monitor.screenLocked
+            sessionInactive = monitor.sessionInactive
         }
-        if Thread.isMainThread {
-            installPowerSource()
-        } else {
-            DispatchQueue.main.async(execute: installPowerSource)
+    }
+
+    private func handleLifecycleEvent(_ event: SystemLifecycleMonitor.Event) {
+        switch event {
+        case .willSleep:
+            setPausedState { $0.asleep = true }
+        case .didWake:
+            setPausedState { $0.asleep = false }
+        case .screensDidSleep:
+            setPausedState { $0.screenAsleep = true }
+        case .screensDidWake:
+            setPausedState { $0.screenAsleep = false }
+        case .sessionDidResignActive:
+            setPausedState { $0.sessionInactive = true }
+        case .sessionDidBecomeActive:
+            setPausedState { $0.sessionInactive = false }
+        case .screenLocked:
+            setPausedState { $0.screenLocked = true }
+        case .screenUnlocked:
+            setPausedState { $0.screenLocked = false }
+        case .lowPowerModeChanged(let enabled):
+            handlePowerStateChange(enabled)
+        case .powerSourceChanged(let battery):
+            handlePowerSourceChange(battery)
         }
     }
 
     private func removeLifecycleObservers() {
-        guard lifecycleObserversInstalled else { return }
-        lifecycleObserversInstalled = false
-        powerSourceObserver?.stop()
-        powerSourceObserver = nil
-        for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
-        observers.removeAll()
-        for observer in distributedObservers { DistributedNotificationCenter.default().removeObserver(observer) }
-        distributedObservers.removeAll()
-        if let powerObserver {
-            NotificationCenter.default.removeObserver(powerObserver)
-            self.powerObserver = nil
+        guard let token = lifecycleToken else { return }
+        lifecycleToken = nil
+        MainActor.assumeIsolated {
+            SystemLifecycleMonitor.shared.removeObserver(token)
         }
     }
 
@@ -868,8 +852,7 @@ final class PerformanceMonitor: ObservableObject {
         tearDown(resetData: true)
     }
 
-    private func handlePowerStateChange() {
-        let nowLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+    private func handlePowerStateChange(_ nowLowPower: Bool) {
         guard nowLowPower != lowPowerMode else { return }
         lowPowerMode = nowLowPower
         updateSamplingCadence()

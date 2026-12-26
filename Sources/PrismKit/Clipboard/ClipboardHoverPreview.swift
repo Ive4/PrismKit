@@ -193,6 +193,7 @@ struct ClipboardHoverPayload {
     let imageURL: URL?
     let cache: ClipboardImageCache
     let fileTextSnippet: String?
+    var fullText: String? = nil
 
     var preferredSize: CGSize {
         if item.isMasked { return CGSize(width: 240, height: 96) }
@@ -204,7 +205,7 @@ struct ClipboardHoverPayload {
             let scale = min(340 / w, 260 / h, 1)
             return CGSize(width: max(w * scale + 24, 220), height: max(h * scale + 36, 130))
         case .text:
-            let text = item.text ?? ""
+            let text = fullText ?? item.text ?? ""
             let lines = text.prefix(2000).split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
             let estLines = min(max(lines.count + text.prefix(1200).count / 42, 3), 14)
             let width: CGFloat = text.count > 80 ? 340 : 280
@@ -273,7 +274,7 @@ struct ClipboardHoverCard: View {
             } else {
                 switch payload.item.kind {
                 case .text:
-                    let text = String((payload.item.text ?? "").prefix(6_000))
+                    let text = String((payload.fullText ?? payload.item.text ?? "").prefix(6_000))
                     HoverSelectableText(text: text, onSelection: onSelectionChange)
                 case .image:
                     VStack(spacing: 6) {

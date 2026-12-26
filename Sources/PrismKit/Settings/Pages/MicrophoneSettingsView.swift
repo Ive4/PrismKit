@@ -59,11 +59,10 @@ struct MicrophoneSettingsView: View {
                         Button {
                             micLocker.refreshDevices()
                         } label: {
-                            Image(systemName: "arrow.clockwise")
+                            Label(L("刷新麦克风列表"), systemImage: "arrow.clockwise")
+                                .labelStyle(.iconOnly)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
+                        .buttonStyle(.prism(.secondary, size: .small, width: .square))
                         .help(L("刷新麦克风列表"))
                     }
                 }

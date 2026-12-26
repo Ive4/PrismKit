@@ -51,9 +51,7 @@ struct RecordingSettingsView: View {
                                 userInfo: ["fullscreen": false]
                             )
                         }
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
+                        .buttonStyle(.prism(.secondary, size: .small))
 
                         Button(L("录制全屏")) {
                             NotificationCenter.default.post(
@@ -62,9 +60,7 @@ struct RecordingSettingsView: View {
                                 userInfo: ["fullscreen": true]
                             )
                         }
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
+                        .buttonStyle(.prism(.secondary, size: .small))
                     }
                 }
 

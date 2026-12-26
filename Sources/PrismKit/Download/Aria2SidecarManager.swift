@@ -57,11 +57,16 @@ struct Aria2TaskSnapshot: Equatable, Sendable {
     let errorCode: String?
     let errorMessage: String?
     let filePaths: [String]
+    var followedBy: [String] = []
+    var btName: String? = nil
+    var numSeeders: Int = 0
+    var uploadSpeed: Int64 = 0
+    var completedFileCount: Int = 0
 }
 
 struct Aria2URIOptions: Sendable {
     let directory: URL
-    let filename: String
+    let filename: String?
     let split: Int
     let maxConnectionsPerServer: Int
     let minSplitSize: String
@@ -70,6 +75,7 @@ struct Aria2URIOptions: Sendable {
     var continueDownload: Bool = true
     var allowOverwrite: Bool = true
     var autoFileRenaming: Bool = false
+    var headers: [String: String] = [:]
 }
 
 enum Aria2SidecarError: LocalizedError, Equatable, Sendable {
@@ -363,6 +369,10 @@ final class Aria2SidecarManager: @unchecked Sendable {
         }
         if config.enableMagnetBT {
             lines.append("seed-time=0")
+            lines.append("enable-dht=true")
+            lines.append("bt-enable-lpd=true")
+            lines.append("enable-peer-exchange=true")
+            lines.append("bt-save-metadata=true")
         }
         return lines.joined(separator: "\n") + "\n"
     }
@@ -484,6 +494,11 @@ final class Aria2SidecarManager: @unchecked Sendable {
             }
         }
         throw Aria2SidecarError.startFailed("Failed to start aria2c")
+    }
+
+    func updateIdleMonitor(config: DownloadConfig) {
+        guard currentEndpoint != nil else { return }
+        startIdleMonitorIfNeeded(config: config)
     }
 
     private func startIdleMonitorIfNeeded(config: DownloadConfig) {
@@ -646,9 +661,8 @@ final class Aria2SidecarManager: @unchecked Sendable {
     }
 
     func addURI(endpoint ep: Aria2RPCEndpoint, uris: [String], options: Aria2URIOptions) async throws -> String {
-        var opts: [String: String] = [
+        var opts: [String: Any] = [
             "dir": options.directory.path,
-            "out": options.filename,
             "split": String(min(max(options.split, 1), 16)),
             "max-connection-per-server": String(min(max(options.maxConnectionsPerServer, 1), 16)),
             "min-split-size": options.minSplitSize.isEmpty ? "8M" : options.minSplitSize,
@@ -659,6 +673,9 @@ final class Aria2SidecarManager: @unchecked Sendable {
             "reuse-uri": "true",
             "file-allocation": "none",
         ]
+        if let filename = options.filename, !filename.isEmpty {
+            opts["out"] = filename
+        }
         if let sha = options.checksumSHA256, sha.count == 64 {
             opts["checksum"] = "sha-256=\(sha.lowercased())"
         }
@@ -666,7 +683,31 @@ final class Aria2SidecarManager: @unchecked Sendable {
             opts["all-proxy"] = proxy
             opts["no-proxy"] = "127.0.0.1,localhost,::1"
         }
+        if !options.headers.isEmpty {
+            opts["header"] = options.headers
+                .sorted { $0.key < $1.key }
+                .map { "\($0.key): \($0.value)" }
+        }
         guard let gid = try await rpcCall(endpoint: ep, method: "aria2.addUri", params: [uris, opts]) as? String else {
+            throw Aria2SidecarError.rpcFailed("Missing GID")
+        }
+        return gid
+    }
+
+    func addTorrent(endpoint ep: Aria2RPCEndpoint, torrentData: Data, options: Aria2URIOptions) async throws -> String {
+        var opts: [String: Any] = [
+            "dir": options.directory.path,
+            "continue": options.continueDownload ? "true" : "false",
+            "allow-overwrite": options.allowOverwrite ? "true" : "false",
+            "file-allocation": "none",
+            "seed-time": "0",
+        ]
+        if let proxy = options.httpProxy, !proxy.isEmpty {
+            opts["all-proxy"] = proxy
+            opts["no-proxy"] = "127.0.0.1,localhost,::1"
+        }
+        let params: [Any] = [torrentData.base64EncodedString(), [String](), opts]
+        guard let gid = try await rpcCall(endpoint: ep, method: "aria2.addTorrent", params: params) as? String else {
             throw Aria2SidecarError.rpcFailed("Missing GID")
         }
         return gid
@@ -675,13 +716,25 @@ final class Aria2SidecarManager: @unchecked Sendable {
     private static let statusKeys = [
         "gid", "status", "totalLength", "completedLength", "downloadSpeed",
         "connections", "bitfield", "numPieces", "errorCode", "errorMessage", "files",
+        "followedBy", "bittorrent", "numSeeders", "uploadSpeed",
     ]
 
-    private static func parseTaskSnapshot(_ dict: [String: Any], secret: String) -> Aria2TaskSnapshot? {
+    static func parseTaskSnapshot(_ dict: [String: Any], secret: String) -> Aria2TaskSnapshot? {
         guard let gid = dict["gid"] as? String else { return nil }
-        let files = (dict["files"] as? [[String: Any]] ?? []).compactMap { $0["path"] as? String }
+        let fileDicts = dict["files"] as? [[String: Any]] ?? []
+        let files = fileDicts.compactMap { $0["path"] as? String }
+        let completedFiles = fileDicts.reduce(0) { count, item in
+            let len = Int64((item["length"] as? String) ?? "0") ?? 0
+            let done = Int64((item["completedLength"] as? String) ?? "0") ?? 0
+            return (len > 0 && done >= len) ? count + 1 : count
+        }
         let errCode = (dict["errorCode"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let errMsg = (dict["errorMessage"] as? String).flatMap { $0.isEmpty ? nil : DownloadRedactor.redact($0, extraSecrets: [secret]) }
+        let followedBy = (dict["followedBy"] as? [String]) ?? []
+        let btInfo = (dict["bittorrent"] as? [String: Any])?["info"] as? [String: Any]
+        let btName = (btInfo?["name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let numSeeders = Int((dict["numSeeders"] as? String) ?? "0") ?? 0
+        let uploadSpeed = Int64((dict["uploadSpeed"] as? String) ?? "0") ?? 0
         return Aria2TaskSnapshot(
             gid: gid,
             status: (dict["status"] as? String) ?? "unknown",
@@ -693,7 +746,12 @@ final class Aria2SidecarManager: @unchecked Sendable {
             numPieces: Int((dict["numPieces"] as? String) ?? "0") ?? 0,
             errorCode: errCode,
             errorMessage: errMsg,
-            filePaths: files
+            filePaths: files,
+            followedBy: followedBy,
+            btName: btName,
+            numSeeders: numSeeders,
+            uploadSpeed: uploadSpeed,
+            completedFileCount: completedFiles
         )
     }
 

@@ -411,13 +411,13 @@ private struct SettingsAnchor: ViewModifier {
         content
             .id(id)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.accentColor.opacity(active ? 0.14 : 0))
+                RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+                    .fill(PrismColors.statusSafeText.opacity(active ? 0.14 : 0))
                     .padding(2)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(Color.accentColor.opacity(active ? 0.48 : 0), lineWidth: 1.2)
+                RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+                    .strokeBorder(PrismColors.statusSafeText.opacity(active ? 0.45 : 0), lineWidth: 1)
                     .padding(2)
                     .allowsHitTesting(false)
             )
@@ -442,13 +442,12 @@ struct SettingsSearchField: View {
     }
 
     var body: some View {
-        let palette = SettingsPalette(colorScheme)
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let shape = Capsule(style: .continuous)
 
-        HStack(spacing: 6) {
+        HStack(spacing: PrismSpacing.xxSmallPlus) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(PrismColors.textSecondary)
 
             SettingsSearchInput(
                 selection: selection,
@@ -459,25 +458,26 @@ struct SettingsSearchField: View {
 
             if selection.query.isEmpty {
                 SettingsKeyCap(text: "⌘F")
-                    .opacity(0.75)
+                    .opacity(0.7)
             } else {
                 Button {
                     selection.clearSearch()
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 13, weight: .medium))
-                        .frame(width: 28, height: 28)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(PrismColors.textTertiary)
+                        .frame(width: 20, height: 20)
                 }
-                .buttonStyle(HoverIconStyle(size: .row))
+                .buttonStyle(.plain)
                 .help(L("清空搜索"))
                 .accessibilityLabel(L("清空搜索"))
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(shape.fill(palette.searchFieldFill))
+        .padding(.horizontal, PrismSpacing.small)
+        .padding(.vertical, PrismSpacing.xxSmallPlus)
+        .background(shape.fill(PrismColors.fillSecondary))
         .overlay(
-            shape.strokeBorder(palette.searchFieldBorder, lineWidth: 0.75)
+            shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 1)
                 .allowsHitTesting(false)
         )
     }
@@ -574,55 +574,57 @@ struct SettingsSearchResults: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if results.isEmpty {
-                VStack(spacing: 8) {
+                VStack(spacing: PrismSpacing.xSmall) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 20))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(PrismColors.textTertiary)
                     Text(L("没有找到相关设置"))
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                        .font(PrismTypography.callout)
+                        .foregroundStyle(PrismColors.textSecondary)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.top, 28)
             } else {
                 Text(L("匹配结果（%ld）", results.count))
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
+                    .font(PrismTypography.metadataEmphasis)
+                    .foregroundStyle(PrismColors.textTertiary)
+                    .padding(.horizontal, PrismSpacing.xSmall)
                     .padding(.top, 2)
 
                 let clampedIndex = min(max(selection.selectedSearchIndex, 0), results.count - 1)
                 ScrollViewReader { proxy in
                     ScrollView(.vertical) {
-                        VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: PrismSpacing.xxxSmall) {
                             ForEach(Array(results.enumerated()), id: \.element.id) { index, item in
                                 let selected = index == clampedIndex
-                                let ink = Color.primary
                                 Button {
                                     selection.selectedSearchIndex = index
                                     open(item)
                                 } label: {
                                     HoverReader { hovering in
-                                        HStack(spacing: 8) {
-                                            IconBadge(symbol: item.tab.symbol, tint: item.tab.tint, size: 20)
+                                        HStack(spacing: PrismSpacing.xSmall) {
+                                            Image(systemName: item.tab.symbol)
+                                                .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                                                .foregroundStyle(selected ? PrismColors.textPrimary : PrismColors.textSecondary)
+                                                .frame(width: 18)
                                             VStack(alignment: .leading, spacing: 1) {
                                                 Text(item.localizedTitle)
-                                                    .font(.system(size: 12.5, weight: selected ? .medium : .regular))
+                                                    .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
+                                                    .foregroundStyle(selected ? PrismColors.textPrimary : PrismColors.textSecondary)
                                                     .lineLimit(1)
                                                 Text("\(item.tab.group.title) · \(item.tab.title)")
-                                                    .font(.system(size: 10.5))
-                                                    .opacity(selected ? 0.85 : 0.65)
+                                                    .font(PrismTypography.metadata)
+                                                    .foregroundStyle(PrismColors.textTertiary)
                                                     .lineLimit(1)
                                             }
                                             Spacer(minLength: 0)
                                         }
-                                        .foregroundStyle(selected ? Color.white : ink)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 5)
+                                        .padding(.horizontal, PrismSpacing.xSmall)
+                                        .padding(.vertical, PrismSpacing.xxSmallPlus)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                         .background(
-                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                                .fill(selected ? Color.accentColor : ink.opacity(hovering ? 0.07 : 0))
+                                            RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+                                                .fill(selected ? PrismColors.fillSecondary : (hovering ? PrismColors.surfaceCardHover : .clear))
                                         )
                                         .contentShape(Rectangle())
                                     }

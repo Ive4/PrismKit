@@ -3,7 +3,7 @@
 import AppKit
 import SwiftUI
 
-// MARK: - 剪贴板调色板（对齐 FileSearchPalette 极简中性层次，适配 macOS 深浅色）
+// MARK: - 剪贴板调色板（Warm Graphite 暖石墨体系，适配 macOS 深浅色）
 
 struct ClipboardPalette {
     let isDark: Bool
@@ -13,87 +13,87 @@ struct ClipboardPalette {
     }
 
     var fallbackSurfaceTint: Color {
-        isDark ? Color.black.opacity(0.10) : Color.white.opacity(0.22)
+        PrismColors.surfaceBase.opacity(isDark ? 0.72 : 0.76)
     }
 
     var rimTop: Color {
-        isDark ? Color.white.opacity(0.22) : Color.white.opacity(0.78)
+        PrismColors.borderStrong
     }
 
     var rimBottom: Color {
-        isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.10)
+        PrismColors.borderSubtle
     }
 
     var shadowAmbient: Color {
-        isDark ? Color.black.opacity(0.36) : Color.black.opacity(0.16)
+        isDark ? Color.black.opacity(0.42) : Color.black.opacity(0.14)
     }
 
     var shadowContact: Color {
-        isDark ? Color.black.opacity(0.20) : Color.black.opacity(0.06)
+        isDark ? Color.black.opacity(0.24) : Color.black.opacity(0.06)
     }
 
     var divider: Color {
-        isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.07)
+        PrismColors.borderSubtle
     }
 
     var sidebarFill: Color {
-        isDark ? Color.white.opacity(0.025) : Color.black.opacity(0.02)
+        PrismColors.surfaceCard.opacity(isDark ? 0.45 : 0.55)
     }
 
     var subSurfaceFill: Color {
-        isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.05)
+        PrismColors.fillSecondary
     }
 
     var previewWellFill: Color {
-        isDark ? Color.black.opacity(0.14) : Color.black.opacity(0.028)
+        PrismColors.surfaceCard.opacity(isDark ? 0.62 : 0.78)
     }
 
     var previewWellBorder: Color {
-        isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06)
+        PrismColors.borderSubtle
     }
 
     var rowSelectedFill: Color {
-        isDark ? Color.white.opacity(0.115) : Color.black.opacity(0.075)
+        PrismColors.fillSecondary
     }
 
     var rowBatchFill: Color {
-        Color.accentColor.opacity(isDark ? 0.18 : 0.11)
+        PrismColors.statusInfoFill
     }
 
     var rowHoverFill: Color {
-        isDark ? Color.white.opacity(0.055) : Color.black.opacity(0.038)
+        PrismColors.surfaceCardHover
     }
 
     var pressedFill: Color {
-        isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.07)
+        PrismColors.fillSecondaryPressed
     }
 
     var chipRestFill: Color {
-        isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.065)
+        PrismColors.fillSecondary
     }
 
     var chipHoverFill: Color {
-        isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.055)
+        PrismColors.fillSecondaryHover
     }
 
     var rowActionFill: Color {
-        isDark ? Color.white.opacity(0.055) : Color.black.opacity(0.04)
+        PrismColors.fillSecondary
     }
 
     var rowActionHoverFill: Color {
-        isDark ? Color.white.opacity(0.17) : Color.black.opacity(0.135)
+        PrismColors.fillSecondaryHover
     }
 
     var rowActionPressedFill: Color {
-        isDark ? Color.white.opacity(0.23) : Color.black.opacity(0.19)
+        PrismColors.fillSecondaryPressed
     }
 
     var keyCapFill: Color {
-        isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.05)
+        PrismColors.fillSecondary
     }
 
     var keyCapBorder: Color {
-        isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.09)
+        PrismColors.borderStrong
     }
 }
 
@@ -110,7 +110,9 @@ private final class ClipboardGlassView: NSGlassEffectView {
 
     func syncAppearanceTint() {
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        tintColor = isDark ? NSColor.black.withAlphaComponent(0.24) : nil
+        tintColor = isDark
+            ? NSColor.hex(0x171615, alpha: 0.32)
+            : NSColor.hex(0xF6F5F3, alpha: 0.22)
     }
 }
 
@@ -134,7 +136,7 @@ private struct ClipboardGlassBackdrop: NSViewRepresentable {
     }
 }
 
-/// 主面板背景材质：macOS 26+ 使用原生玻璃，14–15 使用 popover 毛玻璃加轻柔中性层。
+/// 主面板背景材质：macOS 26+ 使用原生玻璃，14–15 使用 popover 毛玻璃加暖石墨轻柔层。
 struct ClipboardSurfaceBackground: View {
     var cornerRadius: CGFloat = 0
     @Environment(\.colorScheme) private var colorScheme
@@ -152,7 +154,7 @@ struct ClipboardSurfaceBackground: View {
     }
 }
 
-/// 无边框悬浮卡表面（用于悬停预览浮窗、大图灯箱等）。
+/// 悬浮卡表面（用于悬停预览浮窗、大图灯箱等）。
 struct ClipboardFloatingSurface: ViewModifier {
     let cornerRadius: CGFloat
     var shadow: Bool = false
@@ -167,6 +169,10 @@ struct ClipboardFloatingSurface: ViewModifier {
                 .background {
                     ClipboardGlassBackdrop(cornerRadius: cornerRadius)
                 }
+                .overlay {
+                    shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
                 .shadow(color: shadow ? palette.shadowAmbient : .clear, radius: 10, y: 4)
                 .shadow(color: shadow ? palette.shadowContact : .clear, radius: 2, y: 1)
         } else {
@@ -180,15 +186,8 @@ struct ClipboardFloatingSurface: ViewModifier {
                     .clipShape(shape)
                 }
                 .overlay {
-                    shape.strokeBorder(
-                        LinearGradient(
-                            colors: [palette.rimTop, palette.rimBottom],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 0.75
-                    )
-                    .allowsHitTesting(false)
+                    shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.75)
+                        .allowsHitTesting(false)
                 }
                 .shadow(color: shadow ? palette.shadowAmbient : .clear, radius: 10, y: 4)
                 .shadow(color: shadow ? palette.shadowContact : .clear, radius: 2, y: 1)
@@ -232,15 +231,9 @@ struct ClipboardSectionHeader: View {
         HStack(spacing: 8) {
             Text(title)
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(PrismColors.textTertiary)
             Rectangle()
-                .fill(
-                    LinearGradient(
-                        colors: [palette.divider, .clear],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                )
+                .fill(palette.divider)
                 .frame(height: 0.5)
         }
         .padding(.horizontal, 10)
@@ -256,10 +249,10 @@ struct ClipboardKeyCap: View {
 
     var body: some View {
         let palette = ClipboardPalette(colorScheme)
-        let shape = RoundedRectangle(cornerRadius: 4, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: PrismRadius.xs, style: .continuous)
         Text(verbatim: text)
             .font(.system(size: 10, weight: .medium, design: .rounded))
-            .foregroundStyle(.secondary)
+            .foregroundStyle(PrismColors.textSecondary)
             .padding(.horizontal, 5)
             .frame(minWidth: 18, minHeight: 17)
             .background(shape.fill(palette.keyCapFill))
@@ -279,21 +272,21 @@ struct ClipboardBadgePill: View {
             .monospacedDigit()
             .lineLimit(1)
             .truncationMode(.middle)
-            .foregroundStyle(tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.secondary))
+            .foregroundStyle(tint ?? PrismColors.textSecondary)
             .padding(.horizontal, 5.5)
             .padding(.vertical, 1.5)
             .background(
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(tint.map { $0.opacity(palette.isDark ? 0.18 : 0.11) } ?? palette.subSurfaceFill)
+                RoundedRectangle(cornerRadius: PrismRadius.xs, style: .continuous)
+                    .fill(tint.map { $0.opacity(palette.isDark ? 0.18 : 0.12) } ?? palette.subSurfaceFill)
             )
     }
 }
 
-// MARK: - 按钮样式（对齐 FileSearch 按钮体系）
+// MARK: - 按钮样式（Warm Graphite 暖石墨，对齐 FileSearch 按钮体系）
 
 struct ClipboardToolButtonStyle: ButtonStyle {
     let active: Bool
-    var cornerRadius: CGFloat = 6
+    var cornerRadius: CGFloat = PrismRadius.sm
     @Environment(\.colorScheme) private var colorScheme
 
     func makeBody(configuration: Configuration) -> some View {
@@ -301,13 +294,15 @@ struct ClipboardToolButtonStyle: ButtonStyle {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         HoverReader { hovering in
             let fill: Color = if active {
-                Color.accentColor.opacity(configuration.isPressed ? 0.85 : 1.0)
+                configuration.isPressed
+                    ? PrismColors.actionPrimaryPressed
+                    : (hovering ? PrismColors.actionPrimaryHover : PrismColors.actionPrimary)
             } else {
                 configuration.isPressed ? palette.pressedFill : (hovering ? palette.rowHoverFill : .clear)
             }
-            let foreground: AnyShapeStyle = active
-                ? AnyShapeStyle(Color.white)
-                : ((hovering || configuration.isPressed) ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+            let foreground: Color = active
+                ? PrismColors.onActionPrimary
+                : ((hovering || configuration.isPressed) ? PrismColors.textPrimary : PrismColors.textSecondary)
             configuration.label
                 .foregroundStyle(foreground)
                 .background(shape.fill(fill))
@@ -317,7 +312,7 @@ struct ClipboardToolButtonStyle: ButtonStyle {
 }
 
 extension ButtonStyle where Self == ClipboardToolButtonStyle {
-    static func clipboardTool(active: Bool = false, cornerRadius: CGFloat = 6) -> Self {
+    static func clipboardTool(active: Bool = false, cornerRadius: CGFloat = PrismRadius.sm) -> Self {
         ClipboardToolButtonStyle(active: active, cornerRadius: cornerRadius)
     }
 }
@@ -325,7 +320,7 @@ extension ButtonStyle where Self == ClipboardToolButtonStyle {
 struct ClipboardFilterChipStyle: ButtonStyle {
     let selected: Bool
     let tinted: Bool
-    var cornerRadius: CGFloat = 6
+    var cornerRadius: CGFloat = PrismRadius.sm
     @Environment(\.colorScheme) private var colorScheme
 
     func makeBody(configuration: Configuration) -> some View {
@@ -334,18 +329,20 @@ struct ClipboardFilterChipStyle: ButtonStyle {
         HoverReader { hovering in
             let filled = selected && tinted
             let fill: Color = if filled {
-                Color.accentColor.opacity(configuration.isPressed ? 0.85 : 1.0)
+                configuration.isPressed
+                    ? PrismColors.actionPrimaryPressed
+                    : (hovering ? PrismColors.actionPrimaryHover : PrismColors.actionPrimary)
             } else if selected {
                 palette.chipRestFill
             } else {
                 configuration.isPressed ? palette.pressedFill : (hovering ? palette.chipHoverFill : .clear)
             }
-            let foreground: AnyShapeStyle = if filled {
-                AnyShapeStyle(Color.white)
+            let foreground: Color = if filled {
+                PrismColors.onActionPrimary
             } else if selected || hovering || configuration.isPressed {
-                AnyShapeStyle(.primary)
+                PrismColors.textPrimary
             } else {
-                AnyShapeStyle(.secondary)
+                PrismColors.textSecondary
             }
             configuration.label
                 .font(.system(size: 11.5, weight: selected ? .medium : .regular))
@@ -357,13 +354,13 @@ struct ClipboardFilterChipStyle: ButtonStyle {
 }
 
 extension ButtonStyle where Self == ClipboardFilterChipStyle {
-    static func clipboardFilter(selected: Bool, tinted: Bool, cornerRadius: CGFloat = 6) -> Self {
+    static func clipboardFilter(selected: Bool, tinted: Bool, cornerRadius: CGFloat = PrismRadius.sm) -> Self {
         ClipboardFilterChipStyle(selected: selected, tinted: tinted, cornerRadius: cornerRadius)
     }
 }
 
 struct ClipboardActionChipStyle: ButtonStyle {
-    var cornerRadius: CGFloat = 6
+    var cornerRadius: CGFloat = PrismRadius.sm
     var destructive: Bool = false
     @Environment(\.colorScheme) private var colorScheme
 
@@ -372,16 +369,18 @@ struct ClipboardActionChipStyle: ButtonStyle {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         HoverReader { hovering in
             let fill: Color = if destructive {
-                Color.red.opacity(configuration.isPressed ? 1.0 : hovering ? 0.95 : 0.86)
+                configuration.isPressed
+                    ? PrismColors.actionDestructivePressed
+                    : (hovering ? PrismColors.actionDestructiveHover : PrismColors.actionDestructive)
             } else {
                 configuration.isPressed
                     ? palette.rowActionPressedFill
                     : (hovering ? palette.rowActionHoverFill : palette.rowActionFill)
             }
-            let foreground: AnyShapeStyle = if destructive {
-                AnyShapeStyle(Color.white)
+            let foreground: Color = if destructive {
+                .white
             } else {
-                (hovering || configuration.isPressed) ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary)
+                (hovering || configuration.isPressed) ? PrismColors.textPrimary : PrismColors.textSecondary
             }
             configuration.label
                 .foregroundStyle(foreground)
@@ -392,7 +391,7 @@ struct ClipboardActionChipStyle: ButtonStyle {
 }
 
 extension ButtonStyle where Self == ClipboardActionChipStyle {
-    static func clipboardActionChip(cornerRadius: CGFloat = 6, destructive: Bool = false) -> Self {
+    static func clipboardActionChip(cornerRadius: CGFloat = PrismRadius.sm, destructive: Bool = false) -> Self {
         ClipboardActionChipStyle(cornerRadius: cornerRadius, destructive: destructive)
     }
 }
@@ -404,10 +403,13 @@ struct ClipboardPrimaryButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         HoverReader { hovering in
-            let opacity: Double = !isEnabled ? 0.38 : (configuration.isPressed ? 0.82 : (hovering ? 0.92 : 1.0))
+            let fill: Color = configuration.isPressed
+                ? PrismColors.actionPrimaryPressed
+                : (hovering ? PrismColors.actionPrimaryHover : PrismColors.actionPrimary)
             configuration.label
-                .foregroundStyle(Color.white.opacity(isEnabled ? 1 : 0.72))
-                .background(shape.fill(Color.accentColor.opacity(opacity)))
+                .foregroundStyle(PrismColors.onActionPrimary)
+                .background(shape.fill(fill))
+                .opacity(isEnabled ? 1 : 0.45)
                 .contentShape(shape)
         }
     }

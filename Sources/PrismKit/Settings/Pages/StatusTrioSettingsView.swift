@@ -116,9 +116,7 @@ struct StatusTrioSettingsView: View {
                             Button(L("监控设置")) {
                                 onOpenPerformanceSettings()
                             }
-                            .nativeButtonHover()
-                            .controlSize(.regular)
-                            .frame(minHeight: 28)
+                            .buttonStyle(.prism(.secondary, size: .small))
                         }
                     }
                     .settingsAnchor(.statusTrioPopoverEnabled)
@@ -247,9 +245,7 @@ struct StatusTrioSettingsView: View {
                         Button(locationButtonTitle) {
                             service.networkController.requestLocationAuthorization()
                         }
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
+                        .buttonStyle(.prism(.secondary, size: .small))
                     }
                 }
                 .settingsAnchor(.statusTrioLocation)
@@ -677,20 +673,20 @@ private struct StatusTrioPreviewRow: View {
                             }
                             Text(label)
                                 .font(.system(size: 10.5, weight: selected ? .semibold : .medium))
-                                .foregroundStyle(selected ? Color.accentColor : .secondary)
+                                .foregroundStyle(selected ? PrismColors.textPrimary : PrismColors.textSecondary)
                         }
                         .padding(.horizontal, 7.5)
                         .padding(.vertical, 3)
                         .background(
-                            Capsule().fill(
+                            Capsule(style: .continuous).fill(
                                 selected
-                                    ? Color.accentColor.opacity(colorScheme == .dark ? 0.22 : 0.13)
-                                    : palette.subSurfaceFill
+                                    ? PrismColors.surfaceRaised
+                                    : PrismColors.fillSecondary
                             )
                         )
                         .overlay(
-                            Capsule()
-                                .strokeBorder(selected ? Color.accentColor.opacity(0.45) : Color.clear, lineWidth: 0.75)
+                            Capsule(style: .continuous)
+                                .strokeBorder(selected ? PrismColors.borderStrong : PrismColors.borderSubtle, lineWidth: 0.75)
                         )
                         .contentShape(Capsule())
                     }

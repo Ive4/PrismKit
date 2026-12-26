@@ -89,6 +89,16 @@ struct PinyinTests {
         #expect(Pinyin.syllable(for: "绿") == "lv")
     }
 
+    @Test func staticPinyinTableAndFallback() {
+        #expect(PinyinTable.bmpBase57.utf8CodeUnitCount == PinyinTable.bmpCount * 2)
+        #expect(PinyinTable.lookupBMP(0x4E00)?.isEmpty == false)
+        #expect(Pinyin.syllable(for: "地") == "di")
+        #expect(Pinyin.syllable(for: "长") == "chang")
+        #expect(Pinyin.syllable(for: "缩") == "suo")
+        #expect(Pinyin.syllable(for: "绿") == "lv")
+        #expect(Pinyin.syllable(for: "㐀") == "qiu")
+    }
+
     @Test func encodedSyllablesAndOriginalMatch() {
         let text = "银行卡号 Invoice 2026"
         let encoded = PinyinIndex.encodeSyllables(text)

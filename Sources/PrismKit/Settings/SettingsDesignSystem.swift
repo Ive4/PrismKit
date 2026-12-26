@@ -4,7 +4,7 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-// MARK: - 调色板与材质
+// MARK: - 调色板（映射到 PrismColors Warm Graphite）
 
 struct SettingsPalette {
     let isDark: Bool
@@ -13,76 +13,26 @@ struct SettingsPalette {
         self.isDark = colorScheme == .dark
     }
 
-    var canvasBackground: Color {
-        isDark ? Color(nsColor: .windowBackgroundColor) : Color(red: 0.955, green: 0.958, blue: 0.966)
-    }
-
-    var cardFill: Color {
-        isDark ? Color.white.opacity(0.055) : Color.white.opacity(0.94)
-    }
-
-    var nestedCardFill: Color {
-        isDark ? Color.white.opacity(0.04) : Color.black.opacity(0.025)
-    }
-
-    var cardBorderTop: Color {
-        isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.075)
-    }
-
-    var cardBorderBottom: Color {
-        isDark ? Color.white.opacity(0.05) : Color.black.opacity(0.075)
-    }
-
-    var cardShadow: Color {
-        isDark ? .clear : Color.black.opacity(0.035)
-    }
-
-    var divider: Color {
-        isDark ? Color.white.opacity(0.085) : Color.black.opacity(0.065)
-    }
-
-    var subSurfaceFill: Color {
-        isDark ? Color.white.opacity(0.085) : Color.black.opacity(0.048)
-    }
-
-    var keyCapFill: Color {
-        isDark ? Color.white.opacity(0.10) : Color.white
-    }
-
-    var keyCapBorder: Color {
-        isDark ? Color.white.opacity(0.18) : Color.black.opacity(0.14)
-    }
-
-    var keyCapShadow: Color {
-        isDark ? Color.black.opacity(0.45) : Color.black.opacity(0.09)
-    }
-
-    var sidebarSeparator: Color {
-        isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.08)
-    }
-
-    var segmentedTrackFill: Color {
-        isDark ? Color.white.opacity(0.07) : Color.black.opacity(0.055)
-    }
-
-    var segmentedTrackBorder: Color {
-        isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.06)
-    }
-
-    var segmentedPillTint: Color {
-        isDark ? Color.white.opacity(0.18) : Color.white.opacity(0.88)
-    }
-
-    var searchFieldFill: Color {
-        isDark ? Color.white.opacity(0.075) : Color.black.opacity(0.048)
-    }
-
-    var searchFieldBorder: Color {
-        isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.07)
-    }
+    var canvasBackground: Color { PrismColors.surfaceBase }
+    var cardFill: Color { PrismColors.surfaceCard }
+    var nestedCardFill: Color { PrismColors.fillSecondary }
+    var cardBorderTop: Color { PrismColors.borderSubtle }
+    var cardBorderBottom: Color { PrismColors.borderSubtle }
+    var cardShadow: Color { .clear }
+    var divider: Color { PrismColors.borderSubtle }
+    var subSurfaceFill: Color { PrismColors.fillSecondary }
+    var keyCapFill: Color { PrismColors.fillSecondary }
+    var keyCapBorder: Color { PrismColors.borderStrong }
+    var keyCapShadow: Color { .clear }
+    var sidebarSeparator: Color { PrismColors.borderSubtle }
+    var segmentedTrackFill: Color { PrismColors.fillSecondary }
+    var segmentedTrackBorder: Color { PrismColors.borderSubtle }
+    var segmentedPillTint: Color { PrismColors.surfaceRaised }
+    var searchFieldFill: Color { PrismColors.fillSecondary }
+    var searchFieldBorder: Color { PrismColors.borderSubtle }
 }
 
-// MARK: - Liquid Glass 适配（macOS 26+ 使用原生玻璃，14–15 自动回退）
+// MARK: - 兼容容器（去除高光渐变与玻璃噪点）
 
 struct SettingsGlassGroup<Content: View>: View {
     let spacing: CGFloat
@@ -94,26 +44,8 @@ struct SettingsGlassGroup<Content: View>: View {
     }
 
     var body: some View {
-        if #available(macOS 26.0, *), ScreenshotRenderMode.shouldUseLiquidGlass {
-            GlassEffectContainer(spacing: spacing) {
-                content
-            }
-        } else {
-            content
-        }
+        content
     }
-}
-
-@available(macOS 26.0, *)
-private func makeSettingsGlass(tint: Color? = nil, interactive: Bool = true) -> Glass {
-    var glass: Glass = .regular
-    if let tint {
-        glass = glass.tint(tint)
-    }
-    if interactive {
-        glass = glass.interactive()
-    }
-    return glass
 }
 
 struct SettingsGlassPillModifier<S: InsettableShape>: ViewModifier {
@@ -122,38 +54,16 @@ struct SettingsGlassPillModifier<S: InsettableShape>: ViewModifier {
     let tint: Color
     let id: String
     let namespace: Namespace.ID
-    @Environment(\.colorScheme) private var colorScheme
 
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *), ScreenshotRenderMode.shouldUseLiquidGlass {
-            if selected {
-                content
-                    .glassEffect(makeSettingsGlass(tint: tint, interactive: true), in: shape)
-                    .glassEffectID(id, in: namespace)
-            } else {
-                content
-            }
-        } else if selected {
-            let isDark = colorScheme == .dark
+        if selected {
             content
                 .background(
                     shape
-                        .fill(.ultraThinMaterial)
-                        .overlay(shape.fill(tint))
+                        .fill(PrismColors.surfaceRaised)
                         .overlay(
-                            shape.strokeBorder(
-                                LinearGradient(
-                                    colors: [
-                                        Color.white.opacity(isDark ? 0.24 : 0.85),
-                                        Color.white.opacity(isDark ? 0.05 : 0.25),
-                                    ],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                ),
-                                lineWidth: 0.75
-                            )
+                            shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
                         )
-                        .shadow(color: Color.black.opacity(isDark ? 0.24 : 0.06), radius: 2, y: 1)
                         .matchedGeometryEffect(id: id, in: namespace)
                 )
         } else {
@@ -162,7 +72,7 @@ struct SettingsGlassPillModifier<S: InsettableShape>: ViewModifier {
     }
 }
 
-// MARK: - 页面滚动骨架与顶部 Hero 卡片
+// MARK: - 页面滚动骨架与 Purge 风格无边框页眉
 
 struct SettingsScrollPage<Accessory: View, Content: View>: View {
     let tab: SettingsTab
@@ -172,7 +82,6 @@ struct SettingsScrollPage<Accessory: View, Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     @EnvironmentObject private var selection: SettingsSelection
-    @Environment(\.colorScheme) private var colorScheme
 
     init(
         tab: SettingsTab,
@@ -189,21 +98,22 @@ struct SettingsScrollPage<Accessory: View, Content: View>: View {
     }
 
     var body: some View {
-        let palette = SettingsPalette(colorScheme)
         ScrollViewReader { proxy in
             ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: PrismSpacing.medium) {
                     SettingsHeroCard(tab: tab, subtitle: subtitle, accessory: accessory)
                         .settingsAnchor(heroAnchor)
+                        .padding(.bottom, PrismSpacing.xxSmall)
                     content()
                 }
-                .frame(maxWidth: 640, alignment: .leading)
-                .padding(.horizontal, 24)
+                .frame(maxWidth: 680, alignment: .leading)
+                .padding(.horizontal, PrismSpacing.large)
                 .padding(.top, 20)
-                .padding(.bottom, 28)
+                .padding(.bottom, PrismSpacing.large)
                 .frame(maxWidth: .infinity)
             }
-            .background(palette.canvasBackground.ignoresSafeArea())
+            .background(PrismColors.surfaceBase.ignoresSafeArea())
+            .tint(PrismColors.textPrimary)
             .onAppear { reveal(proxy) }
             .onChange(of: selection.highlight) { reveal(proxy) }
         }
@@ -211,7 +121,6 @@ struct SettingsScrollPage<Accessory: View, Content: View>: View {
 
     private func reveal(_ proxy: ScrollViewProxy) {
         guard let id = selection.highlight else { return }
-        // 等待页面切换、分段切换或折叠区块展开完成再滚动定位
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
             withAnimation(.easeInOut(duration: 0.28)) {
                 proxy.scrollTo(id, anchor: .center)
@@ -231,54 +140,35 @@ extension SettingsScrollPage where Accessory == EmptyView {
     }
 }
 
+/// 无边框页眉（对齐 Purge `AppSectionPageHeader`）：直接平铺在 `surfaceBase` 顶部，去除发光圆晕与外框。
 struct SettingsHeroCard<Accessory: View>: View {
     let tab: SettingsTab
     let subtitle: String
     @ViewBuilder let accessory: () -> Accessory
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let palette = SettingsPalette(colorScheme)
-        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-
-        HStack(spacing: 14) {
-            ZStack {
-                Circle()
-                    .fill(tab.tint.opacity(palette.isDark ? 0.24 : 0.14))
-                    .frame(width: 52, height: 52)
-                    .blur(radius: 6)
-                IconBadge(symbol: tab.symbol, tint: tab.tint, size: 42)
-            }
-            VStack(alignment: .leading, spacing: 3) {
+        HStack(alignment: .center, spacing: PrismSpacing.medium) {
+            VStack(alignment: .leading, spacing: PrismSpacing.xxSmall) {
                 Text(tab.headline)
-                    .font(.title3.weight(.semibold))
+                    .font(PrismTypography.pageTitle)
+                    .foregroundStyle(PrismColors.textPrimary)
                 Text(subtitle)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                    .font(PrismTypography.callout)
+                    .foregroundStyle(PrismColors.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Spacer(minLength: 12)
+            .layoutPriority(1)
+
+            Spacer(minLength: PrismSpacing.medium)
+
             accessory()
+                .tint(PrismColors.statusSafeText)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
-        .background(shape.fill(palette.cardFill))
-        .overlay(
-            shape.strokeBorder(
-                LinearGradient(
-                    colors: [palette.cardBorderTop, palette.cardBorderBottom],
-                    startPoint: .top,
-                    endPoint: .bottom
-                ),
-                lineWidth: 0.75
-            )
-            .allowsHitTesting(false)
-        )
-        .shadow(color: palette.cardShadow, radius: 5, y: 1)
+        .padding(.vertical, PrismSpacing.xxSmall)
     }
 }
 
-// MARK: - 卡片容器与分隔线
+// MARK: - 卡片容器与分隔线（无阴影，0.5pt borderSubtle 细边）
 
 struct SettingsCard<HeaderTrailing: View, Footer: View, Content: View>: View {
     let title: String?
@@ -286,7 +176,6 @@ struct SettingsCard<HeaderTrailing: View, Footer: View, Content: View>: View {
     @ViewBuilder let content: () -> Content
     @ViewBuilder let footer: () -> Footer
 
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.isEnabled) private var isEnabled
 
     init(
@@ -302,49 +191,40 @@ struct SettingsCard<HeaderTrailing: View, Footer: View, Content: View>: View {
     }
 
     var body: some View {
-        let palette = SettingsPalette(colorScheme)
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
 
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: PrismSpacing.xxSmallPlus) {
             if title != nil || HeaderTrailing.self != EmptyView.self {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: PrismSpacing.xSmall) {
                     if let title {
                         Text(title)
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.secondary)
+                            .font(PrismTypography.metadataEmphasis)
+                            .foregroundStyle(PrismColors.textSecondary)
                     }
-                    Spacer(minLength: 8)
+                    Spacer(minLength: PrismSpacing.xSmall)
                     headerTrailing()
                 }
-                .padding(.horizontal, 4)
+                .padding(.horizontal, PrismSpacing.xxSmall)
             }
 
             VStack(alignment: .leading, spacing: 0) {
                 content()
             }
-            .opacity(isEnabled ? 1 : 0.52)
+            .opacity(isEnabled ? 1 : 0.48)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(shape.fill(palette.cardFill))
+            .background(shape.fill(PrismColors.surfaceCard))
             .clipShape(shape)
             .overlay(
-                shape.strokeBorder(
-                    LinearGradient(
-                        colors: [palette.cardBorderTop, palette.cardBorderBottom],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
-                    lineWidth: 0.75
-                )
-                .allowsHitTesting(false)
+                shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                    .allowsHitTesting(false)
             )
-            .shadow(color: palette.cardShadow, radius: 4, y: 1)
 
             if Footer.self != EmptyView.self {
                 footer()
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
+                    .font(PrismTypography.metadata)
+                    .foregroundStyle(PrismColors.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 4)
+                    .padding(.horizontal, PrismSpacing.xxSmall)
             }
         }
     }
@@ -432,13 +312,11 @@ extension SettingsCard where Footer == Text? {
 }
 
 struct SettingsCardDivider: View {
-    @Environment(\.colorScheme) private var colorScheme
-
     var body: some View {
         Rectangle()
-            .fill(SettingsPalette(colorScheme).divider)
+            .fill(PrismColors.borderSubtle)
             .frame(height: 0.5)
-            .padding(.horizontal, 14)
+            .padding(.horizontal, PrismSpacing.medium)
     }
 }
 
@@ -453,7 +331,7 @@ struct SettingsRow<Control: View>: View {
 
     init(
         symbol: String? = nil,
-        symbolColor: Color = .secondary,
+        symbolColor: Color = PrismColors.textTertiary,
         title: String,
         subtitle: String? = nil,
         @ViewBuilder control: @escaping () -> Control
@@ -466,29 +344,38 @@ struct SettingsRow<Control: View>: View {
     }
 
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
+        HStack(alignment: .center, spacing: PrismSpacing.small) {
             if let symbol {
                 Image(systemName: symbol)
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(symbolColor)
-                    .frame(width: 20)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(resolvedSymbolColor)
+                    .frame(width: 18)
             }
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: PrismSpacing.xxxSmall) {
                 Text(title)
-                    .font(.system(size: 13))
+                    .font(PrismTypography.body)
+                    .foregroundStyle(PrismColors.textPrimary)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
+                        .font(PrismTypography.callout)
+                        .foregroundStyle(PrismColors.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            Spacer(minLength: 12)
+            Spacer(minLength: PrismSpacing.small)
             control()
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .frame(minHeight: 42)
+        .padding(.horizontal, PrismSpacing.medium)
+        .padding(.vertical, PrismSpacing.small)
+        .frame(minHeight: 44)
+    }
+
+    private var resolvedSymbolColor: Color {
+        if symbolColor == .secondary { return PrismColors.textTertiary }
+        if symbolColor == .green { return PrismColors.statusSafeText }
+        if symbolColor == .orange || symbolColor == .yellow { return PrismColors.statusCheckText }
+        if symbolColor == .red { return PrismColors.statusDangerText }
+        return PrismColors.textSecondary
     }
 }
 
@@ -501,7 +388,7 @@ struct SettingsToggleRow: View {
 
     init(
         symbol: String? = nil,
-        symbolColor: Color = .secondary,
+        symbolColor: Color = PrismColors.textTertiary,
         title: String,
         subtitle: String? = nil,
         isOn: Binding<Bool>
@@ -518,6 +405,7 @@ struct SettingsToggleRow: View {
             Toggle("", isOn: $isOn)
                 .labelsHidden()
                 .toggleStyle(.switch)
+                .tint(PrismColors.statusSafeText)
                 .controlSize(.small)
                 .accessibilityLabel(title)
         }
@@ -534,7 +422,7 @@ struct SettingsPickerRow<SelectionValue: Hashable, Options: View>: View {
 
     init(
         symbol: String? = nil,
-        symbolColor: Color = .secondary,
+        symbolColor: Color = PrismColors.textTertiary,
         title: String,
         subtitle: String? = nil,
         selection: Binding<SelectionValue>,
@@ -570,8 +458,6 @@ struct SettingsSliderRow<Detail: View>: View {
     let maxLabel: String
     @ViewBuilder let detail: () -> Detail
 
-    @Environment(\.colorScheme) private var colorScheme
-
     init(
         title: String,
         valueText: String,
@@ -593,47 +479,48 @@ struct SettingsSliderRow<Detail: View>: View {
     }
 
     var body: some View {
-        let palette = SettingsPalette(colorScheme)
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
+        HStack(alignment: .center, spacing: PrismSpacing.small) {
+            VStack(alignment: .leading, spacing: PrismSpacing.xxxSmall) {
                 Text(title)
-                    .font(.system(size: 13))
+                    .font(PrismTypography.body)
+                    .foregroundStyle(PrismColors.textPrimary)
                 detail()
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
+                    .font(PrismTypography.callout)
+                    .foregroundStyle(PrismColors.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Spacer(minLength: 12)
+            Spacer(minLength: PrismSpacing.small)
             VStack(alignment: .trailing, spacing: 3) {
-                HStack(spacing: 8) {
+                HStack(spacing: PrismSpacing.xSmall) {
                     Text(valueText)
-                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .font(PrismTypography.numbers(11.5, weight: .medium))
+                        .foregroundStyle(PrismColors.textSecondary)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 2)
-                        .background(Capsule().fill(palette.subSurfaceFill))
+                        .background(Capsule(style: .continuous).fill(PrismColors.fillSecondary))
                     HStack(spacing: 6) {
                         Text(minLabel)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(PrismTypography.metadata)
+                            .foregroundStyle(PrismColors.textTertiary)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
                         Slider(value: $value, in: range, step: step)
+                            .tint(PrismColors.actionPrimary)
                             .frame(width: 156)
                         Text(maxLabel)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(PrismTypography.metadata)
+                            .foregroundStyle(PrismColors.textTertiary)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
                     }
                 }
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .frame(minHeight: 42)
+        .padding(.horizontal, PrismSpacing.medium)
+        .padding(.vertical, PrismSpacing.small)
+        .frame(minHeight: 44)
     }
 }
 
@@ -646,17 +533,15 @@ struct SettingsShortcutRow: View {
 
     var body: some View {
         SettingsRow(symbol: symbol, title: title, subtitle: subtitle) {
-            HStack(spacing: 8) {
+            HStack(spacing: PrismSpacing.xSmall) {
                 ShortcutRecorder(shortcut: $shortcut, validationMessage: validationMessage)
                     .fixedSize()
-                    .nativeButtonHover()
                 if shortcut != nil {
                     Button { shortcut = nil } label: {
                         Image(systemName: "xmark")
-                            .font(.caption.weight(.medium))
-                            .frame(width: 24, height: 24)
+                            .font(.system(size: 10.5, weight: .semibold))
                     }
-                    .buttonStyle(.chip())
+                    .buttonStyle(.prism(.secondary, size: .small, width: .square))
                     .help(L("清除快捷键"))
                     .accessibilityLabel(L("清除快捷键"))
                 }
@@ -667,42 +552,51 @@ struct SettingsShortcutRow: View {
 
 struct SettingsInfoRow: View {
     let symbol: String
-    var symbolColor: Color = .secondary
+    var symbolColor: Color = PrismColors.textTertiary
     let title: String
     let detail: String
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
+        HStack(alignment: .firstTextBaseline, spacing: PrismSpacing.small) {
             Image(systemName: symbol)
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(symbolColor)
-                .frame(width: 20)
-            VStack(alignment: .leading, spacing: 2) {
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(symbolColor == .secondary ? PrismColors.textTertiary : symbolColor)
+                .frame(width: 18)
+            VStack(alignment: .leading, spacing: PrismSpacing.xxxSmall) {
                 Text(title)
-                    .font(.system(size: 13))
+                    .font(PrismTypography.body)
+                    .foregroundStyle(PrismColors.textPrimary)
                 Text(detail)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
+                    .font(PrismTypography.callout)
+                    .foregroundStyle(PrismColors.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, PrismSpacing.medium)
+        .padding(.vertical, PrismSpacing.small)
     }
 }
 
-// MARK: - 视觉化反馈组件（横幅、分段控件、键帽、状态胶囊）
+// MARK: - 视觉化反馈组件（横幅、分段控件、键帽、状态标签）
 
 struct SettingsBanner: View {
     enum Tone {
         case warning, info, success
 
-        var color: Color {
+        var textColor: Color {
             switch self {
-            case .warning: .orange
-            case .info: .blue
-            case .success: .green
+            case .warning: PrismColors.statusCheckText
+            case .info: PrismColors.statusInfoText
+            case .success: PrismColors.statusSafeText
+            }
+        }
+
+        var fillColor: Color {
+            switch self {
+            case .warning: PrismColors.statusCheckFill
+            case .info: PrismColors.statusInfoFill
+            case .success: PrismColors.statusSafeFill
             }
         }
     }
@@ -715,8 +609,6 @@ struct SettingsBanner: View {
     let primaryAction: (() -> Void)?
     let secondaryTitle: String?
     let secondaryAction: (() -> Void)?
-
-    @Environment(\.colorScheme) private var colorScheme
 
     init(
         tone: Tone = .warning,
@@ -739,57 +631,52 @@ struct SettingsBanner: View {
     }
 
     var body: some View {
-        let isDark = colorScheme == .dark
-        let accent = tone.color
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
 
-        HStack(alignment: .center, spacing: 12) {
+        HStack(alignment: .center, spacing: PrismSpacing.small) {
             Image(systemName: symbol)
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(accent)
-                .frame(width: 22)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(tone.textColor)
+                .frame(width: 20)
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: PrismSpacing.xxxSmall) {
                 Text(title)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(PrismTypography.rowTitle)
+                    .foregroundStyle(PrismColors.textPrimary)
                 if let detail, !detail.isEmpty {
                     Text(detail)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
+                        .font(PrismTypography.callout)
+                        .foregroundStyle(PrismColors.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
-            Spacer(minLength: 10)
+            Spacer(minLength: PrismSpacing.xSmall)
 
             if secondaryTitle != nil || primaryTitle != nil {
-                VStack(alignment: .trailing, spacing: 5) {
-                    if let primaryTitle, let primaryAction {
-                        Button(primaryTitle, action: primaryAction)
-                            .buttonStyle(.borderedProminent)
-                            .tint(tone == .warning ? .orange : .accentColor)
-                            .nativeButtonHover()
-                            .controlSize(.regular)
-                            .frame(minHeight: 28)
-                    }
+                HStack(spacing: PrismSpacing.xSmall) {
                     if let secondaryTitle, let secondaryAction {
                         Button(secondaryTitle, action: secondaryAction)
-                            .buttonStyle(.hoverLink)
-                            .font(.system(size: 11.5))
+                            .buttonStyle(.prism(.quiet, size: .small))
+                    }
+                    if let primaryTitle, let primaryAction {
+                        Button(primaryTitle, action: primaryAction)
+                            .buttonStyle(.prism(.primary, size: .small))
                     }
                 }
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .background(shape.fill(accent.opacity(isDark ? 0.14 : 0.085)))
+        .padding(.horizontal, PrismSpacing.medium)
+        .padding(.vertical, PrismSpacing.small)
+        .background(shape.fill(tone.fillColor))
         .overlay(
-            shape.strokeBorder(accent.opacity(isDark ? 0.34 : 0.24), lineWidth: 0.75)
+            shape.strokeBorder(tone.textColor.opacity(0.22), lineWidth: 0.5)
                 .allowsHitTesting(false)
         )
     }
 }
 
+/// 分段控件（值选择控件，按 Purge 规范使用 `md` 8pt 圆角矩形，而非胶囊）。
 struct SettingsSegmentedControl<Item: Hashable & Identifiable>: View {
     let items: [Item]
     @Binding var selection: Item
@@ -797,59 +684,56 @@ struct SettingsSegmentedControl<Item: Hashable & Identifiable>: View {
     var symbol: ((Item) -> String?)? = nil
     var dotColor: ((Item) -> Color?)? = nil
     var equalWidth = true
-
     @Namespace private var pillNamespace
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let palette = SettingsPalette(colorScheme)
-        SettingsGlassGroup(spacing: 4) {
-            HStack(spacing: 3) {
-                ForEach(items) { item in
-                    let selected = selection == item
-                    Button {
-                        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                            selection = item
-                        }
-                    } label: {
-                        HoverReader { hovering in
-                            HStack(spacing: 5) {
-                                if let symbolName = symbol?(item) {
-                                    Image(systemName: symbolName)
-                                        .font(.system(size: 11, weight: .semibold))
-                                }
-                                Text(title(item))
-                                    .font(.system(size: 12, weight: selected ? .semibold : .medium))
-                                    .lineLimit(1)
-                                if let dot = dotColor?(item) {
-                                    Circle()
-                                        .fill(dot)
-                                        .frame(width: 6, height: 6)
-                                }
-                            }
-                            .foregroundStyle(selected ? .primary : (hovering ? .primary : .secondary))
-                            .padding(.horizontal, equalWidth ? 10 : 12)
-                            .padding(.vertical, 5.5)
-                            .frame(maxWidth: equalWidth ? .infinity : nil)
-                            .contentShape(Capsule())
-                            .modifier(
-                                SettingsGlassPillModifier(
-                                    selected: selected,
-                                    shape: Capsule(),
-                                    tint: palette.segmentedPillTint,
-                                    id: "segmentedPill",
-                                    namespace: pillNamespace
-                                )
-                            )
-                        }
+        let outerShape = RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+        let innerShape = RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous)
+        HStack(spacing: 2) {
+            ForEach(items) { item in
+                let selected = selection == item
+                Button {
+                    withAnimation(.spring(response: 0.22, dampingFraction: 0.88)) {
+                        selection = item
                     }
-                    .buttonStyle(.plain)
+                } label: {
+                    HoverReader { hovering in
+                        HStack(spacing: 5) {
+                            if let symbolName = symbol?(item) {
+                                Image(systemName: symbolName)
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            Text(title(item))
+                                .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                                .lineLimit(1)
+                            if let dot = dotColor?(item) {
+                                Circle()
+                                    .fill(dot)
+                                    .frame(width: 6, height: 6)
+                            }
+                        }
+                        .foregroundStyle(selected || hovering ? PrismColors.textPrimary : PrismColors.textSecondary)
+                        .padding(.horizontal, equalWidth ? 10 : 12)
+                        .padding(.vertical, 5)
+                        .frame(maxWidth: equalWidth ? .infinity : nil)
+                        .contentShape(innerShape)
+                        .modifier(
+                            SettingsGlassPillModifier(
+                                selected: selected,
+                                shape: innerShape,
+                                tint: PrismColors.surfaceRaised,
+                                id: "segmentedPill",
+                                namespace: pillNamespace
+                            )
+                        )
+                    }
                 }
+                .buttonStyle(.plain)
             }
         }
         .padding(3)
-        .background(Capsule().fill(palette.segmentedTrackFill))
-        .overlay(Capsule().strokeBorder(palette.segmentedTrackBorder, lineWidth: 0.5))
+        .background(outerShape.fill(PrismColors.fillSecondary))
+        .overlay(outerShape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5))
     }
 }
 
@@ -860,19 +744,16 @@ enum SettingsKeyToken: Hashable {
 
 struct SettingsKeyCap: View {
     let text: String
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let palette = SettingsPalette(colorScheme)
-        let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: PrismRadius.xs, style: .continuous)
         Text(verbatim: text)
-            .font(.system(size: 11, weight: .medium, design: .rounded))
-            .foregroundStyle(.primary.opacity(0.9))
-            .padding(.horizontal, 6.5)
-            .padding(.vertical, 2.5)
-            .background(shape.fill(palette.keyCapFill))
-            .overlay(shape.strokeBorder(palette.keyCapBorder, lineWidth: 0.75))
-            .shadow(color: palette.keyCapShadow, radius: 0, x: 0, y: 1)
+            .font(.system(size: 10.5, weight: .medium, design: .rounded))
+            .foregroundStyle(PrismColors.textSecondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(shape.fill(PrismColors.fillSecondary))
+            .overlay(shape.strokeBorder(PrismColors.borderStrong, lineWidth: 0.5))
     }
 }
 
@@ -900,45 +781,59 @@ struct SettingsKeyCombo: View {
                     SettingsKeyCap(text: text)
                 case .joiner(let sep):
                     Text(verbatim: sep)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
+                        .font(PrismTypography.metadata)
+                        .foregroundStyle(PrismColors.textTertiary)
                 }
             }
         }
     }
 }
 
+/// 状态标签（对齐 Purge `AppBadge`：6pt 圆角、柔和底色、0.5pt 细边）。
 struct SettingsStatusPill: View {
     let text: String
     var symbol: String? = nil
     var dotColor: Color? = nil
     var tint: Color = .secondary
 
-    @Environment(\.colorScheme) private var colorScheme
+    private var resolved: (fg: Color, bg: Color, border: Color) {
+        if tint == .green || tint == PrismColors.statusSafeText {
+            return (PrismColors.statusSafeText, PrismColors.statusSafeFill, PrismColors.statusSafeText.opacity(0.22))
+        }
+        if tint == .orange || tint == .yellow || tint == PrismColors.statusCheckText {
+            return (PrismColors.statusCheckText, PrismColors.statusCheckFill, PrismColors.statusCheckText.opacity(0.22))
+        }
+        if tint == .red || tint == PrismColors.statusDangerText {
+            return (PrismColors.statusDangerText, PrismColors.statusDangerFill, PrismColors.statusDangerText.opacity(0.22))
+        }
+        if tint == .blue || tint == .cyan || tint == .indigo || tint == PrismColors.statusInfoText {
+            return (PrismColors.statusInfoText, PrismColors.statusInfoFill, PrismColors.statusInfoText.opacity(0.22))
+        }
+        return (PrismColors.statusNeutralText, PrismColors.statusNeutralFill, PrismColors.borderSubtle)
+    }
 
     var body: some View {
-        let isDark = colorScheme == .dark
+        let colors = resolved
+        let shape = RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous)
         HStack(spacing: 5) {
             if let dotColor {
                 Circle()
-                    .fill(dotColor)
+                    .fill(dotColor == .green ? PrismColors.statusSafeText : (dotColor == .orange ? PrismColors.statusCheckText : (dotColor == .red ? PrismColors.statusDangerText : dotColor)))
                     .frame(width: 6, height: 6)
             } else if let symbol {
                 Image(systemName: symbol)
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(.system(size: 10, weight: .semibold))
             }
             Text(text)
-                .font(.system(size: 11.5, weight: .medium))
-                .monospacedDigit()
+                .font(PrismTypography.metadataEmphasis.monospacedDigit())
         }
-        .foregroundStyle(tint == .secondary ? Color.secondary : tint)
-        .padding(.horizontal, 8)
+        .foregroundStyle(colors.fg)
+        .padding(.horizontal, PrismSpacing.xxSmallPlus)
         .padding(.vertical, 3)
-        .background(
-            Capsule()
-                .fill(tint == .secondary
-                      ? Color.primary.opacity(isDark ? 0.08 : 0.05)
-                      : tint.opacity(isDark ? 0.18 : 0.11))
+        .background(shape.fill(colors.bg))
+        .overlay(
+            shape.strokeBorder(colors.border, lineWidth: 0.5)
+                .allowsHitTesting(false)
         )
     }
 }
@@ -952,7 +847,7 @@ private final class SettingsDisclosureState: ObservableObject {
 
 struct SettingsDisclosureCard<Content: View>: View {
     let symbol: String
-    var symbolColor: Color = .secondary
+    var symbolColor: Color = PrismColors.textTertiary
     let title: String
     var subtitle: String? = nil
     @ViewBuilder let content: () -> Content
@@ -966,32 +861,33 @@ struct SettingsDisclosureCard<Content: View>: View {
                     state.isExpanded.toggle()
                 }
             } label: {
-                HStack(spacing: 12) {
+                HStack(spacing: PrismSpacing.small) {
                     Image(systemName: symbol)
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(symbolColor)
-                        .frame(width: 20)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(symbolColor == .secondary ? PrismColors.textTertiary : symbolColor)
+                        .frame(width: 18)
 
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: PrismSpacing.xxxSmall) {
                         Text(title)
-                            .font(.system(size: 13, weight: .medium))
+                            .font(PrismTypography.rowTitle)
+                            .foregroundStyle(PrismColors.textPrimary)
                         if let subtitle, !subtitle.isEmpty {
                             Text(subtitle)
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(.secondary)
+                                .font(PrismTypography.callout)
+                                .foregroundStyle(PrismColors.textSecondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
 
-                    Spacer(minLength: 8)
+                    Spacer(minLength: PrismSpacing.xSmall)
 
                     Image(systemName: "chevron.right")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(PrismColors.textTertiary)
                         .rotationEffect(.degrees(state.isExpanded ? 90 : 0))
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 11)
+                .padding(.horizontal, PrismSpacing.medium)
+                .padding(.vertical, PrismSpacing.small)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1026,7 +922,7 @@ struct ExcludedAppsCardContent: View {
             }
 
             ForEach(bundleIDs, id: \.self) { id in
-                HStack(spacing: 10) {
+                HStack(spacing: PrismSpacing.xSmall) {
                     if let icon = AppInfo.icon(id) {
                         Image(nsImage: icon)
                             .resizable()
@@ -1034,30 +930,31 @@ struct ExcludedAppsCardContent: View {
                     } else {
                         Image(systemName: "app.dashed")
                             .frame(width: 22, height: 22)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(PrismColors.textTertiary)
                     }
                     VStack(alignment: .leading, spacing: 1) {
                         Text(AppInfo.name(id))
-                            .font(.system(size: 13))
+                            .font(PrismTypography.body)
+                            .foregroundStyle(PrismColors.textPrimary)
                             .lineLimit(1)
                         Text(id)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(PrismTypography.metadata)
+                            .foregroundStyle(PrismColors.textSecondary)
                             .lineLimit(1)
                     }
                     Spacer()
                     Button {
                         bundleIDs.removeAll { $0 == id }
                     } label: {
-                        Image(systemName: "minus.circle.fill")
-                            .font(.system(size: 13, weight: .medium))
-                            .frame(width: 28, height: 28)
+                        Label(L("移除"), systemImage: "xmark")
+                            .labelStyle(.iconOnly)
+                            .font(.system(size: 10.5, weight: .semibold))
                     }
-                    .buttonStyle(HoverIconStyle(color: .red, size: .row))
+                    .buttonStyle(.prism(.secondary, size: .small, width: .square))
                     .help(L("移除"))
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
+                .padding(.horizontal, PrismSpacing.medium)
+                .padding(.vertical, PrismSpacing.xSmall)
                 SettingsCardDivider()
             }
 
@@ -1067,9 +964,7 @@ struct ExcludedAppsCardContent: View {
                 subtitle: subtitle
             ) {
                 Button(L("添加"), action: addApp)
-                    .nativeButtonHover()
-                    .controlSize(.regular)
-                    .frame(minHeight: 28)
+                    .buttonStyle(.prism(.secondary, size: .small))
             }
             .settingsAnchor(anchor)
         }

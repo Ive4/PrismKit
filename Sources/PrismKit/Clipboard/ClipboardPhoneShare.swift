@@ -2202,6 +2202,7 @@ private final class PhoneShareWindowController: NSObject, NSWindowDelegate {
             defer: false
         )
         created.title = viewModel.title
+        created.backgroundColor = NSColor(PrismColors.surfaceBase)
         created.isFloatingPanel = true
         created.level = .floating
         created.isReleasedWhenClosed = false
@@ -2257,14 +2258,14 @@ private struct PhoneShareSheetView: View {
     let onClose: () -> Void
 
     var body: some View {
-        VStack(spacing: 12) {
-            VStack(spacing: 4) {
+        VStack(spacing: PrismSpacing.small) {
+            VStack(spacing: PrismSpacing.xxSmall) {
                 Text(modeSubtitle)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .font(PrismTypography.callout.weight(.medium))
+                    .foregroundStyle(PrismColors.textSecondary)
                 Text(model.detail)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.tertiary)
+                    .font(PrismTypography.callout)
+                    .foregroundStyle(PrismColors.textTertiary)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
@@ -2275,40 +2276,55 @@ private struct PhoneShareSheetView: View {
                 HStack(spacing: 5) {
                     Image(systemName: "lock.shield.fill")
                         .font(.system(size: 11.5))
-                        .foregroundStyle(.green)
+                        .foregroundStyle(PrismColors.statusSafeText)
                     Text(L("端到端加密 · PIN + 本机确认"))
                         .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(PrismColors.textSecondary)
                 }
 
                 HStack(spacing: 10) {
                     Text(L("6 位安全码"))
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
+                        .font(PrismTypography.callout.weight(.medium))
+                        .foregroundStyle(PrismColors.textSecondary)
                     Spacer(minLength: 0)
                     Text(formattedPIN(pin))
-                        .font(.system(size: 18, weight: .bold, design: .monospaced))
+                        .font(PrismTypography.monospaced(18, weight: .bold))
+                        .foregroundStyle(PrismColors.textPrimary)
                         .textSelection(.enabled)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .padding(.horizontal, PrismSpacing.small)
+                .padding(.vertical, PrismSpacing.xSmall)
+                .background(
+                    PrismColors.surfaceCard,
+                    in: RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
+                        .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                )
 
                 if model.pinLocked {
-                    HStack(spacing: 8) {
+                    HStack(spacing: PrismSpacing.xSmall) {
                         Image(systemName: "exclamationmark.lock.fill")
-                            .foregroundStyle(.red)
+                            .foregroundStyle(PrismColors.statusDangerText)
                         Text(L("安全码输错次数过多，已锁定本次连接"))
                             .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(.red)
+                            .foregroundStyle(PrismColors.statusDangerText)
                         Spacer(minLength: 0)
                         Button(L("重新生成"), action: onRetry)
-                            .nativeButtonHover()
-                            .controlSize(.small)
-                            .frame(minHeight: 24)
+                            .buttonStyle(.prism(.secondary, size: .small))
                     }
-                    .padding(8)
-                    .background(Color.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .padding(PrismSpacing.xSmall)
+                    .background(
+                        PrismColors.statusDangerFill,
+                        in: RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+                            .strokeBorder(PrismColors.statusDangerText.opacity(0.24), lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                    )
                 }
 
                 if model.addresses.count > 1 {
@@ -2325,109 +2341,130 @@ private struct PhoneShareSheetView: View {
                 }
                 if let url = model.displayURL {
                     Text(url)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                        .font(PrismTypography.monospaced(11))
+                        .foregroundStyle(PrismColors.textSecondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
             }
 
             if !model.pendingApprovals.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: PrismSpacing.xxSmallPlus) {
                     Text(L("新设备请求连接"))
                         .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(PrismColors.statusCheckText)
                     ForEach(model.pendingApprovals) { req in
-                        HStack(spacing: 8) {
+                        HStack(spacing: PrismSpacing.xSmall) {
                             Image(systemName: "iphone.radiowaves.left.and.right")
                                 .font(.system(size: 13))
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(PrismColors.statusCheckText)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(req.deviceName)
-                                    .font(.system(size: 12, weight: .semibold))
+                                    .font(PrismTypography.callout.weight(.semibold))
+                                    .foregroundStyle(PrismColors.textPrimary)
                                 Text(req.peerIP)
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundStyle(.secondary)
+                                    .font(PrismTypography.monospaced(10.5))
+                                    .foregroundStyle(PrismColors.textSecondary)
                             }
                             Spacer(minLength: 0)
                             Button(L("拒绝")) { onRejectClient(req.id) }
-                                .controlSize(.small)
+                                .buttonStyle(.prism(.secondary, size: .small))
                             Button(L("允许连接")) { onApproveClient(req.id) }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
+                                .buttonStyle(.prism(.primary, size: .small))
                         }
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background(Color.orange.opacity(0.11), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .padding(.vertical, PrismSpacing.xSmall)
+                        .background(
+                            PrismColors.statusCheckFill,
+                            in: RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
+                                .strokeBorder(PrismColors.statusCheckText.opacity(0.22), lineWidth: 0.5)
+                                .allowsHitTesting(false)
+                        )
                     }
                 }
             }
 
             if !model.approvedClients.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: PrismSpacing.xxSmall) {
                     ForEach(model.approvedClients) { client in
                         HStack(spacing: 7) {
                             Circle()
-                                .fill(Color.green)
+                                .fill(PrismColors.statusSafeText)
                                 .frame(width: 7, height: 7)
                             Text("\(client.deviceName) · \(client.peerIP)")
                                 .font(.system(size: 11.5))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(PrismColors.textSecondary)
                                 .lineLimit(1)
                             Spacer(minLength: 0)
                             Button(L("断开")) { onRevokeClient(client.id) }
-                                .nativeButtonHover()
-                                .controlSize(.small)
-                                .frame(minHeight: 24)
+                                .buttonStyle(.prism(.secondary, size: .small))
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .padding(.horizontal, PrismSpacing.xSmall)
+                        .padding(.vertical, 5)
+                        .background(
+                            PrismColors.surfaceCard,
+                            in: RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+                                .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                                .allowsHitTesting(false)
+                        )
                     }
                 }
             }
 
             if !model.receivedItems.isEmpty {
-                Divider()
-                VStack(alignment: .leading, spacing: 6) {
+                Rectangle()
+                    .fill(PrismColors.borderSubtle)
+                    .frame(height: 0.5)
+                VStack(alignment: .leading, spacing: PrismSpacing.xxSmallPlus) {
                     Text(L("已收到来自手机的内容（%ld）", model.receivedItems.count))
                         .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(PrismColors.textSecondary)
                     ScrollView {
-                        VStack(spacing: 6) {
+                        VStack(spacing: PrismSpacing.xxSmallPlus) {
                             ForEach(model.receivedItems) { item in
-                                HStack(spacing: 8) {
+                                HStack(spacing: PrismSpacing.xSmall) {
                                     Image(systemName: item.isText ? "text.alignleft" : "doc.fill")
                                         .font(.system(size: 12))
-                                        .foregroundStyle(Color.accentColor)
+                                        .foregroundStyle(PrismColors.textSecondary)
                                     VStack(alignment: .leading, spacing: 1) {
                                         Text(item.title)
-                                            .font(.system(size: 12, weight: .medium))
+                                            .font(PrismTypography.callout.weight(.medium))
+                                            .foregroundStyle(PrismColors.textPrimary)
                                             .lineLimit(1)
                                         Text(item.subtitle)
                                             .font(.system(size: 10.5))
-                                            .foregroundStyle(.secondary)
+                                            .foregroundStyle(PrismColors.textSecondary)
                                             .lineLimit(1)
                                     }
                                     Spacer(minLength: 0)
                                     Button(L("复制")) {
                                         onCopyReceived(item)
                                     }
-                                    .nativeButtonHover()
-                                    .controlSize(.small)
-                                    .frame(minHeight: 24)
+                                    .buttonStyle(.prism(.secondary, size: .small))
                                     if item.fileURL != nil {
                                         Button(L("访达")) {
                                             onRevealReceived(item)
                                         }
-                                        .nativeButtonHover()
-                                        .controlSize(.small)
-                                        .frame(minHeight: 24)
+                                        .buttonStyle(.prism(.secondary, size: .small))
                                     }
                                 }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .padding(.horizontal, PrismSpacing.xSmall)
+                                .padding(.vertical, PrismSpacing.xxSmallPlus)
+                                .background(
+                                    PrismColors.surfaceCard,
+                                    in: RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+                                        .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                                        .allowsHitTesting(false)
+                                )
                             }
                         }
                     }
@@ -2435,26 +2472,28 @@ private struct PhoneShareSheetView: View {
                 }
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: PrismSpacing.xSmall) {
                 if model.mode == .offlineQR && model.canSwitchToLAN {
                     Button(L("双向网页模式"), action: onSwitchToLAN)
-                        .controlSize(.regular)
+                        .buttonStyle(.prism(.secondary, size: .regular))
                 }
                 if case .lanReady = model.mode {
                     Button(model.copiedToast ? L("已复制链接") : L("复制链接"), action: onCopyURL)
-                        .controlSize(.regular)
+                        .buttonStyle(.prism(.secondary, size: .regular))
                 }
                 if case .expired = model.mode {
                     Button(L("重新开启"), action: onRetry)
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.prism(.primary, size: .regular))
                 }
                 Spacer(minLength: 0)
                 Button(L("关闭"), action: onClose)
+                    .buttonStyle(.prism(.secondary, size: .regular))
                     .keyboardShortcut(.cancelAction)
             }
         }
         .padding(18)
         .frame(width: 356)
+        .background(PrismColors.surfaceBase)
     }
 
     private func formattedPIN(_ pin: String) -> String {
@@ -2486,11 +2525,12 @@ private struct PhoneShareSheetView: View {
                     .interpolation(.none)
                     .resizable()
                     .frame(width: 204, height: 204)
-                    .padding(12)
-                    .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .padding(PrismSpacing.small)
+                    .background(Color.white, in: RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(Color.black.opacity(0.08), lineWidth: 0.5)
+                        RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
+                            .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                            .allowsHitTesting(false)
                     )
             } else {
                 ProgressView()
@@ -2500,33 +2540,61 @@ private struct PhoneShareSheetView: View {
             VStack(spacing: 10) {
                 ProgressView()
                 Text(L("正在准备二维码…"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(PrismTypography.callout)
+                    .foregroundStyle(PrismColors.textSecondary)
             }
             .frame(width: 228, height: 228)
+            .background(
+                PrismColors.surfaceCard,
+                in: RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
+                    .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            )
         case .expired:
             VStack(spacing: 10) {
                 Image(systemName: "clock.badge.exclamationmark")
                     .font(.system(size: 32, weight: .light))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(PrismColors.textTertiary)
                 Text(L("为保护隐私，临时链接 5 分钟后自动停用"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(PrismTypography.callout)
+                    .foregroundStyle(PrismColors.textSecondary)
                     .multilineTextAlignment(.center)
             }
+            .padding(PrismSpacing.small)
             .frame(width: 228, height: 228)
+            .background(
+                PrismColors.surfaceCard,
+                in: RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
+                    .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            )
         case .error(let msg):
             VStack(spacing: 10) {
                 Image(systemName: "exclamationmark.triangle")
                     .font(.system(size: 28, weight: .light))
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(PrismColors.statusCheckText)
                 Text(msg)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(PrismTypography.callout)
+                    .foregroundStyle(PrismColors.textSecondary)
                     .multilineTextAlignment(.center)
             }
-            .padding(12)
+            .padding(PrismSpacing.small)
             .frame(width: 228, height: 228)
+            .background(
+                PrismColors.surfaceCard,
+                in: RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
+                    .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            )
         }
     }
 }

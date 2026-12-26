@@ -23,17 +23,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var permissionTimer: Timer?
     private var permissionTimerInterval: TimeInterval = 0
     private var subscriptions: Set<AnyCancellable> = []
-    private var workspaceObservers: [NSObjectProtocol] = []
-    private var distributedObservers: [NSObjectProtocol] = []
+    private var lifecycleToken: UUID?
     private var appObservers: [NSObjectProtocol] = []
     private var terminationSignal: DispatchSourceSignal?
     private let launchedAt = ProcessInfo.processInfo.systemUptime
-    private var asleep = false
-    private var screenAsleep = false
-    private var screenLocked = false
-    private var sessionInactive = false
     private var pollingEnabled = false
-    private var timersPaused: Bool { asleep || screenAsleep || screenLocked || sessionInactive }
+    private var timersPaused: Bool {
+        guard Thread.isMainThread else { return false }
+        return MainActor.assumeIsolated { SystemLifecycleMonitor.shared.isPaused }
+    }
 
     @MainActor private func ensureClipboard() -> ClipboardController {
         if let existing = _clipboard { return existing }
@@ -247,7 +245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         )
 
-        let keyboard = KeyboardEngine(config: configStore.snapshot, environment: environment) { [weak self] command in
+        let keyboard = KeyboardEngine(config: configStore.keyboardSnapshot, environment: environment) { [weak self] command in
             self?.run(command)
         }
         keyboard.onCopyOrCut = { [weak self] in
@@ -410,6 +408,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 PhoneSharePresenter.showReceiveFromPhone()
             }
         })
+        appObservers.append(NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self,
+                      self.configStore.config.downloads.enabled,
+                      self.configStore.config.downloads.clipboardDetectionMode == .onAppActivate,
+                      DownloadWorkbenchWindowController.shared.isVisible else { return }
+                DownloadWorkbenchController.shared.checkClipboardOnAppActivate()
+            }
+        })
+        if configStore.config.downloads.enabled
+            && configStore.config.downloads.restartResumePolicy == .autoResume
+            && DownloadWorkbenchController.hasAutoResumableTasksOnDisk() {
+            MainActor.assumeIsolated {
+                _ = DownloadWorkbenchController.shared
+            }
+        }
         appObservers.append(NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -446,6 +460,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 await test.run(state: self.state)
+                AppState.bypassQuitConfirmation = true
                 NSApp.terminate(nil)
             }
             return
@@ -461,6 +476,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // 等事件拦截和键盘设备都准备好
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 await test.run()
+                AppState.bypassQuitConfirmation = true
                 NSApp.terminate(nil)
             }
             return
@@ -481,14 +497,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startPermissionPolling()
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !AppState.bypassQuitConfirmation,
+              configStore.config.downloads.confirmOnQuitWithActiveDownloads,
+              DownloadWorkbenchController.isInstantiated else {
+            return .terminateNow
+        }
+        let activeCount = MainActor.assumeIsolated { DownloadWorkbenchController.shared.activeCount }
+        guard activeCount > 0 else { return .terminateNow }
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L("仍有 %ld 个下载任务正在进行", activeCount)
+        alert.informativeText = L("退出前将暂停任务并保存断点控制文件，下次打开 PrismKit 可继续下载。")
+        alert.addButton(withTitle: L("暂停并退出"))
+        alert.addButton(withTitle: L("取消"))
+        let response = alert.runModal()
+        return response == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         MainActor.assumeIsolated { memoryPressureResponder.stop() }
         permissionTimer?.invalidate()
         permissionTimer = nil
-        workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
-        workspaceObservers.removeAll()
-        distributedObservers.forEach { DistributedNotificationCenter.default().removeObserver($0) }
-        distributedObservers.removeAll()
+        if let token = lifecycleToken {
+            lifecycleToken = nil
+            SystemLifecycleMonitor.shared.removeObserver(token)
+        }
         appObservers.forEach { NotificationCenter.default.removeObserver($0) }
         appObservers.removeAll()
         eventTaps?.stop()
@@ -539,13 +574,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
-    /// 响应访达双击关联压缩包/DMG、「打开方式」传入的文件路径，或 FinderSync 扩展发来的 `prismkit://` 指令。
+    /// 响应访达双击关联压缩包/DMG、「打开方式」传入的文件路径，或 FinderSync 扩展发来的 `prismkit://` 指令与下载链接/种子文件。
     func application(_ sender: NSApplication, open urls: [URL]) {
-        guard configStore.config.archive.enabled else { return }
         MainActor.assumeIsolated {
+            let downloadsEnabled = configStore.config.downloads.enabled
+            let archiveEnabled = configStore.config.archive.enabled
             let dmgBehavior = configStore.config.archive.dmgOpenBehavior
             var fileURLs: [URL] = []
+            var downloadURLStrings: [String] = []
+            var torrentFiles: [URL] = []
+
             for url in urls {
+                if url.scheme?.lowercased() == "prismkit",
+                   url.host?.lowercased() == "download",
+                   let components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+                    let targets = (components.queryItems ?? [])
+                        .filter { $0.name == "url" }
+                        .compactMap(\.value)
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                    if downloadsEnabled {
+                        downloadURLStrings.append(contentsOf: targets)
+                    }
+                    continue
+                }
+                if DownloadRedactor.isMagnetURI(url.absoluteString) {
+                    if downloadsEnabled {
+                        downloadURLStrings.append(url.absoluteString)
+                    }
+                    continue
+                }
+                if url.isFileURL && url.pathExtension.lowercased() == "torrent" {
+                    if downloadsEnabled {
+                        torrentFiles.append(url)
+                    }
+                    continue
+                }
+                guard archiveEnabled else { continue }
                 if let action = ArchiveActionURLParser.parse(url) {
                     PrismKitServicesProvider.shared.handleActionRequest(action)
                 } else if url.isFileURL {
@@ -559,6 +624,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
             }
+            if !downloadURLStrings.isEmpty || !torrentFiles.isEmpty {
+                DownloadWorkbenchWindowController.shared.show(
+                    openNewDownload: !downloadURLStrings.isEmpty,
+                    initialURLs: downloadURLStrings,
+                    torrentFiles: torrentFiles
+                )
+            }
             if !fileURLs.isEmpty {
                 ArchiveWindowController.shared.show(opening: fileURLs)
             }
@@ -569,7 +641,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func handleTerminationSignal() {
         signal(SIGTERM, SIG_IGN)
         let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-        source.setEventHandler { NSApp.terminate(nil) }
+        source.setEventHandler {
+            AppState.bypassQuitConfirmation = true
+            NSApp.terminate(nil)
+        }
         source.resume()
         terminationSignal = source
     }
@@ -747,68 +822,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func installLifecycleObservers() {
-        let center = NSWorkspace.shared.notificationCenter
-        workspaceObservers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.asleep = true
-            self?.updateBackgroundTimers()
+        guard lifecycleToken == nil else { return }
+        MainActor.assumeIsolated {
+            lifecycleToken = SystemLifecycleMonitor.shared.addObserver { [weak self] event in
+                self?.handleLifecycleEvent(event)
+            }
+        }
+    }
+
+    private func handleLifecycleEvent(_ event: SystemLifecycleMonitor.Event) {
+        switch event {
+        case .willSleep:
+            updateBackgroundTimers()
             MainActor.assumeIsolated {
                 if ChargingManager.isInstantiated {
                     ChargingManager.shared.handleWillSleep()
                 }
-                self?._clipboard?.handleWillSleep()
-                self?._screenCapture?.releaseIdleMemory()
-                self?.statusMenu?.releaseIdleMemory()
-                self?.statusTrioItem?.releaseIdleMemory()
+                _clipboard?.handleWillSleep()
+                _screenCapture?.releaseIdleMemory()
+                statusMenu?.releaseIdleMemory()
+                statusTrioItem?.releaseIdleMemory()
                 AppInfo.clearIconCache()
             }
-        })
-        workspaceObservers.append(center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            guard let self else { return }
-            self.asleep = false
-            self.updateBackgroundTimers()
-            self.eventTaps?.verifyActive()
+        case .didWake:
+            updateBackgroundTimers()
+            eventTaps?.verifyActive()
             MainActor.assumeIsolated {
                 if ChargingManager.isInstantiated {
                     ChargingManager.shared.handleDidWake()
                 }
-                self._clipboard?.handleDidWake()
+                _clipboard?.handleDidWake()
             }
-        })
-        workspaceObservers.append(center.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.screenAsleep = true
-            self?.updateBackgroundTimers()
-        })
-        workspaceObservers.append(center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            guard let self else { return }
-            self.screenAsleep = false
-            self.updateBackgroundTimers()
-            self.eventTaps?.verifyActive()
-        })
-        workspaceObservers.append(center.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.sessionInactive = true
-            self?.updateBackgroundTimers()
-        })
-        workspaceObservers.append(center.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            guard let self else { return }
-            self.sessionInactive = false
-            self.updateBackgroundTimers()
-            self.eventTaps?.verifyActive()
-        })
-        let distributed = DistributedNotificationCenter.default()
-        distributedObservers.append(distributed.addObserver(
-            forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
-        ) { [weak self] _ in
-            self?.screenLocked = true
-            self?.updateBackgroundTimers()
-        })
-        distributedObservers.append(distributed.addObserver(
-            forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main
-        ) { [weak self] _ in
-            guard let self else { return }
-            self.screenLocked = false
-            self.updateBackgroundTimers()
-            self.eventTaps?.verifyActive()
-        })
+        case .screensDidSleep, .sessionDidResignActive, .screenLocked:
+            updateBackgroundTimers()
+        case .screensDidWake, .sessionDidBecomeActive, .screenUnlocked:
+            updateBackgroundTimers()
+            eventTaps?.verifyActive()
+        case .lowPowerModeChanged, .powerSourceChanged:
+            break
+        }
     }
 
     private func updateBackgroundTimers() {

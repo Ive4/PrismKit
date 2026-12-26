@@ -186,9 +186,7 @@ struct ClipboardSyncSettingsSections: View {
             Button(sync.isPaused ? L("恢复共享") : L("暂停共享")) {
                 sync.togglePause()
             }
-            .nativeButtonHover()
-            .controlSize(.regular)
-            .frame(minHeight: 28)
+            .buttonStyle(.prism(.secondary, size: .small))
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -205,8 +203,7 @@ struct ClipboardSyncSettingsSections: View {
                 Button(L("连接")) {
                     handleSmartConnect()
                 }
-                .buttonStyle(.borderedProminent)
-                .nativeButtonHover()
+                .buttonStyle(.prism(.primary, size: .small))
                 .disabled(ui.connectInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || sync.activePairing != nil)
             }
             .settingsAnchor(.clipboardSyncDevices)
@@ -220,9 +217,7 @@ struct ClipboardSyncSettingsSections: View {
                     onCopyInviteCode(code)
                     ui.show(L("已复制邀请码，在另一台电脑的 Win顺 或 PrismKit 粘贴连接即可"))
                 }
-                .nativeButtonHover()
-                .controlSize(.regular)
-                .frame(minHeight: 28)
+                .buttonStyle(.prism(.secondary, size: .small))
             }
         }
         .padding(.horizontal, 14)
@@ -236,21 +231,23 @@ struct ClipboardSyncSettingsSections: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Image(systemName: pairing.peerPlatform.displaySymbol)
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(PrismColors.statusInfoText)
                 Text(pairing.direction == .incoming
                      ? L("“%@”请求加入你的剪贴板共享", pairing.peerDeviceName)
                      : L("正在与“%@”配对", pairing.peerDeviceName))
-                    .font(.headline)
+                    .font(PrismTypography.headline)
             }
             HStack(spacing: 12) {
                 Text(L("请核对两台电脑上的 6 位配对码是否一致："))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                    .font(PrismTypography.callout)
+                    .foregroundStyle(PrismColors.textSecondary)
                 Text(code)
                     .font(.system(size: 20, weight: .bold, design: .monospaced))
+                    .foregroundStyle(PrismColors.textPrimary)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
-                    .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
+                    .background(PrismColors.surfaceCard, in: RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous).strokeBorder(PrismColors.borderStrong, lineWidth: 0.5))
             }
             HStack(spacing: 8) {
                 if pairing.direction == .incoming {
@@ -258,27 +255,27 @@ struct ClipboardSyncSettingsSections: View {
                         sync.approveActivePairing()
                         ui.show(L("已允许“%@”加入共享", pairing.peerDeviceName))
                     }
-                    .buttonStyle(.borderedProminent)
-                    .nativeButtonHover()
+                    .buttonStyle(.prism(.primary, size: .small))
                     Button(L("拒绝")) {
                         sync.rejectActivePairing()
                     }
-                    .nativeButtonHover()
+                    .buttonStyle(.prism(.secondary, size: .small))
                 } else {
                     ProgressView().controlSize(.small)
                     Text(L("请在对方电脑点击确认…"))
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                        .font(PrismTypography.callout)
+                        .foregroundStyle(PrismColors.textSecondary)
                     Spacer()
                     Button(L("取消")) {
                         sync.cancelActivePairing()
                     }
-                    .nativeButtonHover()
+                    .buttonStyle(.prism(.secondary, size: .small))
                 }
             }
         }
-        .padding(12)
-        .background(Color.accentColor.opacity(colorScheme == .dark ? 0.14 : 0.08), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .padding(PrismSpacing.small)
+        .background(PrismColors.statusInfoFill, in: RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous).strokeBorder(PrismColors.statusInfoText.opacity(0.22), lineWidth: 0.5))
         .padding(10)
     }
 
@@ -289,7 +286,7 @@ struct ClipboardSyncSettingsSections: View {
         let overrideValue = config.deviceAutoWriteOverrides[peer.deviceID]
         return HStack(spacing: 10) {
             Image(systemName: peer.platform.displaySymbol)
-                .foregroundStyle(online ? Color.accentColor : .secondary)
+                .foregroundStyle(online ? PrismColors.statusSafeText : PrismColors.textTertiary)
                 .frame(width: 20)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
@@ -328,9 +325,7 @@ struct ClipboardSyncSettingsSections: View {
             Button(L("移除"), role: .destructive) {
                 confirmRemovePeer(peer)
             }
-            .nativeButtonHover()
-            .controlSize(.regular)
-            .frame(minHeight: 28)
+            .buttonStyle(.prism(.secondary, size: .small))
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
@@ -353,9 +348,7 @@ struct ClipboardSyncSettingsSections: View {
             Button(L("连接")) {
                 startConnectOrPair(endpoint: peer.endpoint, label: peer.deviceName)
             }
-            .nativeButtonHover()
-            .controlSize(.regular)
-            .frame(minHeight: 28)
+            .buttonStyle(.prism(.secondary, size: .small))
             .disabled(sync.activePairing != nil)
         }
         .padding(.horizontal, 14)
@@ -388,17 +381,13 @@ struct ClipboardSyncSettingsSections: View {
                         onCopyInviteCode(address)
                         ui.show(L("已复制本机地址 %@", address))
                     }
-                    .nativeButtonHover()
-                    .controlSize(.regular)
-                    .frame(minHeight: 28)
+                    .buttonStyle(.prism(.secondary, size: .small))
                 }
                 Button(L("重新扫描")) {
                     sync.refreshDiscoveryAndReconnect()
                     ui.show(L("已重新扫描局域网并尝试重连设备"))
                 }
-                .nativeButtonHover()
-                .controlSize(.regular)
-                .frame(minHeight: 28)
+                .buttonStyle(.prism(.secondary, size: .small))
             }
         }
 
@@ -423,9 +412,7 @@ struct ClipboardSyncSettingsSections: View {
                 HStack(spacing: 8) {
                     if sync.isPairingWindowOpen {
                         Button(L("关闭配对")) { sync.closePairingWindow() }
-                            .nativeButtonHover()
-                            .controlSize(.regular)
-                            .frame(minHeight: 28)
+                            .buttonStyle(.prism(.secondary, size: .small))
                         Text(L("2 分钟内允许新设备发起配对…"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -434,9 +421,7 @@ struct ClipboardSyncSettingsSections: View {
                             sync.openPairingWindow()
                             ui.show(L("已临时开放配对 2 分钟"))
                         }
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
+                        .buttonStyle(.prism(.secondary, size: .small))
                     }
                     Spacer(minLength: 0)
                 }
@@ -479,15 +464,11 @@ struct ClipboardSyncSettingsSections: View {
                                 testManualPeer(ep)
                             }
                         }
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
+                        .buttonStyle(.prism(.secondary, size: .small))
                         Button(L("移除")) {
                             config.manualPeers.removeAll { $0 == addr }
                         }
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
+                        .buttonStyle(.prism(.secondary, size: .small))
                     }
                 }
             }
@@ -507,16 +488,12 @@ struct ClipboardSyncSettingsSections: View {
                     try? sync.cacheManager.ensureRootDirectory()
                     NSWorkspace.shared.activateFileViewerSelecting([sync.cacheManager.rootDirectory])
                 }
-                .nativeButtonHover()
-                .controlSize(.regular)
-                .frame(minHeight: 28)
+                .buttonStyle(.prism(.secondary, size: .small))
                 Button(L("清空缓存")) {
                     sync.clearCache()
                     ui.show(L("已清空接收文件缓存"))
                 }
-                .nativeButtonHover()
-                .controlSize(.regular)
-                .frame(minHeight: 28)
+                .buttonStyle(.prism(.secondary, size: .small))
                 .disabled(sync.cacheBytes == 0)
             }
         }
@@ -528,9 +505,7 @@ struct ClipboardSyncSettingsSections: View {
             Button(L("重置密钥"), role: .destructive) {
                 confirmResetGroup()
             }
-            .nativeButtonHover()
-            .controlSize(.regular)
-            .frame(minHeight: 28)
+            .buttonStyle(.prism(.destructive, size: .small))
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)

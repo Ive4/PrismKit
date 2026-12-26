@@ -391,6 +391,16 @@ enum StatusTrioIconRenderer {
 
     // MARK: - Ring Style
 
+    static let ringVolumeDotCount = 3
+    /// 底部 96° 开口（138° -> 42°）按 24° 等距分布 3 个音量圆点（左 -> 下中 -> 右），与电池弧共圆。
+    static let ringVolumeDotAnglesDegrees: [CGFloat] = [114.0, 90.0, 66.0]
+
+    static func litVolumeDots(volume: Double, isMuted: Bool) -> Int {
+        let clamped = StatusTrioAudioController.clampedVolume(volume)
+        if isMuted || clamped <= 0.001 { return 0 }
+        return max(1, min(ringVolumeDotCount, Int((clamped * Double(ringVolumeDotCount)).rounded(.up))))
+    }
+
     private static func drawRingStyle(
         state: StatusTrioIconState,
         size: NSSize,
@@ -398,11 +408,11 @@ enum StatusTrioIconRenderer {
         in context: CGContext
     ) {
         let s = min(size.width, size.height) / 21.0
-        let center = CGPoint(x: size.width * 0.5, y: size.height * 0.525)
+        let center = CGPoint(x: size.width * 0.5, y: size.height * 0.515)
         let radius = 8.1 * s
         let ringWidth = max(1.45, 1.85 * s)
 
-        // 底部开口马蹄弧：138° -> 402°（经顶部 270°），在 flipped Y-down 下正下方留出 96° 开口放音量条。
+        // 底部开口马蹄弧：138° -> 402°（经顶部 270°），在 flipped Y-down 下正下方留出 96° 开口放 3 个等距音量圆点。
         let startAngle = CGFloat(138.0 * .pi / 180.0)
         let fullSpan = CGFloat(264.0 * .pi / 180.0)
         let endAngle = startAngle + fullSpan
@@ -538,48 +548,38 @@ enum StatusTrioIconRenderer {
             )
         }
 
-        // 4. 底部开口音量条 / 静音
-        drawBottomVolumeMeters(
+        // 4. 底部开口 3 点音量指示（与电池弧共圆）
+        drawBottomVolumeDots(
             volume: state.volume,
             isMuted: state.isOutputMuted,
             isBluetoothAudio: state.isBluetoothAudioActive,
-            center: CGPoint(x: center.x, y: size.height - 2.55 * s),
-            scale: s,
+            center: center,
+            radius: radius,
+            dotRadius: ringWidth * 0.54,
             palette: palette,
             in: context
         )
     }
 
-    private static func drawBottomVolumeMeters(
+    private static func drawBottomVolumeDots(
         volume: Double,
         isMuted: Bool,
         isBluetoothAudio: Bool,
         center: CGPoint,
-        scale s: CGFloat,
+        radius: CGFloat,
+        dotRadius: CGFloat,
         palette: Palette,
         in context: CGContext
     ) {
-        let clamped = StatusTrioAudioController.clampedVolume(volume)
-        let mutedNow = isMuted || clamped <= 0.001
+        let litDots = litVolumeDots(volume: volume, isMuted: isMuted)
         let activeColor: CGColor = isBluetoothAudio ? palette.bluetoothColor : palette.base
 
-        let barCount = 5
-        let litBars = mutedNow ? 0 : max(1, Int((clamped * Double(barCount)).rounded(.up)))
-        let barW = 1.35 * s
-        let gap = 0.85 * s
-        let totalW = CGFloat(barCount) * barW + CGFloat(barCount - 1) * gap
-        let startX = center.x - totalW * 0.5
-
-        for i in 0..<barCount {
-            let h = (1.7 + CGFloat(i) * 0.45) * s
-            let rect = CGRect(
-                x: startX + CGFloat(i) * (barW + gap),
-                y: center.y + 1.2 * s - h,
-                width: barW,
-                height: h
-            )
-            context.setFillColor(i < litBars ? activeColor : palette.muted)
-            fillRoundedRect(rect, radius: barW * 0.5, in: context)
+        for (index, deg) in ringVolumeDotAnglesDegrees.enumerated() {
+            let rad = deg * .pi / 180.0
+            let cx = center.x + radius * cos(rad)
+            let cy = center.y + radius * sin(rad)
+            context.setFillColor(index < litDots ? activeColor : palette.muted)
+            context.fillEllipse(in: CGRect(x: cx - dotRadius, y: cy - dotRadius, width: dotRadius * 2, height: dotRadius * 2))
         }
     }
 

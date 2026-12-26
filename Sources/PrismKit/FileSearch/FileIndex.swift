@@ -53,8 +53,8 @@ struct FolderEntries: Equatable {
     /// 文件和文件夹的个数（不算显示名字）
     private(set) var count = 0
 
-    private var namePairs: UInt64 = 0
-    private var hasPronunciations = false
+    private(set) var namePairs: UInt64 = 0
+    private(set) var hasPronunciations = false
     /// 读取索引时的目录标记，只用于判断是否要再列一次，不参与名称结果比较。
     var directoryFingerprint = 0
 
@@ -72,10 +72,14 @@ struct FolderEntries: Equatable {
         return mask
     }
 
-    func mightMatch(_ term: FileMatcher.Term) -> Bool {
+    static func mightMatch(_ term: FileMatcher.Term, namePairs: UInt64, hasPronunciations: Bool) -> Bool {
         if !hasPronunciations && !term.isASCII { return false }
         if hasPronunciations && (term.isASCII || term.pronunciation != nil) { return true }
         return namePairs & term.namePairs == term.namePairs
+    }
+
+    func mightMatch(_ term: FileMatcher.Term) -> Bool {
+        Self.mightMatch(term, namePairs: namePairs, hasPronunciations: hasPronunciations)
     }
 
     struct SerializedFields {
@@ -90,6 +94,15 @@ struct FolderEntries: Equatable {
 
     init(_ entries: [FileEntry]) {
         entries.forEach { append($0) }
+    }
+
+    init(bytes: [UInt8], items: [Item], count: Int, namePairs: UInt64, hasPronunciations: Bool, directoryFingerprint: Int = 0) {
+        self.bytes = bytes
+        self.items = items
+        self.count = count
+        self.namePairs = namePairs
+        self.hasPronunciations = hasPronunciations
+        self.directoryFingerprint = directoryFingerprint
     }
 
     init(restoring fields: SerializedFields) {
@@ -126,30 +139,56 @@ struct FolderEntries: Equatable {
         if items.capacity > items.count + 4 { items = items.withUnsafeBufferPointer { Array($0) } }
     }
 
-    func name(at index: Int) -> String {
+    static func name(at index: Int, bytes: UnsafeBufferPointer<UInt8>, items: UnsafeBufferPointer<Item>) -> String {
         let item = items[index]
         let start = Int(item.nameStart)
         return String(decoding: bytes[start ..< start + Int(item.nameLength)], as: UTF8.self)
     }
 
-    func displayName(at index: Int) -> String? {
-        items[index].flags & Self.hasDisplayNameFlag != 0 ? name(at: index + 1) : nil
+    static func displayName(at index: Int, bytes: UnsafeBufferPointer<UInt8>, items: UnsafeBufferPointer<Item>) -> String? {
+        items[index].flags & hasDisplayNameFlag != 0 ? name(at: index + 1, bytes: bytes, items: items) : nil
     }
 
     /// 直接比较扫描时存好的小写字节，包含访达显示名。
-    func hasFullName(_ name: FileMatcher.Term, at index: Int) -> Bool {
+    static func hasFullName(_ name: FileMatcher.Term, at index: Int,
+                            bytes: UnsafeBufferPointer<UInt8>, items: UnsafeBufferPointer<Item>) -> Bool {
         func equals(_ item: Item) -> Bool {
             guard Int(item.lowerLength) == name.bytes.count else { return false }
             let start = Int(item.lowerStart)
             return bytes[start ..< start + name.bytes.count].elementsEqual(name.bytes)
         }
         let item = items[index]
-        if equals(item) || (item.flags & Self.hasDisplayNameFlag != 0 && equals(items[index + 1])) { return true }
+        if equals(item) || (item.flags & hasDisplayNameFlag != 0 && equals(items[index + 1])) { return true }
         // 访达通常省略 .app；这个显示名没有重复存进索引。
-        guard item.flags & Self.packageFlag != 0, Int(item.stemLength) == name.bytes.count,
+        guard item.flags & packageFlag != 0, Int(item.stemLength) == name.bytes.count,
               Int(item.lowerLength) == name.bytes.count + 4 else { return false }
         let start = Int(item.lowerStart), stemEnd = start + name.bytes.count
         return bytes[stemEnd ..< stemEnd + 4].elementsEqual(".app".utf8) && bytes[start ..< stemEnd].elementsEqual(name.bytes)
+    }
+
+    func name(at index: Int) -> String {
+        bytes.withUnsafeBufferPointer { bytesBuffer in
+            items.withUnsafeBufferPointer { itemsBuffer in
+                Self.name(at: index, bytes: bytesBuffer, items: itemsBuffer)
+            }
+        }
+    }
+
+    func displayName(at index: Int) -> String? {
+        bytes.withUnsafeBufferPointer { bytesBuffer in
+            items.withUnsafeBufferPointer { itemsBuffer in
+                Self.displayName(at: index, bytes: bytesBuffer, items: itemsBuffer)
+            }
+        }
+    }
+
+    /// 直接比较扫描时存好的小写字节，包含访达显示名。
+    func hasFullName(_ name: FileMatcher.Term, at index: Int) -> Bool {
+        bytes.withUnsafeBufferPointer { bytesBuffer in
+            items.withUnsafeBufferPointer { itemsBuffer in
+                Self.hasFullName(name, at: index, bytes: bytesBuffer, items: itemsBuffer)
+            }
+        }
     }
 
     func isDirectory(at index: Int) -> Bool { items[index].flags & Self.directoryFlag != 0 }
@@ -191,38 +230,77 @@ struct FolderEntries: Equatable {
         items.indices.lazy.filter { items[$0].flags & Self.displayNameFlag == 0 }
     }
 
-    /// 和查询匹配的文件，回调位置和得分。
-    func forEachMatch(_ terms: [FileMatcher.Term], depth: Int, folderTerms: [Bool] = [], filters: FileSearchFilters = .init(), allowEmpty: Bool = false,
-                      cancelCheckInterval: Int = 512, isCancelled: () -> Bool = { false }, _ body: (Int, Double) -> Void) {
+    /// 零拷贝匹配核心，供 `FolderEntries` 与 `PartitionArena` 共用同一份打分和过滤逻辑。
+    static func forEachMatch(
+        _ terms: [FileMatcher.Term],
+        bytes: UnsafeBufferPointer<UInt8>,
+        items: UnsafeBufferPointer<Item>,
+        namePairs: UInt64,
+        hasPronunciations: Bool,
+        depth: Int,
+        folderTerms: [Bool] = [],
+        filters: FileSearchFilters = .init(),
+        allowEmpty: Bool = false,
+        checkBloom: Bool = false,
+        cancelCheckInterval: Int = 512,
+        isCancelled: () -> Bool = { false },
+        _ body: (Int, Double) -> Void
+    ) {
+        if checkBloom && folderTerms.isEmpty && filters.suffixes.isEmpty && terms.count == 1
+            && !mightMatch(terms[0], namePairs: namePairs, hasPronunciations: hasPronunciations) {
+            return
+        }
         // 单独输入点号时只列点号开头的名字，避免把所有带扩展名的文件都列出来。
         let dotNamesOnly = terms.count == 1 && terms[0].bytes == [0x2E]
         let step = max(1, cancelCheckInterval)
-        bytes.withUnsafeBufferPointer { buffer in
-            var i = 0
-            // 调用方在目录之间检查取消；大目录或带元数据筛选时按更小步长检查。
-            var nextCheck = step
-            while i < items.count {
-                if i >= nextCheck {
-                    if isCancelled() { return }
-                    nextCheck = i + step
+        var i = 0
+        // 调用方在目录之间检查取消；大目录或带元数据筛选时按更小步长检查。
+        var nextCheck = step
+        while i < items.count {
+            if i >= nextCheck {
+                if isCancelled() { return }
+                nextCheck = i + step
+            }
+            let hasDisplay = items[i].flags & hasDisplayNameFlag != 0
+            let index = i
+            let item = items[index]
+            let display = hasDisplay ? items[index + 1] : nil
+            i += hasDisplay ? 2 : 1
+            if dotNamesOnly && (item.nameLength == 0 || bytes[Int(item.nameStart)] != 0x2E) { continue }
+            if !filters.isEmpty {
+                func lower(_ value: Item) -> UnsafeBufferPointer<UInt8> {
+                    let start = Int(value.lowerStart)
+                    return UnsafeBufferPointer(rebasing: bytes[start ..< start + Int(value.lowerLength)])
                 }
-                let hasDisplay = items[i].flags & Self.hasDisplayNameFlag != 0
-                let index = i
-                let item = items[index]
-                let display = hasDisplay ? items[index + 1] : nil
-                i += hasDisplay ? 2 : 1
-                if dotNamesOnly && (item.nameLength == 0 || buffer[Int(item.nameStart)] != 0x2E) { continue }
-                if !filters.isEmpty {
-                    func lower(_ value: Item) -> UnsafeBufferPointer<UInt8> {
-                        let start = Int(value.lowerStart)
-                        return UnsafeBufferPointer(rebasing: buffer[start ..< start + Int(value.lowerLength)])
-                    }
-                    guard filters.accepts(lower(item), display: display.map(lower), isDirectory: isDirectory(at: index)) else { continue }
-                }
-                if terms.isEmpty && (allowEmpty || !filters.isEmpty) { body(index, 1); continue }
-                let score = FileMatcher.score(query: terms, item: item, display: display, in: buffer, depth: depth,
-                                              folderTerms: folderTerms, matchedExtension: !filters.suffixes.isEmpty)
-                if score > 0 { body(index, score) }
+                guard filters.accepts(lower(item), display: display.map(lower),
+                                      isDirectory: item.flags & directoryFlag != 0) else { continue }
+            }
+            if terms.isEmpty && (allowEmpty || !filters.isEmpty) { body(index, 1); continue }
+            let score = FileMatcher.score(query: terms, item: item, display: display, in: bytes, depth: depth,
+                                          folderTerms: folderTerms, matchedExtension: !filters.suffixes.isEmpty)
+            if score > 0 { body(index, score) }
+        }
+    }
+
+    /// 和查询匹配的文件，回调位置和得分。
+    func forEachMatch(_ terms: [FileMatcher.Term], depth: Int, folderTerms: [Bool] = [], filters: FileSearchFilters = .init(), allowEmpty: Bool = false,
+                      cancelCheckInterval: Int = 512, isCancelled: () -> Bool = { false }, _ body: (Int, Double) -> Void) {
+        bytes.withUnsafeBufferPointer { bytesBuffer in
+            items.withUnsafeBufferPointer { itemsBuffer in
+                Self.forEachMatch(
+                    terms,
+                    bytes: bytesBuffer,
+                    items: itemsBuffer,
+                    namePairs: namePairs,
+                    hasPronunciations: hasPronunciations,
+                    depth: depth,
+                    folderTerms: folderTerms,
+                    filters: filters,
+                    allowEmpty: allowEmpty,
+                    cancelCheckInterval: cancelCheckInterval,
+                    isCancelled: isCancelled,
+                    body
+                )
             }
         }
     }
@@ -592,7 +670,7 @@ final class FileIndex: ObservableObject {
     private static var sharedCreated = false
     static let shared: FileIndex = {
         sharedCreated = true
-        return FileIndex(mainCache: LocalIndexCache(), idleUnloadInterval: 1800)
+        return FileIndex(mainCache: LocalIndexCache(), idleUnloadInterval: 600)
     }()
     static var isSharedInstantiated: Bool { sharedCreated }
 
@@ -1171,19 +1249,21 @@ final class FileIndex: ObservableObject {
                     self.driveIdentities[root] = nil
                     self.dirtyDriveRoots.remove(root)
                 }
-                var removedAny = false
-                for (folder, _) in self.folders where removedRoots.contains(where: { SearchVolume.contains(folder, under: $0) }) {
-                    self.folders[folder] = nil
-                    removedAny = true
+                let removedFolders = self.folders.paths { pathBytes in
+                    let folder = String(decoding: pathBytes, as: UTF8.self)
+                    return removedRoots.contains { SearchVolume.contains(folder, under: $0) }
                 }
+                for folder in removedFolders { self.folders[folder] = nil }
+                let removedAny = !removedFolders.isEmpty
                 if removedAny { self.publishCount() }
             }
             if !addedRoots.isEmpty {
                 self.pendingRoots.append(contentsOf: addedRoots.filter { !self.pendingRoots.contains($0) })
             }
             let watchExternal = allNewDrives.filter { $0.hasPrefix("/Volumes/") }
-            let unvisited = Set(self.folders.lazy.map(\.key).filter { path in
-                addedRoots.contains { SearchVolume.contains(path, under: $0) }
+            let unvisited = Set(self.folders.paths { pathBytes in
+                let path = String(decoding: pathBytes, as: UTF8.self)
+                return addedRoots.contains { SearchVolume.contains(path, under: $0) }
             })
             self.watchQueue.async {
                 guard self.isCurrentScan(gen) else { return }
@@ -1259,9 +1339,11 @@ final class FileIndex: ObservableObject {
             self.mainReconciling = false
             self.contentIndex?.setSearchRoots(roots)
             if !retired.isEmpty {
-                for (folder, _) in self.folders where !roots.contains(where: { SearchVolume.contains(folder, under: $0) }) {
-                    self.folders[folder] = nil
+                let toRemove = self.folders.paths { pathBytes in
+                    let folder = String(decoding: pathBytes, as: UTF8.self)
+                    return !roots.contains { SearchVolume.contains(folder, under: $0) }
                 }
+                for folder in toRemove { self.folders[folder] = nil }
                 self.publishCount()
             }
             // 关掉了“包括外接硬盘”时，内容索引里外接硬盘上的文件也去掉；只是拔掉了的留着，插回来不用重新读
@@ -1281,9 +1363,11 @@ final class FileIndex: ObservableObject {
                 var unvisitedDrives = Set<String>()
                 self.queue.sync {
                     guard self.isCurrentScan(gen) else { return }
-                    for (path, _) in self.folders where drives.contains(where: { SearchVolume.contains(path, under: $0) }) {
-                        unvisitedDrives.insert(path)
+                    let drivePaths = self.folders.paths { pathBytes in
+                        let path = String(decoding: pathBytes, as: UTF8.self)
+                        return drives.contains { SearchVolume.contains(path, under: $0) }
                     }
+                    unvisitedDrives.formUnion(drivePaths)
                     self.folders = IndexedFolders(snapshot.folders)
                     self.scannedRoots = mainRoots
                     self.pendingRoots.removeAll { mainRoots.contains($0) }
@@ -1360,9 +1444,11 @@ final class FileIndex: ObservableObject {
                 if !isFirstScan {
                     self.folders.merge(outcome.primary)
                 }
-                for (path, _) in self.folders where drives.contains(where: { SearchVolume.contains(path, under: $0) }) {
-                    unvisitedDrives.insert(path)
+                let drivePaths = self.folders.paths { pathBytes in
+                    let path = String(decoding: pathBytes, as: UTF8.self)
+                    return drives.contains { SearchVolume.contains(path, under: $0) }
                 }
+                unvisitedDrives.formUnion(drivePaths)
                 self.scannedRoots = mainRoots
                 self.mainCacheRoots = sortedMainRoots
                 self.mainDeniedFolders = outcome.deniedFolders
@@ -1404,7 +1490,11 @@ final class FileIndex: ObservableObject {
                 guard self.isCurrentScan(gen) else { return }
                 var pruned = false
                 if !isFirstScan {
-                    for (path, _) in self.folders where !visitedPaths.contains(path) && !drives.contains(where: { SearchVolume.contains(path, under: $0) }) {
+                    let toPrune = self.folders.paths { pathBytes in
+                        let path = String(decoding: pathBytes, as: UTF8.self)
+                        return !visitedPaths.contains(path) && !drives.contains { SearchVolume.contains(path, under: $0) }
+                    }
+                    for path in toPrune {
                         self.folders[path] = nil
                         pruned = true
                     }
@@ -1718,7 +1808,10 @@ final class FileIndex: ObservableObject {
 
     /// MustScanSubDirs 已在索引队列上执行。单个遍历器分批更新，查询始终使用最近发布的快照。
     private func rescanDriveSubtree(_ root: String, isCancelled: () -> Bool) {
-        var remaining = Set(folders.lazy.map(\.key).filter { SearchVolume.contains($0, under: root) })
+        var remaining = Set(folders.paths { pathBytes in
+            let path = String(decoding: pathBytes, as: UTF8.self)
+            return SearchVolume.contains(path, under: root)
+        })
         // 显式收录的位置可能位于这个卷的包或不自动进入的目录中。
         let roots = [root] + scannedRoots.filter { $0 != root && SearchVolume.contains($0, under: root) }
         Self.scanTreesInParallel(roots, threads: 1, previous: { self.folders[$0] }, isCancelled: isCancelled) { batch in
@@ -1821,14 +1914,19 @@ final class FileIndex: ObservableObject {
         let folders = snapshot.folders
         let previous = finderTitleMatches.flatMap { $0.title == title && $0.setID == folders.directorySetID ? $0 : nil }
         var paths = previous?.paths ?? Array(repeating: [], count: folders.partitions.count)
-        let suffix = "/" + title
+        let suffixBytes = Array(("/" + title).utf8)
         // 文件内容变化不改变目录位置；目录被增删时也只核对相应分区。
         for i in folders.partitions.indices where previous?.revisions[i] != folders.pathRevisions[i] {
             var matches: [String] = []
-            for (offset, path) in folders.partitions[i].keys.enumerated() {
-                if offset.isMultiple(of: 256), isCancelled() { return [] }
-                if path.hasSuffix(suffix) { matches.append(path) }
+            let completed = folders.partitions[i].forEachLivePath { offset, pathBytes in
+                if offset.isMultiple(of: 256), isCancelled() { return false }
+                if pathBytes.count >= suffixBytes.count,
+                   pathBytes.suffix(suffixBytes.count).elementsEqual(suffixBytes) {
+                    matches.append(String(decoding: pathBytes, as: UTF8.self))
+                }
+                return true
             }
+            if !completed { return [] }
             paths[i] = matches
         }
         finderTitleMatches = (title, folders.directorySetID, folders.pathRevisions, paths)
@@ -2431,7 +2529,11 @@ final class FileIndex: ObservableObject {
                 self.queue.async {
                     guard self.isCurrentScan(gen) else { return }
                     var changed = false
-                    for (path, _) in self.folders where !visited.contains(path) && mainRoots.contains(where: { SearchVolume.contains(path, under: $0) }) {
+                    let toRemove = self.folders.paths { pathBytes in
+                        let path = String(decoding: pathBytes, as: UTF8.self)
+                        return !visited.contains(path) && mainRoots.contains { SearchVolume.contains(path, under: $0) }
+                    }
+                    for path in toRemove {
                         self.folders[path] = nil
                         changed = true
                     }

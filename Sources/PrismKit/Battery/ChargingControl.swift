@@ -1047,6 +1047,11 @@ final class ChargingManager: ObservableObject {
     private var lowPowerObserver: NSObjectProtocol?
     private var backupTimer: Timer?
     private var backupTimerInterval: TimeInterval = 0
+    private var backupTimerUsesCommonMode = false
+
+    nonisolated static func backupPollingCadence(settingsVisible: Bool) -> (interval: TimeInterval, tolerance: TimeInterval) {
+        settingsVisible ? (5.0, 1.0) : (60.0, 15.0)
+    }
 
     private init() {
         Self.isInstantiated = true
@@ -1327,6 +1332,7 @@ final class ChargingManager: ObservableObject {
 
     func handleWillSleep() {
         isSleeping = true
+        updateMonitoringLifecycle()
         guard activeConfig.mode != .system,
               didEngageDaemon || helperInstalled,
               let sleepAction = ChargingPolicyEngine.sleepAction(
@@ -1354,6 +1360,7 @@ final class ChargingManager: ObservableObject {
 
     func handleDidWake() {
         isSleeping = false
+        updateMonitoringLifecycle()
         guard activeConfig.mode != .system || settingsVisible else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             guard let self, !self.isSleeping else { return }
@@ -1366,6 +1373,7 @@ final class ChargingManager: ObservableObject {
         backupTimer?.invalidate()
         backupTimer = nil
         backupTimerInterval = 0
+        backupTimerUsesCommonMode = false
         removePowerObservers()
         let shouldReset = activeConfig.restoreOnQuit && (didEngageDaemon || activeConfig.mode != .system)
         operationGeneration &+= 1
@@ -1526,20 +1534,22 @@ final class ChargingManager: ObservableObject {
     }
 
     private func updateMonitoringLifecycle() {
-        let shouldMonitor = activeConfig.mode != .system || settingsVisible
+        let shouldMonitor = !isSleeping && (activeConfig.mode != .system || settingsVisible)
         if shouldMonitor {
             installPowerObserversIfNeeded()
-            let desired: TimeInterval = settingsVisible ? 5.0 : 25.0
-            if backupTimer == nil || backupTimerInterval != desired {
+            let cadence = Self.backupPollingCadence(settingsVisible: settingsVisible)
+            let useCommonMode = settingsVisible
+            if backupTimer == nil || backupTimerInterval != cadence.interval || backupTimerUsesCommonMode != useCommonMode {
                 backupTimer?.invalidate()
-                backupTimerInterval = desired
-                let timer = Timer(timeInterval: desired, repeats: true) { [weak self] _ in
+                backupTimerInterval = cadence.interval
+                backupTimerUsesCommonMode = useCommonMode
+                let timer = Timer(timeInterval: cadence.interval, repeats: true) { [weak self] _ in
                     Task { @MainActor [weak self] in
                         self?.refreshBatteryAndEvaluate()
                     }
                 }
-                timer.tolerance = settingsVisible ? 1.0 : 5.0
-                RunLoop.main.add(timer, forMode: .common)
+                timer.tolerance = cadence.tolerance
+                RunLoop.main.add(timer, forMode: useCommonMode ? .common : .default)
                 backupTimer = timer
             }
         } else {
@@ -1547,6 +1557,7 @@ final class ChargingManager: ObservableObject {
             backupTimer?.invalidate()
             backupTimer = nil
             backupTimerInterval = 0
+            backupTimerUsesCommonMode = false
         }
     }
 

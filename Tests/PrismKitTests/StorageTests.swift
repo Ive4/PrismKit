@@ -349,6 +349,172 @@ extension ClipboardStoreTests {
         #expect(store.sortedItems.count == 1)
         #expect(removedURLs.contains(imageURL))
     }
+
+    @Test func largeTextOffloadsToBlobAndSupportsSearchEditDeleteUndo() throws {
+        let dir = tempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = ClipboardStore(directory: dir)
+
+        let prefix = String(repeating: "A", count: 500)
+        let body = String(repeating: "long-body-segment-", count: 1_100)
+        let fullText = "\(prefix)\nDEEP_NEEDLE_XYZ\n\(body)"
+        #expect(fullText.utf8.count > ClipboardStore.largeTextOffloadThresholdBytes)
+
+        store.add(text(fullText), maxItems: 10)
+        let item = try #require(store.items.first)
+        let firstBlobName = try #require(item.textFile)
+        #expect(firstBlobName == "\(item.id.uuidString).txt")
+        #expect(item.textByteCount == fullText.utf8.count)
+        #expect((item.text?.count ?? 0) <= ClipboardStore.largeTextPreviewCharacters)
+        #expect(store.fullText(for: item) == fullText)
+        #expect(store.search("DEEP_NEEDLE_XYZ").map(\.id) == [item.id])
+
+        let blobsDir = dir.appendingPathComponent("blobs", isDirectory: true)
+        let firstBlobURL = blobsDir.appendingPathComponent(firstBlobName)
+        #expect(FileManager.default.fileExists(atPath: firstBlobURL.path))
+        let attrs = try FileManager.default.attributesOfItem(atPath: firstBlobURL.path)
+        #expect((attrs[.posixPermissions] as? Int).map { $0 & 0o777 } == 0o600)
+
+        store.saveNow()
+        let reopened = ClipboardStore(directory: dir)
+        let loadedItem = try #require(reopened.items.first)
+        #expect(loadedItem.textFile == firstBlobName)
+        #expect(loadedItem.textByteCount == fullText.utf8.count)
+        #expect(FileManager.default.fileExists(atPath: firstBlobURL.path))
+        reopened.releaseTransientCaches()
+        #expect(reopened.fullText(for: loadedItem) == fullText)
+        #expect(reopened.search("DEEP_NEEDLE_XYZ").map(\.id) == [item.id])
+
+        // 编辑为另一条 >4 KB 长文本时应写入新 blob，提交后清理旧 blob。
+        let editedLarge = "\(prefix)\nEDITED_NEEDLE_999\n\(body)extra"
+        #expect(reopened.updateText(editedLarge, for: item.id) == .updated)
+        let afterLargeEdit = try #require(reopened.items.first)
+        let secondBlobName = try #require(afterLargeEdit.textFile)
+        #expect(secondBlobName != firstBlobName)
+        #expect(reopened.fullText(for: afterLargeEdit) == editedLarge)
+        reopened.saveNow()
+        let secondBlobURL = blobsDir.appendingPathComponent(secondBlobName)
+        #expect(!FileManager.default.fileExists(atPath: firstBlobURL.path))
+        #expect(FileManager.default.fileExists(atPath: secondBlobURL.path))
+
+        // 删除并撤销时应完整移除与恢复 .txt 正文 blob。
+        reopened.delete(item.id)
+        #expect(!FileManager.default.fileExists(atPath: secondBlobURL.path))
+        #expect(reopened.undo() == 1)
+        let restored = try #require(reopened.items.first)
+        #expect(FileManager.default.fileExists(atPath: secondBlobURL.path))
+        #expect(reopened.fullText(for: restored) == editedLarge)
+
+        // 编辑回短文本（<=4 KB）时应内联并清理 blob。
+        #expect(reopened.updateText("short text", for: item.id) == .updated)
+        let shortItem = try #require(reopened.items.first)
+        #expect(shortItem.textFile == nil)
+        #expect(shortItem.textByteCount == nil)
+        #expect(reopened.fullText(for: shortItem) == "short text")
+        reopened.saveNow()
+        #expect(!FileManager.default.fileExists(atPath: secondBlobURL.path))
+    }
+
+    @Test func legacyJSONMigratesToSQLiteAndPersistsIncrementally() throws {
+        let dir = tempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let group = ClipboardGroup(id: UUID(), name: "迁移组")
+        let shortItem = ClipboardItem(
+            id: UUID(), kind: .text, text: "legacy short", extraFiles: [:],
+            imageFile: nil, imageWidth: nil, imageHeight: nil, fileURLs: nil,
+            fingerprint: ClipboardStore.fingerprint([Data("legacy short".utf8)]),
+            created: t0, lastUsed: t0, pinned: false, groupID: group.id
+        )
+        let legacyLarge = String(repeating: "L", count: 8_000) + "-LEGACY-END"
+        let largeItem = ClipboardItem(
+            id: UUID(), kind: .text, text: legacyLarge, extraFiles: [:],
+            imageFile: nil, imageWidth: nil, imageHeight: nil, fileURLs: nil,
+            fingerprint: ClipboardStore.fingerprint([Data(legacyLarge.utf8)]),
+            created: t0, lastUsed: t0.addingTimeInterval(1), pinned: true
+        )
+
+        let historyURL = dir.appendingPathComponent("history.json")
+        let groupsURL = dir.appendingPathComponent("groups.json")
+        try encoder.encode([largeItem, shortItem]).write(to: historyURL)
+        try encoder.encode([group]).write(to: groupsURL)
+
+        let store = ClipboardStore(directory: dir)
+        let sqliteURL = ClipboardSQLiteStore.sqliteURL(in: dir)
+        #expect(FileManager.default.fileExists(atPath: sqliteURL.path))
+        #expect(!FileManager.default.fileExists(atPath: historyURL.path))
+        #expect(!FileManager.default.fileExists(atPath: groupsURL.path))
+        #expect(store.groups == [group])
+
+        let migratedLarge = try #require(store.items.first { $0.id == largeItem.id })
+        #expect(migratedLarge.textFile == "\(largeItem.id.uuidString).txt")
+        #expect(migratedLarge.textByteCount == legacyLarge.utf8.count)
+        #expect((migratedLarge.text?.count ?? 0) <= ClipboardStore.largeTextPreviewCharacters)
+        #expect(store.fullText(for: migratedLarge) == legacyLarge)
+
+        // 增量新增、改备注、删除并重载核验。
+        store.add(text("incremental new"), maxItems: 10, now: t0.addingTimeInterval(5))
+        store.setNote("SQLite备注", for: migratedLarge.id)
+        store.delete(shortItem.id)
+        store.saveNow()
+
+        let reopened = ClipboardStore(directory: dir)
+        #expect(reopened.items.count == 2)
+        #expect(!reopened.items.contains { $0.id == shortItem.id })
+        #expect(reopened.items.first { $0.id == largeItem.id }?.note == "SQLite备注")
+        #expect(reopened.items.contains { $0.text == "incremental new" })
+        #expect(reopened.groups == [group])
+    }
+
+    @Test func backupRoundTripsSQLiteGroupsAndLargeTextBlobs() throws {
+        let sourceDir = tempDirectory()
+        let restoreDir = tempDirectory()
+        let zipURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PrismKitSQLiteBackup-\(UUID().uuidString).zip")
+        defer {
+            try? FileManager.default.removeItem(at: sourceDir)
+            try? FileManager.default.removeItem(at: restoreDir)
+            try? FileManager.default.removeItem(at: zipURL)
+        }
+
+        let store = ClipboardStore(directory: sourceDir)
+        let grp = try #require(store.addGroup("备份分组"))
+        let largeText = String(repeating: "B", count: 6_000) + "-BACKUP-BLOB"
+        store.add(text(largeText), maxItems: 10)
+        store.add(text("short-in-backup"), maxItems: 10)
+        let largeID = try #require(store.items.first { $0.textFile != nil }?.id)
+        store.setGroup(grp.id, for: [largeID])
+        store.saveNow()
+
+        let exported = try ClipboardBackup.exportBackup(from: sourceDir, to: zipURL)
+        #expect(exported.itemCount == 2)
+        #expect(exported.groupCount == 1)
+        #expect(exported.blobCount == 1)
+
+        // 先在目标目录写入旧 SQLite 数据，确保还原时会清理旧 history.sqlite* 并迁移还原内容。
+        let targetStore = ClipboardStore(directory: restoreDir)
+        targetStore.add(text("stale-before-restore"), maxItems: 10)
+        targetStore.saveNow()
+        #expect(FileManager.default.fileExists(atPath: ClipboardSQLiteStore.sqliteURL(in: restoreDir).path))
+
+        let restored = try ClipboardBackup.restoreBackup(from: zipURL, to: restoreDir)
+        #expect(restored.itemCount == 2)
+        #expect(restored.groupCount == 1)
+        #expect(restored.blobCount == 1)
+
+        targetStore.reloadFromDisk()
+        #expect(FileManager.default.fileExists(atPath: ClipboardSQLiteStore.sqliteURL(in: restoreDir).path))
+        #expect(targetStore.groups.map(\.name) == ["备份分组"])
+        #expect(!targetStore.items.contains { $0.text == "stale-before-restore" })
+        let restoredLarge = try #require(targetStore.items.first { $0.id == largeID })
+        #expect(restoredLarge.groupID == grp.id)
+        #expect(targetStore.fullText(for: restoredLarge) == largeText)
+        #expect(targetStore.items.contains { $0.text == "short-in-backup" })
+    }
 }
 
 @Suite("配置")

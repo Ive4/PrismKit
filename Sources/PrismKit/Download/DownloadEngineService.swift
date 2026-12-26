@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+import CryptoKit
 import Foundation
 import UserNotifications
 
@@ -15,6 +16,16 @@ struct EngineDownloadRequest: Sendable {
     var allowResume: Bool = true
     var allowSessionSave: Bool = true
     var headers: [String: String] = [:]
+    var torrentData: Data? = nil
+    var existingAria2GID: String? = nil
+
+    var isMagnet: Bool {
+        uris.contains { DownloadRedactor.isMagnetURI($0.absoluteString) }
+    }
+
+    var isBitTorrent: Bool {
+        torrentData != nil || isMagnet
+    }
 }
 
 struct EngineDownloadResult: Equatable, Sendable {
@@ -22,6 +33,11 @@ struct EngineDownloadResult: Equatable, Sendable {
     let engineKind: DownloadEngineKind
     let bytesWritten: Int64
     let httpStatus: Int
+    var verifiedSHA256: String? = nil
+    var resolvedTitle: String? = nil
+    var resolvedDestinationURL: URL? = nil
+    var totalFileCount: Int = 1
+    var completedFileCount: Int = 1
 }
 
 enum DownloadEngineError: LocalizedError, Equatable, Sendable {
@@ -29,6 +45,9 @@ enum DownloadEngineError: LocalizedError, Equatable, Sendable {
     case httpStatus(Int)
     case invalidURL
     case emptyResponse
+    case checksumMismatch(expected: String, actual: String)
+    case magnetRequiresAria2
+    case rateLimited(Int)
     case failed(String)
 
     var errorDescription: String? {
@@ -41,6 +60,12 @@ enum DownloadEngineError: LocalizedError, Equatable, Sendable {
             L("下载地址无效。")
         case .emptyResponse:
             L("未收到下载响应内容。")
+        case .checksumMismatch:
+            L("SHA-256 校验失败，文件可能已损坏。")
+        case .magnetRequiresAria2:
+            L("Magnet / BitTorrent 下载需要可用的 aria2c 引擎，请先安装 aria2c。")
+        case .rateLimited:
+            L("服务器触发限流（HTTP 429），多次退避重试后仍失败。")
         case .failed(let msg):
             DownloadRedactor.redact(msg)
         }
@@ -58,6 +83,15 @@ enum DownloadCompletionNotifier {
             return false
         }
         return true
+    }
+
+    static func requestAuthorizationIfNeeded() {
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { settings in
+            guard settings.authorizationStatus == .notDetermined else { return }
+            center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        }
     }
 
     static func notifyCompletion(title: String, body: String, taskID: UUID, config: DownloadConfig) {
@@ -109,6 +143,62 @@ final class DownloadEngineService: @unchecked Sendable {
 
     static func monotonicTotalBytes(total: Int64, completed: Int64) -> Int64 {
         total > 0 ? max(total, completed) : 0
+    }
+
+    static func normalizedSHA256(_ raw: String?) -> String? {
+        guard var trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        if trimmed.hasPrefix("sha256:") {
+            trimmed = String(trimmed.dropFirst("sha256:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard trimmed.count == 64,
+              trimmed.allSatisfy({ ("0"..."9").contains($0) || ("a"..."f").contains($0) }) else {
+            return nil
+        }
+        return trimmed
+    }
+
+    static func computeSHA256(of fileURL: URL) async throws -> String {
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        let chunkSize = 1_048_576
+        while true {
+            try Task.checkCancellation()
+            let data = try handle.read(upToCount: chunkSize) ?? Data()
+            if data.isEmpty { break }
+            hasher.update(data: data)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func isRateLimitError(
+        httpStatus: Int?,
+        aria2ErrorCode: String?,
+        aria2ErrorMessage: String?
+    ) -> Bool {
+        if httpStatus == 429 { return true }
+        if let msg = aria2ErrorMessage?.lowercased() {
+            if msg.contains("status=429") || msg.contains("http 429") || msg.contains("too many requests") || msg.contains(" 429") {
+                return true
+            }
+        }
+        if let code = aria2ErrorCode, code == "29" {
+            return true
+        }
+        return false
+    }
+
+    static func rateLimitBackoffSeconds(attempt: Int, retryAfterHeader: String?) -> TimeInterval {
+        if let header = retryAfterHeader?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !header.isEmpty,
+           let parsed = TimeInterval(header),
+           parsed >= 0 {
+            return min(60, parsed)
+        }
+        return min(60, pow(2.0, Double(max(0, attempt) + 1)))
     }
 
     init(
@@ -201,10 +291,21 @@ final class DownloadEngineService: @unchecked Sendable {
     }
 
     func applyGlobalOptions(config: DownloadConfig) async {
+        onEngineStateChanged?(currentEngineState(config: config))
+        sidecar.updateIdleMonitor(config: config)
         guard let ep = sidecar.currentEndpoint else { return }
+        let proxy = DownloadProxyDetector.detect(config: config)
+        let proxyValue: String
+        switch proxy {
+        case .http(let url):
+            proxyValue = url
+        case .direct, .socks5Only:
+            proxyValue = ""
+        }
         var opts: [String: String] = [
             "max-concurrent-downloads": String(min(max(config.maxConcurrentDownloads, 1), 5)),
             "max-overall-download-limit": config.aria2SpeedLimitString ?? "0",
+            "all-proxy": proxyValue,
         ]
         if config.enableMagnetBT {
             opts["seed-time"] = "0"
@@ -272,12 +373,18 @@ final class DownloadEngineService: @unchecked Sendable {
     func downloadFile(
         _ request: EngineDownloadRequest,
         onTaskRegistered: (@Sendable (DownloadEngineKind, String?) -> Void)? = nil,
+        onStatusText: (@Sendable (String) -> Void)? = nil,
+        onPhase: (@Sendable (DownloadTaskStatus) -> Void)? = nil,
+        onMetadata: (@Sendable (String?, String?, Int, Int) -> Void)? = nil,
+        onVerifying: (@Sendable () -> Void)? = nil,
         onProgress: (@Sendable (SharedDownloadBadgeSnapshot, Int64, Int64, String?, Int) -> Void)? = nil
     ) async throws -> EngineDownloadResult {
-        guard !request.uris.isEmpty else {
+        guard request.torrentData != nil || !request.uris.isEmpty else {
             throw DownloadEngineError.invalidURL
         }
-        let dir = request.destinationURL.deletingLastPathComponent()
+        let dir = request.isBitTorrent
+            ? request.destinationURL
+            : request.destinationURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
         if request.expectedSize > 0 {
@@ -293,93 +400,266 @@ final class DownloadEngineService: @unchecked Sendable {
             if case .http(let p) = proxy { return p }
             return nil
         }()
-        let isSigned = request.uris.contains { DownloadRedactor.hasSignedQuery($0) } || !request.headers.isEmpty
+        let isSigned = request.uris.contains { DownloadRedactor.hasSignedQuery($0) }
+            || !request.headers.isEmpty
+            || DownloadRedactor.hasSensitiveHeaders(request.headers)
         let shouldPersistSession = request.allowSessionSave && !isSigned
+        let normalizedExpectedSHA = Self.normalizedSHA256(request.expectedSHA256)
 
-        if canUseAria2(config: cfg), request.headers.isEmpty {
+        if request.isBitTorrent && !canUseAria2(config: cfg) {
+            throw DownloadEngineError.magnetRequiresAria2
+        }
+
+        if canUseAria2(config: cfg) {
             do {
                 let ep = try await ensureAria2Ready(config: cfg)
-                let conns = min(max(request.maxConnections, 1), min(16, cfg.maxConnectionsPerServer))
-                let opts = Aria2URIOptions(
-                    directory: dir,
-                    filename: request.destinationURL.lastPathComponent,
-                    split: conns,
-                    maxConnectionsPerServer: conns,
-                    minSplitSize: request.minSplitSize,
-                    checksumSHA256: request.expectedSHA256,
-                    httpProxy: httpProxy,
-                    continueDownload: request.allowResume,
-                    allowOverwrite: true,
-                    autoFileRenaming: false
-                )
-                let gid = try await sidecar.addURI(
-                    endpoint: ep,
-                    uris: request.uris.map(\.absoluteString),
-                    options: opts
-                )
-                onTaskRegistered?(.aria2, gid)
-                ensureAdaptivePollingRunning()
+                var currentConns = min(max(request.maxConnections, 1), min(16, cfg.maxConnectionsPerServer))
+                let maxRateLimitRetries = 3
+                var rateLimitAttempt = 0
+                var canTryExistingGID = request.existingAria2GID
 
                 while true {
-                    if Task.isCancelled {
-                        if shouldPersistSession {
-                            try? await sidecar.pause(endpoint: ep, gid: gid)
-                            try? await sidecar.saveSession(endpoint: ep)
+                    let gid: String
+                    if let existingGID = canTryExistingGID, !existingGID.isEmpty {
+                        canTryExistingGID = nil
+                        if let existingSnap = try? await sidecar.tellStatus(endpoint: ep, gid: existingGID) {
+                            switch existingSnap.status {
+                            case "paused":
+                                try await sidecar.unpause(endpoint: ep, gid: existingGID)
+                                gid = existingGID
+                            case "active", "waiting":
+                                gid = existingGID
+                            default:
+                                try? await sidecar.removeDownloadResult(endpoint: ep, gid: existingGID)
+                                gid = try await submitAria2Request(
+                                    request,
+                                    endpoint: ep,
+                                    directory: dir,
+                                    connections: currentConns,
+                                    expectedSHA256: normalizedExpectedSHA,
+                                    httpProxy: httpProxy
+                                )
+                            }
                         } else {
-                            try? await sidecar.forceRemove(endpoint: ep, gid: gid)
-                            try? await sidecar.removeDownloadResult(endpoint: ep, gid: gid)
+                            gid = try await submitAria2Request(
+                                request,
+                                endpoint: ep,
+                                directory: dir,
+                                connections: currentConns,
+                                expectedSHA256: normalizedExpectedSHA,
+                                httpProxy: httpProxy
+                            )
                         }
-                        throw CancellationError()
-                    }
-                    let snap = try await sidecar.tellStatus(endpoint: ep, gid: gid)
-                    let rawTotal = snap.totalLength > 0 ? snap.totalLength : request.expectedSize
-                    let total = Self.monotonicTotalBytes(total: rawTotal, completed: snap.completedLength)
-                    let frac = total > 0 ? min(1.0, Double(snap.completedLength) / Double(total)) : 0.0
-                    let badge = SharedDownloadBadgeSnapshot(
-                        taskID: request.taskID,
-                        engineKind: .aria2,
-                        connections: max(snap.connections, 1),
-                        bytesPerSec: Double(snap.downloadSpeed),
-                        progress: frac,
-                        resumable: request.allowResume
-                    )
-                    onProgress?(badge, snap.completedLength, total, snap.bitfield, snap.numPieces)
-
-                    switch snap.status {
-                    case "complete":
-                        if !shouldPersistSession {
-                            try? await sidecar.removeDownloadResult(endpoint: ep, gid: gid)
-                        }
-                        let size = Int64((try? request.destinationURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-                        return EngineDownloadResult(
-                            fileURL: request.destinationURL,
-                            engineKind: .aria2,
-                            bytesWritten: size > 0 ? size : snap.totalLength,
-                            httpStatus: 200
+                    } else {
+                        gid = try await submitAria2Request(
+                            request,
+                            endpoint: ep,
+                            directory: dir,
+                            connections: currentConns,
+                            expectedSHA256: normalizedExpectedSHA,
+                            httpProxy: httpProxy
                         )
-                    case "error":
-                        try? await sidecar.removeDownloadResult(endpoint: ep, gid: gid)
-                        throw DownloadEngineError.failed(snap.errorMessage ?? "aria2 error \(snap.errorCode ?? "")")
-                    case "removed":
-                        throw CancellationError()
-                    default:
-                        try? await Task.sleep(nanoseconds: 300_000_000)
+                    }
+
+                    var currentGID = gid
+                    onTaskRegistered?(.aria2, currentGID)
+                    ensureAdaptivePollingRunning()
+
+                    var resolvedTitle: String?
+                    var resolvedPath: String?
+                    var totalFiles = 1
+                    var completedFiles = 0
+                    var shouldRetryAfterRateLimit = false
+
+                    while true {
+                        if Task.isCancelled {
+                            if shouldPersistSession {
+                                try? await sidecar.pause(endpoint: ep, gid: currentGID)
+                                try? await sidecar.saveSession(endpoint: ep)
+                            } else {
+                                try? await sidecar.forceRemove(endpoint: ep, gid: currentGID)
+                                try? await sidecar.removeDownloadResult(endpoint: ep, gid: currentGID)
+                            }
+                            throw CancellationError()
+                        }
+                        let snap = try await sidecar.tellStatus(endpoint: ep, gid: currentGID)
+                        if let btName = snap.btName, !btName.isEmpty {
+                            resolvedTitle = btName
+                        }
+                        if !snap.filePaths.isEmpty {
+                            totalFiles = max(1, snap.filePaths.count)
+                            completedFiles = snap.completedFileCount
+                            if let firstPath = snap.filePaths.first, !firstPath.isEmpty {
+                                resolvedPath = firstPath
+                            } else if let btName = resolvedTitle {
+                                resolvedPath = dir.appendingPathComponent(btName).path
+                            }
+                            onMetadata?(resolvedTitle, resolvedPath, totalFiles, completedFiles)
+                        } else if let btName = resolvedTitle {
+                            resolvedPath = dir.appendingPathComponent(btName).path
+                            onMetadata?(resolvedTitle, resolvedPath, totalFiles, completedFiles)
+                        }
+
+                        if snap.status == "waiting" {
+                            onPhase?(.queued)
+                        } else if snap.status == "active" {
+                            onPhase?(.active)
+                        }
+
+                        let rawTotal = snap.totalLength > 0 ? snap.totalLength : request.expectedSize
+                        let total = Self.monotonicTotalBytes(total: rawTotal, completed: snap.completedLength)
+                        let frac = total > 0 ? min(1.0, Double(snap.completedLength) / Double(total)) : 0.0
+                        let badge = SharedDownloadBadgeSnapshot(
+                            taskID: request.taskID,
+                            engineKind: .aria2,
+                            connections: max(snap.connections, 1),
+                            bytesPerSec: Double(snap.downloadSpeed),
+                            progress: frac,
+                            resumable: request.allowResume
+                        )
+                        onProgress?(badge, snap.completedLength, total, snap.bitfield, snap.numPieces)
+
+                        switch snap.status {
+                        case "complete":
+                            if let nextGID = snap.followedBy.first, !nextGID.isEmpty {
+                                try? await sidecar.removeDownloadResult(endpoint: ep, gid: currentGID)
+                                currentGID = nextGID
+                                onTaskRegistered?(.aria2, nextGID)
+                                onStatusText?(L("已获取种子元数据，开始下载文件…"))
+                                continue
+                            }
+                            if !shouldPersistSession {
+                                try? await sidecar.removeDownloadResult(endpoint: ep, gid: currentGID)
+                            }
+                            let finalURL: URL = {
+                                if request.isBitTorrent, let resolvedPath, !resolvedPath.isEmpty {
+                                    return URL(fileURLWithPath: resolvedPath)
+                                }
+                                if request.isBitTorrent, let resolvedTitle, !resolvedTitle.isEmpty {
+                                    return dir.appendingPathComponent(resolvedTitle)
+                                }
+                                return request.destinationURL
+                            }()
+                            let size = Int64((try? finalURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                            let finalBytes = size > 0 ? size : max(snap.totalLength, snap.completedLength)
+                            var verifiedHash: String?
+                            if !request.isBitTorrent, let expected = normalizedExpectedSHA {
+                                onVerifying?()
+                                let actual = try await Self.computeSHA256(of: finalURL)
+                                if actual != expected {
+                                    throw DownloadEngineError.checksumMismatch(expected: expected, actual: actual)
+                                }
+                                verifiedHash = actual
+                            }
+                            return EngineDownloadResult(
+                                fileURL: finalURL,
+                                engineKind: .aria2,
+                                bytesWritten: finalBytes,
+                                httpStatus: 200,
+                                verifiedSHA256: verifiedHash,
+                                resolvedTitle: resolvedTitle,
+                                resolvedDestinationURL: request.isBitTorrent ? finalURL : nil,
+                                totalFileCount: totalFiles,
+                                completedFileCount: max(completedFiles, totalFiles)
+                            )
+                        case "error":
+                            try? await sidecar.removeDownloadResult(endpoint: ep, gid: currentGID)
+                            if !request.isBitTorrent && Self.isRateLimitError(
+                                httpStatus: nil,
+                                aria2ErrorCode: snap.errorCode,
+                                aria2ErrorMessage: snap.errorMessage
+                            ) {
+                                if rateLimitAttempt < maxRateLimitRetries {
+                                    let delay = Self.rateLimitBackoffSeconds(attempt: rateLimitAttempt, retryAfterHeader: nil)
+                                    rateLimitAttempt += 1
+                                    currentConns = min(currentConns, 4)
+                                    onStatusText?(L("遇到 429 限流，%lds 后降至 %ld 连接重试…", Int(delay.rounded(.up)), currentConns))
+                                    try await Task.sleep(nanoseconds: UInt64(max(0, delay) * 1_000_000_000))
+                                    shouldRetryAfterRateLimit = true
+                                    break
+                                }
+                                throw DownloadEngineError.rateLimited(429)
+                            }
+                            throw DownloadEngineError.failed(snap.errorMessage ?? "aria2 error \(snap.errorCode ?? "")")
+                        case "removed":
+                            throw CancellationError()
+                        default:
+                            try? await Task.sleep(nanoseconds: 300_000_000)
+                        }
+                    }
+
+                    if !shouldRetryAfterRateLimit {
+                        break
                     }
                 }
             } catch is CancellationError {
                 throw CancellationError()
+            } catch let err as DownloadEngineError {
+                if request.isBitTorrent {
+                    throw err
+                }
+                if case .checksumMismatch = err {
+                    throw err
+                }
+                if case .rateLimited = err {
+                    throw err
+                }
+                Log.download.warning("aria2 download failed for \(request.destinationURL.lastPathComponent, privacy: .public), falling back to native URLSession: \(DownloadRedactor.redact(err.localizedDescription), privacy: .public)")
             } catch {
+                if request.isBitTorrent {
+                    throw error
+                }
                 Log.download.warning("aria2 download failed for \(request.destinationURL.lastPathComponent, privacy: .public), falling back to native URLSession: \(DownloadRedactor.redact(error.localizedDescription), privacy: .public)")
             }
         }
 
-        // Seamless native URLSession fallback with Range resume.
+        // Seamless native URLSession fallback with Range resume & HTTP 429 backoff.
         onTaskRegistered?(.nativeURLSession, nil)
-        return try await downloadViaNativeURLSession(request, onProgress: onProgress)
+        return try await downloadViaNativeURLSession(
+            request,
+            expectedSHA256: normalizedExpectedSHA,
+            onStatusText: onStatusText,
+            onVerifying: onVerifying,
+            onProgress: onProgress
+        )
+    }
+
+    private func submitAria2Request(
+        _ request: EngineDownloadRequest,
+        endpoint ep: Aria2RPCEndpoint,
+        directory: URL,
+        connections: Int,
+        expectedSHA256: String?,
+        httpProxy: String?
+    ) async throws -> String {
+        let opts = Aria2URIOptions(
+            directory: directory,
+            filename: request.isBitTorrent ? nil : request.destinationURL.lastPathComponent,
+            split: connections,
+            maxConnectionsPerServer: connections,
+            minSplitSize: request.minSplitSize,
+            checksumSHA256: request.isBitTorrent ? nil : expectedSHA256,
+            httpProxy: httpProxy,
+            continueDownload: request.allowResume,
+            allowOverwrite: true,
+            autoFileRenaming: false,
+            headers: request.isBitTorrent ? [:] : request.headers
+        )
+        if let torrentData = request.torrentData {
+            return try await sidecar.addTorrent(endpoint: ep, torrentData: torrentData, options: opts)
+        }
+        return try await sidecar.addURI(
+            endpoint: ep,
+            uris: request.uris.map(\.absoluteString),
+            options: opts
+        )
     }
 
     private func downloadViaNativeURLSession(
         _ request: EngineDownloadRequest,
+        expectedSHA256: String?,
+        onStatusText: (@Sendable (String) -> Void)?,
+        onVerifying: (@Sendable () -> Void)?,
         onProgress: (@Sendable (SharedDownloadBadgeSnapshot, Int64, Int64, String?, Int) -> Void)?
     ) async throws -> EngineDownloadResult {
         guard let url = request.uris.first else {
@@ -387,109 +667,156 @@ final class DownloadEngineService: @unchecked Sendable {
         }
         let fm = FileManager.default
         let dest = request.destinationURL
-        var existingBytes: Int64 = 0
-        if request.allowResume && fm.fileExists(atPath: dest.path) {
-            existingBytes = Int64((try? dest.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-        }
+        let maxRateLimitRetries = 3
 
-        var urlReq = URLRequest(url: url)
-        urlReq.timeoutInterval = 300
-        urlReq.setValue("PrismKit", forHTTPHeaderField: "User-Agent")
-        for (k, v) in request.headers {
-            urlReq.setValue(v, forHTTPHeaderField: k)
-        }
-        if existingBytes > 0 {
-            urlReq.setValue("bytes=\(existingBytes)-", forHTTPHeaderField: "Range")
-        }
-
-        let (bytes, response) = try await nativeSession.bytes(for: urlReq)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if status == 416 && request.expectedSize > 0 && existingBytes >= request.expectedSize {
-            return EngineDownloadResult(fileURL: dest, engineKind: .nativeURLSession, bytesWritten: existingBytes, httpStatus: 206)
-        }
-        guard (200..<300).contains(status) else {
-            throw DownloadEngineError.httpStatus(status)
-        }
-
-        let append = status == 206 && existingBytes > 0
-        if !append {
-            existingBytes = 0
-            fm.createFile(atPath: dest.path, contents: nil)
-        }
-        let handle = try FileHandle(forWritingTo: dest)
-        defer { try? handle.close() }
-        if append {
-            try handle.seekToEnd()
-        }
-
-        let responseTotal = (response as? HTTPURLResponse)?.expectedContentLength ?? -1
-        let headerTotal = responseTotal > 0 ? existingBytes + responseTotal : 0
-        let baseTotal = request.expectedSize > 0
-            ? max(request.expectedSize, headerTotal)
-            : headerTotal
-
-        var written = existingBytes
-        var buf = Data()
-        buf.reserveCapacity(65_536)
-        let started = ProcessInfo.processInfo.systemUptime
-        var lastEmit: TimeInterval = 0
-
-        for try await byte in bytes {
-            if Task.isCancelled {
-                if !buf.isEmpty { try handle.write(contentsOf: buf) }
-                throw CancellationError()
+        var attempt = 0
+        while true {
+            var existingBytes: Int64 = 0
+            if request.allowResume && fm.fileExists(atPath: dest.path) {
+                existingBytes = Int64((try? dest.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
             }
-            buf.append(byte)
-            if buf.count >= 65_536 {
-                try handle.write(contentsOf: buf)
-                written += Int64(buf.count)
-                buf.removeAll(keepingCapacity: true)
-                let now = ProcessInfo.processInfo.systemUptime
-                if now - lastEmit >= 0.2 {
-                    lastEmit = now
-                    let elapsed = max(0.05, now - started)
-                    let bps = Double(written - existingBytes) / elapsed
-                    let reportedTotal = Self.monotonicTotalBytes(total: baseTotal, completed: written)
-                    let frac = reportedTotal > 0 ? min(1.0, Double(written) / Double(reportedTotal)) : 0.0
-                    onProgress?(
-                        SharedDownloadBadgeSnapshot(
-                            taskID: request.taskID,
-                            engineKind: .nativeURLSession,
-                            connections: 1,
-                            bytesPerSec: bps,
-                            progress: frac,
-                            resumable: request.allowResume
-                        ),
-                        written,
-                        reportedTotal,
-                        nil,
-                        0
-                    )
+
+            var urlReq = URLRequest(url: url)
+            urlReq.timeoutInterval = 300
+            urlReq.setValue("PrismKit", forHTTPHeaderField: "User-Agent")
+            for (k, v) in request.headers {
+                urlReq.setValue(v, forHTTPHeaderField: k)
+            }
+            if existingBytes > 0 {
+                urlReq.setValue("bytes=\(existingBytes)-", forHTTPHeaderField: "Range")
+            }
+
+            let (bytes, response) = try await nativeSession.bytes(for: urlReq)
+            let httpResp = response as? HTTPURLResponse
+            let status = httpResp?.statusCode ?? 0
+            if status == 429 {
+                if attempt < maxRateLimitRetries {
+                    let retryAfter = httpResp?.value(forHTTPHeaderField: "Retry-After")
+                    let delay = Self.rateLimitBackoffSeconds(attempt: attempt, retryAfterHeader: retryAfter)
+                    attempt += 1
+                    onStatusText?(L("遇到 429 限流，%lds 后重试…", Int(delay.rounded(.up))))
+                    try await Task.sleep(nanoseconds: UInt64(max(0, delay) * 1_000_000_000))
+                    continue
+                }
+                throw DownloadEngineError.rateLimited(429)
+            }
+            if status == 416 && request.expectedSize > 0 && existingBytes >= request.expectedSize {
+                var verifiedHash: String?
+                if let expectedSHA256 {
+                    onVerifying?()
+                    let actual = try await Self.computeSHA256(of: dest)
+                    if actual != expectedSHA256 {
+                        throw DownloadEngineError.checksumMismatch(expected: expectedSHA256, actual: actual)
+                    }
+                    verifiedHash = actual
+                }
+                return EngineDownloadResult(
+                    fileURL: dest,
+                    engineKind: .nativeURLSession,
+                    bytesWritten: existingBytes,
+                    httpStatus: 206,
+                    verifiedSHA256: verifiedHash
+                )
+            }
+            guard (200..<300).contains(status) else {
+                throw DownloadEngineError.httpStatus(status)
+            }
+
+            let append = status == 206 && existingBytes > 0
+            if !append {
+                existingBytes = 0
+                fm.createFile(atPath: dest.path, contents: nil)
+            }
+            let handle = try FileHandle(forWritingTo: dest)
+            defer { try? handle.close() }
+            if append {
+                try handle.seekToEnd()
+            }
+
+            let responseTotal = httpResp?.expectedContentLength ?? -1
+            let headerTotal = responseTotal > 0 ? existingBytes + responseTotal : 0
+            let baseTotal = request.expectedSize > 0
+                ? max(request.expectedSize, headerTotal)
+                : headerTotal
+
+            var written = existingBytes
+            var buf = Data()
+            buf.reserveCapacity(65_536)
+            let started = ProcessInfo.processInfo.systemUptime
+            var lastEmit: TimeInterval = 0
+
+            for try await byte in bytes {
+                if Task.isCancelled {
+                    if !buf.isEmpty { try handle.write(contentsOf: buf) }
+                    throw CancellationError()
+                }
+                buf.append(byte)
+                if buf.count >= 65_536 {
+                    try handle.write(contentsOf: buf)
+                    written += Int64(buf.count)
+                    buf.removeAll(keepingCapacity: true)
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if now - lastEmit >= 0.2 {
+                        lastEmit = now
+                        let elapsed = max(0.05, now - started)
+                        let bps = Double(written - existingBytes) / elapsed
+                        let reportedTotal = Self.monotonicTotalBytes(total: baseTotal, completed: written)
+                        let frac = reportedTotal > 0 ? min(1.0, Double(written) / Double(reportedTotal)) : 0.0
+                        onProgress?(
+                            SharedDownloadBadgeSnapshot(
+                                taskID: request.taskID,
+                                engineKind: .nativeURLSession,
+                                connections: 1,
+                                bytesPerSec: bps,
+                                progress: frac,
+                                resumable: request.allowResume
+                            ),
+                            written,
+                            reportedTotal,
+                            nil,
+                            0
+                        )
+                    }
                 }
             }
-        }
-        if !buf.isEmpty {
-            try handle.write(contentsOf: buf)
-            written += Int64(buf.count)
-        }
-        try handle.close()
-        let finalTotal = Self.monotonicTotalBytes(total: baseTotal, completed: written)
-        let finalFrac = finalTotal > 0 ? min(1.0, Double(written) / Double(finalTotal)) : 1.0
-        onProgress?(
-            SharedDownloadBadgeSnapshot(
-                taskID: request.taskID,
+            if !buf.isEmpty {
+                try handle.write(contentsOf: buf)
+                written += Int64(buf.count)
+            }
+            try handle.close()
+            var verifiedHash: String?
+            if let expectedSHA256 {
+                onVerifying?()
+                let actual = try await Self.computeSHA256(of: dest)
+                if actual != expectedSHA256 {
+                    throw DownloadEngineError.checksumMismatch(expected: expectedSHA256, actual: actual)
+                }
+                verifiedHash = actual
+            }
+            let finalTotal = Self.monotonicTotalBytes(total: baseTotal, completed: written)
+            let finalFrac = finalTotal > 0 ? min(1.0, Double(written) / Double(finalTotal)) : 1.0
+            onProgress?(
+                SharedDownloadBadgeSnapshot(
+                    taskID: request.taskID,
+                    engineKind: .nativeURLSession,
+                    connections: 1,
+                    bytesPerSec: 0,
+                    progress: finalFrac,
+                    resumable: request.allowResume
+                ),
+                written,
+                finalTotal,
+                nil,
+                0
+            )
+            return EngineDownloadResult(
+                fileURL: dest,
                 engineKind: .nativeURLSession,
-                connections: 1,
-                bytesPerSec: 0,
-                progress: finalFrac,
-                resumable: request.allowResume
-            ),
-            written,
-            finalTotal,
-            nil,
-            0
-        )
-        return EngineDownloadResult(fileURL: dest, engineKind: .nativeURLSession, bytesWritten: written, httpStatus: status)
+                bytesWritten: written,
+                httpStatus: status,
+                verifiedSHA256: verifiedHash
+            )
+        }
     }
 
     // MARK: - Non-Destructive Deletion Helper

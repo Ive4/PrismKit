@@ -511,6 +511,8 @@ final class ClipboardPanelModel: ObservableObject {
         )
         excerpt.kind = .text
         excerpt.text = text
+        excerpt.textFile = nil
+        excerpt.textByteCount = nil
         excerpt.extraFiles = [:]
         onPaste(excerpt)
     }
@@ -691,7 +693,7 @@ final class ClipboardPanelModel: ObservableObject {
     }
 
     func beginEditText(_ item: ClipboardItem) {
-        guard item.kind == .text, !item.isMasked, let text = item.text else { return }
+        guard item.kind == .text, !item.isMasked, let text = store.fullText(for: item) else { return }
         cancelNote()
         cancelTrigger()
         cancelGroupEditor()
@@ -840,11 +842,11 @@ final class ClipboardPanelModel: ObservableObject {
             && item.kind == .text
             && !item.isMasked
             && item.isProtected
-            && item.text.map(ClipboardSnippetExpander.containsPlaceholders) == true
+            && store.fullText(for: item).map(ClipboardSnippetExpander.containsPlaceholders) == true
     }
 
     func pasteAsPlainText(_ item: ClipboardItem) {
-        guard item.kind == .text, item.text != nil else { return }
+        guard item.kind == .text, item.text != nil || item.textFile != nil else { return }
         var plainItem = item
         plainItem.extraFiles = [:]
         onPaste(plainItem)
@@ -1641,7 +1643,7 @@ struct ClipboardRow: View {
             if let url = ClipboardFileExport.prepareDragURL(for: item, store: model.store) {
                 return NSItemProvider(object: url as NSURL)
             }
-            return NSItemProvider(object: (item.text ?? "") as NSString)
+            return NSItemProvider(object: (model.store.fullText(for: item) ?? "") as NSString)
         }
         .contextMenu { rowMenu }
         .accessibilityAction(named: Text(L("粘贴"))) { model.pasteEffective(item) }
@@ -1939,7 +1941,7 @@ struct ClipboardRow: View {
                 }
             } else if item.kind == .text {
                 if !item.isMasked {
-                    let transformActions = ClipboardTransforms.availableActions(for: item.text ?? "")
+                    let transformActions = ClipboardTransforms.availableActions(for: model.store.fullText(for: item) ?? "")
                     if !transformActions.isEmpty {
                         Menu(L("智能转换")) {
                             ForEach(transformActions) { kind in

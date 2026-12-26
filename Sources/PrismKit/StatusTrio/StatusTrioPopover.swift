@@ -5,16 +5,28 @@ import Combine
 import QuartzCore
 import SwiftUI
 
-@available(macOS 26.0, *)
-private final class StatusTrioGlassView: NSGlassEffectView {
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        syncAppearanceTint()
+private final class StatusTrioBackdropView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        syncAppearanceColor()
     }
 
-    func syncAppearanceTint() {
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        tintColor = isDark ? NSColor.black.withAlphaComponent(0.20) : nil
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        wantsLayer = true
+        syncAppearanceColor()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        syncAppearanceColor()
+    }
+
+    func syncAppearanceColor() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = NSColor(PrismColors.surfaceBase).cgColor
+        }
     }
 }
 
@@ -38,6 +50,7 @@ final class StatusTrioPopoverPanel: NSPanel {
             standardWindowButton(button)?.isHidden = true
         }
         hasShadow = true
+        backgroundColor = NSColor(PrismColors.surfaceBase)
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
         isMovable = false
@@ -65,7 +78,7 @@ final class StatusTrioPopoverController {
     private nonisolated static let bottomScreenMargin: CGFloat = 12
     private nonisolated static let topGapBelowMenuBar: CGFloat = 6
     private nonisolated static let minPanelHeight: CGFloat = 180
-    private static let idleTearDownDelay: TimeInterval = 120
+    private static let idleTearDownDelay: TimeInterval = 60
 
     nonisolated static func resolvePanelHeight(
         visibleFrame: CGRect,
@@ -306,6 +319,7 @@ final class StatusTrioPopoverController {
         cancelIdleTearDown()
         resizeScheduled = false
         isClosing = false
+        let hadPanel = panel != nil
         if let panel {
             panel.onEscape = nil
             panel.onResignKeyWindow = nil
@@ -320,13 +334,14 @@ final class StatusTrioPopoverController {
         anchorButton = nil
         model.resetTransientState(clearHeightCache: true)
         service.setPopoverVisible(false)
+        if hadPanel {
+            MemoryReclaimer.scheduleRelief()
+        }
     }
 
     private func ensurePanel() -> StatusTrioPopoverPanel {
         if let panel {
-            if #available(macOS 26.0, *) {
-                (containerView as? StatusTrioGlassView)?.syncAppearanceTint()
-            }
+            (containerView as? StatusTrioBackdropView)?.syncAppearanceColor()
             bindPanelHandlers(panel)
             return panel
         }
@@ -347,26 +362,11 @@ final class StatusTrioPopoverController {
         hosting.sizingOptions = []
         hosting.autoresizingMask = [.width, .height]
 
-        let container: NSView
-        if #available(macOS 26.0, *) {
-            let glass = StatusTrioGlassView(frame: initialFrame)
-            glass.style = .regular
-            glass.cornerRadius = 0
-            glass.autoresizingMask = [.width, .height]
-            glass.syncAppearanceTint()
-            hosting.frame = glass.bounds
-            glass.contentView = hosting
-            container = glass
-        } else {
-            let backdrop = NSVisualEffectView(frame: initialFrame)
-            backdrop.material = .popover
-            backdrop.blendingMode = .behindWindow
-            backdrop.state = .active
-            backdrop.autoresizingMask = [.width, .height]
-            hosting.frame = backdrop.bounds
-            backdrop.addSubview(hosting)
-            container = backdrop
-        }
+        let backdrop = StatusTrioBackdropView(frame: initialFrame)
+        backdrop.autoresizingMask = [.width, .height]
+        hosting.frame = backdrop.bounds
+        backdrop.addSubview(hosting)
+        let container: NSView = backdrop
 
         let panel = StatusTrioPopoverPanel(contentRect: initialFrame)
         panel.contentView = container

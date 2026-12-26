@@ -133,6 +133,7 @@ final class ArchiveWindowController: NSObject, NSWindowDelegate {
             window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
             window.titlebarAppearsTransparent = true
             window.titleVisibility = .hidden
+            window.backgroundColor = NSColor(PrismColors.surfaceBase)
             window.isReleasedWhenClosed = false
             window.delegate = self
             window.minSize = NSSize(width: 880, height: 560)
@@ -439,5 +440,6 @@ final class ArchiveWindowController: NSObject, NSWindowDelegate {
         window?.delegate = nil
         window?.contentViewController = nil
         window = nil
+        MemoryReclaimer.scheduleRelief()
     }
 }

@@ -197,7 +197,7 @@ struct ClipboardPreview: View {
                 } else {
                     wellContainer {
                         VStack(alignment: .leading, spacing: 6) {
-                            excerpt(item.text ?? "")
+                            excerpt(model.store.fullText(for: item) ?? item.text ?? "")
                             if item.hasFormattedExtras {
                                 ClipboardDivider()
                                 Text(model.pastePlainByDefault
@@ -457,7 +457,7 @@ struct ClipboardPreview: View {
         var list: [ContextualPill] = []
         switch item.kind {
         case .text:
-            let text = item.text ?? ""
+            let text = model.store.fullText(for: item) ?? item.text ?? ""
             let available = ClipboardTransforms.availableActions(for: text)
             if available.contains(.mergePDFLineBreaks) {
                 list.append(ContextualPill(id: "merge-lines", title: L("合并断行"), symbol: "text.alignleft") {

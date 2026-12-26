@@ -131,9 +131,7 @@ struct ClipboardSettingsView: View {
                     Button(L("手机互传")) {
                         NotificationCenter.default.post(name: .openPhoneShare, object: nil)
                     }
-                    .nativeButtonHover()
-                    .controlSize(.regular)
-                    .frame(minHeight: 28)
+                    .buttonStyle(.prism(.secondary, size: .small))
                 }
             }
         }
@@ -351,9 +349,9 @@ struct ClipboardSettingsView: View {
             SettingsRow(symbol: "archivebox", title: L("备份与还原")) {
                 HStack(spacing: 8) {
                     Button(L("导出"), action: exportBackup)
-                        .nativeButtonHover()
+                        .buttonStyle(.prism(.secondary, size: .small))
                     Button(L("还原"), action: restoreBackup)
-                        .nativeButtonHover()
+                        .buttonStyle(.prism(.secondary, size: .small))
                 }
             }
             .settingsAnchor(.clipboardBackup)
@@ -379,16 +377,17 @@ struct ClipboardSettingsView: View {
                 Button(L("访达")) {
                     NSWorkspace.shared.activateFileViewerSelecting([store.directory])
                 }
-                .nativeButtonHover()
+                .buttonStyle(.prism(.secondary, size: .small))
                 .settingsAnchor(.showInFinder)
                 Spacer()
                 Button(L("清空"), role: .destructive, action: confirmClear)
-                    .nativeButtonHover()
+                    .buttonStyle(.prism(.soft, size: .small))
+                    .foregroundStyle(PrismColors.statusDangerText)
                     .disabled(store.items.allSatisfy(\.isProtected))
                     .settingsAnchor(.clearHistory)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.horizontal, PrismSpacing.medium)
+            .padding(.vertical, PrismSpacing.small)
         }
 
         SettingsDisclosureCard(

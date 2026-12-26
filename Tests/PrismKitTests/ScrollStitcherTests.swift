@@ -308,6 +308,39 @@ struct ScrollStitcherTests {
         let taken = try #require(rawTaken)
         #expect(taken.height == 260)
         #expect(stitch.height == 0)
+        #expect(stitch.prefixChunkCount == 0)
+        #expect(stitch.prefixByteCount == 0)
         #expect(stitch.result() == nil)
+    }
+
+    @Test func multiChunkStitchMatchesExactOutputAndResetsOnTakeResult() throws {
+        let h = 191
+        let offsets = [41, 87, 134, 189, 243]
+        func frame(_ top: Int) throws -> CGImage { try image(top: top, height: h, header: 22, footer: 17) }
+        var stitch = try #require(ScrollStitcher(try frame(0)))
+        for offset in offsets {
+            #expect(try stitch.append(frame(offset)) == .appended)
+        }
+        #expect(stitch.prefixChunkCount >= 4)
+        #expect(stitch.prefixByteCount > 0)
+
+        let lastOffset = try #require(offsets.last)
+        let expected = try image(top: 0, height: h + lastOffset, header: 22, footer: 17)
+        let expectedData = expected.dataProvider?.data as Data?
+
+        let preview = try #require(stitch.result())
+        #expect(preview.width == expected.width && preview.height == expected.height)
+        #expect(preview.dataProvider?.data as Data? == expectedData)
+
+        let takenImage = stitch.takeResult()
+        let taken = try #require(takenImage)
+        #expect(taken.width == expected.width && taken.height == expected.height)
+        #expect(taken.dataProvider?.data as Data? == expectedData)
+        #expect(stitch.height == 0)
+        #expect(stitch.prefixChunkCount == 0)
+        #expect(stitch.prefixByteCount == 0)
+        #expect(stitch.result() == nil)
+        let secondTake = stitch.takeResult()
+        #expect(secondTake == nil)
     }
 }

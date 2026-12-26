@@ -137,11 +137,25 @@ struct FileNameSearch {
             var local = BestFileResults(limit: limit, byName: query.terms.isEmpty, order: options.order)
             for source in sources {
                 for part in stride(from: worker, to: source.partitions.count, by: workers) {
-                    for (offset, pair) in source.partitions[part].enumerated() {
-                        if offset.isMultiple(of: 64), isCancelled() { return }
-                        matcher.match(pair.value, in: pair.key, using: &local, direct: false, since: since,
-                                      folderMaxBoost: boostedFolders[pair.key] ?? 0, isCancelled: isCancelled)
+                    let completed = source.partitions[part].forEachLiveFolder { offset, pathBytes, entryBytes, items, _, namePairs, hasPronunciations in
+                        if offset.isMultiple(of: 64), isCancelled() { return false }
+                        matcher.match(
+                            pathBytes: pathBytes,
+                            entryBytes: entryBytes,
+                            items: items,
+                            namePairs: namePairs,
+                            hasPronunciations: hasPronunciations,
+                            knownFolder: nil,
+                            knownFolderMaxBoost: nil,
+                            boostedFolders: boostedFolders,
+                            using: &local,
+                            direct: false,
+                            since: since,
+                            isCancelled: isCancelled
+                        )
+                        return true
                     }
+                    if !completed { return }
                 }
             }
             let rows = local.sorted()
@@ -156,37 +170,104 @@ struct FileNameSearch {
 
     private func match(_ entries: FolderEntries, in folder: String, using best: inout BestFileResults, direct: Bool,
                        since: Double?, folderMaxBoost: Double, isCancelled: () -> Bool) {
+        var folderCopy = folder
+        folderCopy.withUTF8 { pathBytes in
+            entries.bytes.withUnsafeBufferPointer { entryBytes in
+                entries.items.withUnsafeBufferPointer { items in
+                    match(
+                        pathBytes: pathBytes,
+                        entryBytes: entryBytes,
+                        items: items,
+                        namePairs: entries.namePairs,
+                        hasPronunciations: entries.hasPronunciations,
+                        knownFolder: folder,
+                        knownFolderMaxBoost: folderMaxBoost,
+                        boostedFolders: [:],
+                        using: &best,
+                        direct: direct,
+                        since: since,
+                        isCancelled: isCancelled
+                    )
+                }
+            }
+        }
+    }
+
+    private func match(pathBytes: UnsafeBufferPointer<UInt8>, entryBytes: UnsafeBufferPointer<UInt8>,
+                       items: UnsafeBufferPointer<FolderEntries.Item>, namePairs: UInt64, hasPronunciations: Bool,
+                       knownFolder: String?, knownFolderMaxBoost: Double?, boostedFolders: [String: Double],
+                       using best: inout BestFileResults, direct: Bool, since: Double?, isCancelled: () -> Bool) {
         let mixed = query.isPlainName && !query.terms.isEmpty && (query.terms.count > 1 || !query.filters.suffixes.isEmpty)
-        if !mixed, query.nameTerms == nil, query.terms.count == 1, !entries.mightMatch(query.terms[0]) { return }
+        if !mixed, query.nameTerms == nil, query.terms.count == 1,
+           !FolderEntries.mightMatch(query.terms[0], namePairs: namePairs, hasPronunciations: hasPronunciations) {
+            return
+        }
+        lazy var folder = knownFolder ?? String(decoding: pathBytes, as: UTF8.self)
         // 搜索范围以上的祖先目录不参与混合词匹配或相对路径加分。
         lazy var folderWords = within.map { ($0.path as NSString).lastPathComponent + folder.dropFirst($0.path.count) } ?? folder
         let folderTerms = mixed ? wordsInFolder(folderWords) : []
-        let depth = folder.utf8.reduce(0) { $1 == 0x2F ? $0 + 1 : $0 }
+        let depth = pathBytes.reduce(0) { $1 == 0x2F ? $0 + 1 : $0 }
         lazy var folderBonus = direct || query.folders.isEmpty ? 0 : query.folderBonus(folderWords)
-        lazy var insideDotFolder = folder.contains("/.")
+        lazy var folderMaxBoost = knownFolderMaxBoost ?? (boostedFolders.isEmpty ? 0 : (boostedFolders[folder] ?? 0))
+        lazy var insideDotFolder = Self.containsDotFolder(pathBytes)
         lazy var asksForDotName = query.terms.contains { $0.bytes.first == 0x2E }
             || query.folders.contains { forms in forms.contains { $0.hasPrefix(".") } }
         let cancelStep = (options.needsMetadata || query.filters.needsMetadata) ? 32 : 512
 
         func add(_ i: Int, score: Double) {
-            let exact = (query.isPlainName || direct) && entries.hasFullName(query.fullName, at: i)
+            let exact = (query.isPlainName || direct)
+                && FolderEntries.hasFullName(query.fullName, at: i, bytes: entryBytes, items: items)
             if !exact && !best.couldAcceptPartial(maxScore: score + folderMaxBoost) { return }
-            let name = entries.name(at: i)
+            let name = FolderEntries.name(at: i, bytes: entryBytes, items: items)
             let path = Self.child(name, in: folder)
             let penalty = !asksForDotName && (insideDotFolder || name.hasPrefix(".")) ? 8.0 : 0
             let boost = boosts.isEmpty ? 0 : (boosts[path] ?? 0)
-            var hit = FileSearchResult(path: path, name: entries.displayName(at: i) ?? name, isDirectory: entries.isDirectory(at: i),
-                                       score: score - penalty + boost, canSearchInside: entries.isTraversable(at: i))
+            let flags = items[i].flags
+            var hit = FileSearchResult(
+                path: path,
+                name: FolderEntries.displayName(at: i, bytes: entryBytes, items: items) ?? name,
+                isDirectory: flags & FolderEntries.directoryFlag != 0,
+                score: score - penalty + boost,
+                canSearchInside: flags & FolderEntries.traversableFlag != 0
+            )
             if exact { hit.nameRank = folder == preferredFolder ? .exactInFinder : .exact }
             if let hit = accepted(hit, since: since) { best.add(hit) }
         }
-        entries.forEachMatch(query.terms, depth: depth, folderTerms: folderTerms, filters: query.filters,
-                             allowEmpty: options.hasFilters || options.recursive,
-                             cancelCheckInterval: cancelStep, isCancelled: isCancelled) { add($0, score: $1 + folderBonus) }
+        FolderEntries.forEachMatch(
+            query.terms,
+            bytes: entryBytes,
+            items: items,
+            namePairs: namePairs,
+            hasPronunciations: hasPronunciations,
+            depth: depth,
+            folderTerms: folderTerms,
+            filters: query.filters,
+            allowEmpty: options.hasFilters || options.recursive,
+            cancelCheckInterval: cancelStep,
+            isCancelled: isCancelled
+        ) { add($0, score: $1 + folderBonus) }
         // 访达用 / 显示名字里的 : 。相对路径两种写法都搜，合并时同一路径留较高分。
         if let alternate = query.nameTerms {
-            entries.forEachMatch(alternate, depth: depth, cancelCheckInterval: cancelStep, isCancelled: isCancelled) { add($0, score: $1) }
+            FolderEntries.forEachMatch(
+                alternate,
+                bytes: entryBytes,
+                items: items,
+                namePairs: namePairs,
+                hasPronunciations: hasPronunciations,
+                depth: depth,
+                cancelCheckInterval: cancelStep,
+                isCancelled: isCancelled
+            ) { add($0, score: $1) }
         }
+    }
+
+    @inline(__always)
+    private static func containsDotFolder(_ pathBytes: UnsafeBufferPointer<UInt8>) -> Bool {
+        guard pathBytes.count >= 2 else { return false }
+        for i in 0 ..< pathBytes.count - 1 where pathBytes[i] == 0x2F && pathBytes[i + 1] == 0x2E {
+            return true
+        }
+        return false
     }
 
     private func wordsInFolder(_ folder: String) -> [Bool] {

@@ -194,46 +194,54 @@ private struct SyncFileToastView: View {
     }
 
     var body: some View {
-        ZStack {
-            VisualEffectBackground()
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
-
+        let shape = RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
+        Group {
             if let info = model.info {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: PrismSpacing.xSmall) {
+                    HStack(spacing: PrismSpacing.xSmall) {
                         Image(systemName: model.platform.displaySymbol)
                             .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(PrismColors.textPrimary)
                             .frame(width: 24, height: 24)
-                            .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
+                            .background(PrismColors.fillSecondary, in: RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous)
+                                    .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                                    .allowsHitTesting(false)
+                            )
                         VStack(alignment: .leading, spacing: 1) {
                             Text(L("来自 %@ 的文件", info.originDeviceName))
                                 .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(PrismColors.textPrimary)
                                 .lineLimit(1)
                             Text(summaryText)
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
+                                .font(PrismTypography.metadata)
+                                .foregroundStyle(PrismColors.textSecondary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                         }
-                        Spacer(minLength: 4)
+                        Spacer(minLength: PrismSpacing.xxSmall)
                         Button(action: onDismiss) {
                             Image(systemName: "xmark")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .frame(width: 24, height: 24)
+                                .font(.system(size: 10.5, weight: .semibold))
                         }
-                        .buttonStyle(HoverIconStyle(size: .compact))
+                        .buttonStyle(.prism(.quiet, size: .small, width: .square))
                         .help(L("忽略"))
                     }
 
                     bottomBar
                 }
-                .padding(.horizontal, 12)
+                .padding(.horizontal, PrismSpacing.small)
                 .padding(.vertical, 10)
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(shape.fill(PrismColors.surfaceCard))
+        .overlay(
+            shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 1)
+                .allowsHitTesting(false)
+        )
+        .clipShape(shape)
         .onHover { hovering in
             onHoverChanged(hovering)
         }
@@ -243,45 +251,37 @@ private struct SyncFileToastView: View {
     private var bottomBar: some View {
         switch model.phase {
         case .offer:
-            HStack(spacing: 8) {
+            HStack(spacing: PrismSpacing.xSmall) {
                 Button(L("接收并复制"), action: onCopy)
-                    .buttonStyle(.borderedProminent)
-                    .nativeButtonHover()
-                    .controlSize(.small)
-                    .frame(minHeight: 24)
+                    .buttonStyle(.prism(.primary, size: .small))
                 Button(L("存到下载"), action: onSave)
-                    .buttonStyle(.bordered)
-                    .nativeButtonHover()
-                    .controlSize(.small)
-                    .frame(minHeight: 24)
+                    .buttonStyle(.prism(.secondary, size: .small))
                 Spacer(minLength: 0)
             }
 
         case .downloading(let percent):
-            HStack(spacing: 8) {
+            HStack(spacing: PrismSpacing.xSmall) {
                 ProgressView(value: Double(percent), total: 100)
                     .controlSize(.small)
+                    .tint(PrismColors.actionPrimary)
                 Text("\(percent)%")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .font(PrismTypography.metadata.monospacedDigit())
+                    .foregroundStyle(PrismColors.textSecondary)
                     .frame(width: 34, alignment: .trailing)
                 Button(L("取消"), action: onCancel)
-                    .buttonStyle(.bordered)
-                    .nativeButtonHover()
-                    .controlSize(.small)
-                    .frame(minHeight: 24)
+                    .buttonStyle(.prism(.secondary, size: .small))
             }
 
         case .done(let message):
             Label(message, systemImage: "checkmark.circle.fill")
-                .font(.caption)
-                .foregroundStyle(.green)
+                .font(PrismTypography.metadata.weight(.medium))
+                .foregroundStyle(PrismColors.statusSafeText)
                 .lineLimit(1)
 
         case .failed(let message):
             Label(message, systemImage: "exclamationmark.triangle.fill")
-                .font(.caption)
-                .foregroundStyle(.orange)
+                .font(PrismTypography.metadata.weight(.medium))
+                .foregroundStyle(PrismColors.statusCheckText)
                 .lineLimit(1)
         }
     }

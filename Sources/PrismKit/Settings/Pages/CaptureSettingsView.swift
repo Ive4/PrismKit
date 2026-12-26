@@ -105,9 +105,7 @@ struct CaptureSettingsView: View {
                         Button(L("开启")) {
                             selection.reveal(.translationEnabled, in: .translation)
                         }
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
+                        .buttonStyle(.prism(.secondary, size: .small))
                     }
                 }
                 SettingsCardDivider()
@@ -200,9 +198,7 @@ struct CaptureSettingsView: View {
                     Button(L("设置")) {
                         selection.reveal(.recordingEnabled, in: .recording)
                     }
-                    .nativeButtonHover()
-                    .controlSize(.regular)
-                    .frame(minHeight: 28)
+                    .buttonStyle(.prism(.secondary, size: .small))
                 }
                 SettingsCardDivider()
                 SettingsToggleRow(
@@ -409,9 +405,7 @@ struct CaptureSettingsView: View {
             if let delay { info["delay"] = delay }
             NotificationCenter.default.post(name: .startCapture, object: nil, userInfo: info)
         }
-        .nativeButtonHover()
-        .controlSize(.regular)
-        .frame(minHeight: 28)
+        .buttonStyle(.prism(.secondary, size: .small))
     }
 
     private func validateCaptureShortcut(_ value: WinShortcut, slot: GlobalShortcutSlot) -> String? {

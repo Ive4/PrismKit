@@ -47,9 +47,7 @@ struct KeepAwakeSettingsView: View {
                             Button(L("停止")) {
                                 keepAwake.start(.off)
                             }
-                            .nativeButtonHover()
-                            .controlSize(.regular)
-                            .frame(minHeight: 28)
+                            .buttonStyle(.prism(.secondary, size: .small))
                         }
                     }
                 }

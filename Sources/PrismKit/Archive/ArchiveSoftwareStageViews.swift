@@ -119,93 +119,92 @@ struct ArchiveSoftwareStageCard: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
         if !tab.isDiskImage && stageState.isStageCollapsed {
             collapsedBanner(shape: shape)
         } else {
             VStack(spacing: 0) {
                 headerBar
                 if allSoftwareIDs.count >= 2 {
-                    Divider().overlay(palette.divider)
+                    Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
                     multiSoftwareSwitcher
                 }
-                Divider().overlay(palette.divider)
+                Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
                 if showingPackageVariant, let pkg = activePkg {
                     pkgStageBody(pkg: pkg)
-                    Divider().overlay(palette.divider)
+                    Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
                     pkgFooterBar(pkg: pkg)
                 } else if let app = tab.activeHeroApp {
                     appStageBody(app: app)
-                    Divider().overlay(palette.divider)
+                    Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
                     appFooterBar(app: app)
                 }
             }
-            .background(shape.fill(palette.cardFill))
+            .background(shape.fill(PrismColors.surfaceCard))
             .clipShape(shape)
             .overlay(
-                shape.strokeBorder(
-                    LinearGradient(
-                        colors: [palette.cardBorderTop, palette.cardBorderBottom],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
-                    lineWidth: 0.75
-                )
-                .allowsHitTesting(false)
+                shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                    .allowsHitTesting(false)
             )
-            .shadow(color: palette.cardShadow, radius: 5, y: 1)
         }
     }
 
     private func collapsedBanner(shape: RoundedRectangle) -> some View {
         HStack(spacing: 10) {
-            IconBadge(symbol: "app.badge.checkmark", tint: .indigo, size: 22)
+            RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous)
+                .fill(PrismColors.fillSecondary)
+                .frame(width: 22, height: 22)
+                .overlay {
+                    Image(systemName: "app.badge.checkmark")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(PrismColors.textPrimary)
+                }
             Text(L("已检测到一个或多个 macOS 软件"))
-                .font(.system(size: 12.5, weight: .medium))
+                .font(PrismTypography.rowTitle)
+                .foregroundStyle(PrismColors.textPrimary)
             Spacer()
             Button(L("展开安装")) {
                 withAnimation(.easeInOut(duration: 0.18)) {
                     stageState.isStageCollapsed = false
                 }
             }
-            .buttonStyle(.hoverLink)
-            .font(.system(size: 12, weight: .semibold))
+            .buttonStyle(.prism(.secondary, size: .small))
         }
         .padding(.horizontal, 16)
-        .frame(height: 38)
-        .background(shape.fill(palette.cardFill))
+        .frame(height: 40)
+        .background(shape.fill(PrismColors.surfaceCard))
         .overlay(
-            shape.strokeBorder(
-                LinearGradient(
-                    colors: [palette.cardBorderTop, palette.cardBorderBottom],
-                    startPoint: .top,
-                    endPoint: .bottom
-                ),
-                lineWidth: 0.75
-            )
+            shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                .allowsHitTesting(false)
         )
-        .shadow(color: palette.cardShadow, radius: 3, y: 1)
     }
 
     private var headerBar: some View {
-        let isDark = colorScheme == .dark
-        return HStack(spacing: 8) {
+        HStack(spacing: 8) {
             if tab.isDiskImage {
-                IconBadge(symbol: "opticaldiscdrive.fill", tint: .teal, size: 22)
+                RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous)
+                    .fill(PrismColors.fillSecondary)
+                    .frame(width: 22, height: 22)
+                    .overlay {
+                        Image(systemName: "opticaldiscdrive.fill")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(PrismColors.textSecondary)
+                    }
                 Text(tab.dmgMountHandle?.volumeName ?? tab.title)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(PrismTypography.headline)
+                    .foregroundStyle(PrismColors.textPrimary)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 statusPill(
                     L("静音只读挂载"),
-                    fg: ArchiveContrastColor.diskImageText(colorScheme),
-                    bg: Color.teal.opacity(isDark ? 0.22 : 0.12)
+                    fg: PrismColors.statusInfoText,
+                    bg: PrismColors.statusInfoFill
                 )
                 if tab.hasApplicationsSymlink {
                     statusPill(
                         L("已折叠 Applications 替身"),
-                        fg: ArchiveContrastColor.neutralBadgeText(colorScheme),
-                        bg: palette.subSurfaceFill
+                        fg: PrismColors.statusNeutralText,
+                        bg: PrismColors.statusNeutralFill
                     )
                 }
                 Spacer(minLength: 6)
@@ -214,26 +213,30 @@ struct ArchiveSoftwareStageCard: View {
                 } label: {
                     Label(L("挂载打开"), systemImage: "arrow.up.forward.square")
                 }
-                .buttonStyle(.bordered)
-                .nativeButtonHover()
-                .controlSize(.small)
+                .buttonStyle(.prism(.secondary, size: .small))
 
                 Button {
                     Task { await controller.ejectDMG(tabID: tab.id, closeTab: true) }
                 } label: {
                     Label(L("卸载"), systemImage: "eject.fill")
                 }
-                .buttonStyle(.bordered)
-                .nativeButtonHover()
-                .controlSize(.small)
+                .buttonStyle(.prism(.secondary, size: .small))
             } else {
-                IconBadge(symbol: "app.badge.checkmark", tint: .indigo, size: 22)
+                RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous)
+                    .fill(PrismColors.fillSecondary)
+                    .frame(width: 22, height: 22)
+                    .overlay {
+                        Image(systemName: "app.badge.checkmark")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(PrismColors.textPrimary)
+                    }
                 Text(L("检测到 macOS 应用"))
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(PrismTypography.headline)
+                    .foregroundStyle(PrismColors.textPrimary)
                 statusPill(
                     "\(tab.originalFormat.displayName)",
-                    fg: ArchiveContrastColor.indigoText(colorScheme),
-                    bg: Color.indigo.opacity(isDark ? 0.22 : 0.12)
+                    fg: PrismColors.statusNeutralText,
+                    bg: PrismColors.statusNeutralFill
                 )
                 Spacer(minLength: 6)
                 Button {
@@ -246,108 +249,104 @@ struct ArchiveSoftwareStageCard: View {
                         Image(systemName: "chevron.up")
                             .font(.system(size: 9.5, weight: .semibold))
                     }
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.prism(.quiet, size: .small))
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 9)
-        .frame(minHeight: 38)
+        .frame(minHeight: 40)
     }
 
     private var multiSoftwareSwitcher: some View {
         HStack(spacing: 10) {
             Text(String(format: L("发现 %ld 个软件"), allSoftwareIDs.count))
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
+                .font(PrismTypography.metadataEmphasis.monospacedDigit())
+                .foregroundStyle(PrismColors.textSecondary)
                 .fixedSize()
 
             ScrollView(.horizontal, showsIndicators: false) {
-                SettingsGlassGroup(spacing: 4) {
-                    HStack(spacing: 4) {
-                        ForEach(tab.detectedApps) { app in
-                            let selected = !showingPackageVariant && tab.activeHeroApp?.relativePath == app.relativePath
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.16)) {
-                                    stageState.selectedPkgPath = nil
-                                    tab.selectedHeroAppPath = app.relativePath
-                                }
-                            } label: {
-                                HStack(spacing: 5) {
-                                    appSmallIcon(for: app, size: 15)
-                                    Text(app.displayName)
-                                        .font(.system(size: 12, weight: selected ? .semibold : .regular))
-                                        .lineLimit(1)
-                                    if let ver = app.shortVersion {
-                                        Text(ver)
-                                            .font(.system(size: 10.5))
-                                            .foregroundStyle(.secondary)
-                                            .monospacedDigit()
-                                    }
-                                    if let dotColor = comparisonDotColor(for: app.installComparison) {
-                                        Circle().fill(dotColor).frame(width: 6, height: 6)
-                                    }
-                                }
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
-                                .modifier(
-                                    SettingsGlassPillModifier(
-                                        selected: selected,
-                                        shape: Capsule(),
-                                        tint: palette.segmentedPillTint,
-                                        id: "app:\(app.relativePath)",
-                                        namespace: switcherNamespace
-                                    )
-                                )
+                HStack(spacing: 4) {
+                    ForEach(tab.detectedApps) { app in
+                        let selected = !showingPackageVariant && tab.activeHeroApp?.relativePath == app.relativePath
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                stageState.selectedPkgPath = nil
+                                tab.selectedHeroAppPath = app.relativePath
                             }
-                            .buttonStyle(.plain)
-                        }
-
-                        ForEach(tab.detectedPackages) { pkg in
-                            let selected = showingPackageVariant && activePkg?.relativePath == pkg.relativePath
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.16)) {
-                                    stageState.selectedPkgPath = pkg.relativePath
+                        } label: {
+                            HStack(spacing: 5) {
+                                appSmallIcon(for: app, size: 15)
+                                Text(app.displayName)
+                                    .font(.system(size: 12, weight: selected ? .semibold : .regular))
+                                    .foregroundStyle(selected ? PrismColors.textPrimary : PrismColors.textSecondary)
+                                    .lineLimit(1)
+                                if let ver = app.shortVersion {
+                                    Text(ver)
+                                        .font(PrismTypography.metadata.monospacedDigit())
+                                        .foregroundStyle(PrismColors.textTertiary)
                                 }
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "cube.box.fill")
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(.orange)
-                                    Text(pkg.fileName)
-                                        .font(.system(size: 12, weight: selected ? .semibold : .regular))
-                                        .lineLimit(1)
+                                if let dotColor = comparisonDotColor(for: app.installComparison) {
+                                    Circle().fill(dotColor).frame(width: 6, height: 6)
                                 }
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
-                                .modifier(
-                                    SettingsGlassPillModifier(
-                                        selected: selected,
-                                        shape: Capsule(),
-                                        tint: palette.segmentedPillTint,
-                                        id: "pkg:\(pkg.relativePath)",
-                                        namespace: switcherNamespace
-                                    )
-                                )
                             }
-                            .buttonStyle(.plain)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .modifier(
+                                SettingsGlassPillModifier(
+                                    selected: selected,
+                                    shape: Capsule(),
+                                    tint: PrismColors.surfaceRaised,
+                                    id: "app:\(app.relativePath)",
+                                    namespace: switcherNamespace
+                                )
+                            )
                         }
+                        .buttonStyle(.plain)
                     }
-                    .padding(3)
-                    .background(
-                        Capsule()
-                            .fill(palette.segmentedTrackFill)
-                            .overlay(Capsule().strokeBorder(palette.segmentedTrackBorder, lineWidth: 0.5))
-                    )
+
+                    ForEach(tab.detectedPackages) { pkg in
+                        let selected = showingPackageVariant && activePkg?.relativePath == pkg.relativePath
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                stageState.selectedPkgPath = pkg.relativePath
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "cube.box.fill")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(PrismColors.statusCheckText)
+                                Text(pkg.fileName)
+                                    .font(.system(size: 12, weight: selected ? .semibold : .regular))
+                                    .foregroundStyle(selected ? PrismColors.textPrimary : PrismColors.textSecondary)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .modifier(
+                                SettingsGlassPillModifier(
+                                    selected: selected,
+                                    shape: Capsule(),
+                                    tint: PrismColors.surfaceRaised,
+                                    id: "pkg:\(pkg.relativePath)",
+                                    namespace: switcherNamespace
+                                )
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
+                .padding(3)
+                .background(
+                    Capsule()
+                        .fill(PrismColors.fillSecondary)
+                        .overlay(Capsule().strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5))
+                )
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 7)
-        .background(palette.nestedCardFill)
+        .background(PrismColors.surfaceBase.opacity(0.6))
     }
 
     // MARK: - .app Three-Column Drag Stage
@@ -363,8 +362,7 @@ struct ArchiveSoftwareStageCard: View {
     }
 
     private func draggableAppTile(app: ArchiveAppBundleInfo) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        let isDark = colorScheme == .dark
+        let shape = RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
         let node = ArchiveDisplayNode(
             name: app.bundleFileName,
             fullPath: app.relativePath,
@@ -388,39 +386,39 @@ struct ArchiveSoftwareStageCard: View {
                 HStack(spacing: 6) {
                     Text(app.displayName)
                         .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(PrismColors.textPrimary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer(minLength: 4)
                     Image(systemName: "line.3.horizontal")
                         .font(.system(size: 11))
-                        .foregroundStyle(Color.primary.opacity(0.28))
+                        .foregroundStyle(PrismColors.textTertiary)
                 }
                 HStack(spacing: 6) {
                     Text("v\(app.versionSummary)")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
+                        .font(PrismTypography.metadata.monospacedDigit())
+                        .foregroundStyle(PrismColors.textSecondary)
                         .lineLimit(1)
-                    archBadge(app.architecture, isDark: isDark)
+                    archBadge(app.architecture)
                 }
                 HStack(spacing: 6) {
-                    signatureBadge(app.signatureStatus, isDark: isDark)
+                    signatureBadge(app.signatureStatus)
                         .onTapGesture { tab.appDetailSheet = app }
                     Text("·")
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(PrismColors.textTertiary)
                     Text(ByteCountFormatter.string(fromByteCount: app.sizeBytes, countStyle: .file))
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
+                        .font(PrismTypography.metadata.monospacedDigit())
+                        .foregroundStyle(PrismColors.textSecondary)
                 }
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
         .frame(minWidth: 220, maxWidth: .infinity, minHeight: 88, alignment: .leading)
-        .background(shape.fill(palette.nestedCardFill))
+        .background(shape.fill(PrismColors.fillSecondary))
         .overlay(
-            shape.strokeBorder(palette.cardBorderTop, lineWidth: 0.75)
+            shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                .allowsHitTesting(false)
         )
         .opacity(stageState.isDraggingAppCard ? 0.55 : 1.0)
         .scaleEffect(stageState.isDraggingAppCard && !reduceMotion ? 0.98 : 1.0)
@@ -461,7 +459,7 @@ struct ArchiveSoftwareStageCard: View {
 
     private var dragGuideArrows: some View {
         let active = stageState.isAppDropTargeted
-        let tint = active ? ArchiveContrastColor.actionBlueText(colorScheme) : Color.secondary
+        let tint = active ? PrismColors.textPrimary : PrismColors.textTertiary
         return VStack(spacing: 4) {
             if reduceMotion {
                 Image(systemName: "arrow.right")
@@ -479,7 +477,7 @@ struct ArchiveSoftwareStageCard: View {
             }
             Text(active ? L("松手安装") : L("拖入安装"))
                 .font(.system(size: 10.5, weight: active ? .semibold : .regular))
-                .foregroundStyle(tint)
+                .foregroundStyle(active ? PrismColors.textPrimary : PrismColors.textSecondary)
                 .lineLimit(1)
                 .fixedSize()
         }
@@ -494,8 +492,7 @@ struct ArchiveSoftwareStageCard: View {
     }
 
     private func applicationsDropZone(app: ArchiveAppBundleInfo) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        let isDark = colorScheme == .dark
+        let shape = RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
         let installedURL = tab.lastInstalledAppURL
         let hasConflict = tab.installConflictPrompt != nil
         let isInstalled = installedURL != nil && !tab.isInstallingApp && !hasConflict
@@ -505,29 +502,29 @@ struct ArchiveSoftwareStageCard: View {
         let lineWidth: CGFloat
         let dash: [CGFloat]
         if stageState.isAppDropTargeted {
-            bg = Color.accentColor.opacity(isDark ? 0.20 : 0.10)
-            borderColor = Color.accentColor
+            bg = PrismColors.statusInfoFill
+            borderColor = PrismColors.actionPrimary
             lineWidth = 2
             dash = []
         } else if tab.isInstallingApp {
-            bg = Color.accentColor.opacity(isDark ? 0.12 : 0.06)
-            borderColor = Color.accentColor.opacity(isDark ? 0.45 : 0.35)
+            bg = PrismColors.statusInfoFill
+            borderColor = PrismColors.statusInfoText.opacity(0.45)
             lineWidth = 1
             dash = []
         } else if isInstalled {
-            bg = Color.green.opacity(isDark ? 0.14 : 0.08)
-            borderColor = Color.green.opacity(isDark ? 0.42 : 0.32)
+            bg = PrismColors.statusSafeFill
+            borderColor = PrismColors.statusSafeText.opacity(0.35)
             lineWidth = 1
             dash = []
         } else if hasConflict {
-            bg = Color.orange.opacity(isDark ? 0.15 : 0.09)
-            borderColor = Color.orange.opacity(isDark ? 0.50 : 0.40)
+            bg = PrismColors.statusCheckFill
+            borderColor = PrismColors.statusCheckText.opacity(0.42)
             lineWidth = 1.25
             dash = []
         } else {
-            bg = palette.nestedCardFill
-            borderColor = isDark ? Color.white.opacity(0.22) : Color.black.opacity(0.16)
-            lineWidth = 1.25
+            bg = PrismColors.fillSecondary
+            borderColor = PrismColors.borderStrong
+            lineWidth = 1
             dash = [5, 4]
         }
 
@@ -540,18 +537,18 @@ struct ArchiveSoftwareStageCard: View {
                 if stageState.isAppDropTargeted {
                     Image(systemName: "arrow.down.app.fill")
                         .font(.system(size: 14))
-                        .foregroundStyle(ArchiveContrastColor.actionBlueText(colorScheme))
-                        .background(Circle().fill(palette.cardFill).padding(-2))
+                        .foregroundStyle(PrismColors.statusInfoText)
+                        .background(Circle().fill(PrismColors.surfaceCard).padding(-2))
                 } else if isInstalled {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 14))
-                        .foregroundStyle(ArchiveContrastColor.successText(colorScheme))
-                        .background(Circle().fill(palette.cardFill).padding(-2))
+                        .foregroundStyle(PrismColors.statusSafeText)
+                        .background(Circle().fill(PrismColors.surfaceCard).padding(-2))
                 } else if hasConflict {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 14))
-                        .foregroundStyle(ArchiveContrastColor.warningText(colorScheme))
-                        .background(Circle().fill(palette.cardFill).padding(-2))
+                        .foregroundStyle(PrismColors.statusCheckText)
+                        .background(Circle().fill(PrismColors.surfaceCard).padding(-2))
                 }
             }
 
@@ -559,20 +556,18 @@ struct ArchiveSoftwareStageCard: View {
                 if tab.isInstallingApp {
                     Text(L("正在安全拷贝到应用程序…"))
                         .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(ArchiveContrastColor.actionBlueText(colorScheme))
+                        .foregroundStyle(PrismColors.statusInfoText)
                     ProgressView()
                         .controlSize(.small)
                 } else if isInstalled, let targetURL = installedURL {
                     Text(L("已安装到应用程序"))
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(ArchiveContrastColor.successText(colorScheme))
+                        .foregroundStyle(PrismColors.statusSafeText)
                     HStack(spacing: 6) {
                         Button(L("打开应用")) {
                             Task { try? await ArchiveAppBundleInspector.launchAppForTrial(at: targetURL) }
                         }
-                        .buttonStyle(.borderedProminent)
-                        .nativeButtonHover()
-                        .controlSize(.small)
+                        .buttonStyle(.prism(.primary, size: .small))
 
                         if tab.isDiskImage {
                             Button {
@@ -580,37 +575,35 @@ struct ArchiveSoftwareStageCard: View {
                             } label: {
                                 Label(L("删原 DMG"), systemImage: "trash")
                             }
-                            .buttonStyle(.bordered)
-                            .nativeButtonHover()
-                            .controlSize(.small)
+                            .buttonStyle(.prism(.secondary, size: .small))
                             .help(L("将先卸载只读镜像卷，再把原 DMG 移入废纸篓"))
                         }
 
                         Button(L("访达")) {
                             NSWorkspace.shared.activateFileViewerSelecting([targetURL])
                         }
-                        .buttonStyle(.hoverLink)
-                        .font(.system(size: 11.5))
+                        .buttonStyle(.prism(.quiet, size: .small))
                     }
                     if tab.isDiskImage {
                         Text(L("将先卸载只读镜像卷，再把原 DMG 移入废纸篓"))
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
+                            .font(PrismTypography.metadata)
+                            .foregroundStyle(PrismColors.textSecondary)
                     }
                 } else if stageState.isAppDropTargeted {
                     Text(L("松开以安装到应用程序"))
                         .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(ArchiveContrastColor.actionBlueText(colorScheme))
+                        .foregroundStyle(PrismColors.textPrimary)
                     Text("/Applications")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
+                        .font(PrismTypography.metadata)
+                        .foregroundStyle(PrismColors.textSecondary)
                 } else {
                     Text(L("应用程序"))
                         .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(PrismColors.textPrimary)
                     Text("/Applications")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                    installComparisonPill(app.installComparison, isDark: isDark)
+                        .font(PrismTypography.metadata)
+                        .foregroundStyle(PrismColors.textSecondary)
+                    installComparisonPill(app.installComparison)
                 }
             }
             Spacer(minLength: 0)
@@ -662,27 +655,21 @@ struct ArchiveSoftwareStageCard: View {
                     } label: {
                         Label(L("试运行"), systemImage: "play.fill")
                     }
-                    .buttonStyle(.bordered)
-                    .nativeButtonHover()
-                    .controlSize(.regular)
+                    .buttonStyle(.prism(.secondary))
 
                     Button {
                         windowController.presentExtractFolderPanel(for: tab, entryPaths: [app.relativePath])
                     } label: {
                         Label(L("提取"), systemImage: "arrow.up.bin")
                     }
-                    .buttonStyle(.bordered)
-                    .nativeButtonHover()
-                    .controlSize(.regular)
+                    .buttonStyle(.prism(.secondary))
 
                     Button {
                         tab.appDetailSheet = app
                     } label: {
                         Label(L("签名详情"), systemImage: "info.circle")
                     }
-                    .buttonStyle(.bordered)
-                    .nativeButtonHover()
-                    .controlSize(.regular)
+                    .buttonStyle(.prism(.secondary))
                 }
 
                 HStack(spacing: 8) {
@@ -691,27 +678,21 @@ struct ArchiveSoftwareStageCard: View {
                     } label: {
                         Label(L("试运行"), systemImage: "play.fill")
                     }
-                    .buttonStyle(.bordered)
-                    .nativeButtonHover()
-                    .controlSize(.regular)
+                    .buttonStyle(.prism(.secondary))
 
                     Button {
                         windowController.presentExtractFolderPanel(for: tab, entryPaths: [app.relativePath])
                     } label: {
                         Label(L("提取"), systemImage: "arrow.up.bin")
                     }
-                    .buttonStyle(.bordered)
-                    .nativeButtonHover()
-                    .controlSize(.regular)
+                    .buttonStyle(.prism(.secondary))
 
                     Button {
                         tab.appDetailSheet = app
                     } label: {
                         Image(systemName: "info.circle")
                     }
-                    .buttonStyle(.bordered)
-                    .nativeButtonHover()
-                    .controlSize(.regular)
+                    .buttonStyle(.prism(.secondary, width: .square))
                     .help(L("查看签名与详情"))
                     .accessibilityLabel(L("查看签名与详情"))
                 }
@@ -725,9 +706,7 @@ struct ArchiveSoftwareStageCard: View {
                 } label: {
                     Label(L("重新安装"), systemImage: "arrow.down.app.fill")
                 }
-                .buttonStyle(.bordered)
-                .nativeButtonHover()
-                .controlSize(.regular)
+                .buttonStyle(.prism(.secondary))
                 .disabled(tab.isInstallingApp)
             } else {
                 Button {
@@ -735,22 +714,19 @@ struct ArchiveSoftwareStageCard: View {
                 } label: {
                     Label(primaryTitle, systemImage: "arrow.down.app.fill")
                 }
-                .buttonStyle(.borderedProminent)
-                .nativeButtonHover()
-                .controlSize(.regular)
+                .buttonStyle(.prism(.primary))
                 .disabled(tab.isInstallingApp)
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 9)
-        .frame(minHeight: 44)
+        .frame(minHeight: 46)
     }
 
     // MARK: - .pkg Installer Variant
 
     private func pkgStageBody(pkg: ArchivePkgItemInfo) -> some View {
-        let isDark = colorScheme == .dark
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
         return HStack(spacing: 14) {
             HStack(spacing: 12) {
                 if let local = pkg.localPackageURL {
@@ -759,56 +735,69 @@ struct ArchiveSoftwareStageCard: View {
                         .interpolation(.high)
                         .frame(width: 48, height: 48)
                 } else {
-                    IconBadge(symbol: "cube.box.fill", tint: .orange, size: 48)
+                    RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+                        .fill(PrismColors.statusCheckFill)
+                        .frame(width: 48, height: 48)
+                        .overlay {
+                            Image(systemName: "cube.box.fill")
+                                .font(.system(size: 22, weight: .medium))
+                                .foregroundStyle(PrismColors.statusCheckText)
+                        }
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     Text(pkg.fileName)
                         .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(PrismColors.textPrimary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                     HStack(spacing: 6) {
                         Text(ByteCountFormatter.string(fromByteCount: pkg.sizeBytes, countStyle: .file))
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
+                            .font(PrismTypography.metadata.monospacedDigit())
+                            .foregroundStyle(PrismColors.textSecondary)
                         statusPill(
                             L("安装器"),
-                            fg: ArchiveContrastColor.warningText(colorScheme),
-                            bg: Color.orange.opacity(isDark ? 0.22 : 0.12)
+                            fg: PrismColors.statusCheckText,
+                            bg: PrismColors.statusCheckFill
                         )
                     }
                     Text(L("需通过系统“安装器”按向导安装，不支持直接拖入应用程序"))
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                        .font(PrismTypography.metadata)
+                        .foregroundStyle(PrismColors.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
             .frame(maxWidth: .infinity, minHeight: 88, alignment: .leading)
-            .background(shape.fill(palette.nestedCardFill))
-            .overlay(shape.strokeBorder(palette.cardBorderTop, lineWidth: 0.75))
+            .background(shape.fill(PrismColors.fillSecondary))
+            .overlay(
+                shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            )
 
             Button {
                 Task { await controller.inspectPkgPayload(tabID: tab.id, pkgRelativePath: pkg.relativePath) }
             } label: {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(L("安装内容预览"))
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(.primary)
+                        .font(PrismTypography.rowTitle)
+                        .foregroundStyle(PrismColors.textPrimary)
                     Text(L("只读查看安装包内包含的文件路径清单。"))
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                        .font(PrismTypography.metadata)
+                        .foregroundStyle(PrismColors.textSecondary)
                         .multilineTextAlignment(.leading)
                     Text(L("查看完整清单"))
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(ArchiveContrastColor.actionBlueText(colorScheme))
+                        .font(PrismTypography.metadataEmphasis)
+                        .foregroundStyle(PrismColors.statusInfoText)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 12)
                 .frame(minWidth: 190, maxWidth: 250, minHeight: 88, alignment: .leading)
-                .background(shape.fill(palette.nestedCardFill))
-                .overlay(shape.strokeBorder(palette.cardBorderTop, lineWidth: 0.75))
+                .background(shape.fill(PrismColors.fillSecondary))
+                .overlay(
+                    shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                )
             }
             .buttonStyle(.plain)
         }
@@ -823,18 +812,14 @@ struct ArchiveSoftwareStageCard: View {
             } label: {
                 Label(L("提取"), systemImage: "arrow.up.bin")
             }
-            .buttonStyle(.bordered)
-            .nativeButtonHover()
-            .controlSize(.regular)
+            .buttonStyle(.prism(.secondary))
 
             Button {
                 Task { await controller.inspectPkgPayload(tabID: tab.id, pkgRelativePath: pkg.relativePath) }
             } label: {
                 Label(L("安装清单"), systemImage: "list.bullet.rectangle")
             }
-            .buttonStyle(.bordered)
-            .nativeButtonHover()
-            .controlSize(.regular)
+            .buttonStyle(.prism(.secondary))
 
             Spacer(minLength: 8)
 
@@ -843,13 +828,11 @@ struct ArchiveSoftwareStageCard: View {
             } label: {
                 Label(L("运行安装"), systemImage: "play.circle.fill")
             }
-            .buttonStyle(.borderedProminent)
-            .nativeButtonHover()
-            .controlSize(.regular)
+            .buttonStyle(.prism(.primary))
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 9)
-        .frame(minHeight: 44)
+        .frame(minHeight: 46)
     }
 
     // MARK: - Small Reusable Badges
@@ -862,100 +845,108 @@ struct ArchiveSoftwareStageCard: View {
                 .interpolation(.high)
                 .frame(width: size, height: size)
         } else {
-            IconBadge(symbol: "app.fill", tint: .indigo, size: size)
+            RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+                .fill(PrismColors.surfaceRaised)
+                .frame(width: size, height: size)
+                .overlay(
+                    RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+                        .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                )
+                .overlay {
+                    Image(systemName: "app.fill")
+                        .font(.system(size: size * 0.52, weight: .medium))
+                        .foregroundStyle(PrismColors.textPrimary)
+                }
         }
     }
 
-    private func archBadge(_ arch: ArchiveAppArchitecture, isDark: Bool) -> some View {
+    private func archBadge(_ arch: ArchiveAppArchitecture) -> some View {
         let fg: Color
         let bg: Color
         switch arch {
-        case .appleSilicon:
-            fg = ArchiveContrastColor.indigoText(colorScheme)
-            bg = Color.indigo.opacity(isDark ? 0.22 : 0.12)
-        case .universal:
-            fg = ArchiveContrastColor.diskImageText(colorScheme)
-            bg = Color.teal.opacity(isDark ? 0.22 : 0.12)
+        case .appleSilicon, .universal:
+            fg = PrismColors.statusInfoText
+            bg = PrismColors.statusInfoFill
         case .intel, .unknown:
-            fg = ArchiveContrastColor.neutralBadgeText(colorScheme)
-            bg = palette.subSurfaceFill
+            fg = PrismColors.statusNeutralText
+            bg = PrismColors.statusNeutralFill
         }
         return statusPill(arch.title, fg: fg, bg: bg)
     }
 
     @ViewBuilder
-    private func signatureBadge(_ status: ArchiveAppSignatureStatus, isDark: Bool) -> some View {
+    private func signatureBadge(_ status: ArchiveAppSignatureStatus) -> some View {
         switch status {
         case .checking:
             HStack(spacing: 4) {
                 ProgressView().controlSize(.mini)
                 Text(L("校验签名…"))
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(ArchiveContrastColor.neutralBadgeText(colorScheme))
+                    .font(PrismTypography.metadataEmphasis)
+                    .foregroundStyle(PrismColors.statusNeutralText)
             }
             .padding(.horizontal, 6)
             .padding(.vertical, 1.5)
-            .background(Capsule().fill(palette.subSurfaceFill))
+            .background(Capsule().fill(PrismColors.statusNeutralFill))
         case .signed(let team, _):
             statusPill(
                 L("已签名"),
-                fg: ArchiveContrastColor.successText(colorScheme),
-                bg: Color.green.opacity(isDark ? 0.22 : 0.12),
+                fg: PrismColors.statusSafeText,
+                bg: PrismColors.statusSafeFill,
                 symbol: "checkmark.seal.fill"
             )
             .help(team ?? L("已签名"))
         case .adHocSigned:
             statusPill(
                 L("临时签名（Ad-hoc）"),
-                fg: ArchiveContrastColor.neutralBadgeText(colorScheme),
-                bg: palette.subSurfaceFill,
+                fg: PrismColors.statusNeutralText,
+                bg: PrismColors.statusNeutralFill,
                 symbol: "shield.lefthalf.filled"
             )
         case .unsignedOrInvalid(let detail):
             if tab.isDiskImage {
                 statusPill(
                     L("未签名"),
-                    fg: ArchiveContrastColor.warningText(colorScheme),
-                    bg: Color.orange.opacity(isDark ? 0.22 : 0.12),
+                    fg: PrismColors.statusCheckText,
+                    bg: PrismColors.statusCheckFill,
                     symbol: "exclamationmark.shield.fill"
                 )
                 .help(detail)
             } else {
                 statusPill(
                     L("解压后校验"),
-                    fg: ArchiveContrastColor.neutralBadgeText(colorScheme),
-                    bg: palette.subSurfaceFill,
+                    fg: PrismColors.statusNeutralText,
+                    bg: PrismColors.statusNeutralFill,
                     symbol: "shield.lefthalf.filled"
                 )
             }
         }
     }
 
-    private func installComparisonPill(_ comparison: ArchiveAppInstallComparison, isDark: Bool) -> some View {
+    private func installComparisonPill(_ comparison: ArchiveAppInstallComparison) -> some View {
         switch comparison {
         case .notInstalled:
             return statusPill(
                 L("未安装"),
-                fg: ArchiveContrastColor.neutralBadgeText(colorScheme),
-                bg: palette.subSurfaceFill
+                fg: PrismColors.statusNeutralText,
+                bg: PrismColors.statusNeutralFill
             )
         case .upgrade(let ver, _):
             return statusPill(
                 String(format: L("可从 %@ 升级"), ver),
-                fg: ArchiveContrastColor.actionBlueText(colorScheme),
-                bg: Color.accentColor.opacity(isDark ? 0.22 : 0.12)
+                fg: PrismColors.statusInfoText,
+                bg: PrismColors.statusInfoFill
             )
         case .sameVersion:
             return statusPill(
                 L("已装同版本"),
-                fg: ArchiveContrastColor.successText(colorScheme),
-                bg: Color.green.opacity(isDark ? 0.22 : 0.12)
+                fg: PrismColors.statusSafeText,
+                bg: PrismColors.statusSafeFill
             )
         case .downgrade(let ver, _):
             return statusPill(
                 String(format: L("本机有新版 %@"), ver),
-                fg: ArchiveContrastColor.warningText(colorScheme),
-                bg: Color.orange.opacity(isDark ? 0.22 : 0.12)
+                fg: PrismColors.statusCheckText,
+                bg: PrismColors.statusCheckFill
             )
         }
     }
@@ -963,9 +954,9 @@ struct ArchiveSoftwareStageCard: View {
     private func comparisonDotColor(for comparison: ArchiveAppInstallComparison) -> Color? {
         switch comparison {
         case .notInstalled: return nil
-        case .upgrade: return .blue
-        case .sameVersion: return .green
-        case .downgrade: return .orange
+        case .upgrade: return PrismColors.statusInfoText
+        case .sameVersion: return PrismColors.statusSafeText
+        case .downgrade: return PrismColors.statusCheckText
         }
     }
 
@@ -981,7 +972,12 @@ struct ArchiveSoftwareStageCard: View {
         .foregroundStyle(fg)
         .padding(.horizontal, 6.5)
         .padding(.vertical, 2)
-        .background(Capsule().fill(bg))
+        .background(RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous).fill(bg))
+        .overlay(
+            RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous)
+                .strokeBorder(fg.opacity(0.22), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        )
     }
 }
 
@@ -996,8 +992,6 @@ struct ArchiveAppDoubleClickPopover: View {
     let onInspectInfo: () -> Void
     let onShowContents: () -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
-
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 8) {
@@ -1007,64 +1001,72 @@ struct ArchiveAppDoubleClickPopover: View {
                         .interpolation(.high)
                         .frame(width: 24, height: 24)
                 } else {
-                    IconBadge(symbol: "app.fill", tint: .indigo, size: 24)
+                    RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous)
+                        .fill(PrismColors.fillSecondary)
+                        .frame(width: 24, height: 24)
+                        .overlay {
+                            Image(systemName: "app.fill")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(PrismColors.textPrimary)
+                        }
                 }
                 VStack(alignment: .leading, spacing: 1) {
                     Text(node.name)
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(PrismTypography.headline)
+                        .foregroundStyle(PrismColors.textPrimary)
                         .lineLimit(1)
                     Text(ByteCountFormatter.string(fromByteCount: node.uncompressedSize, countStyle: .file))
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
+                        .font(PrismTypography.metadata.monospacedDigit())
+                        .foregroundStyle(PrismColors.textSecondary)
                 }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
 
-            Divider().padding(.vertical, 2)
+            Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5).padding(.vertical, 2)
 
             actionRow(
                 title: L("安装到应用程序"),
                 symbol: "arrow.down.app.fill",
-                tint: ArchiveContrastColor.actionBlueText(colorScheme),
+                tint: PrismColors.statusInfoText,
                 subtitle: nil,
                 action: onInstall
             )
             actionRow(
                 title: L("直接试运行"),
                 symbol: "play.fill",
-                tint: .primary,
+                tint: PrismColors.textPrimary,
                 subtitle: isFromDiskImage ? nil : L("解压到临时缓存后试运行"),
                 action: onTryRun
             )
             actionRow(
                 title: L("仅提取到…"),
                 symbol: "arrow.up.bin",
-                tint: .primary,
+                tint: PrismColors.textPrimary,
                 subtitle: nil,
                 action: onExtractOnly
             )
             actionRow(
                 title: L("查看应用信息与签名"),
                 symbol: "info.circle",
-                tint: .primary,
+                tint: PrismColors.textPrimary,
                 subtitle: nil,
                 action: onInspectInfo
             )
 
-            Divider().padding(.vertical, 2)
+            Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5).padding(.vertical, 2)
 
             actionRow(
                 title: L("显示包内容"),
                 symbol: "folder",
-                tint: .secondary,
+                tint: PrismColors.textSecondary,
                 subtitle: nil,
                 action: onShowContents
             )
         }
         .padding(8)
         .frame(width: 248)
+        .background(PrismColors.surfaceRaised)
     }
 
     private func actionRow(
@@ -1075,26 +1077,32 @@ struct ArchiveAppDoubleClickPopover: View {
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            HStack(spacing: 8) {
-                Image(systemName: symbol)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(tint)
-                    .frame(width: 18)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(title)
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(.primary)
-                    if let subtitle {
-                        Text(subtitle)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
+            HoverReader { hovering in
+                HStack(spacing: 8) {
+                    Image(systemName: symbol)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(tint)
+                        .frame(width: 18)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(title)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(PrismColors.textPrimary)
+                        if let subtitle {
+                            Text(subtitle)
+                                .font(PrismTypography.metadata)
+                                .foregroundStyle(PrismColors.textSecondary)
+                        }
                     }
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 0)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous)
+                        .fill(hovering ? PrismColors.surfaceCardHover : Color.clear)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous))
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(.plain)
     }
@@ -1107,11 +1115,8 @@ struct ArchiveAppInspectorSheet: View {
     let onClose: () -> Void
     let onInstall: () -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
-
     var body: some View {
-        let palette = SettingsPalette(colorScheme)
-        let cardShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let cardShape = RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
 
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 14) {
@@ -1121,16 +1126,28 @@ struct ArchiveAppInspectorSheet: View {
                         .interpolation(.high)
                         .frame(width: 56, height: 56)
                 } else {
-                    IconBadge(symbol: "app.fill", tint: .indigo, size: 56)
+                    RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
+                        .fill(PrismColors.fillSecondary)
+                        .frame(width: 56, height: 56)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
+                                .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                        )
+                        .overlay {
+                            Image(systemName: "app.fill")
+                                .font(.system(size: 26, weight: .medium))
+                                .foregroundStyle(PrismColors.textPrimary)
+                        }
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     Text(info.displayName)
                         .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(PrismColors.textPrimary)
                     if let bid = info.bundleIdentifier {
                         HStack(spacing: 6) {
                             Text(bid)
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(.secondary)
+                                .font(PrismTypography.metadata)
+                                .foregroundStyle(PrismColors.textSecondary)
                                 .textSelection(.enabled)
                             Button {
                                 NSPasteboard.general.clearContents()
@@ -1138,69 +1155,67 @@ struct ArchiveAppInspectorSheet: View {
                             } label: {
                                 Image(systemName: "doc.on.doc")
                                     .font(.system(size: 10.5))
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(PrismColors.textSecondary)
                             }
                             .buttonStyle(.plain)
                         }
                     }
                     HStack(spacing: 6) {
-                        Text(info.architecture.title)
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(ArchiveContrastColor.indigoText(colorScheme))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(Color.indigo.opacity(colorScheme == .dark ? 0.22 : 0.12)))
-                        Text(info.installComparison.badgeText)
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(ArchiveContrastColor.neutralBadgeText(colorScheme))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(palette.subSurfaceFill))
+                        PrismBadgePill(
+                            text: info.architecture.title,
+                            textColor: PrismColors.statusInfoText,
+                            bgTint: PrismColors.statusInfoText
+                        )
+                        PrismBadgePill(
+                            text: info.installComparison.badgeText,
+                            textColor: PrismColors.statusNeutralText,
+                            bgTint: PrismColors.statusNeutralText
+                        )
                     }
                 }
             }
 
             VStack(spacing: 0) {
                 metaRow(label: L("版本"), value: info.versionSummary)
-                Divider().overlay(palette.divider)
+                Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
                 metaRow(label: L("最低系统"), value: info.minimumSystemVersion.map { "macOS \($0)+" } ?? "—")
-                Divider().overlay(palette.divider)
+                Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
                 metaRow(label: L("大小"), value: ByteCountFormatter.string(fromByteCount: info.sizeBytes, countStyle: .file))
-                Divider().overlay(palette.divider)
+                Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
                 metaRow(label: L("来源路径"), value: info.relativePath)
             }
-            .background(cardShape.fill(palette.nestedCardFill))
-            .overlay(cardShape.strokeBorder(palette.divider, lineWidth: 0.5))
+            .background(cardShape.fill(PrismColors.surfaceCard))
+            .overlay(cardShape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5))
 
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 0) {
                 metaRow(label: L("签名状态"), value: info.signatureStatus.badgeText)
                 if case .signed(let team, let teamID) = info.signatureStatus, (team != nil || teamID != nil) {
-                    Divider().overlay(palette.divider)
+                    Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
                     metaRow(label: L("开发团队"), value: [team, teamID].compactMap { $0 }.joined(separator: " · "))
                 } else if case .unsignedOrInvalid(let detail) = info.signatureStatus, !detail.isEmpty {
-                    Divider().overlay(palette.divider)
+                    Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
                     Text(detail)
-                        .font(.system(size: 11))
-                        .foregroundStyle(ArchiveContrastColor.dangerText(colorScheme))
+                        .font(PrismTypography.metadata)
+                        .foregroundStyle(PrismColors.statusDangerText)
                         .lineLimit(2)
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 8)
                 }
             }
-            .background(cardShape.fill(palette.nestedCardFill))
-            .overlay(cardShape.strokeBorder(palette.divider, lineWidth: 0.5))
+            .background(cardShape.fill(PrismColors.surfaceCard))
+            .overlay(cardShape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5))
 
             HStack(spacing: 6) {
                 Image(systemName: "lock.shield.fill")
                     .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(PrismColors.textTertiary)
                 Text(L("PrismKit 完整保留 macOS Gatekeeper 隔离属性，绝不静默剥离 com.apple.quarantine。"))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .font(PrismTypography.metadata)
+                    .foregroundStyle(PrismColors.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            HStack {
+            HStack(spacing: 8) {
                 Button(L("复制摘要")) {
                     let summary = """
                     \(info.displayName) (\(info.versionSummary))
@@ -1212,36 +1227,32 @@ struct ArchiveAppInspectorSheet: View {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(summary, forType: .string)
                 }
-                .buttonStyle(.bordered)
-                .nativeButtonHover()
-                .controlSize(.regular)
+                .buttonStyle(.prism(.secondary))
 
                 Spacer()
 
                 Button(L("关闭"), action: onClose)
                     .keyboardShortcut(.cancelAction)
-                    .nativeButtonHover()
-                    .controlSize(.regular)
+                    .buttonStyle(.prism(.secondary))
 
                 Button(L("安装应用"), action: onInstall)
-                    .buttonStyle(.borderedProminent)
-                    .nativeButtonHover()
-                    .controlSize(.regular)
+                    .buttonStyle(.prism(.primary))
             }
         }
         .padding(20)
         .frame(width: 440)
+        .background(PrismColors.surfaceBase)
     }
 
     private func metaRow(label: String, value: String) -> some View {
         HStack(spacing: 10) {
             Text(label)
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
+                .font(PrismTypography.callout)
+                .foregroundStyle(PrismColors.textSecondary)
             Spacer(minLength: 8)
             Text(value)
-                .font(.system(size: 12, weight: .medium))
-                .monospacedDigit()
+                .font(PrismTypography.callout.weight(.medium).monospacedDigit())
+                .foregroundStyle(PrismColors.textPrimary)
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .textSelection(.enabled)
@@ -1258,20 +1269,25 @@ struct ArchiveAppInstallConflictSheet: View {
     let onResolve: (_ destinationDir: URL, _ resolution: ArchiveAppConflictResolution, _ quitIfRunning: Bool) -> Void
     let onCancel: () -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
-
     var body: some View {
-        let palette = SettingsPalette(colorScheme)
         let userApps = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications", isDirectory: true)
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
-                IconBadge(symbol: "exclamationmark.triangle.fill", tint: .orange, size: 34)
+                RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+                    .fill(PrismColors.statusCheckFill)
+                    .frame(width: 34, height: 34)
+                    .overlay {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(PrismColors.statusCheckText)
+                    }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(headerTitle)
-                        .font(.headline)
+                        .font(PrismTypography.sectionTitle)
+                        .foregroundStyle(PrismColors.textPrimary)
                     Text(headerSubtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(PrismTypography.callout)
+                        .foregroundStyle(PrismColors.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -1279,20 +1295,22 @@ struct ArchiveAppInstallConflictSheet: View {
             if prompt.isDestinationNotWritable {
                 HStack(spacing: 8) {
                     Image(systemName: "folder.fill")
-                        .foregroundStyle(.blue)
+                        .foregroundStyle(PrismColors.textSecondary)
                     Text("~/Applications/\(prompt.appInfo.bundleFileName)")
-                        .font(.system(size: 12, design: .monospaced))
+                        .font(PrismTypography.monospaced(12))
+                        .foregroundStyle(PrismColors.textPrimary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.nestedCardFill))
+                .background(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).fill(PrismColors.surfaceCard))
+                .overlay(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5))
             } else if !prompt.isRunning {
-                versionComparisonRow(palette: palette)
+                versionComparisonRow
                 Text(L("覆盖升级会先将旧应用移入废纸篓，再通过 ditto 完整写入新版本，可随时从废纸篓恢复。"))
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
+                    .font(PrismTypography.callout)
+                    .foregroundStyle(PrismColors.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
@@ -1300,52 +1318,41 @@ struct ArchiveAppInstallConflictSheet: View {
                 Spacer()
                 Button(L("取消"), action: onCancel)
                     .keyboardShortcut(.cancelAction)
-                    .nativeButtonHover()
-                    .controlSize(.regular)
+                    .buttonStyle(.prism(.secondary))
 
                 if prompt.isDestinationNotWritable {
                     Button(L("装用户区")) {
                         onResolve(userApps, .overwriteUpgrade, false)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .nativeButtonHover()
-                    .controlSize(.regular)
+                    .buttonStyle(.prism(.primary))
                 } else {
                     Button(L("保留两者")) {
                         onResolve(prompt.destinationDir, .keepBoth, false)
                     }
-                    .buttonStyle(.bordered)
-                    .nativeButtonHover()
-                    .controlSize(.regular)
+                    .buttonStyle(.prism(.secondary))
 
                     if prompt.isRunning {
                         Button(L("退并继续")) {
                             onResolve(prompt.destinationDir, .overwriteUpgrade, true)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .nativeButtonHover()
-                        .controlSize(.regular)
+                        .buttonStyle(.prism(.primary))
                     } else if case .downgrade = prompt.comparison {
                         Button(L("降级覆盖")) {
                             onResolve(prompt.destinationDir, .overwriteUpgrade, false)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.orange)
-                        .nativeButtonHover()
-                        .controlSize(.regular)
+                        .buttonStyle(.prism(.destructive))
                     } else {
                         Button(primaryOverwriteTitle) {
                             onResolve(prompt.destinationDir, .overwriteUpgrade, false)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .nativeButtonHover()
-                        .controlSize(.regular)
+                        .buttonStyle(.prism(.primary))
                     }
                 }
             }
         }
         .padding(20)
         .frame(width: prompt.isDestinationNotWritable ? 420 : 440)
+        .background(PrismColors.surfaceBase)
     }
 
     private var headerTitle: String {
@@ -1380,8 +1387,8 @@ struct ArchiveAppInstallConflictSheet: View {
         return L("覆盖安装…")
     }
 
-    private func versionComparisonRow(palette: SettingsPalette) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+    private var versionComparisonRow: some View {
+        let shape = RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
         let installedVersion: String
         let isDowngrade: Bool
         switch prompt.comparison {
@@ -1394,31 +1401,33 @@ struct ArchiveAppInstallConflictSheet: View {
         return HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(L("当前已安装"))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .font(PrismTypography.metadata)
+                    .foregroundStyle(PrismColors.textSecondary)
                 Text("v\(installedVersion)")
-                    .font(.system(size: 13, weight: .semibold))
-                    .monospacedDigit()
+                    .font(PrismTypography.numbers(13, weight: .semibold))
+                    .foregroundStyle(PrismColors.textPrimary)
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(shape.fill(palette.nestedCardFill))
+            .background(shape.fill(PrismColors.surfaceCard))
+            .overlay(shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5))
 
             Image(systemName: "arrow.right")
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(isDowngrade ? ArchiveContrastColor.warningText(colorScheme) : ArchiveContrastColor.successText(colorScheme))
+                .foregroundStyle(isDowngrade ? PrismColors.statusCheckText : PrismColors.statusSafeText)
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(L("准备安装"))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .font(PrismTypography.metadata)
+                    .foregroundStyle(PrismColors.textSecondary)
                 Text("v\(prompt.appInfo.versionSummary)")
-                    .font(.system(size: 13, weight: .semibold))
-                    .monospacedDigit()
+                    .font(PrismTypography.numbers(13, weight: .semibold))
+                    .foregroundStyle(PrismColors.textPrimary)
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(shape.fill(palette.nestedCardFill))
+            .background(shape.fill(PrismColors.surfaceCard))
+            .overlay(shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5))
         }
     }
 }
@@ -1431,50 +1440,55 @@ struct ArchiveDMGSLASheet: View {
     let onDisagree: () -> Void
     let onAgree: () -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
-
     var body: some View {
-        let palette = SettingsPalette(colorScheme)
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
-                IconBadge(symbol: "doc.text.fill", tint: .teal, size: 32)
+                RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+                    .fill(PrismColors.fillSecondary)
+                    .frame(width: 32, height: 32)
+                    .overlay {
+                        Image(systemName: "doc.text.fill")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(PrismColors.textPrimary)
+                    }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(L("许可协议"))
-                        .font(.headline)
+                        .font(PrismTypography.sectionTitle)
+                        .foregroundStyle(PrismColors.textPrimary)
                     Text(imageName)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(PrismTypography.callout)
+                        .foregroundStyle(PrismColors.textSecondary)
                 }
             }
 
             ScrollView {
                 Text(licenseText)
-                    .font(.system(size: 12))
+                    .font(PrismTypography.callout)
+                    .foregroundStyle(PrismColors.textPrimary)
                     .lineSpacing(3)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(12)
             }
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.nestedCardFill))
+            .background(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).fill(PrismColors.surfaceCard))
+            .overlay(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5))
 
-            HStack {
+            HStack(spacing: 8) {
                 Text(L("不同意许可协议将取消本次挂载"))
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
+                    .font(PrismTypography.metadata)
+                    .foregroundStyle(PrismColors.textSecondary)
                 Spacer()
                 Button(L("不同意"), action: onDisagree)
                     .keyboardShortcut(.cancelAction)
-                    .nativeButtonHover()
-                    .controlSize(.regular)
+                    .buttonStyle(.prism(.secondary))
                 Button(L("同意挂载"), action: onAgree)
                     .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
-                    .nativeButtonHover()
-                    .controlSize(.regular)
+                    .buttonStyle(.prism(.primary))
             }
         }
         .padding(20)
         .frame(width: 540, height: 440)
+        .background(PrismColors.surfaceBase)
     }
 }
 
@@ -1483,8 +1497,6 @@ struct ArchivePkgPayloadSheet: View {
     @ObservedObject var stageState: ArchiveSoftwareStageUIState
     let onClose: () -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
-
     private var filteredFiles: [String] {
         let q = stageState.pkgManifestSearch.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return state.payloadFiles }
@@ -1492,68 +1504,72 @@ struct ArchivePkgPayloadSheet: View {
     }
 
     var body: some View {
-        let palette = SettingsPalette(colorScheme)
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
-                IconBadge(symbol: "list.bullet.rectangle", tint: .orange, size: 32)
+                RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+                    .fill(PrismColors.statusCheckFill)
+                    .frame(width: 32, height: 32)
+                    .overlay {
+                        Image(systemName: "list.bullet.rectangle")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(PrismColors.statusCheckText)
+                    }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(L("安装包文件清单"))
-                        .font(.headline)
+                        .font(PrismTypography.sectionTitle)
+                        .foregroundStyle(PrismColors.textPrimary)
                     Text(state.packageName)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(PrismTypography.callout)
+                        .foregroundStyle(PrismColors.textSecondary)
                 }
                 Spacer()
-                TextField(L("搜索包内文件…"), text: $stageState.pkgManifestSearch)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 170)
+                PrismSearchField(text: $stageState.pkgManifestSearch, placeholder: L("搜索包内文件…"))
+                    .frame(width: 190)
             }
 
             if let error = state.errorMessage {
                 Text(error)
-                    .font(.system(size: 12))
-                    .foregroundStyle(ArchiveContrastColor.dangerText(colorScheme))
+                    .font(PrismTypography.callout)
+                    .foregroundStyle(PrismColors.statusDangerText)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 3) {
                         ForEach(Array(filteredFiles.enumerated()), id: \.offset) { _, path in
                             Text(path)
-                                .font(.system(size: 11.5, design: .monospaced))
+                                .font(PrismTypography.monospaced())
+                                .foregroundStyle(PrismColors.textPrimary)
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
                     .padding(12)
                 }
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.nestedCardFill))
+                .background(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).fill(PrismColors.surfaceCard))
+                .overlay(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5))
             }
 
-            HStack {
+            HStack(spacing: 8) {
                 Button(L("复制清单")) {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(filteredFiles.joined(separator: "\n"), forType: .string)
                 }
-                .buttonStyle(.bordered)
-                .nativeButtonHover()
-                .controlSize(.regular)
+                .buttonStyle(.prism(.secondary))
 
                 Text(String(format: L("共 %ld 个文件项"), filteredFiles.count))
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
+                    .font(PrismTypography.metadata.monospacedDigit())
+                    .foregroundStyle(PrismColors.textSecondary)
 
                 Spacer()
 
                 Button(L("关闭"), action: onClose)
                     .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
-                    .nativeButtonHover()
-                    .controlSize(.regular)
+                    .buttonStyle(.prism(.primary))
             }
         }
         .padding(20)
         .frame(width: 520, height: 420)
+        .background(PrismColors.surfaceBase)
         .onDisappear { stageState.pkgManifestSearch = "" }
     }
 }

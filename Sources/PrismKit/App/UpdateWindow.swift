@@ -26,6 +26,7 @@ final class UpdateWindowController: NSObject, NSWindowDelegate {
             window.styleMask = [.titled, .closable, .fullSizeContentView]
             window.titlebarAppearsTransparent = true
             window.titleVisibility = .hidden
+            window.backgroundColor = NSColor(PrismColors.surfaceBase)
             window.isReleasedWhenClosed = false
             window.delegate = self
             window.setContentSize(host.view.fittingSize)
@@ -62,11 +63,12 @@ struct UpdateView: View {
                     .frame(width: 60, height: 60)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(headline)
-                        .font(.title3.weight(.semibold))
+                        .font(PrismTypography.pageTitle)
+                        .foregroundStyle(PrismColors.textPrimary)
                     if let detail {
                         Text(detail)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
+                            .font(PrismTypography.callout)
+                            .foregroundStyle(PrismColors.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -81,8 +83,8 @@ struct UpdateView: View {
             }
             if let problem = updater.problem {
                 Label(problem, systemImage: "exclamationmark.triangle.fill")
-                    .font(.callout)
-                    .foregroundStyle(.orange)
+                    .font(PrismTypography.callout)
+                    .foregroundStyle(PrismColors.statusCheckText)
                     .fixedSize(horizontal: false, vertical: true)
             }
             controls
@@ -92,6 +94,7 @@ struct UpdateView: View {
         .padding(.top, 4)
         .padding(.bottom, 20)
         .frame(width: 460)
+        .background(PrismColors.surfaceBase)
     }
 
     private var current: String { AppVersion.current }
@@ -120,13 +123,12 @@ struct UpdateView: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 12) {
                     ProgressView(value: fraction)
+                        .tint(PrismColors.actionPrimary)
                     Text(L("正在下载 %ld%%", Int((fraction * 100).rounded())))
-                        .font(.callout.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .font(PrismTypography.numbers(12, weight: .medium))
+                        .foregroundStyle(PrismColors.textSecondary)
                     Button(L("取消")) { updater.cancel() }
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
+                        .buttonStyle(.prism(.secondary))
                 }
                 let snapshot = updater.downloadSnapshot ?? SharedDownloadBadgeSnapshot(
                     taskID: UUID(),
@@ -146,9 +148,10 @@ struct UpdateView: View {
             HStack(spacing: 12) {
                 ProgressView()
                     .progressViewStyle(.linear)
+                    .tint(PrismColors.actionPrimary)
                 Text(L("正在安装，装好后自动重新打开…"))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                    .font(PrismTypography.callout)
+                    .foregroundStyle(PrismColors.textSecondary)
                     .fixedSize()
             }
         case .none:
@@ -165,60 +168,41 @@ struct UpdateView: View {
                         updater.skip(release)
                         close()
                     }
-                    .buttonStyle(HoverLinkStyle(color: .secondary))
-                    .font(.callout)
+                    .buttonStyle(.prism(.quiet, size: .small))
                     .help(L("跳过这个版本"))
                 }
                 Spacer()
                 if updater.problem != nil {
                     Button(L("前往下载")) { updater.installManually() }
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
+                        .buttonStyle(.prism(.secondary))
                         .help(L("前往 GitHub 下载"))
                     Button(L("重试")) {
                         if updater.lastCheckFailed { updater.check(manual: true) } else { updater.install() }
                     }
                         .keyboardShortcut(.defaultAction)
-                        .buttonStyle(.borderedProminent)
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
+                        .buttonStyle(.prism(.primary))
                 } else {
                     Button(L("以后再说"), action: close)
                         .keyboardShortcut(.cancelAction)
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
+                        .buttonStyle(.prism(.secondary))
                     Button(L("更新")) { updater.install() }
                         .keyboardShortcut(.defaultAction)
-                        .buttonStyle(.borderedProminent)
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
+                        .buttonStyle(.prism(.primary))
                         .help(L("立即更新"))
                 }
             } else if updater.problem != nil {
                 Spacer()
                 Button(L("前往下载")) { updater.installManually() }
-                    .nativeButtonHover()
-                    .controlSize(.regular)
-                    .frame(minHeight: 28)
+                    .buttonStyle(.prism(.secondary))
                     .help(L("前往 GitHub 下载"))
                 Button(L("重试")) { updater.check(manual: true) }
                     .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
-                    .nativeButtonHover()
-                    .controlSize(.regular)
-                    .frame(minHeight: 28)
+                    .buttonStyle(.prism(.primary))
             } else {
                 Spacer()
                 Button(L("好"), action: close)
                     .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
-                    .nativeButtonHover()
-                    .controlSize(.regular)
-                    .frame(minHeight: 28)
+                    .buttonStyle(.prism(.primary))
             }
         }
     }
@@ -232,6 +216,7 @@ private struct ReleaseNotesBox: View {
         let chinese = AppLanguage.isChinese
         let summary = ReleaseNotes.summary(release.notes, chinese: chinese)
         let highlights = ReleaseNotes.highlights(release.notes, chinese: chinese)
+        let shape = RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
         VStack(alignment: .leading, spacing: 10) {
             if !summary.isEmpty || !highlights.isEmpty {
                 ScrollView {
@@ -249,25 +234,23 @@ private struct ReleaseNotesBox: View {
                             }
                         }
                     }
-                    .font(.callout)
+                    .font(PrismTypography.callout)
+                    .foregroundStyle(PrismColors.textPrimary)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(12)
+                    .padding(PrismSpacing.small)
                 }
                 .frame(maxHeight: 220)
                 .fixedSize(horizontal: false, vertical: true)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.primary.opacity(0.04))
-                )
+                .background(shape.fill(PrismColors.surfaceCard))
+                .clipShape(shape)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.08))
+                    shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                        .allowsHitTesting(false)
                 )
             }
             Button(L("更新说明")) { NSWorkspace.shared.open(release.pageURL) }
-                .buttonStyle(.hoverLink)
-                .font(.callout)
+                .buttonStyle(.prism(.quiet, size: .small))
                 .help(L("查看完整更新说明"))
         }
     }

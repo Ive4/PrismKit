@@ -204,7 +204,7 @@ enum ClipboardFileExport {
         date: Date = Date()
     ) -> [PlannedFile] {
         if merged {
-            let texts = items.compactMap { $0.kind == .text ? $0.text : nil }
+            let texts = items.compactMap { $0.kind == .text ? store.fullText(for: $0) : nil }
             guard !texts.isEmpty else { return [] }
             let combined = texts.joined(separator: separator)
             let kind = detectTextKind(combined)
@@ -221,7 +221,7 @@ enum ClipboardFileExport {
         for item in items {
             switch item.kind {
             case .text:
-                let text = item.text ?? ""
+                let text = store.fullText(for: item) ?? ""
                 let kind = detectTextKind(text, isWebLink: item.isWebLink)
                 let data: Data
                 switch kind {

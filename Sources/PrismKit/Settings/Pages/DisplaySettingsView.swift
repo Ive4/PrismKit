@@ -419,11 +419,8 @@ struct DisplaySettingsView: View {
                     Button(L("保存布局")) {
                         saveCurrentProfile()
                     }
-                    .lineLimit(1)
+                    .buttonStyle(.prism(.secondary, size: .small))
                     .fixedSize(horizontal: true, vertical: false)
-                    .nativeButtonHover()
-                    .controlSize(.regular)
-                    .frame(minHeight: 28)
                     .disabled(model.displays.isEmpty)
                 }
             }
@@ -450,9 +447,7 @@ struct DisplaySettingsView: View {
                             Button(L("应用")) {
                                 applyProfile(profile)
                             }
-                            .nativeButtonHover()
-                            .controlSize(.regular)
-                            .frame(minHeight: 28)
+                            .buttonStyle(.prism(.secondary, size: .small))
 
                             Button {
                                 deleteProfile(profile)

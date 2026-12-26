@@ -5,16 +5,28 @@ import Combine
 import QuartzCore
 import SwiftUI
 
-@available(macOS 26.0, *)
-private final class PopoverGlassView: NSGlassEffectView {
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        syncAppearanceTint()
+private final class PopoverBackdropView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        syncAppearanceColor()
     }
 
-    func syncAppearanceTint() {
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        tintColor = isDark ? NSColor.black.withAlphaComponent(0.20) : nil
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        wantsLayer = true
+        syncAppearanceColor()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        syncAppearanceColor()
+    }
+
+    func syncAppearanceColor() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = NSColor(PrismColors.surfaceBase).cgColor
+        }
     }
 }
 
@@ -38,6 +50,7 @@ final class PerformancePopoverPanel: NSPanel {
             standardWindowButton(button)?.isHidden = true
         }
         hasShadow = true
+        backgroundColor = NSColor(PrismColors.surfaceBase)
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
         isMovable = false
@@ -138,7 +151,7 @@ final class PerformancePopoverController {
     private var suppressNextAnimatedResize = false
     private var transitionGeneration = 0
     private var isClosing = false
-    private static let idleTearDownDelay: TimeInterval = 120
+    private static let idleTearDownDelay: TimeInterval = 60
     private var idleTearDownWork: DispatchWorkItem?
 
     var isVisible: Bool {
@@ -355,6 +368,7 @@ final class PerformancePopoverController {
         cancelIdleTearDown()
         resizeScheduled = false
         isClosing = false
+        let hadPanel = panel != nil
         if let panel {
             panel.onEscape = nil
             panel.onResignKeyWindow = nil
@@ -379,13 +393,14 @@ final class PerformancePopoverController {
         model.collapsedBodyHeights.removeAll()
         model.resetTransientState()
         monitor.setMenuVisible(false)
+        if hadPanel {
+            MemoryReclaimer.scheduleRelief()
+        }
     }
 
     private func ensurePanel() -> PerformancePopoverPanel {
         if let panel {
-            if #available(macOS 26.0, *) {
-                (containerView as? PopoverGlassView)?.syncAppearanceTint()
-            }
+            (containerView as? PopoverBackdropView)?.syncAppearanceColor()
             bindPanelHandlers(panel)
             return panel
         }
@@ -407,26 +422,11 @@ final class PerformancePopoverController {
         hosting.sizingOptions = []
         hosting.autoresizingMask = [.width, .height]
 
-        let container: NSView
-        if #available(macOS 26.0, *) {
-            let glass = PopoverGlassView(frame: initialFrame)
-            glass.style = .regular
-            glass.cornerRadius = 0
-            glass.autoresizingMask = [.width, .height]
-            glass.syncAppearanceTint()
-            hosting.frame = glass.bounds
-            glass.contentView = hosting
-            container = glass
-        } else {
-            let backdrop = NSVisualEffectView(frame: initialFrame)
-            backdrop.material = .popover
-            backdrop.blendingMode = .behindWindow
-            backdrop.state = .active
-            backdrop.autoresizingMask = [.width, .height]
-            hosting.frame = backdrop.bounds
-            backdrop.addSubview(hosting)
-            container = backdrop
-        }
+        let backdrop = PopoverBackdropView(frame: initialFrame)
+        backdrop.autoresizingMask = [.width, .height]
+        hosting.frame = backdrop.bounds
+        backdrop.addSubview(hosting)
+        let container: NSView = backdrop
 
         let panel = PerformancePopoverPanel(contentRect: initialFrame)
         panel.contentView = container

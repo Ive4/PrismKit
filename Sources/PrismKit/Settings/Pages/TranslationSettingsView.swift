@@ -85,9 +85,7 @@ struct TranslationSettingsView: View {
                     Button(L("现在试试")) {
                         NotificationCenter.default.post(name: .openTranslation, object: nil)
                     }
-                    .nativeButtonHover()
-                    .controlSize(.regular)
-                    .frame(minHeight: 28)
+                    .buttonStyle(.prism(.secondary, size: .small))
                 }
 
                 SettingsCardDivider()
@@ -317,9 +315,7 @@ struct TranslationSettingsView: View {
                         config.openAIBaseURL = preset.baseURL
                         config.openAIModel = preset.model
                     }
-                    .nativeButtonHover()
-                    .controlSize(.regular)
-                    .frame(minHeight: 28)
+                    .buttonStyle(.prism(.secondary, size: .small))
                 }
             }
         }
@@ -334,9 +330,7 @@ struct TranslationSettingsView: View {
             Button(L("申请")) {
                 NSWorkspace.shared.open(url)
             }
-            .nativeButtonHover()
-            .controlSize(.regular)
-            .frame(minHeight: 28)
+            .buttonStyle(.prism(.secondary, size: .small))
         }
     }
 
@@ -368,9 +362,7 @@ struct TranslationSettingsView: View {
                     Text(L("立即测试"))
                 }
             }
-            .nativeButtonHover()
-            .controlSize(.regular)
-            .frame(minHeight: 28)
+            .buttonStyle(.prism(.secondary, size: .small))
             .disabled(isTesting)
         }
         .padding(.horizontal, 14)

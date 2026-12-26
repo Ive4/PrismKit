@@ -5,7 +5,7 @@ import CoreGraphics
 
 /// 在事件拦截线程上处理全局热键与双击 Ctrl，其余按键原样透传。
 final class KeyboardEngine {
-    private let config: Locked<AppConfig>
+    private let config: Locked<KeyboardHotSnapshot>
     private let environment: FrontAppTracker
     private let onCommand: (SystemCommand) -> Void
     let devices = InputDeviceMonitor.keyboards()
@@ -31,20 +31,20 @@ final class KeyboardEngine {
         snippetBuffer.reset()
     }
 
-    init(config: Locked<AppConfig>, environment: FrontAppTracker, onCommand: @escaping (SystemCommand) -> Void) {
+    init(config: Locked<KeyboardHotSnapshot>, environment: FrontAppTracker, onCommand: @escaping (SystemCommand) -> Void) {
         self.config = config
         self.environment = environment
         self.onCommand = onCommand
     }
 
     /// 只看不改：连按两下 Ctrl 时通知主线程打开文件搜索。远程桌面、虚拟机里不响应，Ctrl 留给里面的系统。
-    private func watchDoubleControl(_ event: CGEvent, appConfig: AppConfig) {
+    private func watchDoubleControl(_ event: CGEvent, hot: KeyboardHotSnapshot) {
         let keyCode = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
         guard keyCode == KeyCode.control || keyCode == KeyCode.rightControl else {
             _ = doubleControl.feed(.other, at: 0)
             return
         }
-        guard appConfig.fileSearch.enabled else {
+        guard hot.fileSearchEnabled else {
             _ = doubleControl.feed(.other, at: 0)
             return
         }
@@ -76,8 +76,8 @@ final class KeyboardEngine {
     }
 
     func handle(type: CGEventType, event: CGEvent, proxy: CGEventTapProxy) -> Unmanaged<CGEvent>? {
-        let appConfig = config.get()
-        var cfg = appConfig.keyboard
+        let hot = config.get()
+        var cfg = hot.keyboard
         let device = devices.activeDevice
         let layout = cfg.layout(for: device)
         if lastPublishedLayout != layout {
@@ -91,7 +91,7 @@ final class KeyboardEngine {
 
         if type == .flagsChanged {
             if !environment.captureActive.get() {
-                watchDoubleControl(event, appConfig: appConfig)
+                watchDoubleControl(event, hot: hot)
             }
             return Unmanaged.passUnretained(event)
         }
@@ -103,14 +103,14 @@ final class KeyboardEngine {
         }
 
         if !isDown {
-            if keyCode == KeyCode.q, appConfig.enhancements.quitGuardEnabled {
+            if keyCode == KeyCode.q, hot.quitGuardEnabled {
                 let frontApp = environment.current.get()
                 let outcome = quitGuard.evaluate(
                     bundleID: frontApp.bundleID,
                     isRepeat: false,
                     isKeyDown: false,
                     at: ProcessInfo.processInfo.systemUptime,
-                    config: appConfig.enhancements
+                    config: hot.quitGuardConfig
                 )
                 activeKeys.removeValue(forKey: keyCode)
                 if outcome != .allow { return nil }
@@ -145,7 +145,7 @@ final class KeyboardEngine {
         // 防误触退出：必须先于 isRepeat 短路判断，以便长按模式感知持续按住时间。
         if keyCode == KeyCode.q,
            !searchPanelActive,
-           appConfig.enhancements.quitGuardEnabled,
+           hot.quitGuardEnabled,
            frontAppKind != .excluded,
            event.flags.intersection(.modifierKeys) == .maskCommand {
             let outcome = quitGuard.evaluate(
@@ -153,7 +153,7 @@ final class KeyboardEngine {
                 isRepeat: isRepeat,
                 isKeyDown: true,
                 at: ProcessInfo.processInfo.systemUptime,
-                config: appConfig.enhancements
+                config: hot.quitGuardConfig
             )
             switch outcome {
             case .allow:
@@ -163,12 +163,12 @@ final class KeyboardEngine {
                 }
                 return Unmanaged.passUnretained(event)
             case .swallowWithHint:
-                let cmd = SystemCommand.quitGuardHint(appName: frontApp.name ?? "", mode: appConfig.enhancements.quitGuardMode)
+                let cmd = SystemCommand.quitGuardHint(appName: frontApp.name ?? "", mode: hot.quitGuardMode)
                 activeKeys[keyCode] = .command(cmd)
                 DispatchQueue.main.async { [onCommand] in onCommand(cmd) }
                 return nil
             case .swallowSilent:
-                let cmd = SystemCommand.quitGuardHint(appName: frontApp.name ?? "", mode: appConfig.enhancements.quitGuardMode)
+                let cmd = SystemCommand.quitGuardHint(appName: frontApp.name ?? "", mode: hot.quitGuardMode)
                 activeKeys[keyCode] = .command(cmd)
                 return nil
             }
@@ -180,10 +180,10 @@ final class KeyboardEngine {
         if isRepeat, let previous = activeKeys[keyCode] {
             action = previous
         } else if environment.scrollingCaptureActive.get(), event.flags.intersection(.modifierKeys).isEmpty,
-                  [KeyCode.returnKey, KeyCode.keypadEnter, KeyCode.escape].contains(keyCode) {
+                  keyCode == KeyCode.returnKey || keyCode == KeyCode.keypadEnter || keyCode == KeyCode.escape {
             // 接住完整的按下/松开，避免结束长截图的回车同时发到下面的聊天窗口。
             action = .command(keyCode == KeyCode.escape ? .cancelScrollingCapture : .finishScrollingCapture)
-        } else if appConfig.display.keyboardBrightnessControlEnabled,
+        } else if hot.displayBrightnessControlEnabled,
                   !searchPanelActive,
                   frontAppKind != .excluded,
                   (keyCode == KeyCode.f14 || keyCode == KeyCode.f15),
@@ -197,30 +197,30 @@ final class KeyboardEngine {
         } else {
             let context = KeyContext(
                 appKind: frontAppKind,
-                clipboardEnabled: appConfig.clipboard.enabled,
-                clipboardOpenShortcut: appConfig.clipboard.openShortcut,
-                clipboardPastePlainShortcut: appConfig.clipboard.pastePlainShortcut,
-                openSettingsShortcut: appConfig.general.openSettingsShortcut,
-                toggleMicMuteShortcut: appConfig.enhancements.toggleMicMuteShortcut,
-                togglePresentationModeShortcut: appConfig.enhancements.togglePresentationModeShortcut,
-                togglePinsShortcut: appConfig.capture.togglePinsShortcut,
-                translationEnabled: appConfig.translation.enabled,
-                translationOpenShortcut: appConfig.translation.openShortcut,
-                translationSelectionShortcut: appConfig.translation.selectionShortcut,
-                translationCaptureShortcut: appConfig.translation.captureShortcut,
-                captureEnabled: appConfig.capture.enabled,
-                screenPinsEnabled: appConfig.capture.enableScreenPins,
-                presentationModeEnabled: appConfig.enhancements.presentationModeEnabled,
-                archiveEnabled: appConfig.archive.enabled,
-                openArchiveShortcut: appConfig.archive.openShortcut,
-                downloadsEnabled: appConfig.downloads.enabled,
-                openDownloadWorkbenchShortcut: appConfig.downloads.openShortcut,
+                clipboardEnabled: hot.clipboardEnabled,
+                clipboardOpenShortcut: hot.clipboardOpenShortcut,
+                clipboardPastePlainShortcut: hot.clipboardPastePlainShortcut,
+                openSettingsShortcut: hot.openSettingsShortcut,
+                toggleMicMuteShortcut: hot.toggleMicMuteShortcut,
+                togglePresentationModeShortcut: hot.togglePresentationModeShortcut,
+                togglePinsShortcut: hot.togglePinsShortcut,
+                translationEnabled: hot.translationEnabled,
+                translationOpenShortcut: hot.translationOpenShortcut,
+                translationSelectionShortcut: hot.translationSelectionShortcut,
+                translationCaptureShortcut: hot.translationCaptureShortcut,
+                captureEnabled: hot.captureEnabled,
+                screenPinsEnabled: hot.screenPinsEnabled,
+                presentationModeEnabled: hot.presentationModeEnabled,
+                archiveEnabled: hot.archiveEnabled,
+                openArchiveShortcut: hot.openArchiveShortcut,
+                downloadsEnabled: hot.downloadsEnabled,
+                openDownloadWorkbenchShortcut: hot.openDownloadWorkbenchShortcut,
                 searchPanelActive: searchPanelActive,
-                recordingEnabled: appConfig.recording.enabled,
-                recordingShortcut: appConfig.recording.shortcut,
-                scrollCaptureEnabled: appConfig.capture.enableScrollingCapture,
-                scrollCaptureShortcut: appConfig.capture.scrollCaptureShortcut,
-                colorPickerShortcut: appConfig.capture.colorPickerShortcut
+                recordingEnabled: hot.recordingEnabled,
+                recordingShortcut: hot.recordingShortcut,
+                scrollCaptureEnabled: hot.scrollCaptureEnabled,
+                scrollCaptureShortcut: hot.scrollCaptureShortcut,
+                colorPickerShortcut: hot.colorPickerShortcut
             )
             action = mapper.action(keyCode: keyCode, flags: event.flags, context: context)
         }
@@ -244,7 +244,7 @@ final class KeyboardEngine {
                     frontApp: frontApp,
                     frontAppKind: frontAppKind,
                     searchPanelActive: searchPanelActive,
-                    clipboardConfig: appConfig.clipboard
+                    hot: hot
                 )
             }
             return Unmanaged.passUnretained(event)
@@ -261,9 +261,8 @@ final class KeyboardEngine {
     }
 
     func handleSystemDefined(event: CGEvent) -> Unmanaged<CGEvent>? {
-        let appConfig = config.get()
-        let displayCfg = appConfig.display
-        guard displayCfg.keyboardBrightnessControlEnabled || displayCfg.keyboardVolumeControlEnabled else {
+        let hot = config.get()
+        guard hot.displayBrightnessControlEnabled || hot.displayVolumeControlEnabled else {
             return Unmanaged.passUnretained(event)
         }
         guard !environment.recordingShortcut.get(),
@@ -285,7 +284,7 @@ final class KeyboardEngine {
         }
         switch mediaAction {
         case .brightness(let delta):
-            guard displayCfg.keyboardBrightnessControlEnabled else {
+            guard hot.displayBrightnessControlEnabled else {
                 return Unmanaged.passUnretained(event)
             }
             DispatchQueue.main.async { [onCommand] in
@@ -293,7 +292,7 @@ final class KeyboardEngine {
             }
             return nil
         case .volume(let delta):
-            guard displayCfg.keyboardVolumeControlEnabled,
+            guard hot.displayVolumeControlEnabled,
                   DisplayExternalController.externalDDCVolumeDisplays.get().contains(displayID) else {
                 return Unmanaged.passUnretained(event)
             }
@@ -302,7 +301,7 @@ final class KeyboardEngine {
             }
             return nil
         case .muteToggle:
-            guard displayCfg.keyboardVolumeControlEnabled,
+            guard hot.displayVolumeControlEnabled,
                   DisplayExternalController.externalDDCVolumeDisplays.get().contains(displayID) else {
                 return Unmanaged.passUnretained(event)
             }
@@ -324,6 +323,18 @@ final class KeyboardEngine {
         return displayID
     }
 
+    private static func isSnippetResetKey(_ keyCode: CGKeyCode) -> Bool {
+        switch keyCode {
+        case KeyCode.returnKey, KeyCode.keypadEnter, KeyCode.tab, KeyCode.escape,
+             KeyCode.home, KeyCode.end, KeyCode.pageUp, KeyCode.pageDown,
+             KeyCode.forwardDelete, KeyCode.leftArrow, KeyCode.rightArrow,
+             KeyCode.upArrow, KeyCode.downArrow:
+            return true
+        default:
+            return false
+        }
+    }
+
     private func feedSnippetTrigger(
         keyCode: CGKeyCode,
         event: CGEvent,
@@ -331,17 +342,17 @@ final class KeyboardEngine {
         frontApp: AppIdentity,
         frontAppKind: AppKind,
         searchPanelActive: Bool,
-        clipboardConfig: ClipboardConfig
+        hot: KeyboardHotSnapshot
     ) {
         if lastSnippetFrontBundleID != frontApp.bundleID {
             lastSnippetFrontBundleID = frontApp.bundleID
             snippetBuffer.reset()
         }
-        guard clipboardConfig.enabled,
-              clipboardConfig.enableGlobalSnippetExpansion,
+        guard hot.clipboardEnabled,
+              hot.clipboardSnippetExpansionEnabled,
               !searchPanelActive,
               frontAppKind != .excluded,
-              !(frontApp.bundleID.map { clipboardConfig.excludedApps.contains($0) } ?? false) else {
+              !(frontApp.bundleID.map { hot.clipboardExcludedApps.contains($0) } ?? false) else {
             snippetBuffer.reset()
             return
         }
@@ -349,13 +360,7 @@ final class KeyboardEngine {
             snippetBuffer.backspace()
             return
         }
-        let resetKeys: Set<CGKeyCode> = [
-            KeyCode.returnKey, KeyCode.keypadEnter, KeyCode.tab, KeyCode.escape,
-            KeyCode.home, KeyCode.end, KeyCode.pageUp, KeyCode.pageDown,
-            KeyCode.forwardDelete, KeyCode.leftArrow, KeyCode.rightArrow,
-            KeyCode.upArrow, KeyCode.downArrow,
-        ]
-        guard !resetKeys.contains(keyCode), mods.subtracting(.maskShift).isEmpty else {
+        guard !Self.isSnippetResetKey(keyCode), mods.subtracting(.maskShift).isEmpty else {
             snippetBuffer.reset()
             return
         }

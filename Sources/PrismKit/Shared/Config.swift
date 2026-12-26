@@ -1369,19 +1369,93 @@ extension KeyedDecodingContainer {
     }
 }
 
-/// 配置的读写。界面在主线程上修改 `config`；事件拦截线程通过 `snapshot` 读取。
+/// 事件拦截线程专用不可变热路径快照；仅在配置变更时重建，避免每次按键整份值拷贝嵌套的 AppConfig。
+final class KeyboardHotSnapshot: @unchecked Sendable {
+    let keyboard: KeyboardConfig
+    let fileSearchEnabled: Bool
+    let quitGuardEnabled: Bool
+    let quitGuardMode: QuitGuardMode
+    let quitGuardConfig: QuitGuard.Config
+    let displayBrightnessControlEnabled: Bool
+    let displayVolumeControlEnabled: Bool
+    let clipboardEnabled: Bool
+    let clipboardOpenShortcut: WinShortcut?
+    let clipboardPastePlainShortcut: WinShortcut?
+    let clipboardSnippetExpansionEnabled: Bool
+    let clipboardExcludedApps: Set<String>
+    let openSettingsShortcut: WinShortcut?
+    let toggleMicMuteShortcut: WinShortcut?
+    let togglePresentationModeShortcut: WinShortcut?
+    let presentationModeEnabled: Bool
+    let captureEnabled: Bool
+    let screenPinsEnabled: Bool
+    let togglePinsShortcut: WinShortcut?
+    let scrollCaptureEnabled: Bool
+    let scrollCaptureShortcut: WinShortcut?
+    let colorPickerShortcut: WinShortcut?
+    let translationEnabled: Bool
+    let translationOpenShortcut: WinShortcut?
+    let translationSelectionShortcut: WinShortcut?
+    let translationCaptureShortcut: WinShortcut?
+    let archiveEnabled: Bool
+    let openArchiveShortcut: WinShortcut?
+    let downloadsEnabled: Bool
+    let openDownloadWorkbenchShortcut: WinShortcut?
+    let recordingEnabled: Bool
+    let recordingShortcut: WinShortcut?
+
+    init(_ config: AppConfig) {
+        self.keyboard = config.keyboard
+        self.fileSearchEnabled = config.fileSearch.enabled
+        self.quitGuardEnabled = config.enhancements.quitGuardEnabled
+        self.quitGuardMode = config.enhancements.quitGuardMode
+        self.quitGuardConfig = QuitGuard.Config(config.enhancements)
+        self.displayBrightnessControlEnabled = config.display.keyboardBrightnessControlEnabled
+        self.displayVolumeControlEnabled = config.display.keyboardVolumeControlEnabled
+        self.clipboardEnabled = config.clipboard.enabled
+        self.clipboardOpenShortcut = config.clipboard.openShortcut
+        self.clipboardPastePlainShortcut = config.clipboard.pastePlainShortcut
+        self.clipboardSnippetExpansionEnabled = config.clipboard.enableGlobalSnippetExpansion
+        self.clipboardExcludedApps = Set(config.clipboard.excludedApps)
+        self.openSettingsShortcut = config.general.openSettingsShortcut
+        self.toggleMicMuteShortcut = config.enhancements.toggleMicMuteShortcut
+        self.togglePresentationModeShortcut = config.enhancements.togglePresentationModeShortcut
+        self.presentationModeEnabled = config.enhancements.presentationModeEnabled
+        self.captureEnabled = config.capture.enabled
+        self.screenPinsEnabled = config.capture.enableScreenPins
+        self.togglePinsShortcut = config.capture.togglePinsShortcut
+        self.scrollCaptureEnabled = config.capture.enableScrollingCapture
+        self.scrollCaptureShortcut = config.capture.scrollCaptureShortcut
+        self.colorPickerShortcut = config.capture.colorPickerShortcut
+        self.translationEnabled = config.translation.enabled
+        self.translationOpenShortcut = config.translation.openShortcut
+        self.translationSelectionShortcut = config.translation.selectionShortcut
+        self.translationCaptureShortcut = config.translation.captureShortcut
+        self.archiveEnabled = config.archive.enabled
+        self.openArchiveShortcut = config.archive.openShortcut
+        self.downloadsEnabled = config.downloads.enabled
+        self.openDownloadWorkbenchShortcut = config.downloads.openShortcut
+        self.recordingEnabled = config.recording.enabled
+        self.recordingShortcut = config.recording.shortcut
+    }
+}
+
+/// 配置的读写。界面在主线程上修改 `config`；事件拦截线程通过 `keyboardSnapshot` 读取轻量不可变快照。
 final class ConfigStore: ObservableObject {
     static let shared = ConfigStore()
 
     private static let defaultsKey = "config.v1"
 
-    /// 给事件拦截线程读的副本。
+    /// 供后台线程读取的完整配置副本。
     let snapshot: Locked<AppConfig>
+    /// 供事件拦截热路径读取的扁平不可变快照。
+    let keyboardSnapshot: Locked<KeyboardHotSnapshot>
 
     @Published var config: AppConfig {
         didSet {
             guard config != oldValue else { return }
             snapshot.set(config)
+            keyboardSnapshot.set(KeyboardHotSnapshot(config))
             save()
         }
     }
@@ -1400,6 +1474,7 @@ final class ConfigStore: ObservableObject {
         }
         config = loaded
         snapshot = Locked(loaded)
+        keyboardSnapshot = Locked(KeyboardHotSnapshot(loaded))
     }
 
     private func save() {

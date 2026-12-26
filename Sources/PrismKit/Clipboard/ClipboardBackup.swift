@@ -48,27 +48,43 @@ enum ClipboardBackup {
         }
         try fm.createDirectory(at: staging, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
 
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
 
+        let sqliteSrc = ClipboardSQLiteStore.sqliteURL(in: storeDirectory)
         let historySrc = storeDirectory.appendingPathComponent("history.json")
-        var itemCount = 0
-        if fm.fileExists(atPath: historySrc.path) {
-            let data = try Data(contentsOf: historySrc)
-            let items = try decoder.decode([ClipboardItem].self, from: data)
-            itemCount = items.count
-            try data.write(to: staging.appendingPathComponent("history.json"), options: .atomic)
-        } else {
-            try Data("[]".utf8).write(to: staging.appendingPathComponent("history.json"), options: .atomic)
-        }
-
         let groupsSrc = storeDirectory.appendingPathComponent("groups.json")
+        var itemCount = 0
         var groupCount = 0
-        if fm.fileExists(atPath: groupsSrc.path) {
-            let data = try Data(contentsOf: groupsSrc)
-            let groups = try decoder.decode([ClipboardGroup].self, from: data)
-            groupCount = groups.count
-            try data.write(to: staging.appendingPathComponent("groups.json"), options: .atomic)
+
+        if fm.fileExists(atPath: sqliteSrc.path) {
+            let loaded = try ClipboardSQLiteStore.loadAll(at: sqliteSrc)
+            itemCount = loaded.items.count
+            groupCount = loaded.groups.count
+            let itemsData = try encoder.encode(loaded.items)
+            try itemsData.write(to: staging.appendingPathComponent("history.json"), options: .atomic)
+            if !loaded.groups.isEmpty {
+                let groupsData = try encoder.encode(loaded.groups)
+                try groupsData.write(to: staging.appendingPathComponent("groups.json"), options: .atomic)
+            }
+        } else {
+            if fm.fileExists(atPath: historySrc.path) {
+                let data = try Data(contentsOf: historySrc)
+                let items = try decoder.decode([ClipboardItem].self, from: data)
+                itemCount = items.count
+                try data.write(to: staging.appendingPathComponent("history.json"), options: .atomic)
+            } else {
+                try Data("[]".utf8).write(to: staging.appendingPathComponent("history.json"), options: .atomic)
+            }
+
+            if fm.fileExists(atPath: groupsSrc.path) {
+                let data = try Data(contentsOf: groupsSrc)
+                let groups = try decoder.decode([ClipboardGroup].self, from: data)
+                groupCount = groups.count
+                try data.write(to: staging.appendingPathComponent("groups.json"), options: .atomic)
+            }
         }
 
         let blobsSrc = storeDirectory.appendingPathComponent("blobs", isDirectory: true)
@@ -86,8 +102,6 @@ enum ClipboardBackup {
             }
         }
 
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
         let manifest = Manifest(version: 1, createdAt: date, itemCount: itemCount, groupCount: groupCount)
         try encoder.encode(manifest).write(to: staging.appendingPathComponent("backup.json"), options: .atomic)
 
@@ -166,6 +180,7 @@ enum ClipboardBackup {
         let targetBlobs = storeDirectory.appendingPathComponent("blobs", isDirectory: true)
         let targetHistory = storeDirectory.appendingPathComponent("history.json")
         let targetGroups = storeDirectory.appendingPathComponent("groups.json")
+        let targetSQLiteFiles = ClipboardSQLiteStore.companionFiles(in: storeDirectory)
 
         let backupOld = fm.temporaryDirectory.appendingPathComponent("PrismKitBackupRollback-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: backupOld, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -179,6 +194,12 @@ enum ClipboardBackup {
         }
         if fm.fileExists(atPath: targetBlobs.path) {
             try fm.moveItem(at: targetBlobs, to: backupOld.appendingPathComponent("blobs"))
+        }
+        var movedSQLiteNames: [String] = []
+        for sqliteURL in targetSQLiteFiles where fm.fileExists(atPath: sqliteURL.path) {
+            let name = sqliteURL.lastPathComponent
+            try fm.moveItem(at: sqliteURL, to: backupOld.appendingPathComponent(name))
+            movedSQLiteNames.append(name)
         }
 
         do {
@@ -196,12 +217,19 @@ enum ClipboardBackup {
             try? fm.removeItem(at: targetHistory)
             try? fm.removeItem(at: targetGroups)
             try? fm.removeItem(at: targetBlobs)
+            for sqliteURL in targetSQLiteFiles { try? fm.removeItem(at: sqliteURL) }
             let oldHistory = backupOld.appendingPathComponent("history.json")
             let oldGroups = backupOld.appendingPathComponent("groups.json")
             let oldBlobs = backupOld.appendingPathComponent("blobs")
             if fm.fileExists(atPath: oldHistory.path) { try? fm.moveItem(at: oldHistory, to: targetHistory) }
             if fm.fileExists(atPath: oldGroups.path) { try? fm.moveItem(at: oldGroups, to: targetGroups) }
             if fm.fileExists(atPath: oldBlobs.path) { try? fm.moveItem(at: oldBlobs, to: targetBlobs) }
+            for name in movedSQLiteNames {
+                let oldSQLite = backupOld.appendingPathComponent(name)
+                if fm.fileExists(atPath: oldSQLite.path) {
+                    try? fm.moveItem(at: oldSQLite, to: storeDirectory.appendingPathComponent(name))
+                }
+            }
             throw BackupError.ioFailed(error.localizedDescription)
         }
 

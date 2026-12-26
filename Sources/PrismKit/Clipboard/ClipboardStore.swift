@@ -56,8 +56,12 @@ struct ClipboardItem: Codable, Identifiable, Equatable {
 
     var id: UUID
     var kind: Kind
-    /// 纯文字内容。图片条目为 nil。
+    /// 纯文字内容。图片条目为 nil；正文外置到 `textFile` 时仅保留前 256 字符预览。
     var text: String?
+    /// 超过 4 KB 的纯文本正文单独存放在 `blobs/<id>.txt` 中；兼容旧历史默认为 nil。
+    var textFile: String? = nil
+    /// 文本外置时的原始 UTF-8 字节数；兼容旧历史默认为 nil。
+    var textByteCount: Int? = nil
     /// nil 还没识别；空串表示成功识别但没有文字。旧版历史没有这一项。
     var imageText: String?
     /// 其他格式的数据文件（例如带格式的 RTF、HTML），键是剪贴板类型，值是文件名。
@@ -125,7 +129,7 @@ struct ClipboardItem: Codable, Identifiable, Equatable {
     }
 
     var isWebLink: Bool {
-        guard kind == .text, let text, text.utf8.count <= 4096 else { return false }
+        guard kind == .text, textFile == nil, let text, text.utf8.count <= 4096 else { return false }
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.contains(where: \.isWhitespace), let url = URL(string: value),
               let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https"
@@ -134,7 +138,7 @@ struct ClipboardItem: Codable, Identifiable, Equatable {
     }
 
     var colorInfo: ClipboardColorInfo? {
-        guard kind == .text, !isMasked, let text else { return nil }
+        guard kind == .text, textFile == nil, !isMasked, let text else { return nil }
         return ClipboardColorInfo.parse(text)
     }
 
@@ -189,8 +193,8 @@ struct ClipboardCapture {
 }
 
 /// 剪贴板历史的存储。内容只保存在本机（C5）：
-/// ~/Library/Application Support/PrismKit/Clipboard/ 下面 history.json、groups.json 加若干数据文件。
-/// 只在主线程上使用。
+/// ~/Library/Application Support/PrismKit/Clipboard/ 下面 `history.sqlite`（WAL 增量存储）与 `blobs/` 数据文件。
+/// 首次启动自动兼容迁移旧版 `history.json` / `groups.json`。只在主线程上使用。
 @MainActor
 final class ClipboardStore: ObservableObject {
     enum TextEditResult: Equatable {
@@ -203,6 +207,7 @@ final class ClipboardStore: ObservableObject {
 
     private struct UndoRecord {
         let item: ClipboardItem
+        let textData: Data?
         let imageData: Data?
         let extraData: [String: Data]
         let byteSize: Int
@@ -215,6 +220,9 @@ final class ClipboardStore: ObservableObject {
         let byteSize: Int
     }
 
+    static let largeTextOffloadThresholdBytes = 4096
+    static let largeTextPreviewCharacters = 256
+    private static let maxTextCacheBytes = 4 * 1024 * 1024
     private static let maxUndoDepth = 10
     private static let maxUndoBytes = 48 * 1024 * 1024
     private static let undoIdleExpiry: TimeInterval = 300
@@ -236,9 +244,17 @@ final class ClipboardStore: ObservableObject {
     private var cachedSortedItems: [ClipboardItem]?
     private var indexes: [UUID: [UInt8]] = [:]
     private var sourceIndexes: [String: [UInt8]] = [:]
+    private let textCache: NSCache<NSString, NSString> = {
+        let cache = NSCache<NSString, NSString>()
+        cache.totalCostLimit = maxTextCacheBytes
+        return cache
+    }()
     private var undoStack: [UndoEntry] = []
     private var undoExpiryWork: DispatchWorkItem?
     private var saveScheduled = false
+    private var dirtyItemIDs = Set<UUID>()
+    private var deletedItemIDs = Set<UUID>()
+    private var groupsDirty = false
     private var replacedFiles = Set<String>()
     private var recognizesImages = false
     private var recognizing = false
@@ -253,6 +269,7 @@ final class ClipboardStore: ObservableObject {
     private var failedArchives = Set<UUID>()
     private let readImageText: @Sendable (URL) -> String?
 
+    private var sqliteFile: URL { ClipboardSQLiteStore.sqliteURL(in: directory) }
     private var historyFile: URL { directory.appendingPathComponent("history.json") }
     private var groupsFile: URL { directory.appendingPathComponent("groups.json") }
     private var blobDirectory: URL { directory.appendingPathComponent("blobs", isDirectory: true) }
@@ -274,11 +291,48 @@ final class ClipboardStore: ObservableObject {
         undoExpiryWork?.cancel()
     }
 
-    /// 面板隐藏或系统内存紧张时清理可重建的检索与排序缓存。
+    /// 面板隐藏或系统内存紧张时清理可重建的检索、排序与大文本缓存。
     func releaseTransientCaches() {
         indexes.removeAll()
         sourceIndexes.removeAll()
+        textCache.removeAllObjects()
         cachedSortedItems = nil
+    }
+
+    /// 读取条目的完整纯文本（小文本直接返回 `item.text`，外置大文本从 `blobs/` 读取并走有界 LRU 缓存）。
+    func fullText(for item: ClipboardItem) -> String? {
+        guard let textFile = item.textFile else { return item.text }
+        let key = textFile as NSString
+        if let cached = textCache.object(forKey: key) {
+            return cached as String
+        }
+        let url = blobDirectory.appendingPathComponent(textFile)
+        guard let data = try? Data(contentsOf: url),
+              let full = String(data: data, encoding: .utf8) else {
+            return item.text
+        }
+        textCache.setObject(full as NSString, forKey: key, cost: data.count)
+        return full
+    }
+
+    private func markItemDirty(_ id: UUID) {
+        deletedItemIDs.remove(id)
+        dirtyItemIDs.insert(id)
+    }
+
+    private func markItemDeleted(_ id: UUID) {
+        dirtyItemIDs.remove(id)
+        deletedItemIDs.insert(id)
+    }
+
+    private func markGroupsDirty() {
+        groupsDirty = true
+    }
+
+    private func clearDirtyTracking() {
+        dirtyItemIDs.removeAll()
+        deletedItemIDs.removeAll()
+        groupsDirty = false
     }
 
     /// 释放撤销栈中的离屏文本与二进制快照（支持定时过期或低内存触发）。
@@ -415,6 +469,8 @@ final class ClipboardStore: ObservableObject {
             content = nil
         } else if item.kind == .files {
             content = item.fileNames.joined(separator: "\n")
+        } else if item.kind == .text {
+            content = fullText(for: item)
         } else {
             content = item.imageText ?? item.text
         }
@@ -528,13 +584,14 @@ final class ClipboardStore: ObservableObject {
             }
             items[i].lastUsed = now
             indexes[items[i].id] = nil
+            markItemDirty(items[i].id)
             scheduleSave()
             return
         }
 
         let id = UUID()
         var item = ClipboardItem(
-            id: id, kind: capture.kind, text: capture.text, extraFiles: [:],
+            id: id, kind: capture.kind, text: capture.text, textFile: nil, textByteCount: nil, extraFiles: [:],
             imageFile: nil, imageWidth: nil, imageHeight: nil, fileURLs: capture.fileURLs,
             fingerprint: capture.fingerprint, created: now, lastUsed: now,
             pinned: false, sourceApp: capture.sourceApp,
@@ -544,6 +601,14 @@ final class ClipboardStore: ObservableObject {
             remoteFiles: capture.remoteFiles
         )
         do {
+            if capture.kind == .text, let full = capture.text, full.utf8.count > Self.largeTextOffloadThresholdBytes {
+                let name = id.uuidString + ".txt"
+                try Self.writeTextBlob(full, name: name, in: blobDirectory)
+                item.text = String(full.prefix(Self.largeTextPreviewCharacters))
+                item.textFile = name
+                item.textByteCount = full.utf8.count
+                textCache.setObject(full as NSString, forKey: name as NSString, cost: full.utf8.count)
+            }
             if let gif = capture.gif {
                 try createPrivateDirectory(blobDirectory)
                 let name = id.uuidString + ".gif"
@@ -567,6 +632,7 @@ final class ClipboardStore: ObservableObject {
         }
 
         items.append(item)
+        markItemDirty(item.id)
         trim(maxItems: maxItems, maxDays: maxDays, now: now)
         scheduleSave()
         indexNextImage()
@@ -630,6 +696,8 @@ final class ClipboardStore: ObservableObject {
                 items[j] = existing
                 items.remove(at: i)
                 indexes[current.id] = nil
+                markItemDirty(existing.id)
+                markItemDeleted(current.id)
                 try? FileManager.default.removeItem(at: png)
             } else {
                 var archived = current
@@ -637,6 +705,7 @@ final class ClipboardStore: ObservableObject {
                 archived.tiffFingerprint = current.fingerprint
                 archived.fingerprint = fingerprint
                 items[i] = archived
+                markItemDirty(archived.id)
             }
             scheduleSave()
         }
@@ -705,6 +774,7 @@ final class ClipboardStore: ObservableObject {
                 if let text {
                     indexes[targetID] = nil
                     items[i].imageText = text
+                    markItemDirty(targetID)
                     scheduleSave()
                 } else { failedImages.insert(targetID) }
             }
@@ -719,12 +789,17 @@ final class ClipboardStore: ObservableObject {
         var updated = items
         var changed = false
         for index in updated.indices where ids.contains(updated[index].id) {
+            var itemChanged = false
             if updated[index].lastPasted != now {
                 updated[index].lastPasted = now
-                changed = true
+                itemChanged = true
             }
             if !keepPlace && updated[index].lastUsed != now {
                 updated[index].lastUsed = now
+                itemChanged = true
+            }
+            if itemChanged {
+                markItemDirty(updated[index].id)
                 changed = true
             }
         }
@@ -743,6 +818,7 @@ final class ClipboardStore: ObservableObject {
         indexes[id] = nil
         items[index].note = note
         items[index].noteColor = nextColor
+        markItemDirty(id)
         scheduleSave()
     }
 
@@ -756,6 +832,7 @@ final class ClipboardStore: ObservableObject {
         indexes[id] = nil
         items[index].note = note
         items[index].noteColor = nextColor
+        markItemDirty(id)
         scheduleSave()
     }
 
@@ -768,6 +845,7 @@ final class ClipboardStore: ObservableObject {
             if updated[i].masked != next {
                 updated[i].masked = next
                 indexes[updated[i].id] = nil
+                markItemDirty(updated[i].id)
                 changed = true
             }
         }
@@ -789,16 +867,46 @@ final class ClipboardStore: ObservableObject {
         guard current.kind == .text, !current.isMasked else { return .unsupported }
         guard edited.contains(where: { !$0.isWhitespace && !$0.isNewline }) else { return .empty }
         guard edited.utf8.count <= ClipboardWatcher.maxTextBytes else { return .unsupported }
-        if current.text == edited && current.extraFiles.isEmpty { return .unchanged }
+        let currentFullText = fullText(for: current)
+        if currentFullText == edited && current.extraFiles.isEmpty { return .unchanged }
         let fp = Self.fingerprint([Data("text".utf8), Data(edited.utf8)])
         if !allowDuplicate, items.contains(where: { $0.id != id && $0.fingerprint == fp }) {
             return .duplicate
         }
+        let nextText: String
+        let nextTextFile: String?
+        let nextTextByteCount: Int?
+        if edited.utf8.count > Self.largeTextOffloadThresholdBytes {
+            let name = current.textFile == nil
+                ? "\(id.uuidString).txt"
+                : "\(id.uuidString)-\(UUID().uuidString.prefix(8)).txt"
+            do {
+                try Self.writeTextBlob(edited, name: name, in: blobDirectory)
+            } catch {
+                Log.clipboard.error("保存修改后的大文本失败：\(error.localizedDescription, privacy: .public)")
+                return .unsupported
+            }
+            nextText = String(edited.prefix(Self.largeTextPreviewCharacters))
+            nextTextFile = name
+            nextTextByteCount = edited.utf8.count
+            textCache.setObject(edited as NSString, forKey: name as NSString, cost: edited.utf8.count)
+        } else {
+            nextText = edited
+            nextTextFile = nil
+            nextTextByteCount = nil
+        }
+        if let oldTextFile = current.textFile {
+            replacedFiles.insert(oldTextFile)
+            textCache.removeObject(forKey: oldTextFile as NSString)
+        }
         replacedFiles.formUnion(current.extraFiles.values)
-        items[index].text = edited
+        items[index].text = nextText
+        items[index].textFile = nextTextFile
+        items[index].textByteCount = nextTextByteCount
         items[index].extraFiles = [:]
         items[index].fingerprint = fp
         indexes[id] = nil
+        markItemDirty(id)
         scheduleSave()
         return .updated
     }
@@ -813,6 +921,7 @@ final class ClipboardStore: ObservableObject {
         let paths = Data(localURLs.map(\.path).joined(separator: "\0").utf8)
         items[index].fingerprint = Self.fingerprint([Data("files".utf8), paths])
         indexes[items[index].id] = nil
+        markItemDirty(items[index].id)
         scheduleSave()
     }
 
@@ -823,7 +932,7 @@ final class ClipboardStore: ObservableObject {
                   item.isProtected,
                   let trigger = item.snippetTrigger,
                   !trigger.isEmpty,
-                  let text = item.text,
+                  let text = fullText(for: item),
                   !text.isEmpty else {
                 return nil
             }
@@ -851,6 +960,7 @@ final class ClipboardStore: ObservableObject {
                 if items[index].snippetTrigger != nil {
                     items[index].snippetTrigger = nil
                     indexes[id] = nil
+                    markItemDirty(id)
                     scheduleSave()
                 }
                 return .success(nil)
@@ -866,6 +976,7 @@ final class ClipboardStore: ObservableObject {
             }
             if changed {
                 indexes[id] = nil
+                markItemDirty(id)
                 scheduleSave()
             }
             return .success(validated)
@@ -878,6 +989,7 @@ final class ClipboardStore: ObservableObject {
         if !items[i].pinned && items[i].groupID == nil {
             items[i].manualOrder = nil
         }
+        markItemDirty(id)
         scheduleSave()
     }
 
@@ -891,6 +1003,7 @@ final class ClipboardStore: ObservableObject {
         let finalName = uniqueGroupName(String(cleaned.prefix(32)))
         let group = ClipboardGroup(id: UUID(), name: finalName)
         groups.append(group)
+        markGroupsDirty()
         scheduleSave()
         return group
     }
@@ -914,6 +1027,7 @@ final class ClipboardStore: ObservableObject {
         for item in items where item.groupID == id {
             indexes[item.id] = nil
         }
+        markGroupsDirty()
         scheduleSave()
     }
 
@@ -932,6 +1046,7 @@ final class ClipboardStore: ObservableObject {
                 updated[i].manualOrder = groupID != nil ? nextOrder : (updated[i].pinned ? updated[i].manualOrder : nil)
                 nextOrder -= 1
                 indexes[updated[i].id] = nil
+                markItemDirty(updated[i].id)
                 changed = true
             }
         }
@@ -944,11 +1059,13 @@ final class ClipboardStore: ObservableObject {
     func deleteGroup(_ id: UUID, deleteItems: Bool = false) {
         guard let index = groups.firstIndex(where: { $0.id == id }) else { return }
         let removedGroup = groups.remove(at: index)
+        markGroupsDirty()
         if deleteItems {
             let groupItems = items.filter { $0.groupID == id }
             recordUndo(items: groupItems, deletedGroup: removedGroup, deletedGroupIndex: index)
             for item in groupItems {
                 indexes[item.id] = nil
+                markItemDeleted(item.id)
                 removeFiles(of: item)
             }
             items.removeAll { $0.groupID == id }
@@ -958,6 +1075,7 @@ final class ClipboardStore: ObservableObject {
                 updated[i].groupID = nil
                 if !updated[i].pinned { updated[i].manualOrder = nil }
                 indexes[updated[i].id] = nil
+                markItemDirty(updated[i].id)
             }
             items = updated
             recordUndo(items: [], deletedGroup: removedGroup, deletedGroupIndex: index)
@@ -988,6 +1106,7 @@ final class ClipboardStore: ObservableObject {
         for i in updated.indices {
             if let ord = orderMap[updated[i].id] {
                 updated[i].manualOrder = ord
+                markItemDirty(updated[i].id)
             }
         }
         items = updated
@@ -1009,6 +1128,7 @@ final class ClipboardStore: ObservableObject {
         items.removeAll { idSet.contains($0.id) }
         for item in removed {
             indexes[item.id] = nil
+            markItemDeleted(item.id)
             removeFiles(of: item)
         }
         scheduleSave()
@@ -1019,7 +1139,10 @@ final class ClipboardStore: ObservableObject {
         let removed = items.filter { !$0.isProtected }
         guard !removed.isEmpty else { return }
         recordUndo(items: removed)
-        for item in removed { removeFiles(of: item) }
+        for item in removed {
+            markItemDeleted(item.id)
+            removeFiles(of: item)
+        }
         items.removeAll { !$0.isProtected }
         indexes = indexes.filter { id, _ in items.contains { $0.id == id } }
         scheduleSave()
@@ -1039,6 +1162,7 @@ final class ClipboardStore: ObservableObject {
         if let group = entry.deletedGroup, !groups.contains(where: { $0.id == group.id }) {
             let idx = min(entry.deletedGroupIndex ?? groups.count, groups.count)
             groups.insert(group, at: idx)
+            markGroupsDirty()
             restoredSomething = max(restoredSomething, 1)
         }
 
@@ -1046,12 +1170,30 @@ final class ClipboardStore: ObservableObject {
         var restoredCount = 0
         for record in entry.records where !existingIDs.contains(record.item.id) {
             var item = record.item
+            if let textFile = item.textFile {
+                guard let textData = record.textData,
+                      let full = String(data: textData, encoding: .utf8) else {
+                    Log.clipboard.error("撤销恢复剪贴板大文本失败：缺少正文快照")
+                    continue
+                }
+                do {
+                    try Self.writeTextBlob(full, name: textFile, in: blobDirectory)
+                    textCache.setObject(full as NSString, forKey: textFile as NSString, cost: textData.count)
+                } catch {
+                    Log.clipboard.error("撤销恢复剪贴板大文本失败：\(error.localizedDescription, privacy: .public)")
+                    continue
+                }
+            }
             if let imageFile = item.imageFile, let imageData = record.imageData {
                 do {
                     try createPrivateDirectory(blobDirectory)
                     try imageData.write(to: blobDirectory.appendingPathComponent(imageFile), options: .atomic)
                 } catch {
                     Log.clipboard.error("撤销恢复剪贴板图片失败：\(error.localizedDescription, privacy: .public)")
+                    if let textFile = item.textFile {
+                        try? FileManager.default.removeItem(at: blobDirectory.appendingPathComponent(textFile))
+                        textCache.removeObject(forKey: textFile as NSString)
+                    }
                     continue
                 }
             }
@@ -1068,6 +1210,7 @@ final class ClipboardStore: ObservableObject {
                 }
             }
             items.append(item)
+            markItemDirty(item.id)
             restoredCount += 1
         }
         if restoredCount > 0 || restoredSomething > 0 {
@@ -1082,9 +1225,16 @@ final class ClipboardStore: ObservableObject {
         var records: [UndoRecord] = []
         records.reserveCapacity(removed.count)
         for item in removed {
+            var textData: Data?
             var imageData: Data?
             var extras: [String: Data] = [:]
             var bytes = 256 + (item.text?.utf8.count ?? 0)
+            if let textFile = item.textFile,
+               let data = try? Data(contentsOf: blobDirectory.appendingPathComponent(textFile)),
+               totalBytes + bytes + data.count <= Self.maxUndoBytes {
+                textData = data
+                bytes += data.count
+            }
             if let url = imageURL(for: item),
                let data = try? Data(contentsOf: url),
                totalBytes + bytes + data.count <= Self.maxUndoBytes {
@@ -1099,7 +1249,7 @@ final class ClipboardStore: ObservableObject {
                 }
             }
             totalBytes += bytes
-            records.append(UndoRecord(item: item, imageData: imageData, extraData: extras, byteSize: bytes))
+            records.append(UndoRecord(item: item, textData: textData, imageData: imageData, extraData: extras, byteSize: bytes))
         }
         undoStack.append(UndoEntry(
             records: records,
@@ -1145,6 +1295,7 @@ final class ClipboardStore: ObservableObject {
         for item in items where removing.contains(item.id) {
             removeFiles(of: item)
             indexes[item.id] = nil
+            markItemDeleted(item.id)
         }
         items.removeAll { removing.contains($0.id) }
         scheduleSave()
@@ -1155,6 +1306,10 @@ final class ClipboardStore: ObservableObject {
         failedImages.remove(item.id)
         var files = Array(item.extraFiles.values)
         if let image = item.imageFile { files.append(image) }
+        if let textFile = item.textFile {
+            files.append(textFile)
+            textCache.removeObject(forKey: textFile as NSString)
+        }
         var removedURLs: [URL] = []
         for file in files {
             let url = blobDirectory.appendingPathComponent(file)
@@ -1170,12 +1325,14 @@ final class ClipboardStore: ObservableObject {
     func reloadFromDisk() {
         saveScheduled = false
         saveQueue.sync {}
+        clearDirtyTracking()
         undoExpiryWork?.cancel()
         undoExpiryWork = nil
         undoStack.removeAll()
         canUndo = false
         indexes.removeAll()
         sourceIndexes.removeAll()
+        textCache.removeAllObjects()
         failedArchives.removeAll()
         failedImages.removeAll()
         replacedFiles.removeAll()
@@ -1187,24 +1344,105 @@ final class ClipboardStore: ObservableObject {
     }
 
     private func load() {
+        let fm = FileManager.default
+        let hasLegacyJSON = fm.fileExists(atPath: historyFile.path)
+        let hasSQLite = fm.fileExists(atPath: sqliteFile.path)
+
+        if hasLegacyJSON && !hasSQLite {
+            loadAndMigrateLegacyJSON()
+            return
+        }
+
+        guard hasSQLite else {
+            // 兼容仅有 groups.json 的旧目录。
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            if let groupData = try? Data(contentsOf: groupsFile),
+               let decodedGroups = try? decoder.decode([ClipboardGroup].self, from: groupData) {
+                groups = decodedGroups
+                if !decodedGroups.isEmpty { markGroupsDirty() }
+            }
+            return
+        }
+
+        do {
+            let loaded = try ClipboardSQLiteStore.loadAll(at: sqliteFile)
+            groups = loaded.groups
+            items = loaded.items
+            clearDirtyTracking()
+            removeUnreferencedFiles()
+        } catch {
+            // 读不了的 SQLite 文件改名留着，不要被下次保存覆盖；数据文件也先不删。
+            Log.clipboard.error("读取剪贴板数据库失败：\(error.localizedDescription, privacy: .public)")
+            moveCorruptSQLiteAside()
+        }
+    }
+
+    private func loadAndMigrateLegacyJSON() {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
 
+        var decodedGroups: [ClipboardGroup] = []
         if let groupData = try? Data(contentsOf: groupsFile),
-           let decodedGroups = try? decoder.decode([ClipboardGroup].self, from: groupData) {
-            groups = decodedGroups
+           let parsedGroups = try? decoder.decode([ClipboardGroup].self, from: groupData) {
+            decodedGroups = parsedGroups
         }
 
         guard let data = try? Data(contentsOf: historyFile) else { return }
+        var decodedItems: [ClipboardItem]
         do {
-            items = try decoder.decode([ClipboardItem].self, from: data)
-            removeUnreferencedFiles()
+            decodedItems = try decoder.decode([ClipboardItem].self, from: data)
         } catch {
             // 读不了的历史文件改名留着，不要被下次保存覆盖；数据文件也先不删。
             Log.clipboard.error("读取剪贴板历史失败：\(error.localizedDescription, privacy: .public)")
             let stamp = UUID().uuidString
             let aside = directory.appendingPathComponent("history-unreadable-\(stamp).json")
             try? FileManager.default.moveItem(at: historyFile, to: aside)
+            groups = decodedGroups
+            return
+        }
+
+        // 迁移旧版 JSON 中的 >4 KB 长文本到 `blobs/<id>.txt`。
+        for i in decodedItems.indices {
+            if decodedItems[i].kind == .text,
+               decodedItems[i].textFile == nil,
+               let full = decodedItems[i].text,
+               full.utf8.count > Self.largeTextOffloadThresholdBytes {
+                let name = decodedItems[i].id.uuidString + ".txt"
+                do {
+                    try Self.writeTextBlob(full, name: name, in: blobDirectory)
+                    decodedItems[i].text = String(full.prefix(Self.largeTextPreviewCharacters))
+                    decodedItems[i].textFile = name
+                    decodedItems[i].textByteCount = full.utf8.count
+                } catch {
+                    Log.clipboard.error("迁移剪贴板大文本失败：\(error.localizedDescription, privacy: .public)")
+                }
+            }
+        }
+
+        groups = decodedGroups
+        items = decodedItems
+        do {
+            let sorted = decodedItems.sorted { $0.lastUsed > $1.lastUsed }
+            try ClipboardSQLiteStore.replaceAll(items: sorted, groups: decodedGroups, at: sqliteFile)
+            clearDirtyTracking()
+            try? FileManager.default.removeItem(at: historyFile)
+            try? FileManager.default.removeItem(at: groupsFile)
+        } catch {
+            Log.clipboard.error("迁移剪贴板历史到 SQLite 失败：\(error.localizedDescription, privacy: .public)")
+            for item in decodedItems { markItemDirty(item.id) }
+            if !decodedGroups.isEmpty { markGroupsDirty() }
+        }
+        removeUnreferencedFiles()
+    }
+
+    private func moveCorruptSQLiteAside() {
+        let fm = FileManager.default
+        let stamp = UUID().uuidString
+        for companion in ClipboardSQLiteStore.companionFiles(in: directory) where fm.fileExists(atPath: companion.path) {
+            let suffix = companion.lastPathComponent.replacingOccurrences(of: "history.", with: "")
+            let aside = directory.appendingPathComponent("history-unreadable-\(stamp).\(suffix)")
+            try? fm.moveItem(at: companion, to: aside)
         }
     }
 
@@ -1212,12 +1450,15 @@ final class ClipboardStore: ObservableObject {
     private func removeUnreferencedFiles() {
         // 旧清单无法解析时，不知道哪些附件仍被它引用。兼容已经留存的 unreadable 清单。
         guard let manifests = try? FileManager.default.contentsOfDirectory(atPath: directory.path),
-              !manifests.contains(where: { $0.hasPrefix("history-unreadable-") && $0.hasSuffix(".json") }),
+              !manifests.contains(where: {
+                  $0.hasPrefix("history-unreadable-") && ($0.hasSuffix(".json") || $0.hasSuffix(".sqlite"))
+              }),
               let files = try? FileManager.default.contentsOfDirectory(atPath: blobDirectory.path) else { return }
         var referenced = Set<String>()
         for item in items {
             referenced.formUnion(item.extraFiles.values)
             if let image = item.imageFile { referenced.insert(image) }
+            if let textFile = item.textFile { referenced.insert(textFile) }
         }
         for file in files where !referenced.contains(file) {
             try? FileManager.default.removeItem(at: blobDirectory.appendingPathComponent(file))
@@ -1241,28 +1482,35 @@ final class ClipboardStore: ObservableObject {
     }
 
     private func enqueueSave(sync: Bool) {
-        // ISO 8601 清单保留到秒。同秒复制或再次使用的条目按实际先后落盘。
-        let snapshot = items.sorted { $0.lastUsed > $1.lastUsed }
-        let groupsSnapshot = groups
+        let upsertIDs = dirtyItemIDs
+        let removeIDs = deletedItemIDs
+        let writeGroups = groupsDirty
         let readingTIFFs = Set(pendingReads.keys.map { $0.uuidString + ".tiff" })
         let removable = replacedFiles.subtracting(readingTIFFs)
+
+        let hasWork = !upsertIDs.isEmpty || !removeIDs.isEmpty || writeGroups || !removable.isEmpty
+        guard hasWork else { return }
+
+        let upserts = items.filter { upsertIDs.contains($0.id) }
+        let deletes = Array(removeIDs)
+        let groupsSnapshot: [ClipboardGroup]? = writeGroups ? groups : nil
+
+        dirtyItemIDs.removeAll()
+        deletedItemIDs.removeAll()
+        groupsDirty = false
         replacedFiles.subtract(removable)
-        let dir = directory
-        let file = historyFile
-        let gFile = groupsFile
+
+        let dbURL = sqliteFile
         let blobs = blobDirectory
         let writeBlock: @Sendable () -> Bool = {
             do {
-                try Self.createPrivateDirectory(dir)
-                let encoder = JSONEncoder()
-                encoder.dateEncodingStrategy = .iso8601
-                let data = try encoder.encode(snapshot)
-                try data.write(to: file, options: .atomic)
-                if groupsSnapshot.isEmpty {
-                    try? FileManager.default.removeItem(at: gFile)
-                } else {
-                    let groupData = try encoder.encode(groupsSnapshot)
-                    try groupData.write(to: gFile, options: .atomic)
+                if !upserts.isEmpty || !deletes.isEmpty || groupsSnapshot != nil {
+                    try ClipboardSQLiteStore.applyChanges(
+                        upserts: upserts,
+                        deletes: deletes,
+                        groups: groupsSnapshot,
+                        at: dbURL
+                    )
                 }
                 for name in removable {
                     try? FileManager.default.removeItem(at: blobs.appendingPathComponent(name))
@@ -1275,15 +1523,44 @@ final class ClipboardStore: ObservableObject {
         }
         if sync {
             let ok = saveQueue.sync(execute: writeBlock)
-            if !ok && !removable.isEmpty { replacedFiles.formUnion(removable) }
+            if !ok {
+                restoreDirty(upsertIDs: upsertIDs, removeIDs: removeIDs, writeGroups: writeGroups, removable: removable)
+            }
         } else {
             saveQueue.async { [weak self] in
                 let ok = writeBlock()
-                if !ok && !removable.isEmpty {
-                    Task { @MainActor [weak self] in self?.replacedFiles.formUnion(removable) }
+                if !ok {
+                    Task { @MainActor [weak self] in
+                        self?.restoreDirty(upsertIDs: upsertIDs, removeIDs: removeIDs, writeGroups: writeGroups, removable: removable)
+                    }
                 }
             }
         }
+    }
+
+    private func restoreDirty(
+        upsertIDs: Set<UUID>,
+        removeIDs: Set<UUID>,
+        writeGroups: Bool,
+        removable: Set<String>
+    ) {
+        let liveIDs = Set(items.map(\.id))
+        for id in upsertIDs where !deletedItemIDs.contains(id) && liveIDs.contains(id) {
+            dirtyItemIDs.insert(id)
+        }
+        for id in removeIDs where !dirtyItemIDs.contains(id) && !liveIDs.contains(id) {
+            deletedItemIDs.insert(id)
+        }
+        if writeGroups { groupsDirty = true }
+        if !removable.isEmpty { replacedFiles.formUnion(removable) }
+    }
+
+    private nonisolated static func writeTextBlob(_ text: String, name: String, in blobDirectory: URL) throws {
+        try createPrivateDirectory(blobDirectory)
+        let url = blobDirectory.appendingPathComponent(name)
+        let data = Data(text.utf8)
+        try data.write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
     /// 目录只允许当前用户读写。

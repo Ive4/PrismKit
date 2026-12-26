@@ -95,9 +95,7 @@ struct InputSourceSettingsView: View {
                                 inputSwitcher.clearRemembered()
                                 ui.show(L("已清除各应用的输入法记忆"))
                             }
-                            .nativeButtonHover()
-                            .controlSize(.regular)
-                            .frame(minHeight: 28)
+                            .buttonStyle(.prism(.secondary, size: .small))
                         }
                     }
                 }
@@ -119,9 +117,7 @@ struct InputSourceSettingsView: View {
                     Button(L("添加")) {
                         chooseAppForInputRule()
                     }
-                    .nativeButtonHover()
-                    .controlSize(.regular)
-                    .frame(minHeight: 28)
+                    .buttonStyle(.prism(.secondary, size: .small))
                     .disabled(inputSwitcher.availableSources.isEmpty)
                 }
 

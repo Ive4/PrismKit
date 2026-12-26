@@ -11,7 +11,24 @@ struct CaptureClipboard {
 
     init(pasteboard: NSPasteboard) {
         self.pasteboard = pasteboard
-        self.tracker = Tracker(pasteboard: pasteboard)
+        self.tracker = Tracker(
+            pasteboard: pasteboard,
+            monitorsChanges: pasteboard === NSPasteboard.general,
+            lifecycleMonitor: nil
+        )
+    }
+
+    init(
+        pasteboard: NSPasteboard,
+        monitorsChanges: Bool,
+        lifecycleMonitor: SystemLifecycleMonitor? = nil
+    ) {
+        self.pasteboard = pasteboard
+        self.tracker = Tracker(
+            pasteboard: pasteboard,
+            monitorsChanges: monitorsChanges,
+            lifecycleMonitor: lifecycleMonitor
+        )
     }
 
     func copy(_ png: Data) -> Bool {
@@ -21,6 +38,20 @@ struct CaptureClipboard {
         guard pasteboard.writeObjects([item]) else { return false }
         tracker.markCopied(changeCount)
         return true
+    }
+
+    /// 告知截图剪贴板跟踪器当前是否有外部轮询（例如 `ClipboardWatcher`）接管 `NSPasteboard.general`。
+    /// 外部轮询激活时不再启动冗余的 10 秒兜底定时器。
+    func setExternalPasteboardPollingActive(_ active: Bool) {
+        tracker.setExternalPasteboardPollingActive(active)
+    }
+
+    var isExternalPasteboardPollingActive: Bool {
+        tracker.isExternalPasteboardPollingActive
+    }
+
+    var isFallbackTimerActive: Bool {
+        tracker.isFallbackTimerActive
     }
 
     /// 供主线程调用（例如剪贴板监听或应用切换时）同步最新变化计数。
@@ -34,47 +65,123 @@ struct CaptureClipboard {
 
     private final class Tracker: @unchecked Sendable {
         let pasteboard: NSPasteboard
+        let monitorsChanges: Bool
+        let lifecycleMonitor: SystemLifecycleMonitor?
         let copiedChangeCount = Locked<Int?>(nil)
+        private let externalPollingActive = Locked<Bool>(false)
         private var timer: Timer?
-        private var observers: [NSObjectProtocol] = []
-        private var distributedObservers: [NSObjectProtocol] = []
+        private var lifecycleToken: UUID?
         private var asleep = false
         private var screenAsleep = false
         private var screenLocked = false
         private var sessionInactive = false
         private var paused: Bool { asleep || screenAsleep || screenLocked || sessionInactive }
 
-        init(pasteboard: NSPasteboard) {
+        init(pasteboard: NSPasteboard, monitorsChanges: Bool, lifecycleMonitor: SystemLifecycleMonitor?) {
             self.pasteboard = pasteboard
+            self.monitorsChanges = monitorsChanges
+            self.lifecycleMonitor = lifecycleMonitor
         }
 
         deinit {
-            timer?.invalidate()
-            observers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
-            distributedObservers.forEach { DistributedNotificationCenter.default().removeObserver($0) }
+            let activeTimer = timer
+            let token = lifecycleToken
+            let injected = lifecycleMonitor
+            if Thread.isMainThread {
+                activeTimer?.invalidate()
+                if let token {
+                    MainActor.assumeIsolated {
+                        (injected ?? SystemLifecycleMonitor.shared).removeObserver(token)
+                    }
+                }
+            } else {
+                if let activeTimer {
+                    DispatchQueue.main.async { activeTimer.invalidate() }
+                }
+                if let token {
+                    if let injected {
+                        injected.removeObserver(token)
+                    } else {
+                        DispatchQueue.main.async {
+                            MainActor.assumeIsolated {
+                                SystemLifecycleMonitor.shared.removeObserver(token)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        var isExternalPasteboardPollingActive: Bool {
+            externalPollingActive.get()
+        }
+
+        var isFallbackTimerActive: Bool {
+            timer != nil
+        }
+
+        func setExternalPasteboardPollingActive(_ active: Bool) {
+            externalPollingActive.set(active)
+            let apply = { [weak self] in
+                guard let self else { return }
+                if active {
+                    self.timer?.invalidate()
+                    self.timer = nil
+                } else {
+                    self.scheduleTimer()
+                }
+            }
+            if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
         }
 
         func markCopied(_ changeCount: Int) {
             copiedChangeCount.set(changeCount)
-            guard pasteboard === NSPasteboard.general else { return }
-            let startTimer = { [weak self] in
-                guard let self else { return }
+            guard monitorsChanges else { return }
+            let start = { [weak self] in
+                guard let self, self.copiedChangeCount.get() != nil else { return }
                 self.installObservers()
                 self.scheduleTimer()
             }
-            if Thread.isMainThread { startTimer() } else { DispatchQueue.main.async(execute: startTimer) }
+            if Thread.isMainThread { start() } else { DispatchQueue.main.async(execute: start) }
         }
 
         private func scheduleTimer() {
-            guard Thread.isMainThread, !paused, copiedChangeCount.get() != nil else { return }
+            guard Thread.isMainThread,
+                  monitorsChanges,
+                  !externalPollingActive.get(),
+                  !paused,
+                  copiedChangeCount.get() != nil else { return }
             timer?.invalidate()
-            // 常规应用切换、⌘C 快捷键和 ClipboardWatcher 都会主动同步，这里仅作低频兜底，减少常驻唤醒。
+            // 仅在没有 ClipboardWatcher 等外部轮询接管时启 10s 低频兜底，减少常驻唤醒。
             let t = Timer(timeInterval: 10.0, repeats: true) { [weak self] _ in
                 self?.refreshIfNeeded()
             }
             t.tolerance = 3.0
             RunLoop.main.add(t, forMode: .default)
             timer = t
+        }
+
+        private func handleLifecycleEvent(_ event: SystemLifecycleMonitor.Event) {
+            switch event {
+            case .willSleep:
+                setLifecycleFlag { $0.asleep = true }
+            case .didWake:
+                setLifecycleFlag { $0.asleep = false }
+            case .screensDidSleep:
+                setLifecycleFlag { $0.screenAsleep = true }
+            case .screensDidWake:
+                setLifecycleFlag { $0.screenAsleep = false }
+            case .sessionDidResignActive:
+                setLifecycleFlag { $0.sessionInactive = true }
+            case .sessionDidBecomeActive:
+                setLifecycleFlag { $0.sessionInactive = false }
+            case .screenLocked:
+                setLifecycleFlag { $0.screenLocked = true }
+            case .screenUnlocked:
+                setLifecycleFlag { $0.screenLocked = false }
+            case .lowPowerModeChanged, .powerSourceChanged:
+                break
+            }
         }
 
         private func setLifecycleFlag(_ update: (Tracker) -> Void) {
@@ -92,44 +199,37 @@ struct CaptureClipboard {
         }
 
         private func installObservers() {
-            guard observers.isEmpty else { return }
-            let center = NSWorkspace.shared.notificationCenter
-            observers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.setLifecycleFlag { $0.asleep = true }
-            })
-            observers.append(center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.setLifecycleFlag { $0.asleep = false }
-            })
-            observers.append(center.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.setLifecycleFlag { $0.screenAsleep = true }
-            })
-            observers.append(center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.setLifecycleFlag { $0.screenAsleep = false }
-            })
-            observers.append(center.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.setLifecycleFlag { $0.sessionInactive = true }
-            })
-            observers.append(center.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.setLifecycleFlag { $0.sessionInactive = false }
-            })
-            let distributed = DistributedNotificationCenter.default()
-            distributedObservers.append(distributed.addObserver(
-                forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
-            ) { [weak self] _ in
-                self?.setLifecycleFlag { $0.screenLocked = true }
-            })
-            distributedObservers.append(distributed.addObserver(
-                forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main
-            ) { [weak self] _ in
-                self?.setLifecycleFlag { $0.screenLocked = false }
-            })
+            guard lifecycleToken == nil else { return }
+            let injected = lifecycleMonitor
+            MainActor.assumeIsolated {
+                let monitor = injected ?? SystemLifecycleMonitor.shared
+                lifecycleToken = monitor.addObserver { [weak self] event in
+                    self?.handleLifecycleEvent(event)
+                }
+                asleep = monitor.asleep
+                screenAsleep = monitor.screenAsleep
+                screenLocked = monitor.screenLocked
+                sessionInactive = monitor.sessionInactive
+            }
         }
 
         private func removeObservers() {
-            observers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
-            observers.removeAll()
-            distributedObservers.forEach { DistributedNotificationCenter.default().removeObserver($0) }
-            distributedObservers.removeAll()
+            if let token = lifecycleToken {
+                lifecycleToken = nil
+                if let injected = lifecycleMonitor {
+                    injected.removeObserver(token)
+                } else if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        SystemLifecycleMonitor.shared.removeObserver(token)
+                    }
+                } else {
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            SystemLifecycleMonitor.shared.removeObserver(token)
+                        }
+                    }
+                }
+            }
             asleep = false
             screenAsleep = false
             screenLocked = false

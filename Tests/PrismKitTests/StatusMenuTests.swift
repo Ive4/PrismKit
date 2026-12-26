@@ -384,4 +384,59 @@ struct StatusMenuTests {
         #expect(tip.contains("42%"))
         #expect(!tip.contains("\n"))
     }
+
+    @Test func releaseIdleMemoryAndWorkerFrameDropMainLayerRenderer() throws {
+        let suiteName = "PrismKit.StatusMenuTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            PerformanceMonitor.shared.stop()
+        }
+
+        let configStore = ConfigStore(defaults: defaults)
+        let state = AppState()
+        let statusMenu = StatusMenu(configStore: configStore, state: state, openSettings: { _ in })
+        #expect(statusMenu.hasMainLayerRenderer)
+
+        statusMenu.releaseIdleMemory()
+        #expect(!statusMenu.hasMainLayerRenderer)
+
+        // Worker 帧到达后也应释放主线程渲染器，仅保留 worker 侧 IOSurface 池。
+        let statusMenu2 = StatusMenu(configStore: configStore, state: state, openSettings: { _ in })
+        #expect(statusMenu2.hasMainLayerRenderer)
+
+        let perfConfig = configStore.config.performance
+        let scale = PerformanceMenuBarImage.backingScale()
+        let tint = statusMenu2.currentMenuBarTint
+        let needsAttention = !state.allGood
+        let renderer = PerformanceMenuBarLayerRenderer()
+        let brandCG = perfConfig.hideBrandIcon ? nil : BrandMark.menuBarCGImage(needsAttention: needsAttention)
+
+        //  tint 不匹配时不应提前丢弃主线程渲染器。
+        let wrongTint: PerformanceMenuBarImage.Tint = tint == .darkMenuBar ? .lightMenuBar : .darkMenuBar
+        if let wrongUpdate = renderer.renderIncremental(
+            snapshot: PerformanceSnapshot(cpu: 25),
+            configuration: perfConfig,
+            needsAttention: needsAttention,
+            tint: wrongTint,
+            scale: scale,
+            brandCG: brandCG,
+            emitStatic: true
+        ) {
+            statusMenu2.applyMenuBarFrame(PerformanceMonitor.MenuBarFrame(update: wrongUpdate))
+            #expect(statusMenu2.hasMainLayerRenderer)
+        }
+
+        let matchingUpdate = try #require(renderer.renderIncremental(
+            snapshot: PerformanceSnapshot(cpu: 25),
+            configuration: perfConfig,
+            needsAttention: needsAttention,
+            tint: tint,
+            scale: scale,
+            brandCG: brandCG,
+            emitStatic: true
+        ))
+        statusMenu2.applyMenuBarFrame(PerformanceMonitor.MenuBarFrame(update: matchingUpdate))
+        #expect(!statusMenu2.hasMainLayerRenderer)
+    }
 }

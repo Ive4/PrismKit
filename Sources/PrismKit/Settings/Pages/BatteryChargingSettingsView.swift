@@ -127,16 +127,15 @@ struct BatteryChargingSettingsView: View {
                                     applyChargeLimit(limit)
                                 } label: {
                                     Text("\(limit)%")
-                                        .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
-                                        .monospacedDigit()
-                                        .foregroundStyle(selected ? .white : .primary)
+                                        .font(PrismTypography.numbers(11.5, weight: selected ? .semibold : .medium))
+                                        .foregroundStyle(selected ? PrismColors.onActionPrimary : PrismColors.textPrimary)
                                         .padding(.horizontal, 9)
                                         .padding(.vertical, 4)
                                         .background(
-                                            Capsule().fill(
+                                            Capsule(style: .continuous).fill(
                                                 selected
-                                                    ? Color.accentColor
-                                                    : SettingsPalette(colorScheme).subSurfaceFill
+                                                    ? PrismColors.actionPrimary
+                                                    : PrismColors.fillSecondary
                                             )
                                         )
                                 }
@@ -204,9 +203,7 @@ struct BatteryChargingSettingsView: View {
                         Button(L("恢复模式")) {
                             manager.selectMode(config.previousNonTopUpMode, configStore: configStore)
                         }
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
+                        .buttonStyle(.prism(.secondary, size: .small))
                     }
                 }
 
@@ -320,9 +317,7 @@ struct BatteryChargingSettingsView: View {
                             Button(L("卸载恢复")) {
                                 manager.uninstallHelper(configStore: configStore) { _ in }
                             }
-                            .nativeButtonHover()
-                            .controlSize(.regular)
-                            .frame(minHeight: 28)
+                            .buttonStyle(.prism(.secondary, size: .small))
                             .disabled(manager.isAuthorizing)
                         }
                     }
@@ -339,9 +334,7 @@ struct BatteryChargingSettingsView: View {
                     Button(L("系统设置")) {
                         StatusTrioBatteryController.openBatterySystemSettings()
                     }
-                    .nativeButtonHover()
-                    .controlSize(.regular)
-                    .frame(minHeight: 28)
+                    .buttonStyle(.prism(.secondary, size: .small))
                 }
             }
         }

@@ -3,7 +3,7 @@
 import AppKit
 import SwiftUI
 
-// MARK: - 搜索面板调色板（参考 WinShun liquid 极简中性层次，适配 macOS 深浅色）
+// MARK: - 搜索面板调色板（Warm Graphite 暖石墨体系，适配 macOS 深浅色）
 
 struct FileSearchPalette {
     let isDark: Bool
@@ -13,87 +13,89 @@ struct FileSearchPalette {
     }
 
     var glassTintColor: NSColor? {
-        isDark ? NSColor.black.withAlphaComponent(0.24) : nil
+        isDark
+            ? NSColor.hex(0x171615, alpha: 0.32)
+            : NSColor.hex(0xF6F5F3, alpha: 0.22)
     }
 
     var fallbackSurfaceTint: Color {
-        isDark ? Color.black.opacity(0.10) : Color.white.opacity(0.22)
+        PrismColors.surfaceBase.opacity(isDark ? 0.72 : 0.76)
     }
 
     var rimTop: Color {
-        isDark ? Color.white.opacity(0.22) : Color.white.opacity(0.78)
+        PrismColors.borderStrong
     }
 
     var rimBottom: Color {
-        isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.10)
+        PrismColors.borderSubtle
     }
 
     var shadowAmbient: Color {
-        isDark ? Color.black.opacity(0.36) : Color.black.opacity(0.16)
+        isDark ? Color.black.opacity(0.42) : Color.black.opacity(0.14)
     }
 
     var shadowContact: Color {
-        isDark ? Color.black.opacity(0.20) : Color.black.opacity(0.06)
+        isDark ? Color.black.opacity(0.24) : Color.black.opacity(0.06)
     }
 
     var divider: Color {
-        isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.07)
+        PrismColors.borderSubtle
     }
 
     var sidebarFill: Color {
-        isDark ? Color.white.opacity(0.025) : Color.black.opacity(0.02)
+        PrismColors.surfaceCard.opacity(isDark ? 0.45 : 0.55)
     }
 
     var subSurfaceFill: Color {
-        isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.05)
+        PrismColors.fillSecondary
     }
 
     var previewWellFill: Color {
-        isDark ? Color.black.opacity(0.14) : Color.black.opacity(0.025)
+        PrismColors.surfaceCard.opacity(isDark ? 0.62 : 0.78)
     }
 
     var gripIdle: Color {
-        isDark ? Color.white.opacity(0.20) : Color.black.opacity(0.16)
+        PrismColors.borderStrong
     }
 
     var rowSelectedFill: Color {
-        isDark ? Color.white.opacity(0.115) : Color.black.opacity(0.075)
+        PrismColors.fillSecondary
     }
 
     var rowHoverFill: Color {
-        isDark ? Color.white.opacity(0.055) : Color.black.opacity(0.038)
+        PrismColors.surfaceCardHover
     }
 
     var pressedFill: Color {
-        isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.07)
+        PrismColors.fillSecondaryPressed
     }
 
     var chipRestFill: Color {
-        isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.065)
+        PrismColors.fillSecondary
     }
 
     var chipHoverFill: Color {
-        isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.055)
+        PrismColors.fillSecondaryHover
     }
 
     var rowActionFill: Color {
-        isDark ? Color.white.opacity(0.055) : Color.black.opacity(0.04)
+        PrismColors.fillSecondary
     }
 
     var rowActionHoverFill: Color {
-        isDark ? Color.white.opacity(0.17) : Color.black.opacity(0.135)
+        PrismColors.fillSecondaryHover
     }
 
     var rowActionPressedFill: Color {
-        isDark ? Color.white.opacity(0.23) : Color.black.opacity(0.19)
+        PrismColors.fillSecondaryPressed
     }
 
     var keyCapFill: Color {
-        isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.05)
+        PrismColors.fillSecondary
     }
 
     var keyCapBorder: Color {
-        isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.09)
+        PrismColors.borderStrong
     }
 }
 
@@ -110,7 +112,9 @@ private final class SearchGlassView: NSGlassEffectView {
 
     func syncAppearanceTint() {
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        tintColor = isDark ? NSColor.black.withAlphaComponent(0.24) : nil
+        tintColor = isDark
+            ? NSColor.hex(0x171615, alpha: 0.32)
+            : NSColor.hex(0xF6F5F3, alpha: 0.22)
     }
 }
 
@@ -150,6 +154,10 @@ struct FileSearchFloatingSurface: ViewModifier {
                     .background {
                         SearchGlassBackdrop(cornerRadius: cornerRadius)
                     }
+                    .overlay {
+                        shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                    }
                     .shadow(color: shadow ? palette.shadowAmbient : .clear, radius: 10, y: 4)
                     .shadow(color: shadow ? palette.shadowContact : .clear, radius: 2, y: 1)
             } else {
@@ -163,15 +171,8 @@ struct FileSearchFloatingSurface: ViewModifier {
                         .clipShape(shape)
                     }
                     .overlay {
-                        shape.strokeBorder(
-                            LinearGradient(
-                                colors: [palette.rimTop, palette.rimBottom],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 0.75
-                        )
-                        .allowsHitTesting(false)
+                        shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.75)
+                            .allowsHitTesting(false)
                     }
                     .shadow(color: shadow ? palette.shadowAmbient : .clear, radius: 10, y: 4)
                     .shadow(color: shadow ? palette.shadowContact : .clear, radius: 2, y: 1)
@@ -214,15 +215,9 @@ struct FileSearchSectionHeader: View {
         HStack(spacing: 8) {
             Text(title)
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(PrismColors.textTertiary)
             Rectangle()
-                .fill(
-                    LinearGradient(
-                        colors: [palette.divider, .clear],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                )
+                .fill(palette.divider)
                 .frame(height: 0.5)
         }
         .padding(.horizontal, 10)
@@ -236,10 +231,10 @@ struct FileSearchKeyCap: View {
 
     var body: some View {
         let palette = FileSearchPalette(colorScheme)
-        let shape = RoundedRectangle(cornerRadius: 4, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: PrismRadius.xs, style: .continuous)
         Text(verbatim: text)
             .font(.system(size: 10, weight: .medium, design: .rounded))
-            .foregroundStyle(.secondary)
+            .foregroundStyle(PrismColors.textSecondary)
             .padding(.horizontal, 5)
             .frame(minWidth: 18, minHeight: 17)
             .background(shape.fill(palette.keyCapFill))
@@ -256,7 +251,7 @@ struct FileSearchKeyHint: View {
             FileSearchKeyCap(text: key)
             Text(action)
                 .font(.system(size: 11))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(PrismColors.textSecondary)
         }
         .lineLimit(1)
         .fixedSize()
@@ -275,12 +270,12 @@ struct FileSearchBadgePill: View {
             .monospacedDigit()
             .lineLimit(1)
             .truncationMode(.middle)
-            .foregroundStyle(tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.secondary))
+            .foregroundStyle(tint ?? PrismColors.textSecondary)
             .padding(.horizontal, 5.5)
             .padding(.vertical, 1.5)
             .background(
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(tint.map { $0.opacity(palette.isDark ? 0.18 : 0.11) } ?? palette.subSurfaceFill)
+                RoundedRectangle(cornerRadius: PrismRadius.xs, style: .continuous)
+                    .fill(tint.map { $0.opacity(palette.isDark ? 0.18 : 0.12) } ?? palette.subSurfaceFill)
             )
     }
 }
@@ -295,14 +290,16 @@ struct FileSearchActionChipStyle: ButtonStyle {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         HoverReader { hovering in
             let fill: Color = if destructive {
-                Color.red.opacity(configuration.isPressed ? 1.0 : hovering ? 0.95 : 0.85)
+                configuration.isPressed
+                    ? PrismColors.actionDestructivePressed
+                    : (hovering ? PrismColors.actionDestructiveHover : PrismColors.actionDestructive)
             } else {
                 configuration.isPressed ? palette.rowActionPressedFill : (hovering ? palette.rowActionHoverFill : palette.rowActionFill)
             }
-            let foreground: AnyShapeStyle = if destructive {
-                AnyShapeStyle(Color.white)
+            let foreground: Color = if destructive {
+                .white
             } else {
-                (hovering || configuration.isPressed) ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary)
+                (hovering || configuration.isPressed) ? PrismColors.textPrimary : PrismColors.textSecondary
             }
             configuration.label
                 .foregroundStyle(foreground)
@@ -313,7 +310,7 @@ struct FileSearchActionChipStyle: ButtonStyle {
 }
 
 extension ButtonStyle where Self == FileSearchActionChipStyle {
-    static func searchActionChip(cornerRadius: CGFloat = 6, destructive: Bool = false) -> Self {
+    static func searchActionChip(cornerRadius: CGFloat = PrismRadius.sm, destructive: Bool = false) -> Self {
         FileSearchActionChipStyle(cornerRadius: cornerRadius, destructive: destructive)
     }
 }
@@ -328,7 +325,7 @@ struct FileSearchGhostButtonStyle: ButtonStyle {
         HoverReader { hovering in
             let fill: Color = configuration.isPressed ? palette.pressedFill : (hovering ? palette.rowHoverFill : .clear)
             configuration.label
-                .foregroundStyle((hovering || configuration.isPressed) ? .primary : .secondary)
+                .foregroundStyle((hovering || configuration.isPressed) ? PrismColors.textPrimary : PrismColors.textSecondary)
                 .background(shape.fill(fill))
                 .contentShape(shape)
         }
@@ -336,7 +333,7 @@ struct FileSearchGhostButtonStyle: ButtonStyle {
 }
 
 extension ButtonStyle where Self == FileSearchGhostButtonStyle {
-    static func searchGhostButton(cornerRadius: CGFloat = 6) -> Self {
+    static func searchGhostButton(cornerRadius: CGFloat = PrismRadius.sm) -> Self {
         FileSearchGhostButtonStyle(cornerRadius: cornerRadius)
     }
 }
@@ -347,16 +344,18 @@ struct FileSearchToolButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         let palette = FileSearchPalette(colorScheme)
-        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous)
         HoverReader { hovering in
             let fill: Color = if active {
-                Color.accentColor.opacity(configuration.isPressed ? 0.85 : 1.0)
+                configuration.isPressed
+                    ? PrismColors.actionPrimaryPressed
+                    : (hovering ? PrismColors.actionPrimaryHover : PrismColors.actionPrimary)
             } else {
                 configuration.isPressed ? palette.pressedFill : (hovering ? palette.rowHoverFill : .clear)
             }
-            let foreground: AnyShapeStyle = active
-                ? AnyShapeStyle(Color.white)
-                : ((hovering || configuration.isPressed) ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+            let foreground: Color = active
+                ? PrismColors.onActionPrimary
+                : ((hovering || configuration.isPressed) ? PrismColors.textPrimary : PrismColors.textSecondary)
             configuration.label
                 .foregroundStyle(foreground)
                 .background(shape.fill(fill))

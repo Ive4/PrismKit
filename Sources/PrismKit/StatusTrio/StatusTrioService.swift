@@ -156,23 +156,39 @@ final class StatusTrioService: ObservableObject {
         scheduleRefreshTimer()
     }
 
+    nonisolated static func refreshCadence(popoverVisible: Bool) -> (interval: TimeInterval, tolerance: TimeInterval) {
+        popoverVisible ? (4.0, 0.5) : (60.0, 15.0)
+    }
+
+    private func refreshBackgroundTick() {
+        guard enabled, !paused else { return }
+        networkController.refresh()
+        if ChargingManager.isInstantiated {
+            chargingState = ChargingManager.shared.statusTrioVisualState
+        }
+    }
+
     private func scheduleRefreshTimer() {
         guard enabled && !paused else {
             stopRefreshTimer()
             return
         }
-        let desired: TimeInterval = popoverVisible ? 4.0 : 20.0
-        guard refreshTimer == nil || refreshTimerInterval != desired else { return }
+        let cadence = Self.refreshCadence(popoverVisible: popoverVisible)
+        guard refreshTimer == nil || refreshTimerInterval != cadence.interval else { return }
         stopRefreshTimer()
-        refreshTimerInterval = desired
-        let timer = Timer(timeInterval: desired, repeats: true) { [weak self] _ in
+        refreshTimerInterval = cadence.interval
+        let timer = Timer(timeInterval: cadence.interval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.enabled, !self.paused else { return }
-                self.refreshAll(includeBluetooth: self.popoverVisible)
+                if self.popoverVisible {
+                    self.refreshAll(includeBluetooth: true)
+                } else {
+                    self.refreshBackgroundTick()
+                }
             }
         }
-        timer.tolerance = popoverVisible ? 0.5 : 4.0
-        RunLoop.main.add(timer, forMode: .common)
+        timer.tolerance = cadence.tolerance
+        RunLoop.main.add(timer, forMode: popoverVisible ? .common : .default)
         refreshTimer = timer
     }
 

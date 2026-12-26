@@ -53,19 +53,17 @@ struct ArchiveWorkbenchView: View {
             HStack(spacing: 0) {
                 sidebarRail(palette: palette)
                     .frame(width: PrismLayout.sidebarWidth)
-                    .background {
-                        VisualEffect(material: .sidebar).ignoresSafeArea()
-                    }
+                    .background(PrismColors.surfaceCard.ignoresSafeArea())
                     .overlay(alignment: .trailing) {
                         Rectangle()
-                            .fill(palette.sidebarSeparator)
-                            .frame(width: 0.5)
+                            .fill(PrismColors.borderSubtle)
+                            .frame(width: 1)
                             .ignoresSafeArea()
                     }
 
                 mainWorkspace(palette: palette)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(palette.canvasBackground.ignoresSafeArea())
+                    .background(PrismColors.surfaceBase.ignoresSafeArea())
             }
 
             if let err = controller.saveErrorMessage {
@@ -113,34 +111,29 @@ struct ArchiveWorkbenchView: View {
         }
     }
 
-    // MARK: - Left Translucent Sidebar Rail
+    // MARK: - Left Sidebar Rail
 
     private func sidebarRail(palette: SettingsPalette) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             // 避让透明标题栏红绿灯区域，并与右侧顶栏基线对齐
-            Color.clear.frame(height: 34)
+            Color.clear.frame(height: PrismLayout.trafficLightClearance)
 
-            HStack(spacing: 8) {
-                IconBadge(symbol: "doc.zipper", tint: .indigo, size: PrismLayout.sidebarHeaderIconSize)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(L("压缩工作台"))
-                        .font(.system(size: 13.5, weight: .semibold))
-                    engineStatusSubtitle
-                }
+            HStack(spacing: PrismSpacing.xSmall) {
+                PrismBrandMark(title: L("压缩工作台"), subtitle: engineStatusText)
                 Spacer(minLength: 4)
                 Button {
                     controller.openNewDraftTab()
                     uiState.segment = .files
                 } label: {
                     Image(systemName: "plus")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .frame(width: 30, height: 30)
+                        .font(.system(size: 12.5, weight: .semibold))
                 }
-                .buttonStyle(HoverIconStyle(size: .toolbar))
+                .buttonStyle(.prism(.quiet, size: .small, width: .square))
                 .help(L("新建压缩任务 (⌘N)"))
+                .accessibilityLabel(L("新建压缩任务 (⌘N)"))
             }
             .padding(.horizontal, 14)
-            .padding(.bottom, 12)
+            .padding(.bottom, 14)
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 14) {
@@ -160,27 +153,17 @@ struct ArchiveWorkbenchView: View {
         }
     }
 
-    @ViewBuilder
-    private var engineStatusSubtitle: some View {
+    private var engineStatusText: String {
         if controller.isInstallingEngine {
-            Text(String(format: L("安装中 %ld%%"), Int(controller.engineInstallProgress * 100)))
-                .font(.system(size: 11))
-                .foregroundStyle(.blue)
-                .monospacedDigit()
+            return String(format: L("安装中 %ld%%"), Int(controller.engineInstallProgress * 100))
         } else if controller.isProbingEngine {
-            Text(L("正在检测 7zz…"))
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
+            return L("正在检测 7zz…")
         } else {
             switch controller.engineAvailability {
             case .available(_, let version, _):
-                Text("7-Zip \(version)")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                return "7-Zip \(version)"
             case .notFound:
-                Text(L("待安装 7zz 引擎"))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.orange)
+                return L("待安装 7zz 引擎")
             }
         }
     }
@@ -332,8 +315,8 @@ struct ArchiveWorkbenchView: View {
 
     private func sidebarSectionLabel(_ title: String) -> some View {
         Text(title)
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(.secondary)
+            .font(PrismTypography.metadataEmphasis)
+            .foregroundStyle(PrismColors.textTertiary)
             .padding(.horizontal, 8)
             .padding(.bottom, 2)
     }
@@ -394,65 +377,62 @@ struct ArchiveWorkbenchView: View {
     }
 
     private func sidebarTaskPod(palette: SettingsPalette) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
         return VStack(alignment: .leading, spacing: 6) {
             if controller.isInstallingEngine {
                 HStack {
                     Text(L("正在安装 7zz…"))
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(PrismTypography.metadataEmphasis)
+                        .foregroundStyle(PrismColors.textPrimary)
                     Spacer()
                     Text("\(Int(controller.engineInstallProgress * 100))%")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.blue)
-                        .monospacedDigit()
+                        .font(PrismTypography.numbers(11.5, weight: .semibold))
+                        .foregroundStyle(PrismColors.statusInfoText)
                 }
                 ProgressView(value: controller.engineInstallProgress)
-                    .tint(.blue)
+                    .tint(PrismColors.actionPrimary)
             } else if case .notFound = controller.engineAvailability, !controller.isProbingEngine {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 12))
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(PrismColors.statusCheckText)
                     Text(L("未检测到 7zz 引擎"))
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(PrismTypography.metadataEmphasis)
+                        .foregroundStyle(PrismColors.textPrimary)
                 }
                 Text(controller.engineInstallError ?? L("需要官方 7zz 才能浏览和创建压缩包。"))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .font(PrismTypography.metadata)
+                    .foregroundStyle(PrismColors.textSecondary)
                     .lineLimit(2)
                 Button(L("安装 7zz")) {
                     Task { await controller.installOfficialEngine() }
                 }
-                .buttonStyle(.borderedProminent)
-                .nativeButtonHover()
-                .controlSize(.small)
+                .buttonStyle(.prism(.primary, size: .small))
             } else if let running = controller.tasks.first(where: { $0.status == .running }) {
                 HStack {
                     Text("\(running.kind.title) · \(running.title)")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(PrismTypography.metadataEmphasis)
+                        .foregroundStyle(PrismColors.textPrimary)
                         .lineLimit(1)
                     Spacer()
                     Text("\(Int(running.progress * 100))%")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.blue)
-                        .monospacedDigit()
+                        .font(PrismTypography.numbers(11.5, weight: .semibold))
+                        .foregroundStyle(PrismColors.textPrimary)
                 }
                 if let file = running.currentFile {
                     Text(file)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                        .font(PrismTypography.metadata)
+                        .foregroundStyle(PrismColors.textSecondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
                 HStack(spacing: 8) {
                     ProgressView(value: running.progress)
-                        .tint(.blue)
+                        .tint(PrismColors.actionPrimary)
                     Button(L("取消")) {
                         controller.cancelTask(id: running.id)
                     }
-                    .font(.system(size: 11))
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
+                    .buttonStyle(.prism(.quiet, size: .small))
                 }
             } else if let recent = controller.tasks.first {
                 let isSucceeded = recent.status == .succeeded
@@ -460,23 +440,23 @@ struct ArchiveWorkbenchView: View {
                 HStack(spacing: 6) {
                     Image(systemName: isSucceeded ? "checkmark.circle.fill" : (isCancelled ? "xmark.circle.fill" : "exclamationmark.triangle.fill"))
                         .font(.system(size: 12))
-                        .foregroundStyle(isSucceeded ? .green : (isCancelled ? .secondary : .red))
+                        .foregroundStyle(isSucceeded ? PrismColors.statusSafeText : (isCancelled ? PrismColors.textTertiary : PrismColors.statusDangerText))
                     Text(recent.title)
-                        .font(.system(size: 12, weight: .medium))
+                        .font(PrismTypography.metadataEmphasis)
+                        .foregroundStyle(PrismColors.textPrimary)
                         .lineLimit(1)
                     Spacer()
                 }
                 if case .failed(let msg) = recent.status {
                     Text(msg)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.red)
+                        .font(PrismTypography.metadata)
+                        .foregroundStyle(PrismColors.statusDangerText)
                         .lineLimit(2)
                 } else if let out = recent.outputURL {
                     Button(L("访达")) {
                         NSWorkspace.shared.activateFileViewerSelecting([out])
                     }
-                    .font(.system(size: 11.5, weight: .medium))
-                    .buttonStyle(.hoverLink)
+                    .buttonStyle(.prism(.secondary, size: .small))
                 }
             } else {
                 HStack(spacing: 6) {
@@ -484,28 +464,21 @@ struct ArchiveWorkbenchView: View {
                         ProgressView()
                             .controlSize(.mini)
                     } else {
-                        Circle().fill(.green).frame(width: 7, height: 7)
+                        Circle().fill(PrismColors.statusSafeText).frame(width: 7, height: 7)
                     }
                     Text(controller.isProbingEngine ? L("正在检测 7zz…") : L("拖入文件或压缩包即可开始"))
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
+                        .font(PrismTypography.metadata)
+                        .foregroundStyle(PrismColors.textSecondary)
                 }
             }
         }
-        .padding(11)
+        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(shape.fill(palette.cardFill))
+        .background(shape.fill(PrismColors.fillSecondary))
         .overlay(
-            shape.strokeBorder(
-                LinearGradient(
-                    colors: [palette.cardBorderTop, palette.cardBorderBottom],
-                    startPoint: .top,
-                    endPoint: .bottom
-                ),
-                lineWidth: 0.75
-            )
+            shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                .allowsHitTesting(false)
         )
-        .shadow(color: palette.cardShadow, radius: 3, y: 1)
     }
 
     // MARK: - Right Main Canvas
@@ -564,21 +537,17 @@ private struct ArchiveSidebarTabRow: View {
     let onClose: () -> Void
     let onHoverChanged: (Bool) -> Void
 
-    @Environment(\.controlActiveState) private var controlActiveState
-
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
-        let isActiveSelected = isSelected && controlActiveState != .inactive
-        HStack(spacing: 9) {
-            IconBadge(
-                symbol: tab.archiveURL == nil ? "doc.badge.plus" : (tab.isDiskImage ? "opticaldiscdrive.fill" : "doc.zipper"),
-                tint: badgeTint,
-                size: 22
-            )
+        let shape = RoundedRectangle(cornerRadius: PrismLayout.sidebarRowCornerRadius, style: .continuous)
+        HStack(spacing: PrismSpacing.xSmall) {
+            Image(systemName: tab.archiveURL == nil ? "doc.badge.plus" : (tab.isDiskImage ? "opticaldiscdrive.fill" : "doc.zipper"))
+                .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
+                .foregroundStyle(isSelected ? PrismColors.textPrimary : PrismColors.textSecondary)
+                .frame(width: 18)
 
             Text(displayTitle)
-                .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
-                .foregroundStyle(isActiveSelected ? .white : .primary)
+                .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                .foregroundStyle(isSelected ? PrismColors.textPrimary : PrismColors.textSecondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
 
@@ -586,36 +555,35 @@ private struct ArchiveSidebarTabRow: View {
 
             if tab.hasUnsavedChanges {
                 Circle()
-                    .fill(isActiveSelected ? Color.white : Color.orange)
+                    .fill(PrismColors.statusCheckText)
                     .frame(width: 6, height: 6)
             } else if !tab.effectiveEntries.isEmpty && !isHovered {
                 Text("\(tab.effectiveEntries.count)")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(isActiveSelected ? .white.opacity(0.9) : .secondary)
-                    .monospacedDigit()
+                    .font(PrismTypography.metadata.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(PrismColors.textSecondary)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 1)
-                    .background(Capsule().fill(isActiveSelected ? Color.white.opacity(0.22) : Color.primary.opacity(0.07)))
+                    .background(Capsule().fill(isSelected ? PrismColors.fillSecondaryPressed : PrismColors.fillSecondary))
             }
 
             if isHovered || isSelected {
                 Button(action: onClose) {
                     Image(systemName: "xmark")
                         .font(.system(size: 9.5, weight: .bold))
-                        .foregroundStyle(isActiveSelected ? .white.opacity(0.9) : .secondary)
+                        .foregroundStyle(PrismColors.textTertiary)
                         .frame(width: 18, height: 18)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(L("关闭标签"))
             }
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 7)
+        .padding(.horizontal, PrismSpacing.xSmall)
+        .padding(.vertical, PrismSpacing.xxSmallPlus)
         .background(
             shape.fill(
                 isSelected
-                ? (isActiveSelected ? Color.accentColor : Color.primary.opacity(0.12))
-                : (isHovered ? Color.primary.opacity(0.055) : Color.clear)
+                ? PrismColors.fillSecondary
+                : (isHovered ? PrismColors.surfaceCardHover : Color.clear)
             )
         )
         .contentShape(shape)
@@ -648,18 +616,6 @@ private struct ArchiveSidebarTabRow: View {
         .accessibilityAction { onSelect() }
         .accessibilityAction(named: L("关闭标签"), onClose)
     }
-
-    private var badgeTint: Color {
-        if tab.archiveURL == nil { return .green }
-        switch tab.originalFormat {
-        case .dmg: return .teal
-        case .sevenZip: return .indigo
-        case .zip: return .blue
-        case .rar: return .purple
-        case .tar, .targz, .tarxz, .tarbz2, .tarzst: return .orange
-        default: return .teal
-        }
-    }
 }
 
 private struct ArchiveSidebarPresetRow: View {
@@ -672,26 +628,29 @@ private struct ArchiveSidebarPresetRow: View {
     let onHoverChanged: (Bool) -> Void
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
-        HStack(spacing: 9) {
-            IconBadge(symbol: symbol, tint: tint, size: 22)
+        let shape = RoundedRectangle(cornerRadius: PrismLayout.sidebarRowCornerRadius, style: .continuous)
+        HStack(spacing: PrismSpacing.xSmall) {
+            Image(systemName: symbol)
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(isDropTargeted || isHovered ? PrismColors.textPrimary : PrismColors.textSecondary)
+                .frame(width: 18)
             Text(title)
-                .font(.system(size: 12.5))
-                .foregroundStyle(.primary)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(isDropTargeted || isHovered ? PrismColors.textPrimary : PrismColors.textSecondary)
                 .lineLimit(1)
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 6)
+        .padding(.horizontal, PrismSpacing.xSmall)
+        .padding(.vertical, PrismSpacing.xxSmallPlus)
         .background(
             shape.fill(
                 isDropTargeted
-                ? Color.accentColor.opacity(0.14)
-                : (isHovered ? Color.primary.opacity(0.055) : Color.clear)
+                ? PrismColors.statusInfoFill
+                : (isHovered ? PrismColors.surfaceCardHover : Color.clear)
             )
         )
         .overlay(
-            shape.strokeBorder(Color.accentColor, lineWidth: isDropTargeted ? 1.5 : 0)
+            shape.strokeBorder(PrismColors.actionPrimary, lineWidth: isDropTargeted ? 1.5 : 0)
         )
         .contentShape(shape)
         .onTapGesture(perform: onTap)
@@ -769,12 +728,12 @@ private struct ActiveArchiveCanvasHostView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .padding(.horizontal, PrismLayout.canvasPadding)
-        .padding(.top, 18)
+        .padding(.top, 20)
         .padding(.bottom, 18)
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
+            RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
                 .strokeBorder(
-                    dragMoveState.hoverDiversionIsDMG ? Color.teal : Color.accentColor,
+                    dragMoveState.hoverDiversionIsDMG ? PrismColors.statusInfoText : PrismColors.actionPrimary,
                     lineWidth: uiState.isDropTargeted ? 2 : 0
                 )
                 .padding(14)
@@ -785,14 +744,21 @@ private struct ActiveArchiveCanvasHostView: View {
                 HStack(spacing: 6) {
                     Image(systemName: dragMoveState.hoverDiversionIsDMG ? "opticaldiscdrive.fill" : (dragMoveState.hoverDiversionIsWarning ? "nosign" : "plus.circle.fill"))
                         .font(.system(size: 12))
-                        .foregroundStyle(dragMoveState.hoverDiversionIsDMG ? ArchiveContrastColor.diskImageText(colorScheme) : (dragMoveState.hoverDiversionIsWarning ? ArchiveContrastColor.warningText(colorScheme) : ArchiveContrastColor.actionBlueText(colorScheme)))
+                        .foregroundStyle(dragMoveState.hoverDiversionIsDMG ? PrismColors.statusInfoText : (dragMoveState.hoverDiversionIsWarning ? PrismColors.statusCheckText : PrismColors.textPrimary))
                     Text(msg)
-                        .font(.system(size: 12, weight: .medium))
+                        .font(PrismTypography.callout.weight(.medium))
+                        .foregroundStyle(PrismColors.textPrimary)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
-                .background(Capsule().fill(.ultraThinMaterial))
-                .overlay(Capsule().strokeBorder(dragMoveState.hoverDiversionIsDMG ? Color.teal : (dragMoveState.hoverDiversionIsWarning ? Color.orange : Color.accentColor), lineWidth: 1))
+                .background(Capsule(style: .continuous).fill(PrismColors.surfaceRaised))
+                .overlay(
+                    Capsule(style: .continuous).strokeBorder(
+                        dragMoveState.hoverDiversionIsDMG ? PrismColors.statusInfoText : (dragMoveState.hoverDiversionIsWarning ? PrismColors.statusCheckText : PrismColors.borderStrong),
+                        lineWidth: 1
+                    )
+                )
+                .shadow(color: Color.black.opacity(0.08), radius: 8, y: 3)
                 .padding(.bottom, 26)
                 .allowsHitTesting(false)
             }
@@ -883,33 +849,40 @@ private struct ActiveArchiveCanvasHostView: View {
         }
     }
 
-    // MARK: - Calm Glass-Pill Top Bar (max 1 primary CTA)
+    // MARK: - Calm Top Bar (max 1 primary CTA)
 
     private var calmTopBar: some View {
         HStack(spacing: 10) {
             if tab.isDiskImage {
                 HStack(spacing: 8) {
-                    IconBadge(symbol: "opticaldiscdrive.fill", tint: .teal, size: 22)
+                    RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous)
+                        .fill(PrismColors.fillSecondary)
+                        .frame(width: 24, height: 24)
+                        .overlay {
+                            Image(systemName: "opticaldiscdrive.fill")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(PrismColors.textSecondary)
+                        }
                     Text(tab.dmgMountHandle?.volumeName ?? tab.title)
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(PrismTypography.sectionTitle)
+                        .foregroundStyle(PrismColors.textPrimary)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    Text(L("DMG · 只读挂载"))
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(ArchiveContrastColor.diskImageText(colorScheme))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2.5)
-                        .background(Capsule().fill(Color.teal.opacity(colorScheme == .dark ? 0.22 : 0.12)))
+                    PrismBadgePill(
+                        text: L("DMG · 只读挂载"),
+                        textColor: PrismColors.statusInfoText,
+                        bgTint: PrismColors.statusInfoText
+                    )
                 }
             } else {
-                PrismSegmentedControl(
+                SettingsSegmentedControl(
                     items: ArchiveWorkspaceSegment.allCases,
                     selection: $uiState.segment,
                     title: { seg in
                         seg == .drafts && draftCount > 0 ? "\(seg.title) (\(draftCount))" : seg.title
                     },
                     dotColor: { seg in
-                        seg == .drafts && draftCount > 0 ? .orange : nil
+                        seg == .drafts && draftCount > 0 ? PrismColors.statusCheckText : nil
                     },
                     equalWidth: false
                 )
@@ -925,7 +898,7 @@ private struct ActiveArchiveCanvasHostView: View {
                     shortcutHint: "⌘F",
                     focus: searchFocused
                 )
-                .frame(minWidth: 110, idealWidth: 185, maxWidth: 210)
+                .frame(minWidth: 110, idealWidth: 190, maxWidth: 220)
             }
 
             // Overflow Menu (infrequent actions tucked cleanly)
@@ -981,47 +954,42 @@ private struct ActiveArchiveCanvasHostView: View {
                     windowController.onOpenSettings?()
                 }
             } label: {
-                Image(systemName: "ellipsis.circle")
-                    .font(.system(size: 15))
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(PrismColors.textSecondary)
                     .frame(width: 28, height: 28)
+                    .background(Circle().fill(PrismColors.fillSecondary))
+                    .overlay(Circle().strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5))
+                    .contentShape(Circle())
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
             .help(L("更多归档操作"))
 
-            // Secondary + Primary Actions (max 1 .borderedProminent per visible region)
+            // Secondary + Primary Actions (max 1 primary CTA per visible region)
             if tab.isDiskImage {
                 if !stageCardExpanded {
                     Button {
                         Task { await controller.openDMGInFinder(tabID: tab.id) }
                     } label: {
                         Label(L("挂载打开"), systemImage: "arrow.up.forward.square")
-                            .font(.system(size: 12.5, weight: .medium))
                     }
-                    .buttonStyle(.bordered)
-                    .nativeButtonHover()
-                    .controlSize(.regular)
+                    .buttonStyle(.prism(.secondary))
 
                     Button {
                         Task { await controller.ejectDMG(tabID: tab.id, closeTab: true) }
                     } label: {
                         Label(L("卸载"), systemImage: "eject.fill")
-                            .font(.system(size: 12.5, weight: .medium))
                     }
-                    .buttonStyle(.bordered)
-                    .nativeButtonHover()
-                    .controlSize(.regular)
+                    .buttonStyle(.prism(.secondary))
 
                     Button {
                         windowController.presentExtractFolderPanel(for: tab, entryPaths: nil)
                     } label: {
                         Label(L("提取全部"), systemImage: "arrow.up.bin.fill")
-                            .font(.system(size: 12.5, weight: .semibold))
                     }
-                    .buttonStyle(.borderedProminent)
-                    .nativeButtonHover()
-                    .controlSize(.regular)
+                    .buttonStyle(.prism(.primary))
                 }
             } else if !isEmptyNewDraft {
                 if tab.hasUnsavedChanges && tab.archiveURL != nil {
@@ -1029,71 +997,39 @@ private struct ActiveArchiveCanvasHostView: View {
                         windowController.triggerSave(for: tab, forceSaveAs: false)
                     } label: {
                         Label(L("保存改动"), systemImage: "square.and.arrow.down")
-                            .font(.system(size: 12.5, weight: .medium))
                     }
-                    .buttonStyle(.bordered)
-                    .nativeButtonHover()
-                    .controlSize(.regular)
+                    .buttonStyle(.prism(.secondary))
                 } else if !tab.isReadOnly {
                     Button {
                         windowController.presentAddFilesPanel(for: tab.id, intoFolder: tab.currentFolderPath)
                     } label: {
                         Label(L("添加文件"), systemImage: "plus")
-                            .font(.system(size: 12.5, weight: .medium))
                     }
-                    .buttonStyle(.bordered)
-                    .nativeButtonHover()
-                    .controlSize(.regular)
+                    .buttonStyle(.prism(.secondary))
                 }
 
                 if tab.archiveURL != nil {
-                    if stageCardExpanded {
-                        Button {
-                            let paths = tab.selectedEntryPaths.isEmpty ? nil : Array(tab.selectedEntryPaths)
-                            if ConfigStore.shared.config.archive.defaultExtractDestinationMode == .askEachTime {
-                                windowController.presentExtractFolderPanel(for: tab, entryPaths: paths)
-                            } else {
-                                Task { await controller.extractEntries(tabID: tab.id, entryPaths: paths, to: nil, preset: nil) }
-                            }
-                        } label: {
-                            Label(
-                                tab.selectedEntryPaths.isEmpty ? L("智能解压") : L("解压选中"),
-                                systemImage: "arrow.up.bin.fill"
-                            )
-                            .font(.system(size: 12.5, weight: .medium))
+                    Button {
+                        let paths = tab.selectedEntryPaths.isEmpty ? nil : Array(tab.selectedEntryPaths)
+                        if ConfigStore.shared.config.archive.defaultExtractDestinationMode == .askEachTime {
+                            windowController.presentExtractFolderPanel(for: tab, entryPaths: paths)
+                        } else {
+                            Task { await controller.extractEntries(tabID: tab.id, entryPaths: paths, to: nil, preset: nil) }
                         }
-                        .buttonStyle(.bordered)
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                    } else {
-                        Button {
-                            let paths = tab.selectedEntryPaths.isEmpty ? nil : Array(tab.selectedEntryPaths)
-                            if ConfigStore.shared.config.archive.defaultExtractDestinationMode == .askEachTime {
-                                windowController.presentExtractFolderPanel(for: tab, entryPaths: paths)
-                            } else {
-                                Task { await controller.extractEntries(tabID: tab.id, entryPaths: paths, to: nil, preset: nil) }
-                            }
-                        } label: {
-                            Label(
-                                tab.selectedEntryPaths.isEmpty ? L("智能解压") : L("解压选中"),
-                                systemImage: "arrow.up.bin.fill"
-                            )
-                            .font(.system(size: 12.5, weight: .semibold))
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .nativeButtonHover()
-                        .controlSize(.regular)
+                    } label: {
+                        Label(
+                            tab.selectedEntryPaths.isEmpty ? L("智能解压") : L("解压选中"),
+                            systemImage: "arrow.up.bin.fill"
+                        )
                     }
+                    .buttonStyle(.prism(stageCardExpanded ? .secondary : .primary))
                 } else {
                     Button {
                         windowController.triggerSave(for: tab, forceSaveAs: false)
                     } label: {
                         Label(L("打包"), systemImage: "shippingbox.fill")
-                            .font(.system(size: 12.5, weight: .semibold))
                     }
-                    .buttonStyle(.borderedProminent)
-                    .nativeButtonHover()
-                    .controlSize(.regular)
+                    .buttonStyle(.prism(.primary))
                 }
             }
         }
@@ -1103,10 +1039,10 @@ private struct ActiveArchiveCanvasHostView: View {
     // MARK: - Empty Drop Hero
 
     private var dropOnboardingHero: some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
         return PrismHeroStage(
             symbol: "doc.zipper",
-            tint: .indigo,
+            tint: PrismColors.textPrimary,
             title: L("拖拽压缩包到此浏览，或拖入文件开始打包"),
             subtitle: L("支持 7z、ZIP、RAR、TAR、TGZ、TXZ、XZ、ISO 等主流格式"),
             highlights: [
@@ -1123,68 +1059,67 @@ private struct ActiveArchiveCanvasHostView: View {
             EmptyView()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(shape.fill(palette.cardFill))
+        .background(shape.fill(PrismColors.surfaceCard))
         .overlay(
-            shape.strokeBorder(
-                LinearGradient(
-                    colors: [palette.cardBorderTop, palette.cardBorderBottom],
-                    startPoint: .top,
-                    endPoint: .bottom
-                ),
-                lineWidth: 0.75
-            )
+            shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                .allowsHitTesting(false)
         )
-        .shadow(color: palette.cardShadow, radius: 5, y: 1)
     }
 
-    // MARK: - Main Elevated File Table Card
+    // MARK: - Main Flat File Table Card
 
     private var elevatedFileCard: some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
         return VStack(spacing: 0) {
             cardHeaderBar
-            Divider().overlay(palette.divider)
+            Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
 
             if tab.hasUnsavedChanges && tab.archiveURL != nil {
                 stagedBanner
-                Divider().overlay(palette.divider)
+                Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
             }
 
             if tab.isLoading {
                 VStack(spacing: 12) {
                     ProgressView()
                     Text(L("正在解析压缩包目录…"))
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
+                        .font(PrismTypography.body)
+                        .foregroundStyle(PrismColors.textSecondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let err = tab.loadErrorMessage {
                 VStack(spacing: 12) {
-                    IconBadge(symbol: "exclamationmark.triangle.fill", tint: .red, size: 42)
+                    RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+                        .fill(PrismColors.statusDangerFill)
+                        .frame(width: 44, height: 44)
+                        .overlay {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 20, weight: .semibold))
+                                .foregroundStyle(PrismColors.statusDangerText)
+                        }
                     Text(err)
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
+                        .font(PrismTypography.body)
+                        .foregroundStyle(PrismColors.textSecondary)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 420)
                     Button(L("重新加载")) {
                         Task { await controller.reloadTab(id: tab.id) }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    .buttonStyle(.prism(.primary, size: .small))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 tableColumnHeader
-                Divider().overlay(palette.divider)
+                Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
 
                 if tab.displayNodes.isEmpty {
                     VStack(spacing: 8) {
                         Image(systemName: tab.searchQuery.isEmpty ? "folder" : "magnifyingglass")
                             .font(.system(size: 28))
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(PrismColors.textTertiary)
                         Text(tab.searchQuery.isEmpty ? L("此文件夹为空") : L("没有匹配的条目"))
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(.secondary)
+                            .font(PrismTypography.body.weight(.medium))
+                            .foregroundStyle(PrismColors.textSecondary)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
@@ -1200,7 +1135,7 @@ private struct ActiveArchiveCanvasHostView: View {
                                     canExtract: tab.archiveURL != nil,
                                     showFullPath: !tab.searchQuery.isEmpty,
                                     isLast: node.id == tab.displayNodes.last?.id,
-                                    dividerColor: palette.divider,
+                                    dividerColor: PrismColors.borderSubtle,
                                     stageState: stageState,
                                     dragMoveState: dragMoveState,
                                     onSelect: { cmdPressed in
@@ -1285,20 +1220,12 @@ private struct ActiveArchiveCanvasHostView: View {
                 }
             }
         }
-        .background(shape.fill(palette.cardFill))
+        .background(shape.fill(PrismColors.surfaceCard))
         .clipShape(shape)
         .overlay(
-            shape.strokeBorder(
-                LinearGradient(
-                    colors: [palette.cardBorderTop, palette.cardBorderBottom],
-                    startPoint: .top,
-                    endPoint: .bottom
-                ),
-                lineWidth: 0.75
-            )
-            .allowsHitTesting(false)
+            shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                .allowsHitTesting(false)
         )
-        .shadow(color: palette.cardShadow, radius: 5, y: 1)
     }
 
     private var cardHeaderBar: some View {
@@ -1313,54 +1240,48 @@ private struct ActiveArchiveCanvasHostView: View {
                 let segmentPath = parts.prefix(idx + 1).joined(separator: "/")
                 Image(systemName: "chevron.right")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(PrismColors.textTertiary)
                 breadcrumbDropButton(title: part, icon: nil, targetPath: segmentPath, isCurrent: idx == parts.count - 1)
             }
 
             if isInsideExpandedBundle {
-                Text(L("包内容只读视图"))
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(ArchiveContrastColor.neutralBadgeText(colorScheme))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(palette.subSurfaceFill))
+                PrismBadgePill(
+                    text: L("包内容只读视图"),
+                    textColor: PrismColors.statusNeutralText,
+                    bgTint: PrismColors.statusNeutralText
+                )
             }
 
             Spacer(minLength: 10)
 
-            let isDark = colorScheme == .dark
-            let formatBadgeTint: Color = tab.isDiskImage
-                ? ArchiveContrastColor.diskImageText(colorScheme)
-                : (tab.isReadOnly
-                    ? ArchiveContrastColor.warningText(colorScheme)
-                    : ArchiveContrastColor.indigoText(colorScheme))
-            let formatBadgeBg: Color = (tab.isDiskImage ? Color.teal : (tab.isReadOnly ? Color.orange : Color.indigo)).opacity(isDark ? 0.22 : 0.12)
+            let formatBadgeColor: Color = tab.isDiskImage
+                ? PrismColors.statusInfoText
+                : (tab.isReadOnly ? PrismColors.statusCheckText : PrismColors.statusNeutralText)
 
             if tab.isDiskImage {
-                Text(L("DMG · 只读挂载"))
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(formatBadgeTint)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(formatBadgeBg))
+                PrismBadgePill(
+                    text: L("DMG · 只读挂载"),
+                    textColor: formatBadgeColor,
+                    bgTint: formatBadgeColor,
+                    density: .regular
+                )
             } else {
                 Button {
                     uiState.segment = .packaging
                 } label: {
-                    Text("\(tab.selectedFormat.displayName) · \(tab.capability.badgeText)")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(formatBadgeTint)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 3)
-                        .background(Capsule().fill(formatBadgeBg))
+                    PrismBadgePill(
+                        text: "\(tab.selectedFormat.displayName) · \(tab.capability.badgeText)",
+                        textColor: formatBadgeColor,
+                        bgTint: formatBadgeColor,
+                        density: .regular
+                    )
                 }
                 .buttonStyle(.plain)
             }
 
             Text(String(format: L("%ld 项"), tab.displayNodes.count))
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
+                .font(PrismTypography.callout.monospacedDigit())
+                .foregroundStyle(PrismColors.textSecondary)
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 11)
@@ -1379,11 +1300,11 @@ private struct ActiveArchiveCanvasHostView: View {
                 Text(title)
                     .font(.system(size: 12.5, weight: isCurrent ? .semibold : .regular))
             }
-            .foregroundStyle(isTargeted ? ArchiveContrastColor.actionBlueText(colorScheme) : (isCurrent ? .primary : .secondary))
+            .foregroundStyle(isTargeted ? PrismColors.textPrimary : (isCurrent ? PrismColors.textPrimary : PrismColors.textSecondary))
             .padding(.horizontal, isTargeted ? 7 : 0)
             .padding(.vertical, isTargeted ? 2 : 0)
-            .background(Capsule().fill(isTargeted ? Color.accentColor.opacity(colorScheme == .dark ? 0.22 : 0.12) : Color.clear))
-            .overlay(Capsule().strokeBorder(isTargeted ? Color.accentColor : Color.clear, lineWidth: 1.25))
+            .background(Capsule().fill(isTargeted ? PrismColors.fillSecondaryHover : Color.clear))
+            .overlay(Capsule().strokeBorder(isTargeted ? PrismColors.actionPrimary : Color.clear, lineWidth: 1.25))
         }
         .buttonStyle(.plain)
         .onDrop(
@@ -1424,27 +1345,23 @@ private struct ActiveArchiveCanvasHostView: View {
         HStack(spacing: 10) {
             Image(systemName: "pencil.and.outline")
                 .font(.system(size: 12.5))
-                .foregroundStyle(.orange)
+                .foregroundStyle(PrismColors.statusCheckText)
             Text(L("当前改动仅暂存在草稿中，原压缩包尚未改动。按 ⌘S 保存后生效。"))
-                .font(.system(size: 12))
-                .foregroundStyle(.primary)
+                .font(PrismTypography.callout)
+                .foregroundStyle(PrismColors.textPrimary)
             Spacer()
             Button(L("放弃改动")) {
                 controller.discardDraftChanges(tabID: tab.id)
             }
-            .buttonStyle(.hoverLink)
-            .font(.system(size: 12))
+            .buttonStyle(.prism(.quiet, size: .small))
             Button(L("保存")) {
                 windowController.triggerSave(for: tab, forceSaveAs: false)
             }
-            .buttonStyle(.borderedProminent)
-            .nativeButtonHover()
-            .controlSize(.regular)
-            .frame(minHeight: 28)
+            .buttonStyle(.prism(.primary, size: .small))
         }
         .padding(.horizontal, 18)
-        .padding(.vertical, 7)
-        .background(Color.orange.opacity(0.08))
+        .padding(.vertical, 8)
+        .background(PrismColors.statusCheckFill)
     }
 
     private var tableColumnHeader: some View {
@@ -1454,16 +1371,16 @@ private struct ActiveArchiveCanvasHostView: View {
             sortHeaderButton(title: L("原始大小"), key: .size)
                 .frame(width: 88, alignment: .trailing)
             Text(tab.isDiskImage ? L("类型") : L("压缩率"))
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(.secondary)
+                .font(PrismTypography.metadataEmphasis)
+                .foregroundStyle(PrismColors.textSecondary)
                 .frame(width: tab.isDiskImage ? 72 : 68, alignment: .trailing)
             sortHeaderButton(title: L("修改日期"), key: .modified)
                 .frame(width: 122, alignment: .trailing)
-            Color.clear.frame(width: 96, height: 1)
+            Color.clear.frame(width: 124, height: 1)
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 8)
-        .background(palette.nestedCardFill)
+        .background(PrismColors.fillSecondary)
     }
 
     private func sortHeaderButton(title: String, key: ArchiveSortKey) -> some View {
@@ -1482,8 +1399,8 @@ private struct ActiveArchiveCanvasHostView: View {
                         .font(.system(size: 9, weight: .bold))
                 }
             }
-            .font(.system(size: 11.5, weight: .semibold))
-            .foregroundStyle(tab.sortKey == key ? .primary : .secondary)
+            .font(PrismTypography.metadataEmphasis)
+            .foregroundStyle(tab.sortKey == key ? PrismColors.textPrimary : PrismColors.textSecondary)
         }
         .buttonStyle(.plain)
     }
@@ -1515,14 +1432,14 @@ private struct ActiveArchiveCanvasHostView: View {
                             if idx > 0 { SettingsCardDivider() }
                             SettingsRow(
                                 symbol: "plus.circle.fill",
-                                symbolColor: .green,
+                                symbolColor: PrismColors.statusSafeText,
                                 title: item.targetPath,
                                 subtitle: item.isDirectory ? L("文件夹") : ByteCountFormatter.string(fromByteCount: item.size, countStyle: .file)
                             ) {
                                 Button(L("移除")) {
                                     controller.stageDeletions([item.targetPath], tabID: tab.id)
                                 }
-                                .controlSize(.small)
+                                .buttonStyle(.prism(.secondary, size: .small))
                             }
                         }
 
@@ -1534,14 +1451,14 @@ private struct ActiveArchiveCanvasHostView: View {
                             if idx > 0 { SettingsCardDivider() }
                             SettingsRow(
                                 symbol: "folder.badge.plus",
-                                symbolColor: .blue,
+                                symbolColor: PrismColors.statusInfoText,
                                 title: folder,
                                 subtitle: L("新建文件夹")
                             ) {
                                 Button(L("移除")) {
                                     controller.stageDeletions([folder], tabID: tab.id)
                                 }
-                                .controlSize(.small)
+                                .buttonStyle(.prism(.secondary, size: .small))
                             }
                         }
 
@@ -1553,14 +1470,14 @@ private struct ActiveArchiveCanvasHostView: View {
                             if idx > 0 { SettingsCardDivider() }
                             SettingsRow(
                                 symbol: "pencil.circle.fill",
-                                symbolColor: .orange,
+                                symbolColor: PrismColors.statusCheckText,
                                 title: pair.value,
                                 subtitle: String(format: L("原路径：%@"), pair.key)
                             ) {
                                 Button(L("还原")) {
                                     controller.revertRename(originalPath: pair.key, tabID: tab.id)
                                 }
-                                .controlSize(.small)
+                                .buttonStyle(.prism(.secondary, size: .small))
                             }
                         }
 
@@ -1572,14 +1489,14 @@ private struct ActiveArchiveCanvasHostView: View {
                             if idx > 0 { SettingsCardDivider() }
                             SettingsRow(
                                 symbol: "minus.circle.fill",
-                                symbolColor: .red,
+                                symbolColor: PrismColors.statusDangerText,
                                 title: path,
                                 subtitle: L("保存后将从归档中删除")
                             ) {
                                 Button(L("还原")) {
                                     controller.revertDeletion(path: path, tabID: tab.id)
                                 }
-                                .controlSize(.small)
+                                .buttonStyle(.prism(.secondary, size: .small))
                             }
                         }
 
@@ -1590,14 +1507,14 @@ private struct ActiveArchiveCanvasHostView: View {
                         if hasParams {
                             SettingsRow(
                                 symbol: "slider.horizontal.3",
-                                symbolColor: .indigo,
+                                symbolColor: PrismColors.textSecondary,
                                 title: L("打包参数已调整"),
                                 subtitle: "\(tab.selectedFormat.displayName) · \(tab.compressionLevel.title)"
                             ) {
                                 Button(L("重置")) {
                                     controller.resetPackagingParameters(tabID: tab.id)
                                 }
-                                .controlSize(.small)
+                                .buttonStyle(.prism(.secondary, size: .small))
                             }
                         }
                     }
@@ -1708,7 +1625,7 @@ private struct ActiveArchiveCanvasHostView: View {
                         if tab.isReadOnly {
                             SettingsRow(
                                 symbol: "arrow.triangle.2.circlepath",
-                                symbolColor: .orange,
+                                symbolColor: PrismColors.statusCheckText,
                                 title: L("当前格式仅支持只读浏览"),
                                 subtitle: L("提取内容并重新打包为可编辑的 7z 或 ZIP 归档")
                             ) {
@@ -1716,22 +1633,21 @@ private struct ActiveArchiveCanvasHostView: View {
                                     tab.selectedFormat = .zip
                                     windowController.triggerSave(for: tab, forceSaveAs: true)
                                 }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
+                                .buttonStyle(.prism(.primary, size: .small))
                             }
                             SettingsCardDivider()
                         }
 
                         SettingsRow(
                             symbol: "checkmark.shield.fill",
-                            symbolColor: .green,
+                            symbolColor: PrismColors.statusSafeText,
                             title: L("校验归档完整性"),
                             subtitle: tab.lastTestSummary ?? L("使用 7zz 校验压缩包内部文件是否损坏")
                         ) {
                             Button(L("校验")) {
                                 Task { await controller.testTabArchive(id: tab.id) }
                             }
-                            .controlSize(.small)
+                            .buttonStyle(.prism(.secondary, size: .small))
                         }
                     }
                 }
@@ -1747,13 +1663,25 @@ private struct ActiveArchiveCanvasHostView: View {
     private var passwordSheet: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
-                IconBadge(symbol: "lock.fill", tint: tab.isDiskImage ? .teal : .indigo, size: 32)
+                RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+                    .fill(PrismColors.fillSecondary)
+                    .frame(width: 34, height: 34)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+                            .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                    )
+                    .overlay {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(PrismColors.textPrimary)
+                    }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(tab.isDiskImage ? L("解锁加密磁盘镜像") : L("输入压缩包密码"))
-                        .font(.headline)
+                        .font(PrismTypography.sectionTitle)
+                        .foregroundStyle(PrismColors.textPrimary)
                     Text(tab.passwordErrorMessage ?? String(format: L("打开“%@”需要密码。"), tab.title))
-                        .font(.caption)
-                        .foregroundStyle(tab.passwordErrorMessage == nil ? Color.secondary : ArchiveContrastColor.dangerText(colorScheme))
+                        .font(PrismTypography.callout)
+                        .foregroundStyle(tab.passwordErrorMessage == nil ? PrismColors.textSecondary : PrismColors.statusDangerText)
                 }
             }
             SecureField(L("密码"), text: $uiState.passwordDraft)
@@ -1761,8 +1689,8 @@ private struct ActiveArchiveCanvasHostView: View {
                 .frame(width: 290)
             if tab.isDiskImage {
                 Text(L("密码仅通过 stdin 传给 hdiutil，不写入命令行参数"))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .font(PrismTypography.metadata)
+                    .foregroundStyle(PrismColors.textTertiary)
             }
             HStack {
                 Spacer()
@@ -1771,8 +1699,7 @@ private struct ActiveArchiveCanvasHostView: View {
                     tab.needsPassword = false
                 }
                 .keyboardShortcut(.cancelAction)
-                .nativeButtonHover()
-                .controlSize(.regular)
+                .buttonStyle(.prism(.secondary))
                 Button(tab.isDiskImage ? L("解锁挂载") : L("解锁")) {
                     tab.password = uiState.passwordDraft
                     uiState.passwordDraft = ""
@@ -1780,13 +1707,12 @@ private struct ActiveArchiveCanvasHostView: View {
                     Task { await controller.reloadTab(id: tab.id) }
                 }
                 .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
-                .nativeButtonHover()
-                .controlSize(.regular)
+                .buttonStyle(.prism(.primary))
                 .disabled(uiState.passwordDraft.isEmpty)
             }
         }
         .padding(20)
+        .background(PrismColors.surfaceBase)
         .onDisappear { uiState.passwordDraft = "" }
     }
 
@@ -1794,7 +1720,8 @@ private struct ActiveArchiveCanvasHostView: View {
         let trimmedRename = uiState.renameNewName.trimmingCharacters(in: .whitespacesAndNewlines)
         return VStack(alignment: .leading, spacing: 14) {
             Text(L("重命名条目"))
-                .font(.headline)
+                .font(PrismTypography.sectionTitle)
+                .foregroundStyle(PrismColors.textPrimary)
             TextField(L("新名称"), text: $uiState.renameNewName)
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 280)
@@ -1802,23 +1729,26 @@ private struct ActiveArchiveCanvasHostView: View {
                 Spacer()
                 Button(L("取消")) { uiState.showRenameSheet = false }
                     .keyboardShortcut(.cancelAction)
+                    .buttonStyle(.prism(.secondary))
                 Button(L("确定")) {
                     controller.stageRename(oldPath: uiState.renameTargetPath, newName: trimmedRename, tabID: tab.id)
                     uiState.showRenameSheet = false
                 }
                 .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.prism(.primary))
                 .disabled(trimmedRename.isEmpty || trimmedRename.contains("/") || trimmedRename.contains("\\"))
             }
         }
         .padding(20)
+        .background(PrismColors.surfaceBase)
     }
 
     private var newFolderSheet: some View {
         let trimmedFolder = uiState.newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
         return VStack(alignment: .leading, spacing: 14) {
             Text(L("新建包内文件夹"))
-                .font(.headline)
+                .font(PrismTypography.sectionTitle)
+                .foregroundStyle(PrismColors.textPrimary)
             TextField(L("文件夹名称"), text: $uiState.newFolderName)
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 280)
@@ -1826,16 +1756,18 @@ private struct ActiveArchiveCanvasHostView: View {
                 Spacer()
                 Button(L("取消")) { uiState.showNewFolderSheet = false }
                     .keyboardShortcut(.cancelAction)
+                    .buttonStyle(.prism(.secondary))
                 Button(L("创建")) {
                     controller.stageNewFolder(name: trimmedFolder, inFolder: tab.currentFolderPath, tabID: tab.id)
                     uiState.showNewFolderSheet = false
                 }
                 .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.prism(.primary))
                 .disabled(trimmedFolder.isEmpty || trimmedFolder.contains("/") || trimmedFolder.contains("\\"))
             }
         }
         .padding(20)
+        .background(PrismColors.surfaceBase)
     }
 
     private func handleCanvasDrop(providers: [NSItemProvider]) -> Bool {
@@ -1919,12 +1851,10 @@ private struct ArchiveFileRowView: View {
     }
 
     var body: some View {
-        let isDark = colorScheme == .dark
-        let greenTint = ArchiveContrastColor.successText(colorScheme)
-        let orangeTint = ArchiveContrastColor.warningText(colorScheme)
-        let extractTint = ArchiveContrastColor.actionBlueText(colorScheme)
-        let indigoTint = ArchiveContrastColor.indigoText(colorScheme)
-        let neutralTint = ArchiveContrastColor.neutralBadgeText(colorScheme)
+        let greenTint = PrismColors.statusSafeText
+        let orangeTint = PrismColors.statusCheckText
+        let extractTint = PrismColors.statusInfoText
+        let neutralTint = PrismColors.statusNeutralText
 
         VStack(spacing: 0) {
             HStack(spacing: 10) {
@@ -1935,15 +1865,15 @@ private struct ArchiveFileRowView: View {
                     HStack(spacing: 6) {
                         Text(node.name)
                             .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
-                            .foregroundStyle(node.nodeKind == .applicationsSymlink ? .secondary : .primary)
+                            .foregroundStyle(node.nodeKind == .applicationsSymlink ? PrismColors.textSecondary : PrismColors.textPrimary)
                             .lineLimit(1)
                             .truncationMode(.middle)
                         if node.nodeKind == .macAppBundle {
-                            statusTag(L("应用"), fg: indigoTint, bg: Color.indigo.opacity(isDark ? 0.22 : 0.12))
+                            statusTag(L("应用"), fg: extractTint, bg: PrismColors.statusInfoFill)
                         } else if node.nodeKind == .macInstallerPackage {
-                            statusTag(L("安装器"), fg: orangeTint, bg: Color.orange.opacity(isDark ? 0.22 : 0.12))
+                            statusTag(L("安装器"), fg: orangeTint, bg: PrismColors.statusCheckFill)
                         } else if node.nodeKind == .applicationsSymlink {
-                            statusTag(L("系统替身"), fg: neutralTint, bg: Color.primary.opacity(isDark ? 0.12 : 0.06))
+                            statusTag(L("系统替身"), fg: neutralTint, bg: PrismColors.statusNeutralFill)
                         }
                         if node.isEncrypted {
                             Image(systemName: "lock.fill")
@@ -1951,57 +1881,54 @@ private struct ArchiveFileRowView: View {
                                 .foregroundStyle(orangeTint)
                         }
                         if node.isStagedAddition {
-                            statusTag(L("新增"), fg: greenTint, bg: Color.green.opacity(isDark ? 0.20 : 0.12))
+                            statusTag(L("新增"), fg: greenTint, bg: PrismColors.statusSafeFill)
                         } else if node.isStagedRename {
-                            statusTag(L("已改名"), fg: orangeTint, bg: Color.orange.opacity(isDark ? 0.20 : 0.12))
+                            statusTag(L("已改名"), fg: orangeTint, bg: PrismColors.statusCheckFill)
                         }
                     }
                     if showFullPath {
                         Text(node.fullPath)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
+                            .font(PrismTypography.metadata)
+                            .foregroundStyle(PrismColors.textSecondary)
                             .lineLimit(1)
                     } else if node.nodeKind == .applicationsSymlink {
                         Text("→ /Applications")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
+                            .font(PrismTypography.metadata)
+                            .foregroundStyle(PrismColors.textTertiary)
                     }
                 }
 
                 Spacer(minLength: 8)
 
                 Text(sizeText)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
+                    .font(PrismTypography.numbers(12, weight: .regular))
+                    .foregroundStyle(PrismColors.textSecondary)
                     .frame(width: 88, alignment: .trailing)
 
                 Text(tab.isDiskImage ? nodeTypeLabel : compressionRatioText)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
+                    .font(PrismTypography.numbers(11.5, weight: .regular))
+                    .foregroundStyle(PrismColors.textSecondary)
                     .frame(width: tab.isDiskImage ? 72 : 68, alignment: .trailing)
 
                 Text(node.modifiedAt.map { Self.dateFormatter.string(from: $0) } ?? "—")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
+                    .font(PrismTypography.numbers(11.5, weight: .regular))
+                    .foregroundStyle(PrismColors.textSecondary)
                     .frame(width: 122, alignment: .trailing)
 
-                rowTrailingActions(extractTint: extractTint, isDark: isDark)
-                    .frame(width: 96, alignment: .trailing)
+                rowTrailingActions
+                    .frame(width: 124, alignment: .trailing)
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 9)
             .background(
-                RoundedRectangle(cornerRadius: isDropTargetedFolder || isDropRejected ? 8 : 0, style: .continuous)
-                    .fill(rowBackgroundColor(isDark: isDark))
+                RoundedRectangle(cornerRadius: isDropTargetedFolder || isDropRejected ? PrismRadius.md : 0, style: .continuous)
+                    .fill(rowBackgroundColor)
                     .padding(.horizontal, isDropTargetedFolder || isDropRejected ? 8 : 0)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
                     .strokeBorder(
-                        isDropRejected ? Color.red : (isDropTargetedFolder ? Color.accentColor : Color.clear),
+                        isDropRejected ? PrismColors.statusDangerText : (isDropTargetedFolder ? PrismColors.actionPrimary : Color.clear),
                         style: StrokeStyle(lineWidth: 1.5, dash: isDropRejected ? [4, 3] : [])
                     )
                     .padding(.horizontal, 8)
@@ -2046,7 +1973,7 @@ private struct ArchiveFileRowView: View {
                     onSelect: onSelect,
                     onDoubleClick: onDoubleClick
                 )
-                .padding(.trailing, (isHovered || isSelected) ? 108 : 0)
+                .padding(.trailing, (isHovered || isSelected) ? 132 : 0)
             }
             .popover(
                 isPresented: Binding(
@@ -2141,96 +2068,79 @@ private struct ArchiveFileRowView: View {
         } else {
             switch node.nodeKind {
             case .macAppBundle:
-                IconBadge(symbol: "app.fill", tint: .indigo, size: 22)
+                RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous)
+                    .fill(PrismColors.fillSecondary)
+                    .frame(width: 22, height: 22)
+                    .overlay {
+                        Image(systemName: "app.fill")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(PrismColors.textPrimary)
+                    }
             case .macInstallerPackage:
-                IconBadge(symbol: "cube.box.fill", tint: .orange, size: 22)
+                RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous)
+                    .fill(PrismColors.statusCheckFill)
+                    .frame(width: 22, height: 22)
+                    .overlay {
+                        Image(systemName: "cube.box.fill")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(PrismColors.statusCheckText)
+                    }
             case .applicationsSymlink:
                 ZStack(alignment: .bottomTrailing) {
                     Image(systemName: "folder.fill")
                         .font(.system(size: 15))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(PrismColors.textTertiary)
                     Image(systemName: "arrow.turn.up.right")
                         .font(.system(size: 7, weight: .bold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(PrismColors.onActionPrimary)
                         .padding(2)
-                        .background(Circle().fill(Color.secondary))
+                        .background(Circle().fill(PrismColors.textSecondary))
                 }
             case .folder, .file:
                 Image(systemName: rowSymbol)
                     .font(.system(size: 15))
-                    .foregroundStyle(node.isDirectory ? Color.blue : Color.secondary)
+                    .foregroundStyle(node.isDirectory ? PrismColors.textPrimary : PrismColors.textSecondary)
             }
         }
     }
 
     @ViewBuilder
-    private func rowTrailingActions(extractTint: Color, isDark: Bool) -> some View {
-        HStack(spacing: 5) {
+    private var rowTrailingActions: some View {
+        HStack(spacing: 4) {
             if isDropTargetedFolder {
                 Label(L("移动到此文件夹"), systemImage: "folder.badge.plus")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(extractTint)
+                    .font(PrismTypography.metadataEmphasis)
+                    .foregroundStyle(PrismColors.textPrimary)
                     .lineLimit(1)
             } else if isDropRejected {
                 Image(systemName: "nosign")
                     .font(.system(size: 11))
-                    .foregroundStyle(ArchiveContrastColor.dangerText(colorScheme))
+                    .foregroundStyle(PrismColors.statusDangerText)
             } else if isHovered || isSelected {
                 switch node.nodeKind {
                 case .macAppBundle:
                     Button(L("安装"), action: onInstallApp)
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11, weight: .medium))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Capsule().fill(Color.accentColor.opacity(isDark ? 0.22 : 0.12)))
-                        .foregroundStyle(extractTint)
+                        .buttonStyle(.prism(.secondary, size: .small))
                     Button(tab.isDiskImage ? L("试运行") : L("详情"), action: tab.isDiskImage ? onTryRunApp : onInspectApp)
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11, weight: .medium))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(Capsule().fill(Color.primary.opacity(0.08)))
+                        .buttonStyle(.prism(.quiet, size: .small))
                 case .macInstallerPackage:
                     Button(L("安装器"), action: onRunInstaller)
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11, weight: .medium))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(Capsule().fill(Color.accentColor.opacity(isDark ? 0.22 : 0.12)))
-                        .foregroundStyle(extractTint)
+                        .buttonStyle(.prism(.secondary, size: .small))
                     Button(L("清单"), action: onInspectPkg)
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11, weight: .medium))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(Capsule().fill(Color.primary.opacity(0.08)))
+                        .buttonStyle(.prism(.quiet, size: .small))
                 case .applicationsSymlink:
                     Button(L("打开目录")) {
                         NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications", isDirectory: true))
                     }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11, weight: .medium))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(Color.primary.opacity(0.08)))
+                    .buttonStyle(.prism(.secondary, size: .small))
                 case .folder, .file:
                     if !node.isDirectory {
                         Button(L("预览"), action: onPreview)
-                            .buttonStyle(.plain)
-                            .font(.system(size: 11, weight: .medium))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Capsule().fill(Color.primary.opacity(0.08)))
+                            .buttonStyle(.prism(.quiet, size: .small))
                     }
                     if canExtract {
                         Button(tab.isDiskImage ? L("提取") : L("解压"), action: onExtract)
-                            .buttonStyle(.plain)
-                            .font(.system(size: 11, weight: .medium))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Capsule().fill(Color.accentColor.opacity(isDark ? 0.22 : 0.12)))
-                            .foregroundStyle(extractTint)
+                            .buttonStyle(.prism(.secondary, size: .small))
                     }
                 }
             }
@@ -2286,18 +2196,15 @@ private struct ArchiveFileRowView: View {
         }
     }
 
-    private func rowBackgroundColor(isDark: Bool) -> Color {
+    private var rowBackgroundColor: Color {
         if isDropRejected {
-            return Color.red.opacity(isDark ? 0.16 : 0.08)
+            return PrismColors.statusDangerFill
         }
         if isDropTargetedFolder {
-            return Color.accentColor.opacity(isDark ? 0.20 : 0.10)
+            return PrismColors.statusInfoFill
         }
-        if isSelected {
-            return Color.accentColor.opacity(0.10)
-        }
-        if isHovered {
-            return Color.primary.opacity(0.035)
+        if isSelected || isHovered {
+            return PrismColors.surfaceCardHover
         }
         return Color.clear
     }

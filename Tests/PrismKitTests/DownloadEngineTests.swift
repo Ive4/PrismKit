@@ -350,6 +350,260 @@ struct DownloadEngineTests {
             #expect(total >= done, "reported total \(total) < done \(done)")
         }
     }
+
+    @MainActor @Test func magnetConfigSnapshotAndInputHeaderParsers() {
+        var cfg = DownloadConfig()
+        cfg.enableMagnetBT = true
+        let conf = Aria2SidecarManager.buildConfigContents(
+            port: 16801,
+            secret: Aria2SidecarManager.generateSecretHex(),
+            sessionFile: URL(fileURLWithPath: "/tmp/test.session"),
+            config: cfg,
+            httpProxy: nil
+        )
+        #expect(conf.contains("seed-time=0"))
+        #expect(conf.contains("enable-dht=true"))
+        #expect(conf.contains("bt-enable-lpd=true"))
+        #expect(conf.contains("enable-peer-exchange=true"))
+        #expect(conf.contains("bt-save-metadata=true"))
+
+        let dict: [String: Any] = [
+            "gid": "0011223344556677",
+            "status": "active",
+            "totalLength": "1000",
+            "completedLength": "500",
+            "downloadSpeed": "2048",
+            "connections": "5",
+            "numPieces": "4",
+            "numSeeders": "3",
+            "uploadSpeed": "128",
+            "followedBy": ["8899aabbccddeeff"],
+            "bittorrent": ["info": ["name": "Ubuntu-ISO"]],
+            "files": [
+                ["path": "/tmp/a.bin", "length": "500", "completedLength": "500"],
+                ["path": "/tmp/b.bin", "length": "500", "completedLength": "0"],
+            ],
+        ]
+        let snap = Aria2SidecarManager.parseTaskSnapshot(dict, secret: "secret")
+        #expect(snap?.followedBy == ["8899aabbccddeeff"])
+        #expect(snap?.btName == "Ubuntu-ISO")
+        #expect(snap?.numSeeders == 3)
+        #expect(snap?.uploadSpeed == 128)
+        #expect(snap?.completedFileCount == 1)
+        #expect(snap?.filePaths.count == 2)
+
+        let raw = """
+        https://example.com/a.zip
+        magnet:?xt=urn:btih:1234567890abcdef1234567890abcdef12345678&dn=DemoFile
+        invalid-line
+        """
+        let withoutMagnet = DownloadWorkbenchController.parseSupportedInputs(from: raw, allowMagnet: false)
+        #expect(withoutMagnet.httpURLs.count == 1)
+        #expect(withoutMagnet.magnetURLs.isEmpty)
+
+        let withMagnet = DownloadWorkbenchController.parseSupportedInputs(from: raw, allowMagnet: true)
+        #expect(withMagnet.httpURLs.count == 1)
+        #expect(withMagnet.magnetURLs.count == 1)
+        #expect(DownloadWorkbenchController.magnetDisplayTitle(from: withMagnet.magnetURLs[0]) == "DemoFile")
+
+        let headers = DownloadWorkbenchController.parseCustomHeaders(from: "Referer: https://example.com/\nUser-Agent: Custom\nBad Header: x\n\nEmpty:")
+        #expect(headers["Referer"] == "https://example.com/")
+        #expect(headers["User-Agent"] == "Custom")
+        #expect(headers["Bad Header"] == nil)
+        #expect(headers["Empty"] == nil)
+    }
+
+    @Test func rateLimitRetryCustomHeadersAndStreamingSHA256() async throws {
+        #expect(DownloadEngineService.isRateLimitError(httpStatus: 429, aria2ErrorCode: nil, aria2ErrorMessage: nil))
+        #expect(DownloadEngineService.isRateLimitError(httpStatus: nil, aria2ErrorCode: nil, aria2ErrorMessage: "The response status is not successful. status=429"))
+        #expect(DownloadEngineService.rateLimitBackoffSeconds(attempt: 0, retryAfterHeader: nil) == 2)
+        #expect(DownloadEngineService.rateLimitBackoffSeconds(attempt: 1, retryAfterHeader: nil) == 4)
+        #expect(DownloadEngineService.rateLimitBackoffSeconds(attempt: 2, retryAfterHeader: "0") == 0)
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockHeadURLProtocol.self]
+        let mockSession = URLSession(configuration: cfg)
+        let payload = Data("PrismKit-Download-Check".utf8)
+        let validSHA = try await {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("sha-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            try payload.write(to: tmp)
+            return try await DownloadEngineService.computeSHA256(of: tmp)
+        }()
+
+        let attemptsLock = NSLock()
+        var attempts = 0
+        var capturedReferer: String?
+        MockHeadURLProtocol.handler = { req in
+            let current = attemptsLock.withLock { () -> Int in
+                attempts += 1
+                capturedReferer = req.value(forHTTPHeaderField: "Referer")
+                return attempts
+            }
+            if current <= 2 {
+                let resp = HTTPURLResponse(
+                    url: req.url!,
+                    statusCode: 429,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Retry-After": "0"]
+                )!
+                return (resp, Data())
+            }
+            let resp = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Length": "\(payload.count)"]
+            )!
+            return (resp, payload)
+        }
+
+        var dlCfg = DownloadConfig()
+        dlCfg.enabled = false
+        let service = DownloadEngineService(configProvider: { dlCfg }, nativeSession: mockSession)
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("PrismKitRL-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        let dest = tmpDir.appendingPathComponent("payload.bin")
+        let okRes = try await service.downloadFile(
+            EngineDownloadRequest(
+                taskID: UUID(),
+                uris: [URL(string: "https://example.com/payload.bin")!],
+                destinationURL: dest,
+                originKind: .userManual,
+                expectedSize: Int64(payload.count),
+                expectedSHA256: "sha256:\(validSHA)",
+                headers: ["Referer": "https://origin.example/"]
+            )
+        )
+        #expect(okRes.verifiedSHA256 == validSHA)
+        #expect(attemptsLock.withLock { attempts } == 3)
+        #expect(attemptsLock.withLock { capturedReferer } == "https://origin.example/")
+
+        // Mismatched SHA-256 must throw checksumMismatch
+        attemptsLock.withLock { attempts = 2 }
+        let badSHA = String(repeating: "0", count: 64)
+        await #expect(throws: DownloadEngineError.checksumMismatch(expected: badSHA, actual: validSHA)) {
+            _ = try await service.downloadFile(
+                EngineDownloadRequest(
+                    taskID: UUID(),
+                    uris: [URL(string: "https://example.com/payload.bin")!],
+                    destinationURL: tmpDir.appendingPathComponent("bad.bin"),
+                    originKind: .userManual,
+                    expectedSize: Int64(payload.count),
+                    expectedSHA256: badSHA
+                )
+            )
+        }
+    }
+
+    @MainActor @Test func controllerAutoResumeClipboardDedupeAndExternalTasks() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("PrismKitCtrl-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        let storeURL = tmpDir.appendingPathComponent("tasks.json")
+
+        let plainActive = DownloadTaskRecord(
+            taskID: UUID(),
+            aria2GID: nil,
+            originKind: .userManual,
+            taskKind: .genericFile,
+            title: "plain.zip",
+            sourceLabel: "直链",
+            sanitizedURL: "https://example.com/plain.zip",
+            destinationPath: tmpDir.appendingPathComponent("plain.zip").path,
+            engineKind: .nativeURLSession,
+            status: .active,
+            statusText: nil,
+            completedBytes: 0,
+            totalBytes: 100,
+            bytesPerSec: 0,
+            etaSeconds: nil,
+            connections: 1,
+            bitfield: nil,
+            numPieces: 0,
+            expectedSHA256: nil,
+            verifiedSHA256: nil,
+            resumable: true,
+            errorCode: nil,
+            errorMessage: nil,
+            createdAt: Date(),
+            updatedAt: Date(),
+            childFileCount: 1,
+            completedFileCount: 0
+        )
+        let signedActive = DownloadTaskRecord(
+            taskID: UUID(),
+            aria2GID: nil,
+            originKind: .userManual,
+            taskKind: .genericFile,
+            title: "signed.zip",
+            sourceLabel: "直链",
+            sanitizedURL: "https://example.com/signed.zip?token=[REDACTED]",
+            destinationPath: tmpDir.appendingPathComponent("signed.zip").path,
+            engineKind: .nativeURLSession,
+            status: .active,
+            statusText: nil,
+            completedBytes: 0,
+            totalBytes: 100,
+            bytesPerSec: 0,
+            etaSeconds: nil,
+            connections: 1,
+            bitfield: nil,
+            numPieces: 0,
+            expectedSHA256: nil,
+            verifiedSHA256: nil,
+            resumable: true,
+            errorCode: nil,
+            errorMessage: nil,
+            createdAt: Date(),
+            updatedAt: Date(),
+            childFileCount: 1,
+            completedFileCount: 0
+        )
+        let reconciled = DownloadWorkbenchController.reconcileOnLoad([plainActive, signedActive], policy: .autoResume)
+        #expect(reconciled[0].status == .queued)
+        #expect(reconciled[1].status == .paused)
+
+        let persisted = try JSONEncoder().encode([plainActive])
+        try persisted.write(to: storeURL)
+        #expect(DownloadWorkbenchController.hasAutoResumableTasksOnDisk(persistenceURL: storeURL))
+
+        var cfg = DownloadConfig()
+        cfg.enabled = true
+        cfg.clipboardDetectionMode = .onAppActivate
+        cfg.restartResumePolicy = .keepPaused
+        let service = DownloadEngineService(configProvider: { cfg })
+        let controller = DownloadWorkbenchController(engine: service, persistenceURL: storeURL)
+
+        let firstDetect = controller.checkClipboardOnAppActivate(pasteboardText: "https://example.com/new.iso", changeCount: 10)
+        #expect(firstDetect == "https://example.com/new.iso")
+        let duplicateChange = controller.checkClipboardOnAppActivate(pasteboardText: "https://example.com/new.iso", changeCount: 10)
+        #expect(duplicateChange == nil)
+
+        // External task tracking lifecycle
+        let extID = UUID()
+        let extURL = URL(string: "https://github.com/ip7z/7zip/releases/download/26.00/7z2600-mac.tar.xz")!
+        controller.beginExternalTask(
+            taskID: extID,
+            originKind: .archive7zz,
+            title: "7z2600-mac.tar.xz",
+            sourceLabel: "7zz 引擎",
+            url: extURL,
+            destinationPath: tmpDir.appendingPathComponent("7z.tar.xz").path,
+            expectedSize: 1000,
+            expectedSHA256: nil
+        )
+        #expect(controller.tasks.contains { $0.taskID == extID && $0.originKind == .archive7zz && $0.status == .active })
+        controller.markExternalTaskVerifying(taskID: extID)
+        #expect(controller.tasks.first { $0.taskID == extID }?.status == .verifying)
+        controller.finishExternalTask(
+            taskID: extID,
+            result: EngineDownloadResult(fileURL: tmpDir.appendingPathComponent("7z.tar.xz"), engineKind: .nativeURLSession, bytesWritten: 1000, httpStatus: 200)
+        )
+        #expect(controller.tasks.first { $0.taskID == extID }?.status == .completed)
+    }
 }
 
 private final class UpdaterRedirectBlockDelegate: NSObject, URLSessionTaskDelegate {

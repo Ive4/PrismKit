@@ -41,29 +41,47 @@ enum DownloadFormatters {
     }
 
     static func iconInfo(for task: DownloadTaskRecord) -> (symbol: String, tint: Color) {
+        if task.isBitTorrentLike {
+            return ("antenna.radiowaves.left.and.right", PrismColors.textSecondary)
+        }
         switch task.taskKind {
         case .systemComponent:
-            return ("arrow.triangle.2.circlepath", .blue)
+            return ("arrow.triangle.2.circlepath", PrismColors.textSecondary)
         case .genericFile:
             let lower = task.title.lowercased()
             if lower.hasSuffix(".zip") || lower.hasSuffix(".7z") || lower.hasSuffix(".rar")
                 || lower.hasSuffix(".tar") || lower.hasSuffix(".gz") || lower.hasSuffix(".xz")
                 || lower.hasSuffix(".bz2") {
-                return ("doc.zipper", .cyan)
+                return ("doc.zipper", PrismColors.textSecondary)
             }
             if lower.hasSuffix(".dmg") || lower.hasSuffix(".iso") || lower.hasSuffix(".pkg") {
-                return ("opticaldisc.fill", .cyan)
+                return ("opticaldisc.fill", PrismColors.textSecondary)
             }
-            return ("doc.fill", .cyan)
+            return ("doc.fill", PrismColors.textSecondary)
         }
     }
 
     static func sourceBadgeColors(for label: String, scheme: ColorScheme) -> (fg: Color, tint: Color) {
         let lower = label.lowercased()
-        if lower.contains("github") {
-            return (.secondary, .secondary)
+        if lower.contains("magnet") || lower.contains("torrent") {
+            return (PrismColors.statusCheckText, .orange)
         }
-        return (DownloadContrastColor.downloadAccentText(scheme), .cyan)
+        if lower.contains("7zz") || lower.contains("更新") || lower.contains("update") {
+            return (PrismColors.statusSafeText, .green)
+        }
+        if lower.contains("github") {
+            return (PrismColors.statusNeutralText, .secondary)
+        }
+        return (PrismColors.statusInfoText, .cyan)
+    }
+
+    static func isArchiveOrDMGPath(_ path: String) -> Bool {
+        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+        let supported: Set<String> = [
+            "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "tbz", "tbz2",
+            "xz", "txz", "zst", "tzst", "iso", "cab", "wim", "dmg",
+        ]
+        return supported.contains(ext)
     }
 }
 
@@ -72,7 +90,7 @@ enum DownloadFormatters {
 struct DownloadSegmentedProgressBar: View {
     let fraction: Double
     let segments: [DownloadSegmentState]
-    var fillTint: Color = .accentColor
+    var fillTint: Color = PrismColors.actionPrimary
     var height: CGFloat = 4
     var isIndeterminate = false
     let palette: SettingsPalette
@@ -97,7 +115,7 @@ struct DownloadSegmentedProgressBar: View {
                 let clamped = min(1.0, max(0.0, fraction))
                 ZStack(alignment: .leading) {
                     RoundedRectangle(cornerRadius: height / 2, style: .continuous)
-                        .fill(palette.segmentedTrackFill)
+                        .fill(PrismColors.fillSecondaryPressed)
                     RoundedRectangle(cornerRadius: height / 2, style: .continuous)
                         .fill(fillTint)
                         .frame(width: clamped > 0 ? max(4, geo.size.width * clamped) : 0)
@@ -109,8 +127,8 @@ struct DownloadSegmentedProgressBar: View {
 
     private func segmentColor(_ state: DownloadSegmentState) -> Color {
         switch state {
-        case .empty: palette.segmentedTrackFill
-        case .active: Color(red: 0x32 / 255.0, green: 0xAD / 255.0, blue: 0xE6 / 255.0)
+        case .empty: PrismColors.fillSecondaryPressed
+        case .active: PrismColors.textSecondary
         case .completed: fillTint
         }
     }
@@ -141,11 +159,11 @@ struct SharedDownloadEngineCaption: View {
                 if snapshot.engineKind == .aria2 {
                     Image(systemName: "bolt.fill")
                         .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(DownloadContrastColor.downloadAccentText(colorScheme))
+                        .foregroundStyle(PrismColors.statusInfoText)
                 }
                 Text(label)
                     .font(.system(size: 11).monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(PrismColors.textSecondary)
                     .lineLimit(1)
             }
 
@@ -171,20 +189,19 @@ struct SharedDownloadEngineCaption: View {
 struct DownloadDiagnosticLogSheet: View {
     @ObservedObject var controller: DownloadWorkbenchController
     @Binding var isPresented: Bool
-    @Environment(\.colorScheme) private var colorScheme
 
     private var logText: String {
         controller.diagnosticLogs.joined(separator: "\n")
     }
 
     var body: some View {
-        let palette = SettingsPalette(colorScheme)
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "terminal.fill")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(PrismColors.textSecondary)
                 Text(L("下载引擎诊断日志"))
-                    .font(.headline)
+                    .font(PrismTypography.sectionTitle)
+                    .foregroundStyle(PrismColors.textPrimary)
 
                 Spacer()
 
@@ -194,32 +211,26 @@ struct DownloadDiagnosticLogSheet: View {
                     pb.setString(DownloadRedactor.redact(logText), forType: .string)
                     controller.showToast(L("已复制脱敏诊断日志"), symbol: "checkmark.circle.fill", tint: .green)
                 }
-                .nativeButtonHover()
-                .controlSize(.regular)
-                .frame(minHeight: 28)
+                .buttonStyle(.prism(.secondary, size: .small))
                 .disabled(logText.isEmpty)
 
                 Button(L("清空")) {
                     controller.clearDiagnosticLogs()
                 }
-                .nativeButtonHover()
-                .controlSize(.regular)
-                .frame(minHeight: 28)
+                .buttonStyle(.prism(.secondary, size: .small))
                 .disabled(logText.isEmpty)
 
                 Button(L("关闭")) {
                     isPresented = false
                 }
                 .keyboardShortcut(.cancelAction)
-                .nativeButtonHover()
-                .controlSize(.regular)
-                .frame(minHeight: 28)
+                .buttonStyle(.prism(.primary, size: .small))
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
 
             Rectangle()
-                .fill(palette.sidebarSeparator)
+                .fill(PrismColors.borderSubtle)
                 .frame(height: 0.5)
 
             if logText.isEmpty {
@@ -227,17 +238,18 @@ struct DownloadDiagnosticLogSheet: View {
                     Spacer()
                     Image(systemName: "terminal")
                         .font(.system(size: 26))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(PrismColors.textTertiary)
                     Text(L("暂无运行日志"))
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                        .font(PrismTypography.callout)
+                        .foregroundStyle(PrismColors.textSecondary)
                     Spacer()
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
                     Text(verbatim: logText)
-                        .font(.system(size: 11.5, design: .monospaced))
+                        .font(PrismTypography.monospaced())
+                        .foregroundStyle(PrismColors.textPrimary)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(16)
@@ -245,6 +257,6 @@ struct DownloadDiagnosticLogSheet: View {
             }
         }
         .frame(width: 680, height: 420)
-        .background(palette.canvasBackground)
+        .background(PrismColors.surfaceBase)
     }
 }

@@ -8,7 +8,6 @@ struct SettingsView: View {
     @ObservedObject var state: AppState
     let clipboardProvider: @MainActor () -> ClipboardController
     @ObservedObject var selection: SettingsSelection
-    @Environment(\.colorScheme) private var colorScheme
 
     static let sidebarWidth: CGFloat = PrismLayout.sidebarWidth
 
@@ -25,50 +24,54 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        let palette = SettingsPalette(colorScheme)
-        // 不用 NavigationSplitView：改用双栏容器配极细分隔线，保证全高度玻璃侧栏与自定义卡片画布无缝衔接。
+        // 对标 Purge：纯色 surfaceCard 侧栏 + 1pt borderSubtle 细线 + surfaceBase 主画布。
         HStack(spacing: 0) {
             sidebar
                 .frame(width: Self.sidebarWidth)
-                .background {
-                    VisualEffect(material: .sidebar).ignoresSafeArea()
-                }
-                .overlay(alignment: .trailing) {
-                    Rectangle()
-                        .fill(palette.sidebarSeparator)
-                        .frame(width: 0.5)
-                        .ignoresSafeArea()
-                }
+                .background(PrismColors.surfaceCard.ignoresSafeArea())
+
+            Rectangle()
+                .fill(PrismColors.borderSubtle)
+                .frame(width: 1)
+                .frame(maxHeight: .infinity)
+                .ignoresSafeArea()
 
             page
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(PrismColors.surfaceBase.ignoresSafeArea())
         }
-        .frame(minWidth: 740, idealWidth: 820, minHeight: 540, idealHeight: 660)
+        .tint(PrismColors.textPrimary)
+        .frame(minWidth: 740, idealWidth: 860, minHeight: 540, idealHeight: 680)
     }
 
     private var sidebar: some View {
-        let palette = SettingsPalette(colorScheme)
-        return VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
+            Color.clear.frame(height: PrismLayout.trafficLightClearance)
+
+            PrismBrandMark(title: "PrismKit")
+                .padding(.horizontal, PrismSpacing.medium)
+                .padding(.bottom, PrismSpacing.small)
+
             SettingsSearchField(
                 selection: selection,
                 onMove: { selection.moveSearchSelection($0, count: searchResults.count) },
                 onSubmit: { openSelectedSearchResult() },
                 onCancel: { selection.clearSearch() }
             )
-            .padding(.horizontal, 12)
-            .padding(.top, 8)
-            .padding(.bottom, 10)
+            .padding(.horizontal, PrismSpacing.small)
+            .padding(.bottom, PrismSpacing.small)
 
             if selection.query.trimmingCharacters(in: .whitespaces).isEmpty {
                 ScrollView(.vertical, showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: PrismSpacing.small) {
                         ForEach(SettingsGroup.allCases) { group in
-                            VStack(alignment: .leading, spacing: 3) {
+                            VStack(alignment: .leading, spacing: PrismSpacing.xxxSmall) {
                                 Text(group.title)
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 10)
-                                    .padding(.bottom, 2)
+                                    .font(PrismTypography.metadata.weight(.semibold))
+                                    .foregroundStyle(PrismColors.textTertiary)
+                                    .padding(.horizontal, PrismSpacing.xSmall)
+                                    .padding(.bottom, PrismSpacing.xxxSmall)
+                                    .accessibilityAddTraits(.isHeader)
 
                                 ForEach(group.tabs) { tab in
                                     sidebarButton(tab)
@@ -76,61 +79,60 @@ struct SettingsView: View {
                             }
                         }
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 12)
+                    .padding(.horizontal, PrismSpacing.small)
+                    .padding(.bottom, PrismSpacing.small)
                 }
             } else {
                 SettingsSearchResults(selection: selection, results: searchResults) {
                     selection.open($0)
                 }
-                .padding(.horizontal, 10)
-                .padding(.bottom, 10)
+                .padding(.horizontal, PrismSpacing.small)
+                .padding(.bottom, PrismSpacing.xSmall)
             }
 
             Spacer(minLength: 0)
 
-            VStack(alignment: .leading, spacing: 6) {
-                Rectangle()
-                    .fill(palette.sidebarSeparator)
-                    .frame(height: 0.5)
-                    .padding(.horizontal, 10)
-
+            VStack(alignment: .leading, spacing: PrismSpacing.xSmall) {
                 if !state.allGood {
                     Button {
                         selection.reveal(.grantAll, in: .general)
                     } label: {
                         HoverReader { hovering in
-                            HStack(spacing: 6) {
+                            HStack(spacing: PrismSpacing.xxSmallPlus) {
                                 Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.orange)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(PrismColors.statusCheckText)
                                 Text(L("部分权限未开启"))
-                                    .font(.system(size: 11.5, weight: .medium))
+                                    .font(PrismTypography.callout.weight(.medium))
+                                    .foregroundStyle(PrismColors.textPrimary)
                                     .lineLimit(1)
                                 Spacer(minLength: 0)
                                 Image(systemName: "chevron.right")
                                     .font(.system(size: 9.5, weight: .semibold))
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(PrismColors.textTertiary)
                             }
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 6)
+                            .padding(.horizontal, PrismSpacing.small)
+                            .padding(.vertical, 9)
                             .background(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(Color.orange.opacity(hovering ? 0.18 : 0.12))
+                                RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
+                                    .fill(hovering ? PrismColors.statusCheckFill.opacity(0.9) : PrismColors.statusCheckFill)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
+                                    .strokeBorder(PrismColors.statusCheckText.opacity(0.22), lineWidth: 0.5)
                             )
                             .contentShape(Rectangle())
                         }
                     }
                     .buttonStyle(.plain)
-                    .padding(.horizontal, 10)
                 }
 
-                SidebarVersion(updater: Updater.shared, ink: .secondary) {
+                SidebarVersion(updater: Updater.shared) {
                     selection.reveal(.version, in: .general)
                 }
-                .padding(.horizontal, 10)
             }
-            .padding(.bottom, 10)
+            .padding(.horizontal, PrismSpacing.small)
+            .padding(.bottom, PrismSpacing.small)
         }
     }
 
@@ -152,20 +154,16 @@ struct SettingsView: View {
             title: tab.title,
             isSelected: selected,
             action: { selection.tab = tab }
-        ) { activeSelected in
+        ) { _ in
             if tab == .clipboard,
                configStore.config.clipboard.enabled,
                state.pasteboardAccess == .allowed,
                configStore.config.clipboard.sync.enabled {
-                ClipboardSyncBadgeDot(activeSelected: activeSelected, sync: clipboardProvider().sync)
+                ClipboardSyncBadgeDot(sync: clipboardProvider().sync)
             } else if let badge = sidebarBadge(for: tab) {
                 Circle()
-                    .fill(badge.color.gradient)
-                    .frame(width: 7, height: 7)
-                    .overlay(
-                        Circle()
-                            .strokeBorder(Color.white.opacity(activeSelected ? 0.8 : 0), lineWidth: 1)
-                    )
+                    .fill(badge.color)
+                    .frame(width: 6, height: 6)
                     .help(badge.help)
             }
         }
@@ -290,49 +288,54 @@ struct SettingsView: View {
         }
     }
 
-    private func sidebarBadge(for tab: SettingsTab) -> SidebarRow.Badge? {
+    private func sidebarBadge(for tab: SettingsTab) -> SidebarBadge? {
         switch tab {
         case .general where !state.allGood:
-            return .init(color: .orange, help: L("需要授权"))
+            return .init(color: PrismColors.statusCheckText, help: L("需要授权"))
         case .clipboard where configStore.config.clipboard.enabled && state.pasteboardAccess != .allowed:
-            return .init(color: .orange, help: L("需要授权"))
+            return .init(color: PrismColors.statusCheckText, help: L("需要授权"))
         case .battery where configStore.config.charging.mode != .system:
-            return .init(color: .green, help: configStore.config.charging.mode.title)
+            return .init(color: PrismColors.statusSafeText, help: configStore.config.charging.mode.title)
         case .downloads where DownloadWorkbenchController.isInstantiated && DownloadWorkbenchController.shared.failedCount > 0:
-            return .init(color: .orange, help: L("%ld 失败", DownloadWorkbenchController.shared.failedCount))
+            return .init(color: PrismColors.statusCheckText, help: L("%ld 失败", DownloadWorkbenchController.shared.failedCount))
         case .downloads where DownloadWorkbenchController.isInstantiated && DownloadWorkbenchController.shared.activeCount > 0:
-            return .init(color: .blue, help: L("%ld 进行中", DownloadWorkbenchController.shared.activeCount))
+            return .init(color: PrismColors.statusInfoText, help: L("%ld 进行中", DownloadWorkbenchController.shared.activeCount))
         default:
             return nil
         }
     }
 }
 
-/// 侧栏最下面的版本号，有新版本时跟着提示。点一下到“通用”里的更新
+private struct SidebarBadge {
+    let color: Color
+    let help: String
+}
+
+/// 侧栏底部摘要卡片（对齐 Purge `SidebarSummaryView` 风格），显示当前版本与更新提示。
 private struct SidebarVersion: View {
     @ObservedObject var updater: Updater
-    let ink: Color
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             HoverReader { hovering in
-                HStack(spacing: 5) {
+                HStack(spacing: PrismSpacing.xxSmallPlus) {
                     Text(L("PrismKit %@", AppVersion.display))
-                        .foregroundStyle(ink)
+                        .font(PrismTypography.callout.weight(.medium).monospacedDigit())
+                        .foregroundStyle(PrismColors.textSecondary)
                     Spacer(minLength: 4)
                     if let release = updater.available {
                         Text(L("· 有新版本 %@", release.version))
-                            .foregroundStyle(.tint)
+                            .font(PrismTypography.metadataEmphasis.monospacedDigit())
+                            .foregroundStyle(PrismColors.statusSafeText)
                             .lineLimit(1)
                     }
                 }
-                .font(.caption)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
+                .padding(.horizontal, PrismSpacing.small)
+                .padding(.vertical, 10)
                 .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color.primary.opacity(hovering ? 0.065 : 0))
+                    RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
+                        .fill(hovering ? PrismColors.fillSecondaryHover : PrismColors.fillSecondary)
                 )
                 .contentShape(Rectangle())
             }
@@ -343,16 +346,15 @@ private struct SidebarVersion: View {
 }
 
 private struct ClipboardSyncBadgeDot: View {
-    let activeSelected: Bool
     @ObservedObject var sync: ClipboardSyncService
 
-    private var badge: SidebarRow.Badge? {
+    private var badge: SidebarBadge? {
         let count = sync.connectedPeers.count
         if sync.isPaused {
-            return .init(color: .orange, help: L("已暂停共享"))
+            return .init(color: PrismColors.statusCheckText, help: L("已暂停共享"))
         }
         if count > 0 {
-            return .init(color: .green, help: L("已连接 %ld 台设备", count))
+            return .init(color: PrismColors.statusSafeText, help: L("已连接 %ld 台设备", count))
         }
         return nil
     }
@@ -360,44 +362,9 @@ private struct ClipboardSyncBadgeDot: View {
     var body: some View {
         if let badge {
             Circle()
-                .fill(badge.color.gradient)
-                .frame(width: 7, height: 7)
-                .overlay(
-                    Circle()
-                        .strokeBorder(Color.white.opacity(activeSelected ? 0.8 : 0), lineWidth: 1)
-                )
+                .fill(badge.color)
+                .frame(width: 6, height: 6)
                 .help(badge.help)
-        }
-    }
-}
-
-private struct SidebarRow: View {
-    struct Badge {
-        let color: Color
-        let help: String
-    }
-
-    let tab: SettingsTab
-    let selected: Bool
-    let badge: Badge?
-
-    var body: some View {
-        HStack(spacing: 9) {
-            IconBadge(symbol: tab.symbol, tint: tab.tint, size: 22)
-            Text(tab.title)
-                .font(.system(size: 13, weight: selected ? .medium : .regular))
-                .lineLimit(1)
-            Spacer(minLength: 0)
-            if let badge {
-                Circle()
-                    .fill(badge.color.gradient)
-                    .frame(width: 7, height: 7)
-                    .overlay(
-                        Circle()
-                            .strokeBorder(Color.white.opacity(selected ? 0.8 : 0), lineWidth: 1)
-                    )
-                    .help(badge.help)
-            }
         }
     }
 }

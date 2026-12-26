@@ -381,4 +381,174 @@ struct FileNameSearchTests {
         #expect(try search("AC/DC", in: folders).results.map(\.name) == ["AC:DC.mp3"])
         #expect(try search(#"D:\Art\Report.pdf"#, in: folders).results.first?.path == "/Workspace/Art/Report.pdf")
     }
+
+    @Test func partitionArenaCRUDMergeRevisionsAndSequenceRoundTrip() {
+        var emptyDir = FolderEntries()
+        emptyDir.directoryFingerprint = 42
+        var appDir = FolderEntries([
+            FileEntry(name: "Notes.app", isDirectory: true, isPackage: true, displayName: "备忘录"),
+            FileEntry(name: "readme.md", isDirectory: false, isPackage: false),
+        ])
+        appDir.directoryFingerprint = 99
+
+        var index = IndexedFolders()
+        #expect(index.liveFolderCount == 0 && index.fileCount == 0)
+        // 删除不存在的路径不应改变拓扑版本号或触发异常。
+        let initialRevisions = index.pathRevisions
+        index["/missing"] = nil
+        #expect(index.pathRevisions == initialRevisions)
+
+        // 批量插入超过初始哈希桶容量，验证自动扩容及墓碑回收。
+        var seed: [String: FolderEntries] = ["/Empty": emptyDir, "/Apps": appDir]
+        for i in 0 ..< 80 {
+            seed["/dir/\(i)"] = entries(["file-\(i)-a.txt", "file-\(i)-b.txt"])
+        }
+        index.merge(seed)
+        #expect(index.liveFolderCount == seed.count)
+        #expect(index.fileCount == appDir.count + 80 * 2)
+        #expect(index.pathRevisions != initialRevisions)
+        #expect(index["/Empty"]?.directoryFingerprint == 42)
+        #expect(index["/Apps"]?.directoryFingerprint == 99)
+        #expect(index["/Apps"] == appDir)
+        #expect(index["/Apps"]?.displayName(at: 0) == "备忘录")
+
+        // 更新已有目录只变更 fileCount，不改变 pathRevisions。
+        let revisionsBeforeUpdate = index.pathRevisions
+        let updated = entries(["only-one.txt"])
+        index["/dir/10"] = updated
+        #expect(index.pathRevisions == revisionsBeforeUpdate)
+        #expect(index["/dir/10"] == updated)
+        #expect(index.fileCount == appDir.count + 79 * 2 + 1)
+
+        // 删除目录会递增对应分区的 pathRevisions 并扣减 fileCount。
+        index["/dir/10"] = nil
+        index["/Empty"] = nil
+        #expect(index["/dir/10"] == nil)
+        #expect(index["/Empty"] == nil)
+        #expect(index.pathRevisions != revisionsBeforeUpdate)
+        #expect(index.liveFolderCount == seed.count - 2)
+        #expect(index.fileCount == appDir.count + 79 * 2)
+
+        // 删除后重插（复用墓碑槽位）。
+        index["/dir/10"] = entries(["reborn.txt", "reborn-2.txt", "reborn-3.txt"])
+        #expect(index.liveFolderCount == seed.count - 1)
+        #expect(index.fileCount == appDir.count + 79 * 2 + 3)
+
+        // Sequence 遍历结果与逐项索引完全一致。
+        let roundTripped = Dictionary(uniqueKeysWithValues: Array(index))
+        #expect(roundTripped.count == index.liveFolderCount)
+        #expect(roundTripped["/Apps"] == appDir)
+        #expect(roundTripped["/dir/10"] == entries(["reborn.txt", "reborn-2.txt", "reborn-3.txt"]))
+        for i in 0 ..< 80 where i != 10 {
+            #expect(roundTripped["/dir/\(i)"] == entries(["file-\(i)-a.txt", "file-\(i)-b.txt"]))
+        }
+        // 验证每个分区哈希表仍保持在 0.65 负载因子以内。
+        for part in index.partitions where part.hashTableCapacity > 0 {
+            #expect((part.liveFolderCount + part.tombstoneCount) * 20 <= part.hashTableCapacity * 13)
+        }
+    }
+
+    @Test func partitionArenaCopyOnWriteSnapshotIsolation() {
+        var original = IndexedFolders([
+            "/alpha": entries(["a.txt", "b.txt"]),
+            "/beta": entries(["c.txt"]),
+        ])
+        let snapshot = original
+        let snapshotRevisions = snapshot.pathRevisions
+        let snapshotFiles = snapshot.fileCount
+        let snapshotDead = snapshot.deadSlabBytes
+
+        // 对副本执行插入、覆盖与删除，并在独立拷贝的 PartitionArena 上执行压实。
+        original["/alpha"] = entries(["a-new.txt"])
+        original["/beta"] = nil
+        original["/gamma"] = entries(["g1.txt", "g2.txt", "g3.txt"])
+        var mutatedArena = snapshot.partitions[PartitionArena.partitionIndex(
+            forHash: PartitionArena.hashUTF8("/alpha"), partitionCount: snapshot.partitions.count
+        )]
+        mutatedArena["/alpha"] = entries(["mutated.txt"])
+        mutatedArena.compact()
+
+        #expect(snapshot.fileCount == snapshotFiles)
+        #expect(snapshot.liveFolderCount == 2)
+        #expect(snapshot.pathRevisions == snapshotRevisions)
+        #expect(snapshot.deadSlabBytes == snapshotDead)
+        #expect(snapshot["/alpha"] == entries(["a.txt", "b.txt"]))
+        #expect(snapshot["/beta"] == entries(["c.txt"]))
+        #expect(snapshot["/gamma"] == nil)
+        #expect(original["/alpha"] == entries(["a-new.txt"]))
+        #expect(original["/beta"] == nil)
+        #expect(original["/gamma"] == entries(["g1.txt", "g2.txt", "g3.txt"]))
+    }
+
+    @Test func partitionArenaCompactsAutomaticallyAfterDeadSlabThreshold() {
+        var arena = PartitionArena()
+        func bigBatch(tag: String) -> FolderEntries {
+            entries((0 ..< 500).map { "document-alpha-beta-\(tag)-\($0).txt" })
+        }
+        let sibling = entries(["keep-me.txt", "年度报告.pdf"])
+        arena["/target"] = bigBatch(tag: "v0")
+        arena["/sibling"] = sibling
+        let singleBatchBytes = arena.totalSlabBytes
+        #expect(singleBatchBytes > 20_000)
+
+        // 覆盖 1 次：死亡比例 > 25%，但绝对死亡字节 <= 64 KB，不应触发自动压实。
+        let v1 = bigBatch(tag: "v1")
+        arena["/target"] = v1
+        #expect(arena.deadSlabBytes > 0)
+        #expect(arena.deadSlabBytes <= PartitionArena.compactionMinDeadBytes)
+
+        // 继续覆盖直到累计死亡字节 > 64 KB 且 > 25%，触发自动压实。
+        var latest = v1
+        var compacted = false
+        for version in 2 ... 10 {
+            let previousDead = arena.deadSlabBytes
+            latest = bigBatch(tag: "v\(version)")
+            arena["/target"] = latest
+            if arena.deadSlabBytes == 0 && previousDead > 0 {
+                compacted = true
+                break
+            }
+        }
+        #expect(compacted)
+        #expect(arena.deadSlabBytes == 0)
+        #expect(arena.liveFolderCount == 2)
+        #expect(arena["/target"] == latest)
+        #expect(arena["/sibling"] == sibling)
+        #expect(arena.tombstoneCount == 0)
+    }
+
+    @Test func zeroCopyArenaSearchMatchesMaterializedFolderEntries() throws {
+        var folders: [String: FolderEntries] = [
+            "/Workspace/春季项目": FolderEntries([
+                FileEntry(name: "报价单.xlsx", isDirectory: false, isPackage: false),
+                FileEntry(name: "Report-Final.pdf", isDirectory: false, isPackage: false),
+                FileEntry(name: ".secret-report", isDirectory: false, isPackage: false),
+                FileEntry(name: "AC:DC.mp3", isDirectory: false, isPackage: false),
+            ]),
+            "/Apps": FolderEntries([
+                FileEntry(name: "Notes.app", isDirectory: true, isPackage: true, displayName: "备忘录"),
+                FileEntry(name: "Notes", isDirectory: true, isPackage: false),
+            ]),
+        ]
+        for i in 0 ..< 40 {
+            folders["/Archive/\(i)"] = entries((0 ..< 16).map { "report-\(i)-\($0).txt" })
+        }
+        let arenaIndex = IndexedFolders(folders)
+        let boosts = ["/Archive/12/report-12-5.txt": 18.0]
+        let queries = ["report", "春季 报价单", "bwl", "Notes", ".secret", "AC/DC", "Archive/report", "report-12-5.txt"]
+        for text in queries {
+            let request = FileNameSearch(query: .init(text), limit: 30, boosts: boosts, preferredFolder: "/Apps")
+            let arenaPage = try #require(request.run(in: arenaIndex, isCancelled: { false }))
+            var perFolderResults: [FileSearchResult] = []
+            for (path, folder) in folders {
+                let single = try #require(FileNameSearch(
+                    query: request.query, limit: folder.count, boosts: boosts, preferredFolder: "/Apps"
+                ).run(in: IndexedFolders([path: folder]), isCancelled: { false }))
+                perFolderResults.append(contentsOf: single.results)
+            }
+            var best = BestFileResults(limit: 30, byName: request.query.terms.isEmpty, order: request.options.order)
+            for hit in perFolderResults { best.add(hit) }
+            #expect(arenaPage.results == best.sorted(), "Mismatch for query: \(text)")
+        }
+    }
 }

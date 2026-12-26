@@ -55,7 +55,9 @@ struct ScrollStitcher {
     }
 
     private var previous: Frame
-    private var prefix = Data()
+    private var prefixChunks: [Data] = []
+    private(set) var prefixByteCount = 0
+    var prefixChunkCount: Int { prefixChunks.count }
     private var start = 0
     private let maximumHeight: Int
     let width: Int
@@ -71,9 +73,12 @@ struct ScrollStitcher {
     }
 
     private func distance(_ a: [UInt8], _ ai: Int, _ b: [UInt8], _ bi: Int) -> Int {
-        var total = 0
-        for i in 0..<Frame.samples { total += abs(Int(a[ai + i]) - Int(b[bi + i])) }
-        return total
+        assert(Frame.samples == 8)
+        let va = a.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: ai, as: SIMD8<UInt8>.self) }
+        let vb = b.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: bi, as: SIMD8<UInt8>.self) }
+        let diff = SIMD8<Int16>(clamping: va) &- SIMD8<Int16>(clamping: vb)
+        let absDiff = diff.replacing(with: 0 &- diff, where: diff .< 0)
+        return Int(absDiff.wrappedSum())
     }
 
     /// 只在相邻帧发生变化且纵向有细节的区域找特征，静止的表头、页脚和大片空白不投票。
@@ -220,20 +225,45 @@ struct ScrollStitcher {
         return previous.pixels.withUnsafeBytes { oldRaw in
             frame.pixels.withUnsafeBytes { newRaw in
                 guard let oldBase = oldRaw.baseAddress, let newBase = newRaw.baseAddress else { return false }
-                let old = oldRaw.bindMemory(to: UInt8.self), new = newRaw.bindMemory(to: UInt8.self)
                 var changedColumns = [Bool](repeating: false, count: width)
                 var changedCount = 0
                 for row in 0..<frame.height {
                     let rowStart = row * rowBytes
                     if memcmp(oldBase + rowStart, newBase + rowStart, rowBytes) == 0 { continue }
-                    for x in 0..<width where !changedColumns[x] {
-                        let i = rowStart + x * 4
-                        let difference = abs(Int(old[i]) - Int(new[i])) + abs(Int(old[i + 1]) - Int(new[i + 1]))
-                            + abs(Int(old[i + 2]) - Int(new[i + 2]))
-                        guard difference > 12 else { continue }
-                        changedColumns[x] = true
-                        changedCount += 1
-                        if changedCount > columnLimit { return false }
+                    var x = 0
+                    while x + 4 <= width {
+                        let spanOffset = rowStart + x * 4
+                        let oldSpan = oldRaw.loadUnaligned(fromByteOffset: spanOffset, as: SIMD16<UInt8>.self)
+                        let newSpan = newRaw.loadUnaligned(fromByteOffset: spanOffset, as: SIMD16<UInt8>.self)
+                        if oldSpan != newSpan {
+                            for dx in 0..<4 {
+                                let col = x + dx
+                                guard !changedColumns[col] else { continue }
+                                let o = dx * 4
+                                let difference = abs(Int(oldSpan[o]) - Int(newSpan[o]))
+                                    + abs(Int(oldSpan[o + 1]) - Int(newSpan[o + 1]))
+                                    + abs(Int(oldSpan[o + 2]) - Int(newSpan[o + 2]))
+                                guard difference > 12 else { continue }
+                                changedColumns[col] = true
+                                changedCount += 1
+                                if changedCount > columnLimit { return false }
+                            }
+                        }
+                        x += 4
+                    }
+                    while x < width {
+                        if !changedColumns[x] {
+                            let i = rowStart + x * 4
+                            let difference = abs(Int(oldRaw[i]) - Int(newRaw[i]))
+                                + abs(Int(oldRaw[i + 1]) - Int(newRaw[i + 1]))
+                                + abs(Int(oldRaw[i + 2]) - Int(newRaw[i + 2]))
+                            if difference > 12 {
+                                changedColumns[x] = true
+                                changedCount += 1
+                                if changedCount > columnLimit { return false }
+                            }
+                        }
+                        x += 1
                     }
                 }
                 return true
@@ -251,25 +281,38 @@ struct ScrollStitcher {
         guard match.shift > 0 else { return .backtracked }
         guard height + match.shift <= maximumHeight else { return .limit }
         let cut = match.seam + match.shift, bytesPerRow = width * 4
-        prefix.append(previous.pixels[start * bytesPerRow..<cut * bytesPerRow])
+        let chunk = previous.pixels[start * bytesPerRow..<cut * bytesPerRow]
+        if !chunk.isEmpty {
+            prefixChunks.append(Data(chunk))
+            prefixByteCount += chunk.count
+        }
         height += match.shift
         previous = frame
         start = match.seam
         return .appended
     }
 
-    func result() -> CGImage? {
-        var data = prefix
-        data.append(previous.pixels[(start * width * 4)...])
-        return makeImage(from: data)
+    private func assembledPixels() -> Data {
+        let tail = previous.pixels[(start * width * 4)...]
+        var data = Data(capacity: prefixByteCount + tail.count)
+        for chunk in prefixChunks {
+            data.append(chunk)
+        }
+        data.append(tail)
+        return data
     }
 
-    /// 移出内部前缀缓冲生成最终图像，避免长图收尾时再做一次整图 CoW 拷贝。
+    func result() -> CGImage? {
+        guard height > 0 else { return nil }
+        return makeImage(from: assembledPixels())
+    }
+
+    /// 合并分块前缀缓冲生成最终图像，按精确容量单次分配并清空内部缓冲。
     mutating func takeResult() -> CGImage? {
         guard height > 0 else { return nil }
-        var data = Data()
-        swap(&data, &prefix)
-        data.append(previous.pixels[(start * width * 4)...])
+        let data = assembledPixels()
+        prefixChunks.removeAll(keepingCapacity: false)
+        prefixByteCount = 0
         let result = makeImage(from: data)
         height = 0
         return result

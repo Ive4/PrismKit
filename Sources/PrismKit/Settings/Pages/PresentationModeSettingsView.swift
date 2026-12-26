@@ -37,9 +37,7 @@ struct PresentationModeSettingsView: View {
                     Button(presentation.isActive ? L("退出演示") : L("开启演示")) {
                         presentation.toggle()
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.regular)
-                    .frame(minHeight: 28)
+                    .buttonStyle(.prism(.primary, size: .small))
                 }
 
                 SettingsCardDivider()

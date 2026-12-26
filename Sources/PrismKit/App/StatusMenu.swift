@@ -442,6 +442,7 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
     private var trioScrollAccumulator = StatusTrioScrollAccumulator()
     private var hideMenuBarIcon = false
     private var subscriptions: Set<AnyCancellable> = []
+    private var trioSubscription: AnyCancellable?
 
     private struct ObservedConfig: Equatable {
         let performance: PerformanceConfig
@@ -577,26 +578,12 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
                     MainActor.assumeIsolated { self.popover?.close() }
                 }
                 self.performance.apply(observed.performance, menuBarHidden: observed.hideMenuBarIcon)
+                self.syncIntegratedTrioSubscription()
                 self.updateIcon()
             }
             .store(in: &subscriptions)
 
-        MainActor.assumeIsolated {
-            let trioService = StatusTrioService.shared
-            Publishers.MergeMany([
-                trioService.$audio.map { _ in () }.eraseToAnyPublisher(),
-                trioService.$network.map { _ in () }.eraseToAnyPublisher(),
-                trioService.$battery.map { _ in () }.eraseToAnyPublisher(),
-                trioService.$hasBattery.map { _ in () }.eraseToAnyPublisher(),
-                trioService.$chargingState.map { _ in () }.eraseToAnyPublisher(),
-            ])
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] in
-                guard let self, self.statusTrioConfig.isIntegratedWithMonitor else { return }
-                self.updateIntegratedTrioLayer(force: false)
-            }
-            .store(in: &subscriptions)
-        }
+        syncIntegratedTrioSubscription()
 
         Publishers.Merge3(
             state.$accessibilityGranted.removeDuplicates(),
@@ -998,6 +985,29 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         syncAccessibility(active: true, layoutChanged: layoutChanged, snapshot: current.snapshot)
     }
 
+    private func syncIntegratedTrioSubscription() {
+        if !hideMenuBarIcon && statusTrioConfig.isIntegratedWithMonitor {
+            guard trioSubscription == nil else { return }
+            MainActor.assumeIsolated {
+                let trioService = StatusTrioService.shared
+                trioSubscription = Publishers.MergeMany([
+                    trioService.$audio.map { _ in () }.eraseToAnyPublisher(),
+                    trioService.$network.map { _ in () }.eraseToAnyPublisher(),
+                    trioService.$battery.map { _ in () }.eraseToAnyPublisher(),
+                    trioService.$hasBattery.map { _ in () }.eraseToAnyPublisher(),
+                    trioService.$chargingState.map { _ in () }.eraseToAnyPublisher(),
+                ])
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] in
+                    guard let self, self.statusTrioConfig.isIntegratedWithMonitor else { return }
+                    self.updateIntegratedTrioLayer(force: false)
+                }
+            }
+        } else {
+            trioSubscription = nil
+        }
+    }
+
     private func updateIntegratedTrioLayer(force: Bool) {
         guard !hideMenuBarIcon, statusTrioConfig.isIntegratedWithMonitor, let item, let button = item.button else {
             lastTrioRenderKey = nil
@@ -1055,7 +1065,15 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         }
     }
 
-    private func applyMenuBarFrame(_ frame: PerformanceMonitor.MenuBarFrame) {
+    var hasMainLayerRenderer: Bool {
+        mainLayerRenderer != nil
+    }
+
+    var currentMenuBarTint: PerformanceMenuBarImage.Tint {
+        contentView.currentTint
+    }
+
+    func applyMenuBarFrame(_ frame: PerformanceMonitor.MenuBarFrame) {
         guard !hideMenuBarIcon, let button = item?.button, performanceConfig.isActive else { return }
         let needsAttention = !state.allGood
         let expectedTint = contentView.currentTint
@@ -1082,6 +1100,8 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
             contentView.isHidden = false
         }
         contentView.apply(update)
+        // Worker 渲染器已接管后续增量帧，释放主线程副本以避免长期驻留双份 IOSurface 缓冲池。
+        mainLayerRenderer = nil
         if NSScreen.screens.count > 1 {
             button.setNeedsDisplay(button.bounds)
         }
@@ -1122,6 +1142,7 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
     }
 
     @MainActor func releaseIdleMemory() {
+        mainLayerRenderer = nil
         popover?.releaseIdleMemory()
     }
 
@@ -1205,7 +1226,7 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         micLocker.refreshMuteState()
 
         let trioIntegrated = config.statusTrio.isIntegratedWithMonitor
-        let (audioMuted, wifiAvailable, wifiPowerOn): (Bool, Bool, Bool) = if trioIntegrated {
+        let (audioMuted, wifiAvailable, wifiPowerOn): (Bool, Bool, Bool) = if trioIntegrated, StatusTrioService.isInstantiated {
             (
                 StatusTrioService.shared.audio.isOutputMuted,
                 StatusTrioService.shared.network.wifiAvailable,

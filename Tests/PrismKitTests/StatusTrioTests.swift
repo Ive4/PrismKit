@@ -286,6 +286,43 @@ struct StatusTrioTests {
         #expect(withoutBattery.width < withBattery.width)
     }
 
+    @Test func ringVolumeDotsQuantizationAndVisualLevels() throws {
+        #expect(StatusTrioIconRenderer.litVolumeDots(volume: 0, isMuted: false) == 0)
+        #expect(StatusTrioIconRenderer.litVolumeDots(volume: 0.6, isMuted: true) == 0)
+        #expect(StatusTrioIconRenderer.litVolumeDots(volume: 0.2, isMuted: false) == 1)
+        #expect(StatusTrioIconRenderer.litVolumeDots(volume: 0.5, isMuted: false) == 2)
+        #expect(StatusTrioIconRenderer.litVolumeDots(volume: 0.9, isMuted: false) == 3)
+
+        func render(volume: Double, isMuted: Bool) throws -> Data {
+            let state = StatusTrioIconState(
+                style: .ring,
+                size: .medium,
+                colorMode: .semantic,
+                hasBattery: true,
+                batteryPercent: 78,
+                isCharging: false,
+                externalConnected: false,
+                isLowPowerMode: false,
+                connectionKind: .wifi,
+                signalBars: 3,
+                isBluetoothAudioActive: false,
+                volume: volume,
+                isOutputMuted: isMuted
+            )
+            let cg = try #require(StatusTrioIconRenderer.renderCGImage(state: state, tint: .darkMenuBar, scale: 2))
+            let data = pixelData(of: cg)
+            #expect(nonTransparentPixelCount(in: data) > 40)
+            return data
+        }
+
+        let muted = try render(volume: 0.0, isMuted: true)
+        let oneDot = try render(volume: 0.2, isMuted: false)
+        let twoDots = try render(volume: 0.5, isMuted: false)
+        let threeDots = try render(volume: 0.9, isMuted: false)
+
+        #expect(Set([muted, oneDot, twoDots, threeDots]).count == 4)
+    }
+
     @Test func iconRendererProducesDistinctNonEmptyImagesAcrossStates() throws {
         let baseState = StatusTrioIconState(
             style: .ring,
@@ -694,6 +731,15 @@ struct StatusTrioTests {
         #expect(StatusTrioAudioController.volumeSymbol(volume: 0.2, isMuted: false) == "speaker.wave.1.fill")
         #expect(StatusTrioAudioController.volumeSymbol(volume: 0.5, isMuted: false) == "speaker.wave.2.fill")
         #expect(StatusTrioAudioController.volumeSymbol(volume: 0.9, isMuted: false) == "speaker.wave.3.fill")
+    }
+
+    @Test func serviceRefreshCadenceUsesLowerIdleFrequency() {
+        let active = StatusTrioService.refreshCadence(popoverVisible: true)
+        let idle = StatusTrioService.refreshCadence(popoverVisible: false)
+        #expect(active.interval == 4.0)
+        #expect(active.tolerance == 0.5)
+        #expect(idle.interval == 60.0)
+        #expect(idle.tolerance == 15.0)
     }
 
     @Test func batteryFormattingAndPopoverHeight() {

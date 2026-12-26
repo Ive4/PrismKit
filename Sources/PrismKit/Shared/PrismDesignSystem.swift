@@ -1,22 +1,175 @@
 // SPDX-License-Identifier: MIT
 
+import AppKit
 import SwiftUI
+
+// MARK: - Warm Graphite Color System (Purge Design Language)
+
+/// 全应用统一语义色板，参照 Purge 的 Warm Graphite（暖石墨）中性色体系，自动适配浅色与深色模式。
+enum PrismColors {
+    // MARK: Text
+
+    /// 主文本与标题。浅色使用暖石墨而非纯黑，深色使用温润米白。
+    static let textPrimary = Color(light: 0x2E2D2B, dark: 0xECEAE6)
+    /// 辅助文本：元信息、说明、未选中侧栏项。
+    static let textSecondary = Color(light: 0x64625E, dark: 0xA6A39D)
+    /// 三级文本：图标、占位符、时间戳、分组标签。
+    static let textTertiary = Color(light: 0x85827C, dark: 0x807D78)
+
+    // MARK: Surfaces
+
+    /// 窗口主画布底色。
+    static let surfaceBase = Color(light: 0xF6F5F3, dark: 0x171615)
+    /// 卡片、侧边栏、列表、Sheet 底色。
+    static let surfaceCard = Color(light: 0xFFFFFF, dark: 0x1E1D1C)
+    /// 菜单、下拉、选择器、分段激活块与画布上悬停底色。
+    static let surfaceRaised = Color(light: 0xFFFFFF, dark: 0x2B2A28)
+    /// 卡片内部行的悬停或选中底色。
+    static let surfaceCardHover = Color(light: 0xF4F2EF, dark: 0x2A2927)
+
+    // MARK: Fills
+
+    /// 次要按钮、侧栏选中项、输入框、轨道与底部摘要卡底色。
+    static let fillSecondary = Color(light: 0xEFEDEA, dark: 0x282725)
+    static let fillSecondaryHover = Color(light: 0xE8E6E2, dark: 0x2F2E2C)
+    static let fillSecondaryPressed = Color(light: 0xDFDCD8, dark: 0x373533)
+
+    // MARK: Borders
+
+    /// 卡片 `0.5pt` 细边、分隔线与侧栏分割线。
+    static let borderSubtle = Color(light: 0xE6E3DF, dark: 0x302F2D)
+    /// 控件描边：次要按钮、输入框、复选框、气泡浮层。
+    static let borderStrong = Color(light: 0xD5D2CD, dark: 0x3D3B38)
+
+    // MARK: Actions
+
+    /// 页面唯一主操作按钮与聚焦描边（浅色深石墨 / 深色暖白）。
+    static let actionPrimary = Color(nsColor: actionPrimaryNSColor)
+    static let actionPrimaryHover = Color(light: 0x42403D, dark: 0xF6F4F1)
+    static let actionPrimaryPressed = Color(light: 0x2A2927, dark: 0xD8D5D0)
+    /// `actionPrimary` 之上的文字颜色。
+    static let onActionPrimary = Color(light: 0xFFFFFF, dark: 0x171615)
+
+    /// 破坏性确认操作按钮（白字）。
+    static let actionDestructive = Color(light: 0xD1312A, dark: 0xD9372D)
+    static let actionDestructiveHover = Color(light: 0xBC2B25, dark: 0xE2453B)
+    static let actionDestructivePressed = Color(light: 0xA92620, dark: 0xC4302A)
+
+    // MARK: Status
+
+    static let statusSafeText = Color(light: 0x1F7A35, dark: 0x5FD36B)
+    static let statusSafeFill = Color(light: 0xE6F4EA, dark: 0x1B2E22)
+    static let statusCheckText = Color(light: 0x8A5300, dark: 0xF2B84B)
+    static let statusCheckFill = Color(light: 0xFAEEDA, dark: 0x332910)
+    static let statusDangerText = Color(light: 0xB4302A, dark: 0xF47468)
+    static let statusDangerFill = Color(light: 0xFBE8E5, dark: 0x321B19)
+    static let statusInfoText = Color(light: 0x1E6BB8, dark: 0x6CB4EE)
+    static let statusInfoFill = Color(light: 0xEBF4FC, dark: 0x172736)
+    static let statusNeutralText = Color(light: 0x5A5853, dark: 0xA9A6A0)
+    static let statusNeutralFill = Color(light: 0xEFEDEA, dark: 0x282725)
+
+    // MARK: Charts (Okabe–Ito Accessible Hues)
+
+    enum Chart {
+        static let sky = Color(light: 0x56B4E9, dark: 0x6CC3F0)
+        static let blue = Color(light: 0x0072B2, dark: 0x3A94D0)
+        static let amber = Color(light: 0xE69F00, dark: 0xF0B020)
+        static let vermillion = Color(light: 0xD55E00, dark: 0xE8772A)
+        static let purple = Color(light: 0xCC79A7, dark: 0xDA93BA)
+        static let green = Color(light: 0x009E73, dark: 0x3BB896)
+        static let neutral = Color(light: 0x8C8983, dark: 0xA8A49D)
+        static let track = Color(light: 0xDAD7D2, dark: 0x3A3835)
+    }
+
+    // MARK: Overlays & AppKit
+
+    static let scrim = Color.black.opacity(0.38)
+    static var controlAccentNSColor: NSColor { actionPrimaryNSColor }
+    private static let actionPrimaryNSColor = NSColor(light: 0x353431, dark: 0xECEAE6)
+}
+
+extension NSColor {
+    static func hex(_ value: UInt32, alpha: CGFloat = 1) -> NSColor {
+        let red = CGFloat((value >> 16) & 0xFF) / 255
+        let green = CGFloat((value >> 8) & 0xFF) / 255
+        let blue = CGFloat(value & 0xFF) / 255
+        return NSColor(srgbRed: red, green: green, blue: blue, alpha: alpha)
+    }
+
+    convenience init(light: UInt32, dark: UInt32) {
+        let lightColor = NSColor.hex(light)
+        let darkColor = NSColor.hex(dark)
+        self.init(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? darkColor : lightColor
+        }
+    }
+}
+
+extension Color {
+    init(light: UInt32, dark: UInt32) {
+        self.init(nsColor: NSColor(light: light, dark: dark))
+    }
+}
+
+// MARK: - Unified Shape, Spacing & Typography Tokens
+
+enum PrismRadius {
+    static let xs: CGFloat = 4
+    static let sm: CGFloat = 6
+    static let md: CGFloat = 8
+    static let lg: CGFloat = 14
+    static let xl: CGFloat = 18
+}
+
+enum PrismSpacing {
+    static let xxxSmall: CGFloat = 2
+    static let xxSmall: CGFloat = 4
+    static let xxSmallPlus: CGFloat = 6
+    static let xSmall: CGFloat = 8
+    static let small: CGFloat = 12
+    static let medium: CGFloat = 16
+    static let large: CGFloat = 24
+    static let xLarge: CGFloat = 32
+}
+
+enum PrismTypography {
+    static let display = Font.system(size: 56, weight: .bold, design: .rounded)
+    static let displaySmall = Font.system(size: 36, weight: .bold, design: .rounded)
+    static let title = Font.system(size: 24, weight: .semibold)
+    static let pageTitle = Font.system(size: 20, weight: .semibold)
+    static let sectionTitle = Font.system(size: 15, weight: .semibold)
+    static let headline = Font.system(size: 13, weight: .semibold)
+    static let body = Font.system(size: 13, weight: .regular)
+    static let rowTitle = Font.system(size: 13, weight: .medium)
+    static let callout = Font.system(size: 12, weight: .regular)
+    static let metadata = Font.system(size: 11, weight: .regular)
+    static let metadataEmphasis = Font.system(size: 11, weight: .medium)
+    static let micro = Font.system(size: 10, weight: .semibold)
+
+    static func numbers(_ size: CGFloat = 12, weight: Font.Weight = .medium) -> Font {
+        Font.system(size: size, weight: weight, design: .rounded).monospacedDigit()
+    }
+
+    static func monospaced(_ size: CGFloat = 11.5, weight: Font.Weight = .regular) -> Font {
+        Font.system(size: size, weight: weight, design: .monospaced)
+    }
+}
 
 // MARK: - Unified Layout & Motion Tokens
 
 enum PrismLayout {
-    static let sidebarWidth: CGFloat = 224
-    static let trafficLightClearance: CGFloat = 34
+    static let sidebarWidth: CGFloat = 232
+    static let trafficLightClearance: CGFloat = 40
     static let topBarHeight: CGFloat = 48
     static let canvasPadding: CGFloat = 20
-    static let stageCornerRadius: CGFloat = 16
+    static let stageCornerRadius: CGFloat = PrismRadius.lg
     static let inspectorWidth: CGFloat = 320
     static let inspectorInlineMinWidth: CGFloat = 980
     static let modelInspectorWidth: CGFloat = 340
     static let modelInspectorInlineMinWidth: CGFloat = 1000
-    static let sidebarRowCornerRadius: CGFloat = 9
-    static let sidebarHeaderIconSize: CGFloat = 26
-    static let sidebarRowIconSize: CGFloat = 22
+    static let sidebarRowCornerRadius: CGFloat = PrismRadius.md
+    static let sidebarHeaderIconSize: CGFloat = 22
+    static let sidebarRowIconSize: CGFloat = 16
 }
 
 enum PrismMotion {
@@ -27,127 +180,243 @@ enum PrismMotion {
     static let progressThrottleHz: Double = 5.0
 }
 
-// MARK: - Contrast-Safe Semantic Palette (WCAG 2.1 AA >= 4.95:1)
+// MARK: - Purge-Style Brand Mark
+
+struct PrismBrandMark: View {
+    let title: String
+    var subtitle: String? = nil
+    var iconSize: CGFloat = PrismLayout.sidebarHeaderIconSize
+
+    var body: some View {
+        HStack(spacing: PrismSpacing.xSmall) {
+            Image(nsImage: NSApplication.shared.applicationIconImage)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(width: iconSize, height: iconSize)
+                .clipShape(RoundedRectangle(cornerRadius: PrismRadius.xs, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(PrismTypography.sectionTitle)
+                    .foregroundStyle(PrismColors.textPrimary)
+                    .lineLimit(1)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(PrismTypography.metadata.monospacedDigit())
+                        .foregroundStyle(PrismColors.textTertiary)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(title)
+    }
+}
+
+// MARK: - Unified Action Button Style (Purge Pill Buttons, Zero @State)
+
+struct PrismActionButtonStyle: ButtonStyle {
+    enum Role {
+        case primary
+        case secondary
+        case destructive
+        case quiet
+        case soft
+    }
+
+    enum Size {
+        case small
+        case regular
+        case large
+    }
+
+    enum Width {
+        case fit
+        case fill
+        case fixed(CGFloat)
+        case square
+    }
+
+    var role: Role = .secondary
+    var size: Size = .regular
+    var width: Width = .fit
+
+    func makeBody(configuration: Configuration) -> some View {
+        PrismActionButtonBody(configuration: configuration, role: role, size: size, width: width)
+    }
+}
+
+extension ButtonStyle where Self == PrismActionButtonStyle {
+    static func prism(
+        _ role: PrismActionButtonStyle.Role = .secondary,
+        size: PrismActionButtonStyle.Size = .regular,
+        width: PrismActionButtonStyle.Width = .fit
+    ) -> PrismActionButtonStyle {
+        PrismActionButtonStyle(role: role, size: size, width: width)
+    }
+}
+
+private struct PrismActionButtonBody: View {
+    let configuration: ButtonStyle.Configuration
+    let role: PrismActionButtonStyle.Role
+    let size: PrismActionButtonStyle.Size
+    let width: PrismActionButtonStyle.Width
+
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HoverReader { hovering in
+            let isActive = isEnabled && hovering
+            let pressed = configuration.isPressed
+            sizedLabel
+                .font(font)
+                .foregroundStyle(foreground(isActive: isActive))
+                .tint(foreground(isActive: isActive))
+                .lineLimit(1)
+                .padding(.horizontal, isSquare ? 0 : horizontalPadding)
+                .frame(height: height)
+                .background(background(isActive: isActive, pressed: pressed), in: Capsule(style: .continuous))
+                .overlay {
+                    if let border {
+                        Capsule(style: .continuous)
+                            .strokeBorder(border, lineWidth: 1)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .contentShape(Capsule(style: .continuous))
+                .opacity(isEnabled ? 1 : 0.45)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: pressed)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isEnabled)
+        }
+    }
+
+    @ViewBuilder
+    private var sizedLabel: some View {
+        switch width {
+        case .fit:
+            configuration.label
+        case .fill:
+            configuration.label.frame(maxWidth: .infinity)
+        case .fixed(let value):
+            configuration.label.frame(width: max(0, value - horizontalPadding * 2))
+        case .square:
+            configuration.label.frame(width: height)
+        }
+    }
+
+    private var isSquare: Bool {
+        if case .square = width { return true }
+        return false
+    }
+
+    private var height: CGFloat {
+        switch size {
+        case .small: 24
+        case .regular: 30
+        case .large: 38
+        }
+    }
+
+    private var horizontalPadding: CGFloat {
+        switch size {
+        case .small: 10
+        case .regular: 14
+        case .large: 20
+        }
+    }
+
+    private var font: Font {
+        switch size {
+        case .small: Font.system(size: 12, weight: .semibold)
+        case .regular: Font.system(size: 13, weight: .semibold)
+        case .large: Font.system(size: 15, weight: .semibold)
+        }
+    }
+
+    private func foreground(isActive: Bool) -> Color {
+        switch role {
+        case .primary: PrismColors.onActionPrimary
+        case .secondary: PrismColors.textPrimary
+        case .destructive: .white
+        case .quiet, .soft: isActive ? PrismColors.textPrimary : PrismColors.textSecondary
+        }
+    }
+
+    private func background(isActive: Bool, pressed: Bool) -> Color {
+        switch role {
+        case .primary:
+            return pressed
+                ? PrismColors.actionPrimaryPressed
+                : (isActive ? PrismColors.actionPrimaryHover : PrismColors.actionPrimary)
+        case .secondary:
+            return pressed
+                ? PrismColors.fillSecondaryPressed
+                : (isActive ? PrismColors.fillSecondaryHover : PrismColors.fillSecondary)
+        case .destructive:
+            return pressed
+                ? PrismColors.actionDestructivePressed
+                : (isActive ? PrismColors.actionDestructiveHover : PrismColors.actionDestructive)
+        case .quiet:
+            return pressed
+                ? PrismColors.fillSecondaryPressed
+                : (isActive ? PrismColors.fillSecondaryHover : .clear)
+        case .soft:
+            return pressed
+                ? PrismColors.fillSecondaryPressed
+                : (isActive ? PrismColors.fillSecondaryHover : PrismColors.fillSecondary)
+        }
+    }
+
+    private var border: Color? {
+        role == .secondary ? PrismColors.borderStrong : nil
+    }
+}
+
+// MARK: - Contrast-Safe Semantic Palette (Warm Graphite Adapted)
 
 enum PrismContrastColor {
-    static func accentBlue(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0x5E / 255.0, green: 0xA9 / 255.0, blue: 0xFF / 255.0)
-            : Color(red: 0x00 / 255.0, green: 0x5E / 255.0, blue: 0xC4 / 255.0)
-    }
-
-    static func cyan(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0x5C / 255.0, green: 0xE1 / 255.0, blue: 0xFF / 255.0)
-            : Color(red: 0x00 / 255.0, green: 0x6E / 255.0, blue: 0x96 / 255.0)
-    }
-
+    static func accentBlue(_ scheme: ColorScheme) -> Color { PrismColors.statusInfoText }
+    static func cyan(_ scheme: ColorScheme) -> Color { PrismColors.statusInfoText }
     static func purple(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0xD4 / 255.0, green: 0x8C / 255.0, blue: 0xFF / 255.0)
-            : Color(red: 0x7A / 255.0, green: 0x28 / 255.0, blue: 0xA8 / 255.0)
+        scheme == .dark ? Color(light: 0x8250DF, dark: 0xC69AEF) : Color(light: 0x7A3FA0, dark: 0xC69AEF)
     }
-
     static func indigo(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0xA5 / 255.0, green: 0xA6 / 255.0, blue: 0xFF / 255.0)
-            : Color(red: 0x3A / 255.0, green: 0x34 / 255.0, blue: 0xB8 / 255.0)
+        scheme == .dark ? Color(light: 0x4C46A6, dark: 0xB3B0F5) : Color(light: 0x4C46A6, dark: 0xB3B0F5)
     }
-
-    static func teal(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0x5E / 255.0, green: 0xEA / 255.0, blue: 0xD4 / 255.0)
-            : Color(red: 0x00 / 255.0, green: 0x6B / 255.0, blue: 0x6B / 255.0)
-    }
-
-    static func mint(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0x4D / 255.0, green: 0xE6 / 255.0, blue: 0xDC / 255.0)
-            : Color(red: 0x00 / 255.0, green: 0x6D / 255.0, blue: 0x68 / 255.0)
-    }
-
-    static func success(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0x6E / 255.0, green: 0xE7 / 255.0, blue: 0x87 / 255.0)
-            : Color(red: 0x15 / 255.0, green: 0x7A / 255.0, blue: 0x34 / 255.0)
-    }
-
-    static func warning(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0xFF / 255.0, green: 0xB3 / 255.0, blue: 0x40 / 255.0)
-            : Color(red: 0xA6 / 255.0, green: 0x4B / 255.0, blue: 0x00 / 255.0)
-    }
-
-    static func danger(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0xFF / 255.0, green: 0x69 / 255.0, blue: 0x61 / 255.0)
-            : Color(red: 0xC4 / 255.0, green: 0x1E / 255.0, blue: 0x14 / 255.0)
-    }
-
-    static func dangerChip(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0xFF / 255.0, green: 0x8A / 255.0, blue: 0x84 / 255.0)
-            : danger(.light)
-    }
-
-    static func neutral(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0xD1 / 255.0, green: 0xD1 / 255.0, blue: 0xD6 / 255.0)
-            : Color(red: 0x4A / 255.0, green: 0x4A / 255.0, blue: 0x4F / 255.0)
-    }
+    static func teal(_ scheme: ColorScheme) -> Color { PrismColors.statusSafeText }
+    static func mint(_ scheme: ColorScheme) -> Color { PrismColors.statusSafeText }
+    static func success(_ scheme: ColorScheme) -> Color { PrismColors.statusSafeText }
+    static func warning(_ scheme: ColorScheme) -> Color { PrismColors.statusCheckText }
+    static func danger(_ scheme: ColorScheme) -> Color { PrismColors.statusDangerText }
+    static func dangerChip(_ scheme: ColorScheme) -> Color { PrismColors.statusDangerText }
+    static func neutral(_ scheme: ColorScheme) -> Color { PrismColors.statusNeutralText }
 }
 
-// MARK: - Dual-Guarded Liquid Glass Surface (Zero AnyView)
-
-@available(macOS 26.0, *)
-private func makePrismGlass(tint: Color? = nil, interactive: Bool = false) -> Glass {
-    var glass: Glass = .regular
-    if let tint {
-        glass = glass.tint(tint)
-    }
-    if interactive {
-        glass = glass.interactive()
-    }
-    return glass
-}
+// MARK: - Clean Raised Surface Modifier (API Compatible)
 
 struct PrismGlassSurfaceModifier<S: InsettableShape>: ViewModifier {
     let shape: S
     var tint: Color? = nil
     var interactive = false
-    @Environment(\.colorScheme) private var colorScheme
 
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *), ScreenshotRenderMode.shouldUseLiquidGlass {
-            content.glassEffect(makePrismGlass(tint: tint, interactive: interactive), in: shape)
-        } else {
-            let isDark = colorScheme == .dark
-            content
-                .background(shape.fill(.ultraThinMaterial))
-                .overlay {
-                    if let tint {
-                        shape.fill(tint).allowsHitTesting(false)
-                    }
+        content
+            .background(shape.fill(PrismColors.surfaceRaised))
+            .overlay {
+                if let tint {
+                    shape.fill(tint.opacity(0.08)).allowsHitTesting(false)
                 }
-                .overlay {
-                    shape.strokeBorder(
-                        LinearGradient(
-                            colors: [
-                                Color.white.opacity(isDark ? 0.24 : 0.80),
-                                Color.white.opacity(isDark ? 0.05 : 0.16),
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 0.75
-                    )
+            }
+            .overlay {
+                shape.strokeBorder(PrismColors.borderStrong, lineWidth: 0.75)
                     .allowsHitTesting(false)
-                }
-        }
+            }
+            .shadow(color: Color.black.opacity(0.08), radius: 8, y: 3)
     }
 }
 
-// MARK: - Unified Popover Palette
+// MARK: - Unified Popover Palette (Warm Graphite)
 
 struct PrismPopoverPalette {
     let isDark: Bool
@@ -156,22 +425,22 @@ struct PrismPopoverPalette {
         self.isDark = scheme == .dark
     }
 
-    var primaryText: Color { isDark ? Color.white.opacity(0.95) : Color.black.opacity(0.88) }
-    var secondaryText: Color { isDark ? Color.white.opacity(0.72) : Color.black.opacity(0.58) }
-    var tertiaryText: Color { isDark ? Color.white.opacity(0.56) : Color.black.opacity(0.46) }
-    var dividerColor: Color { isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.09) }
-    var subTileFill: Color { isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.045) }
-    var trackFill: Color { isDark ? Color.white.opacity(0.13) : Color.black.opacity(0.08) }
-    var rowHoverFill: Color { isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.06) }
-    var controlGlassTint: Color? { isDark ? Color.white.opacity(0.10) : nil }
-    var toastTint: Color { isDark ? Color.black.opacity(0.32) : Color.white.opacity(0.58) }
+    var primaryText: Color { PrismColors.textPrimary }
+    var secondaryText: Color { PrismColors.textSecondary }
+    var tertiaryText: Color { PrismColors.textTertiary }
+    var dividerColor: Color { PrismColors.borderSubtle }
+    var subTileFill: Color { PrismColors.fillSecondary }
+    var trackFill: Color { PrismColors.fillSecondaryPressed }
+    var rowHoverFill: Color { PrismColors.surfaceCardHover }
+    var controlGlassTint: Color? { nil }
+    var toastTint: Color { PrismColors.surfaceRaised }
 }
 
 // MARK: - Unified Segmented Control Alias
 
 typealias PrismSegmentedControl<Item: Hashable & Identifiable> = SettingsSegmentedControl<Item>
 
-// MARK: - Sidebar Row with Inactive-Window Dimming
+// MARK: - Sidebar Row (Purge AppNavRow Style — Monochrome Icon, Soft Selected Pill)
 
 struct PrismSidebarRow<Trailing: View>: View {
     let symbol: String
@@ -180,7 +449,6 @@ struct PrismSidebarRow<Trailing: View>: View {
     let isSelected: Bool
     let action: () -> Void
     @ViewBuilder let trailing: (_ activeSelected: Bool) -> Trailing
-    @Environment(\.controlActiveState) private var controlActiveState
 
     init(
         symbol: String,
@@ -217,32 +485,39 @@ struct PrismSidebarRow<Trailing: View>: View {
     }
 
     var body: some View {
-        let activeSelected = isSelected && controlActiveState != .inactive
         let shape = RoundedRectangle(cornerRadius: PrismLayout.sidebarRowCornerRadius, style: .continuous)
         Button(action: action) {
             HoverReader { hovering in
-                HStack(spacing: 9) {
-                    IconBadge(symbol: symbol, tint: tint, size: PrismLayout.sidebarRowIconSize)
+                HStack(spacing: PrismSpacing.xSmall) {
+                    Image(systemName: symbol)
+                        .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? PrismColors.textPrimary : PrismColors.textSecondary)
+                        .frame(width: 18)
+
                     Text(title)
-                        .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
-                        .foregroundStyle(activeSelected ? Color.white : Color.primary)
+                        .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? PrismColors.textPrimary : PrismColors.textSecondary)
                         .lineLimit(1)
-                    Spacer(minLength: 4)
-                    trailing(activeSelected)
+
+                    Spacer(minLength: PrismSpacing.xSmall)
+
+                    // 暖石墨选中态不再反转成白字，保持与未选中一致的语义对比。
+                    trailing(false)
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5.5)
+                .padding(.horizontal, PrismSpacing.xSmall)
+                .padding(.vertical, PrismSpacing.xxSmallPlus)
                 .background(
                     shape.fill(
                         isSelected
-                        ? (activeSelected ? Color.accentColor : Color.primary.opacity(0.12))
-                        : (hovering ? Color.primary.opacity(0.055) : Color.clear)
+                        ? PrismColors.fillSecondary
+                        : (hovering ? PrismColors.surfaceCardHover : Color.clear)
                     )
                 )
                 .contentShape(shape)
             }
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
@@ -265,35 +540,25 @@ extension PrismSidebarRow where Trailing == EmptyView {
     }
 }
 
-// MARK: - Single Primary Stage Card
+// MARK: - Single Primary Stage Card (Flat Hairline, No Shadow)
 
 struct PrismStageCard<Content: View>: View {
     @ViewBuilder let content: () -> Content
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let palette = SettingsPalette(colorScheme)
         let shape = RoundedRectangle(cornerRadius: PrismLayout.stageCornerRadius, style: .continuous)
         content()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(shape.fill(palette.cardFill))
+            .background(shape.fill(PrismColors.surfaceCard))
             .clipShape(shape)
             .overlay(
-                shape.strokeBorder(
-                    LinearGradient(
-                        colors: [palette.cardBorderTop, palette.cardBorderBottom],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
-                    lineWidth: 0.75
-                )
-                .allowsHitTesting(false)
+                shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                    .allowsHitTesting(false)
             )
-            .shadow(color: palette.cardShadow, radius: 5, y: 1)
     }
 }
 
-// MARK: - Unified Badge Pill
+// MARK: - Unified Badge Pill (Purge AppBadge Style)
 
 struct PrismBadgePill: View {
     enum Density {
@@ -307,29 +572,53 @@ struct PrismBadgePill: View {
     let bgTint: Color
     var density: Density = .compact
     var monospacedDigits = false
-    @Environment(\.colorScheme) private var colorScheme
+
+    private var resolvedColors: (fg: Color, bg: Color, border: Color) {
+        if bgTint == .green || bgTint == PrismColors.statusSafeText {
+            return (PrismColors.statusSafeText, PrismColors.statusSafeFill, PrismColors.statusSafeText.opacity(0.22))
+        }
+        if bgTint == .orange || bgTint == .yellow || bgTint == PrismColors.statusCheckText {
+            return (PrismColors.statusCheckText, PrismColors.statusCheckFill, PrismColors.statusCheckText.opacity(0.22))
+        }
+        if bgTint == .red || bgTint == PrismColors.statusDangerText {
+            return (PrismColors.statusDangerText, PrismColors.statusDangerFill, PrismColors.statusDangerText.opacity(0.22))
+        }
+        if bgTint == .blue || bgTint == .cyan || bgTint == .indigo || bgTint == PrismColors.statusInfoText {
+            return (PrismColors.statusInfoText, PrismColors.statusInfoFill, PrismColors.statusInfoText.opacity(0.22))
+        }
+        if bgTint == .secondary || bgTint == .gray || bgTint == PrismColors.statusNeutralText {
+            return (PrismColors.statusNeutralText, PrismColors.statusNeutralFill, PrismColors.borderSubtle)
+        }
+        return (textColor, bgTint.opacity(0.12), bgTint.opacity(0.22))
+    }
 
     var body: some View {
+        let colors = resolvedColors
+        let shape = RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous)
         let baseFont: Font = density == .compact
-            ? .system(size: 10.5, weight: .semibold)
-            : .system(size: 11.5, weight: .medium)
+            ? .system(size: 10.5, weight: .medium)
+            : .system(size: 11, weight: .medium)
         HStack(spacing: 3.5) {
             if let symbol {
                 Image(systemName: symbol)
-                    .font(.system(size: density == .compact ? 9 : 10.5, weight: .semibold))
+                    .font(.system(size: density == .compact ? 9 : 10, weight: .semibold))
             }
             Text(text)
                 .font(monospacedDigits ? baseFont.monospacedDigit() : baseFont)
                 .lineLimit(1)
         }
-        .foregroundStyle(textColor)
-        .padding(.horizontal, density == .compact ? 6.5 : 8)
-        .padding(.vertical, density == .compact ? 1.5 : 3)
-        .background(Capsule().fill(bgTint.opacity(colorScheme == .dark ? 0.18 : 0.11)))
+        .foregroundStyle(colors.fg)
+        .padding(.horizontal, density == .compact ? PrismSpacing.xxSmallPlus : PrismSpacing.xSmall)
+        .padding(.vertical, density == .compact ? 2 : 3)
+        .background(shape.fill(colors.bg))
+        .overlay(
+            shape.strokeBorder(colors.border, lineWidth: 0.5)
+                .allowsHitTesting(false)
+        )
     }
 }
 
-// MARK: - Unified Search Field
+// MARK: - Unified Search Field (Purge CapsuleSearchField Style)
 
 struct PrismSearchField: View {
     @Binding var text: String
@@ -339,15 +628,17 @@ struct PrismSearchField: View {
     var onSubmit: (() -> Void)? = nil
     var onClear: (() -> Void)? = nil
     var focus: FocusState<Bool>.Binding? = nil
-    @Environment(\.colorScheme) private var colorScheme
+
+    private var isFocused: Bool {
+        focus?.wrappedValue ?? false
+    }
 
     var body: some View {
-        let palette = SettingsPalette(colorScheme)
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        HStack(spacing: 6) {
+        let shape = Capsule(style: .continuous)
+        HStack(spacing: PrismSpacing.xxSmallPlus) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(PrismColors.textSecondary)
 
             inputField
 
@@ -360,25 +651,30 @@ struct PrismSearchField: View {
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 12.5))
-                        .frame(width: 22, height: 22)
-                        .contentShape(Rectangle())
+                        .foregroundStyle(PrismColors.textTertiary)
+                        .frame(width: 20, height: 20)
+                        .contentShape(Circle())
                 }
-                .buttonStyle(HoverIconStyle())
+                .buttonStyle(.plain)
                 .help(L("清空搜索"))
                 .accessibilityLabel(L("清空搜索"))
             } else if let shortcutHint {
                 Text(verbatim: shortcutHint)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(PrismColors.textTertiary)
             }
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 5.5)
-        .background(shape.fill(palette.searchFieldFill))
+        .padding(.horizontal, PrismSpacing.small)
+        .padding(.vertical, PrismSpacing.xxSmallPlus)
+        .background(shape.fill(PrismColors.fillSecondary))
         .overlay(
-            shape.strokeBorder(palette.searchFieldBorder, lineWidth: 0.75)
-                .allowsHitTesting(false)
+            shape.strokeBorder(
+                isFocused ? PrismColors.actionPrimary : PrismColors.borderSubtle,
+                lineWidth: 1
+            )
+            .allowsHitTesting(false)
         )
+        .animation(.easeInOut(duration: 0.15), value: isFocused)
     }
 
     @ViewBuilder
@@ -386,36 +682,36 @@ struct PrismSearchField: View {
         if let focus {
             TextField(placeholder, text: $text)
                 .textFieldStyle(.plain)
-                .font(.system(size: 12.5))
+                .font(PrismTypography.body)
+                .foregroundStyle(PrismColors.textPrimary)
                 .focused(focus)
                 .onSubmit { onSubmit?() }
         } else {
             TextField(placeholder, text: $text)
                 .textFieldStyle(.plain)
-                .font(.system(size: 12.5))
+                .font(PrismTypography.body)
+                .foregroundStyle(PrismColors.textPrimary)
                 .onSubmit { onSubmit?() }
         }
     }
 }
 
-// MARK: - Unified Bottom Action Bar (No .bar Material)
+// MARK: - Unified Bottom Action Bar
 
 struct PrismActionBar<Content: View>: View {
     @ViewBuilder let content: () -> Content
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let palette = SettingsPalette(colorScheme)
         VStack(spacing: 0) {
             Rectangle()
-                .fill(palette.divider)
+                .fill(PrismColors.borderSubtle)
                 .frame(height: 0.5)
             HStack(spacing: 10) {
                 content()
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 10)
-            .background(palette.cardFill)
+            .background(PrismColors.surfaceCard)
         }
     }
 }
@@ -428,7 +724,6 @@ struct PrismInspectorSplit<Main: View, Inspector: View>: View {
     var inlineMinWidth: CGFloat = PrismLayout.inspectorInlineMinWidth
     @ViewBuilder let main: () -> Main
     @ViewBuilder let inspector: () -> Inspector
-    @Environment(\.colorScheme) private var colorScheme
 
     private var inlineThreshold: CGFloat {
         inlineMinWidth
@@ -437,7 +732,6 @@ struct PrismInspectorSplit<Main: View, Inspector: View>: View {
     }
 
     var body: some View {
-        let palette = SettingsPalette(colorScheme)
         let isWideModel = inspectorWidth >= 340
         GeometryReader { geo in
             let canInline = geo.size.width >= inlineThreshold
@@ -446,7 +740,7 @@ struct PrismInspectorSplit<Main: View, Inspector: View>: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 if isPresented && canInline {
                     Rectangle()
-                        .fill(palette.divider)
+                        .fill(PrismColors.borderSubtle)
                         .frame(width: 0.5)
                     inspector()
                         .frame(width: inspectorWidth)
@@ -462,7 +756,7 @@ struct PrismInspectorSplit<Main: View, Inspector: View>: View {
             )) {
                 inspector()
                     .frame(width: isWideModel ? 540 : 520, height: isWideModel ? 500 : 480)
-                    .background(palette.canvasBackground)
+                    .background(PrismColors.surfaceBase)
             }
         }
     }
@@ -479,23 +773,21 @@ struct PrismSkeletonList: View {
     var rowCount = 4
     @StateObject private var pulse = PrismSkeletonPulseState()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let fill = colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.06)
         VStack(spacing: 0) {
             ForEach(0..<rowCount, id: \.self) { idx in
                 if idx > 0 { SettingsCardDivider() }
                 HStack(spacing: 12) {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(fill)
+                    RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous)
+                        .fill(PrismColors.fillSecondary)
                         .frame(width: 28, height: 28)
                     VStack(alignment: .leading, spacing: 6) {
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(fill)
+                        RoundedRectangle(cornerRadius: PrismRadius.xs, style: .continuous)
+                            .fill(PrismColors.fillSecondary)
                             .frame(width: idx.isMultiple(of: 2) ? 180 : 140, height: 11)
-                        RoundedRectangle(cornerRadius: 3.5, style: .continuous)
-                            .fill(fill.opacity(0.65))
+                        RoundedRectangle(cornerRadius: PrismRadius.xs, style: .continuous)
+                            .fill(PrismColors.fillSecondaryHover)
                             .frame(width: idx.isMultiple(of: 2) ? 260 : 210, height: 8.5)
                     }
                     Spacer()
@@ -514,12 +806,12 @@ struct PrismSkeletonList: View {
     }
 }
 
-// MARK: - Unified Button Scale Tokens
+// MARK: - Unified Button Scale Tokens (Legacy Modifier Delegating to Purge Style)
 
 enum PrismButtonSize {
-    case hero      // 36pt — 空态 Hero / 完成庆祝页
-    case standard  // 28pt — 默认主尺度：>=880pt 主工作台（含 AI 工作台与下载中心）全部交互按钮 / 顶栏 / 底栏 / Sheet / 设置行
-    case compact   // 24pt — 仅限 <=368pt 菜单栏浮窗及超窄悬浮面板 / Toast
+    case hero
+    case standard
+    case compact
 
     var controlSize: ControlSize {
         switch self {
@@ -529,27 +821,43 @@ enum PrismButtonSize {
         }
     }
 
+    var actionSize: PrismActionButtonStyle.Size {
+        switch self {
+        case .hero: .large
+        case .standard: .regular
+        case .compact: .small
+        }
+    }
+
     var minHeight: CGFloat {
         switch self {
-        case .hero: 36
-        case .standard: 28
+        case .hero: 38
+        case .standard: 30
         case .compact: 24
         }
     }
 
     var fontSize: CGFloat {
         switch self {
-        case .hero: 13.5
-        case .standard: 12.5
+        case .hero: 15
+        case .standard: 13
         case .compact: 12
         }
     }
 }
 
 enum PrismButtonRole {
-    case primary    // 每个可见区域最多 1 个
+    case primary
     case secondary
     case destructive
+
+    var actionRole: PrismActionButtonStyle.Role {
+        switch self {
+        case .primary: .primary
+        case .secondary: .secondary
+        case .destructive: .destructive
+        }
+    }
 }
 
 struct PrismButtonModifier: ViewModifier {
@@ -558,36 +866,8 @@ struct PrismButtonModifier: ViewModifier {
     let tint: Color?
 
     func body(content: Content) -> some View {
-        // 关键顺序：.nativeButtonHover() 必须置于 .controlSize(...) 之前，方能读取正确环境尺寸
-        switch role {
-        case .primary:
-            content
-                .font(.system(size: size.fontSize, weight: .semibold))
-                .buttonStyle(.borderedProminent)
-                .buttonBorderShape(size == .hero ? .roundedRectangle(radius: 8) : .automatic)
-                .tint(tint ?? .accentColor)
-                .nativeButtonHover()
-                .controlSize(size.controlSize)
-                .frame(minHeight: size.minHeight)
-        case .secondary:
-            content
-                .font(.system(size: size.fontSize, weight: .medium))
-                .buttonStyle(.bordered)
-                .buttonBorderShape(size == .hero ? .roundedRectangle(radius: 8) : .automatic)
-                .tint(tint)
-                .nativeButtonHover()
-                .controlSize(size.controlSize)
-                .frame(minHeight: size.minHeight)
-        case .destructive:
-            content
-                .font(.system(size: size.fontSize, weight: .semibold))
-                .buttonStyle(.borderedProminent)
-                .buttonBorderShape(size == .hero ? .roundedRectangle(radius: 8) : .automatic)
-                .tint(tint ?? .red)
-                .nativeButtonHover()
-                .controlSize(size.controlSize)
-                .frame(minHeight: size.minHeight)
-        }
+        content
+            .buttonStyle(PrismActionButtonStyle(role: role.actionRole, size: size.actionSize))
     }
 }
 
@@ -601,12 +881,12 @@ extension View {
     }
 }
 
-// MARK: - Unified Icon Button (30 / 28 / 24pt, Hover Pill Built-In)
+// MARK: - Unified Icon Button (Purge Quiet Circle / Rounded Style)
 
 enum PrismIconButtonSize {
-    case toolbar  // 30×30pt (13.5pt icon)
-    case row      // 28×28pt (13.0pt icon) — 默认
-    case compact  // 24×24pt (12.0pt icon) — 严格底线
+    case toolbar
+    case row
+    case compact
 
     var hitSize: CGFloat {
         switch self {
@@ -626,9 +906,9 @@ enum PrismIconButtonSize {
 
     var cornerRadius: CGFloat {
         switch self {
-        case .toolbar: 8
-        case .row: 7
-        case .compact: 6
+        case .toolbar: PrismRadius.md
+        case .row: PrismRadius.sm
+        case .compact: PrismRadius.sm
         }
     }
 }
@@ -646,23 +926,23 @@ struct PrismIconButton: View {
     var accessibilityLabel: String? = nil
     let action: () -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.isEnabled) private var isEnabled
 
     var body: some View {
         Button(action: action) {
             HoverReader { hovering in
-                let isDark = colorScheme == .dark
                 let activeFG: Color = isActive
-                    ? .white
-                    : (hovering ? (hoverColor ?? .primary) : .secondary)
+                    ? PrismColors.onActionPrimary
+                    : (hovering ? (hoverColor ?? PrismColors.textPrimary) : PrismColors.textSecondary)
                 let hoverBG: Color = {
-                    if isActive { return .accentColor }
-                    guard hovering else { return .clear }
-                    if let hoverColor {
-                        return hoverColor.opacity(isDark ? 0.22 : 0.14)
+                    if isActive { return PrismColors.actionPrimary }
+                    guard hovering else {
+                        return useGlass ? PrismColors.fillSecondary : .clear
                     }
-                    return Color.primary.opacity(isDark ? 0.11 : 0.075)
+                    if let hoverColor {
+                        return hoverColor.opacity(0.14)
+                    }
+                    return PrismColors.fillSecondaryHover
                 }()
 
                 ZStack {
@@ -683,8 +963,7 @@ struct PrismIconButton: View {
                 }
                 .frame(width: size.hitSize, height: size.hitSize)
                 .contentShape(Rectangle())
-                .opacity(isEnabled ? 1.0 : 0.42)
-                .modifier(OptionalGlassCircleModifier(enabled: useGlass && isCircle, tint: glassTint))
+                .opacity(isEnabled ? 1.0 : 0.45)
             }
         }
         .buttonStyle(.plain)
@@ -693,28 +972,11 @@ struct PrismIconButton: View {
     }
 }
 
-private struct OptionalGlassCircleModifier: ViewModifier {
-    let enabled: Bool
-    let tint: Color?
-
-    func body(content: Content) -> some View {
-        if enabled {
-            if #available(macOS 26.0, *), ScreenshotRenderMode.shouldUseLiquidGlass {
-                content.glassEffect(makePrismGlass(tint: tint, interactive: true), in: Circle())
-            } else {
-                content.modifier(PrismGlassSurfaceModifier(shape: Circle(), tint: tint, interactive: true))
-            }
-        } else {
-            content
-        }
-    }
-}
-
-// MARK: - Unified Interactive Chip Button (26 / 24pt, 0.75pt Border)
+// MARK: - Unified Interactive Chip Button (Purge FilterChip Style)
 
 enum PrismChipSize {
-    case regular  // minHeight 26pt — Skill/MCP 部署胶囊、筛选芯片
-    case compact  // minHeight 24pt — 浮窗复制芯片、工具链可点击安装胶囊
+    case regular
+    case compact
 
     var minHeight: CGFloat {
         switch self {
@@ -725,7 +987,7 @@ enum PrismChipSize {
 
     var fontSize: CGFloat {
         switch self {
-        case .regular: 12
+        case .regular: 12.5
         case .compact: 11.5
         }
     }
@@ -739,7 +1001,7 @@ enum PrismChipSize {
 
     var horizontalPadding: CGFloat {
         switch self {
-        case .regular: 10
+        case .regular: 11
         case .compact: 9
         }
     }
@@ -747,7 +1009,7 @@ enum PrismChipSize {
     var verticalPadding: CGFloat {
         switch self {
         case .regular: 4.5
-        case .compact: 4
+        case .compact: 3.5
         }
     }
 }
@@ -764,30 +1026,35 @@ struct PrismChipButton: View {
     var helpText: String? = nil
     let action: () -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.isEnabled) private var isEnabled
 
     var body: some View {
-        let isDark = colorScheme == .dark
         let baseFont: Font = .system(size: size.fontSize, weight: isSelected ? .semibold : .medium)
 
         Button(action: action) {
             HoverReader { hovering in
-                let bgAlpha: Double = {
-                    if isSelected { return isDark ? (hovering ? 0.28 : 0.22) : (hovering ? 0.18 : 0.13) }
-                    return isDark ? (hovering ? 0.16 : 0.09) : (hovering ? 0.10 : 0.05)
-                }()
-                let borderAlpha: Double = {
-                    if isSelected { return isDark ? 0.52 : 0.38 }
-                    return isDark ? (hovering ? 0.28 : 0.15) : (hovering ? 0.22 : 0.12)
-                }()
-                let resolvedDefaultFG: Color = {
-                    if tint == .red && isDark {
-                        return PrismContrastColor.dangerChip(colorScheme)
+                let bg: Color = {
+                    if isSelected {
+                        if tint == .green { return PrismColors.statusSafeFill }
+                        if tint == .orange || tint == .yellow { return PrismColors.statusCheckFill }
+                        if tint == .red { return PrismColors.statusDangerFill }
+                        if tint == .blue || tint == .cyan || tint == .indigo { return PrismColors.statusInfoFill }
+                        return PrismColors.surfaceRaised
                     }
-                    return isSelected ? tint : (hovering ? .primary : .secondary)
+                    return hovering ? PrismColors.fillSecondaryHover : PrismColors.fillSecondary
                 }()
-                let fg: Color = textColor ?? resolvedDefaultFG
+                let fg: Color = {
+                    if let textColor { return textColor }
+                    if isSelected {
+                        if tint == .green { return PrismColors.statusSafeText }
+                        if tint == .orange || tint == .yellow { return PrismColors.statusCheckText }
+                        if tint == .red { return PrismColors.statusDangerText }
+                        if tint == .blue || tint == .cyan || tint == .indigo { return PrismColors.statusInfoText }
+                        return PrismColors.textPrimary
+                    }
+                    return hovering ? PrismColors.textPrimary : PrismColors.textSecondary
+                }()
+                let border: Color = isSelected ? PrismColors.borderStrong : PrismColors.borderSubtle
 
                 HStack(spacing: 4.5) {
                     if isLoading {
@@ -807,14 +1074,14 @@ struct PrismChipButton: View {
                 .padding(.horizontal, size.horizontalPadding)
                 .padding(.vertical, size.verticalPadding)
                 .frame(minHeight: size.minHeight)
-                .background(Capsule().fill(tint.opacity(bgAlpha)))
+                .background(Capsule(style: .continuous).fill(bg))
                 .overlay(
-                    Capsule()
-                        .strokeBorder(tint.opacity(borderAlpha), lineWidth: 0.75)
+                    Capsule(style: .continuous)
+                        .strokeBorder(border, lineWidth: 1)
                         .allowsHitTesting(false)
                 )
-                .contentShape(Capsule())
-                .opacity(isEnabled ? 1.0 : 0.48)
+                .contentShape(Capsule(style: .continuous))
+                .opacity(isEnabled ? 1.0 : 0.45)
             }
         }
         .buttonStyle(.plain)
@@ -822,7 +1089,7 @@ struct PrismChipButton: View {
     }
 }
 
-// MARK: - 字节格式化、浮动提示与空态 Hero 舞台
+// MARK: - Byte Formatter, Floating Toast & Hero Stage
 
 enum PrismByteFormatter {
     private static let formatter = Locked<ByteCountFormatter>({
@@ -844,46 +1111,54 @@ struct PrismFloatingToast: View {
     var actionTitle: String? = nil
     var action: (() -> Void)? = nil
     var symbol: String = "info.circle.fill"
-    var tint: Color = .mint
+    var tint: Color = .secondary
     var lineLimit: Int = 1
     var onDismiss: (() -> Void)? = nil
 
-    @Environment(\.colorScheme) private var colorScheme
+    private var resolvedTint: Color {
+        if tint == .green || tint == .mint { return PrismColors.statusSafeText }
+        if tint == .orange || tint == .yellow { return PrismColors.statusCheckText }
+        if tint == .red { return PrismColors.statusDangerText }
+        if tint == .blue || tint == .cyan { return PrismColors.statusInfoText }
+        return PrismColors.textSecondary
+    }
 
     var body: some View {
-        let isDark = colorScheme == .dark
-        let glassTint = isDark ? Color.black.opacity(0.32) : Color.white.opacity(0.62)
-
-        HStack(spacing: 8) {
+        HStack(spacing: PrismSpacing.xSmall) {
             Image(systemName: symbol)
-                .font(.system(size: 12.5))
-                .foregroundStyle(tint)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(resolvedTint)
 
             Text(message)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.primary)
+                .font(PrismTypography.callout.weight(.medium))
+                .foregroundStyle(PrismColors.textPrimary)
                 .lineLimit(lineLimit)
                 .truncationMode(.middle)
 
             if let actionTitle, let action {
                 Button(actionTitle, action: action)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .buttonStyle(.hoverLink)
+                    .buttonStyle(.prism(.soft, size: .small))
             }
 
             if let onDismiss {
                 Button(action: onDismiss) {
                     Image(systemName: "xmark")
-                        .font(.system(size: 12, weight: .medium))
-                        .frame(width: 24, height: 24)
+                        .font(.system(size: 10.5, weight: .semibold))
                 }
-                .buttonStyle(HoverIconStyle(size: .compact))
+                .buttonStyle(.prism(.quiet, size: .small, width: .square))
+                .help(L("关闭"))
+                .accessibilityLabel(L("关闭"))
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .modifier(PrismGlassSurfaceModifier(shape: Capsule(), tint: glassTint, interactive: true))
-        .shadow(color: Color.black.opacity(isDark ? 0.32 : 0.12), radius: 10, y: 4)
+        .padding(.horizontal, PrismSpacing.small)
+        .padding(.vertical, PrismSpacing.xSmall)
+        .background(Capsule(style: .continuous).fill(PrismColors.surfaceRaised))
+        .overlay(
+            Capsule(style: .continuous)
+                .strokeBorder(PrismColors.borderStrong, lineWidth: 1)
+                .allowsHitTesting(false)
+        )
+        .shadow(color: Color.black.opacity(0.08), radius: 10, y: 4)
     }
 }
 
@@ -906,8 +1181,6 @@ struct PrismHeroStage<Footer: View>: View {
     var secondaryTitle: String? = nil
     var secondaryAction: (() -> Void)? = nil
     @ViewBuilder let footer: () -> Footer
-
-    @Environment(\.colorScheme) private var colorScheme
 
     init(
         symbol: String,
@@ -938,79 +1211,79 @@ struct PrismHeroStage<Footer: View>: View {
     }
 
     var body: some View {
-        let isDark = colorScheme == .dark
         VStack(spacing: 0) {
-            Spacer(minLength: 24)
+            Spacer(minLength: PrismSpacing.large)
 
-            VStack(spacing: 18) {
-                ZStack {
-                    Circle()
-                        .fill(tint.opacity(isDark ? 0.28 : 0.16))
-                        .frame(width: 96, height: 96)
-                        .blur(radius: 18)
-                    IconBadge(symbol: symbol, tint: tint, size: 62)
-                }
+            VStack(spacing: PrismSpacing.medium) {
+                RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
+                    .fill(PrismColors.fillSecondary)
+                    .frame(width: 56, height: 56)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
+                            .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                    )
+                    .overlay {
+                        Image(systemName: symbol)
+                            .font(.system(size: 24, weight: .medium))
+                            .foregroundStyle(PrismColors.textPrimary)
+                    }
 
-                VStack(spacing: 6) {
+                VStack(spacing: PrismSpacing.xxSmallPlus) {
                     Text(title)
-                        .font(.title2.weight(.semibold))
+                        .font(PrismTypography.title)
+                        .foregroundStyle(PrismColors.textPrimary)
                     Text(subtitle)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                        .font(PrismTypography.body)
+                        .foregroundStyle(PrismColors.textSecondary)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 440)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
                 if !highlights.isEmpty {
-                    HStack(spacing: 8) {
+                    HStack(spacing: PrismSpacing.xSmall) {
                         ForEach(highlights) { item in
                             HStack(spacing: 5) {
                                 Image(systemName: item.symbol)
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(tint)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(PrismColors.textSecondary)
                                 Text(item.text)
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(.secondary)
+                                    .font(PrismTypography.callout)
+                                    .foregroundStyle(PrismColors.textSecondary)
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
-                            .background(Capsule().fill(Color.primary.opacity(isDark ? 0.065 : 0.045)))
+                            .background(Capsule(style: .continuous).fill(PrismColors.fillSecondary))
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                            )
                         }
                     }
                 }
 
-                HStack(spacing: 12) {
+                HStack(spacing: PrismSpacing.small) {
                     Button(action: primaryAction) {
                         Label(primaryTitle, systemImage: primarySymbol)
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 3)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .buttonBorderShape(.roundedRectangle(radius: 8))
-                    .tint(tint)
-                    .nativeButtonHover()
-                    .controlSize(.large)
+                    .buttonStyle(.prism(.primary, size: .large))
                     .disabled(primaryDisabled)
 
                     if let secondaryTitle, let secondaryAction {
                         Button(secondaryTitle, action: secondaryAction)
-                            .buttonBorderShape(.roundedRectangle(radius: 8))
-                            .nativeButtonHover()
-                            .controlSize(.large)
+                            .buttonStyle(.prism(.secondary, size: .large))
                     }
                 }
-                .padding(.top, 2)
+                .padding(.top, PrismSpacing.xxSmall)
 
                 footer()
             }
             .frame(maxWidth: 560)
 
-            Spacer(minLength: 28)
+            Spacer(minLength: PrismSpacing.large)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(.horizontal, 28)
+        .padding(.horizontal, PrismSpacing.large)
     }
 }
 

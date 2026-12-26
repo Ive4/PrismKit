@@ -110,6 +110,29 @@ struct KeyMapperTests {
         let fnKey = WinShortcut(keyCode: KeyCode.f8, modifiers: [])
         #expect(m.action(keyCode: KeyCode.f8, flags: [], context: context(openSettingsShortcut: fnKey)) == .command(.openSettings))
     }
+
+    @Test func keyboardHotSnapshotAndShortcutGuards() {
+        var config = AppConfig()
+        let openShortcut = WinShortcut(keyCode: KeyCode.v, modifiers: [.ctrl, .alt])
+        let captureShortcut = WinShortcut(keyCode: KeyCode.f6, modifiers: [])
+        config.keyboard.captureShortcut = captureShortcut
+        config.clipboard.openShortcut = openShortcut
+        config.clipboard.excludedApps = ["com.example.secret", "com.example.secret"]
+        config.enhancements.quitGuardEnabled = true
+        config.enhancements.quitGuardMode = .hold
+        config.enhancements.quitGuardExcludedApps = ["com.example.allow"]
+
+        let hot = KeyboardHotSnapshot(config)
+        #expect(hot.keyboard.captureShortcut == captureShortcut)
+        #expect(hot.clipboardOpenShortcut == openShortcut)
+        #expect(hot.clipboardExcludedApps == Set(["com.example.secret"]))
+        #expect(hot.quitGuardConfig == QuitGuard.Config(config.enhancements))
+
+        #expect(WinShortcut(keyCode: KeyCode.f1, modifiers: []).canBeGlobalHotkey(layout: .windows))
+        #expect(!WinShortcut(keyCode: KeyCode.a, modifiers: []).canBeGlobalHotkey(layout: .windows))
+        #expect(WinShortcut(keyCode: KeyCode.f12, modifiers: []).canStartCapture(layout: .windows))
+        #expect(!WinShortcut(keyCode: KeyCode.four, modifiers: [.win, .shift]).canStartCapture(layout: .windows))
+    }
 }
 
 @Suite("应用目录识别")

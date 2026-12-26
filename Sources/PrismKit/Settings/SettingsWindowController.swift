@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
 import AppKit
-import Darwin
 import SwiftUI
 
 final class SettingsWindowController: NSObject, NSWindowDelegate {
@@ -69,6 +68,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
             window.titlebarAppearsTransparent = true
             window.titleVisibility = .hidden
+            window.backgroundColor = NSColor(PrismColors.surfaceBase)
             window.minSize = NSSize(width: 740, height: 540)
             window.isReleasedWhenClosed = false
             window.hidesOnDeactivate = false
@@ -135,7 +135,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         if DisplayScalingModel.isInstantiated {
             DisplayScalingModel.shared.releaseIdleCache()
         }
-        malloc_zone_pressure_relief(nil, 0)
+        MemoryReclaimer.scheduleRelief()
     }
 
     private func installSystemPromptRestoreObservers(for window: NSWindow) {

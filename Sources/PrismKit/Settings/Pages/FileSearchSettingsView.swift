@@ -46,9 +46,7 @@ struct FileSearchSettingsView: View {
                         Button(L("现在试试")) {
                             NotificationCenter.default.post(name: .openFileSearch, object: nil)
                         }
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
+                        .buttonStyle(.prism(.secondary, size: .small))
                     }
                 }
 
@@ -104,9 +102,7 @@ struct FileSearchSettingsView: View {
                         Button(L("开启")) {
                             selection.reveal(.translationEnabled, in: .translation)
                         }
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
+                        .buttonStyle(.prism(.secondary, size: .small))
                     }
                 }
 
@@ -234,9 +230,7 @@ struct FileSearchSettingsView: View {
                             index.rebuildOrStart(ignoreDriveCache: true)
                             index.pollNetworkLocations(forceRefresh: true)
                         }
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
+                        .buttonStyle(.prism(.secondary, size: .small))
                         .disabled(index.isIndexing || !config.enabled)
                     }
                 }
@@ -261,9 +255,7 @@ struct FileSearchSettingsView: View {
 
                 SettingsRow(symbol: "folder.badge.plus", title: L("自定义搜索目录")) {
                     Button(L("添加目录"), action: addLocation)
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
+                        .buttonStyle(.prism(.secondary, size: .small))
                 }
                 .settingsAnchor(.indexedLocations)
 

@@ -43,8 +43,12 @@ final class AppState: ObservableObject {
     /// 重启后要打开设置窗口时带的参数
     static let showSettingsArgument = "--show-settings"
 
+    /// 程序主动重启、信号退出或自测退出时跳过「活跃下载退出确认」弹窗。
+    nonisolated(unsafe) static var bypassQuitConfirmation = false
+
     /// 重新启动本程序。有时授予“输入监控”权限后要重启才生效；更新装好后也用它打开新版本。
     static func relaunch(showSettings: Bool = false) {
+        bypassQuitConfirmation = true
         let path = Bundle.main.bundlePath
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/sh")

@@ -1,6 +1,39 @@
 // SPDX-License-Identifier: MIT
 
+import Darwin
 import Foundation
+
+/// 统一节流合并窗口/浮窗销毁后的 malloc 空闲页回收，避免关闭瞬间同步阻塞主线程或多次重复扫描。
+@MainActor
+enum MemoryReclaimer {
+    private static var pendingWork: DispatchWorkItem?
+    static var reliefAction: () -> Void = { _ = malloc_zone_pressure_relief(nil, 0) }
+
+    static var hasPendingRelief: Bool { pendingWork != nil }
+
+    static func scheduleRelief(delay: TimeInterval = 0.35) {
+        pendingWork?.cancel()
+        let work = DispatchWorkItem {
+            MainActor.assumeIsolated {
+                pendingWork = nil
+                reliefAction()
+            }
+        }
+        pendingWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, delay), execute: work)
+    }
+
+    static func reliefNow() {
+        pendingWork?.cancel()
+        pendingWork = nil
+        reliefAction()
+    }
+
+    static func cancelPendingRelief() {
+        pendingWork?.cancel()
+        pendingWork = nil
+    }
+}
 
 /// 监听 macOS 内核内存压力事件（warning / critical），在非关键告警时节流触发闲置缓存释放，critical 时立即释放。
 @MainActor

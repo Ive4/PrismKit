@@ -45,17 +45,12 @@ struct DownloadSettingsView: View {
                         Button(L("新建")) {
                             DownloadWorkbenchWindowController.shared.show(openNewDownload: true)
                         }
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
+                        .buttonStyle(.prism(.secondary, size: .small))
 
                         Button(L("打开")) {
                             DownloadWorkbenchWindowController.shared.show()
                         }
-                        .buttonStyle(.borderedProminent)
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
+                        .buttonStyle(.prism(.primary, size: .small))
                     }
                 }
 
@@ -86,18 +81,13 @@ struct DownloadSettingsView: View {
                                 pb.setString("brew install aria2", forType: .string)
                                 controller.showToast(L("已复制命令，请在终端粘贴执行"), symbol: "checkmark.circle.fill", tint: .green)
                             }
-                            .buttonStyle(.bordered)
-                            .nativeButtonHover()
-                            .controlSize(.regular)
-                            .frame(minHeight: 28)
+                            .buttonStyle(.prism(.secondary, size: .small))
                         }
 
                         Button(L("重新检测")) {
                             controller.refreshEngineStatus()
                         }
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
+                        .buttonStyle(.prism(.secondary, size: .small))
                     }
                 }
                 .settingsAnchor(.downloadsEngine)
@@ -116,16 +106,12 @@ struct DownloadSettingsView: View {
                                 config.customAria2Path = ""
                                 syncConfig()
                             }
-                            .nativeButtonHover()
-                            .controlSize(.regular)
-                            .frame(minHeight: 28)
+                            .buttonStyle(.prism(.secondary, size: .small))
                         }
                         Button(L("选择")) {
                             chooseCustomAria2Path()
                         }
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
+                        .buttonStyle(.prism(.secondary, size: .small))
                     }
                 }
 
@@ -135,9 +121,25 @@ struct DownloadSettingsView: View {
                     symbol: "power",
                     symbolColor: .secondary,
                     title: L("空闲自动回收进程"),
-                    subtitle: L("队列清空 5 分钟后自动退出 aria2c，保持零后台内存占用"),
+                    subtitle: L("队列清空 %ld 分钟后自动退出 aria2c，保持零后台内存占用", max(1, config.idleTimeoutSeconds / 60)),
                     isOn: $config.idleAutoShutdownEnabled
                 )
+
+                if config.idleAutoShutdownEnabled {
+                    SettingsCardDivider()
+                    SettingsPickerRow(
+                        symbol: "clock",
+                        symbolColor: .secondary,
+                        title: L("空闲超时时长"),
+                        selection: $config.idleTimeoutSeconds
+                    ) {
+                        Text(L("1 分钟")).tag(60)
+                        Text(L("3 分钟")).tag(180)
+                        Text(L("5 分钟")).tag(300)
+                        Text(L("15 分钟")).tag(900)
+                        Text(L("30 分钟")).tag(1800)
+                    }
+                }
             }
             .disabled(!config.enabled)
 
@@ -155,15 +157,11 @@ struct DownloadSettingsView: View {
                         Button(L("访达打开")) {
                             NSWorkspace.shared.open(config.resolvedDirectoryURL)
                         }
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
+                        .buttonStyle(.prism(.secondary, size: .small))
                         Button(L("更改")) {
                             chooseDefaultDirectory()
                         }
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
+                        .buttonStyle(.prism(.secondary, size: .small))
                     }
                 }
                 .settingsAnchor(.downloadsDirectory)
@@ -240,9 +238,7 @@ struct DownloadSettingsView: View {
                         Button(L("填 HTTP")) {
                             config.proxyMode = .custom
                         }
-                        .nativeButtonHover()
-                        .controlSize(.regular)
-                        .frame(minHeight: 28)
+                        .buttonStyle(.prism(.secondary, size: .small))
                     }
                 }
 
@@ -267,9 +263,20 @@ struct DownloadSettingsView: View {
                     symbol: "bell.fill",
                     symbolColor: .secondary,
                     title: L("下载完成系统通知"),
-                    subtitle: L("演示/会议模式下可自动静音通知"),
+                    subtitle: L("完成后通过系统通知中心提醒"),
                     isOn: $config.notifyOnComplete
                 )
+
+                if config.notifyOnComplete {
+                    SettingsCardDivider()
+                    SettingsToggleRow(
+                        symbol: "bell.slash",
+                        symbolColor: .secondary,
+                        title: L("演示/会议模式下静音通知"),
+                        subtitle: L("开启演示模式期间暂停弹出下载完成通知"),
+                        isOn: $config.muteNotificationsInPresentationMode
+                    )
+                }
 
                 SettingsCardDivider()
 
@@ -295,7 +302,7 @@ struct DownloadSettingsView: View {
             SettingsDisclosureCard(
                 symbol: "lock.shield.fill",
                 title: L("高级与实验性选项"),
-                subtitle: L("并发分片细调、RPC 安全边界诊断与 Phase 2 Magnet 预留")
+                subtitle: L("并发分片细调、RPC 安全边界诊断与 BT 开关")
             ) {
                 SettingsSliderRow(
                     title: L("最大同时下载任务数"),
@@ -357,8 +364,8 @@ struct DownloadSettingsView: View {
                 SettingsToggleRow(
                     symbol: "antenna.radiowaves.left.and.right",
                     symbolColor: .secondary,
-                    title: L("Magnet / BitTorrent 支持（Phase 2 预留）"),
-                    subtitle: L("实验性开关位，当前版本主窗口默认折叠"),
+                    title: L("Magnet / BitTorrent 下载"),
+                    subtitle: L("开启后支持磁力链接与 .torrent 种子文件下载（需 aria2c，完成后默认不做种）"),
                     isOn: $config.enableMagnetBT
                 )
 
@@ -375,6 +382,11 @@ struct DownloadSettingsView: View {
         }
         .onChange(of: config) {
             syncConfig()
+        }
+        .onChange(of: config.notifyOnComplete) { _, enabled in
+            if enabled {
+                DownloadCompletionNotifier.requestAuthorizationIfNeeded()
+            }
         }
         .onAppear {
             controller.refreshEngineStatus()

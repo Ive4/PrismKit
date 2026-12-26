@@ -16,49 +16,61 @@ enum ScreenshotRenderMode {
 
 extension Text {
     func settingsFooter() -> some View {
-        font(.caption).foregroundStyle(.secondary)
+        font(PrismTypography.metadata).foregroundStyle(PrismColors.textSecondary)
     }
 }
 
-/// 圆角方块里的白色图标，和“系统设置”侧边栏的图标一个样式。
+/// 克制的扁平圆角图标块（对齐 Purge `AppStyle.IconTile`，去除了渐变与发光）。
 struct IconBadge: View {
     let symbol: String
     let tint: Color
     var size: CGFloat = 20
 
     var body: some View {
-        RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
-            .fill(tint.gradient)
+        RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
+            .fill(PrismColors.fillSecondary)
             .frame(width: size, height: size)
+            .overlay(
+                RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
+                    .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+            )
             .overlay {
                 Image(systemName: symbol)
-                    .font(.system(size: size * 0.5, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .font(.system(size: size * 0.48, weight: .semibold))
+                    .foregroundStyle(resolvedTint)
             }
+    }
+
+    private var resolvedTint: Color {
+        if tint == .green || tint == .mint { return PrismColors.statusSafeText }
+        if tint == .orange || tint == .yellow { return PrismColors.statusCheckText }
+        if tint == .red { return PrismColors.statusDangerText }
+        if tint == .blue || tint == .cyan || tint == .indigo { return PrismColors.textPrimary }
+        return PrismColors.textPrimary
     }
 }
 
-/// 设置页顶部的大标题卡片：图标、标题、一句话说明，右边是总开关。
+/// 设置页顶部页眉（对齐 Purge 无边框页眉风格）。
 struct SettingsPageHeader<Accessory: View>: View {
     let tab: SettingsTab
     let subtitle: String
     @ViewBuilder var accessory: Accessory
 
     var body: some View {
-        HStack(spacing: 14) {
-            IconBadge(symbol: tab.symbol, tint: tab.tint, size: 42)
-            VStack(alignment: .leading, spacing: 3) {
+        HStack(spacing: PrismSpacing.small) {
+            VStack(alignment: .leading, spacing: PrismSpacing.xxSmall) {
                 Text(tab.headline)
-                    .font(.title3.weight(.semibold))
+                    .font(PrismTypography.pageTitle)
+                    .foregroundStyle(PrismColors.textPrimary)
                 Text(subtitle)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                    .font(PrismTypography.callout)
+                    .foregroundStyle(PrismColors.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Spacer(minLength: 12)
+            Spacer(minLength: PrismSpacing.small)
             accessory
         }
-        .padding(.vertical, 6)
+        .padding(.vertical, PrismSpacing.xxSmall)
     }
 }
 
@@ -75,15 +87,16 @@ struct InfoRow: View {
     let detail: String
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
+        HStack(alignment: .firstTextBaseline, spacing: PrismSpacing.xSmall) {
             Image(systemName: symbol)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(PrismColors.textTertiary)
                 .frame(width: 18)
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: PrismSpacing.xxxSmall) {
                 Text(title)
+                    .foregroundStyle(PrismColors.textPrimary)
                 Text(detail)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                    .font(PrismTypography.callout)
+                    .foregroundStyle(PrismColors.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -127,8 +140,7 @@ struct HoverReader<Content: View>: View {
     }
 }
 
-/// 浅灰底的小按钮（结果上的“定位”、剪贴板的“全部清除”、引导的 ×）：鼠标停在上面底色深一点、字变清楚，按下再深一点。
-/// destructive 是红底白字（“确定删除”“再点一次清除”）
+/// 浅灰底的小按钮：暖石墨风格，hover 稍微加深，destructive 为红底白字。
 struct ChipButtonStyle<S: Shape>: ButtonStyle {
     let shape: S
     var destructive = false
@@ -143,26 +155,31 @@ struct ChipButtonStyle<S: Shape>: ButtonStyle {
     }
 
     private func fill(_ hovering: Bool, pressed: Bool) -> Color {
-        if destructive { return Color.red.opacity(pressed ? 1 : hovering ? 0.95 : 0.8) }
-        return Color.primary.opacity(pressed ? 0.2 : hovering ? 0.14 : 0.08)
+        if destructive {
+            return pressed
+                ? PrismColors.actionDestructivePressed
+                : (hovering ? PrismColors.actionDestructiveHover : PrismColors.actionDestructive)
+        }
+        return pressed
+            ? PrismColors.fillSecondaryPressed
+            : (hovering ? PrismColors.fillSecondaryHover : PrismColors.fillSecondary)
     }
 
-    private func foreground(_ active: Bool) -> AnyShapeStyle {
-        if destructive { return AnyShapeStyle(Color.white) }
-        return active ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary)
+    private func foreground(_ active: Bool) -> Color {
+        if destructive { return .white }
+        return active ? PrismColors.textPrimary : PrismColors.textSecondary
     }
 }
 
 extension ButtonStyle where Self == ChipButtonStyle<RoundedRectangle> {
-    static func chip(cornerRadius: CGFloat = 6, destructive: Bool = false) -> Self {
+    static func chip(cornerRadius: CGFloat = PrismRadius.sm, destructive: Bool = false) -> Self {
         ChipButtonStyle(shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous), destructive: destructive)
     }
 }
 
-/// 文字链接（“打开系统设置”）：鼠标停在上面加下划线、换成手形指针，按下变淡。
-/// color 为 nil 时用外面给的颜色
+/// 文字链接（“打开系统设置”）：暖石墨高对比文字，hover 加下划线并切换手形指针。
 struct HoverLinkStyle: ButtonStyle {
-    var color: Color? = Color(nsColor: .linkColor)
+    var color: Color? = PrismColors.textPrimary
 
     func makeBody(configuration: Configuration) -> some View {
         HoverReader { hovering in
@@ -181,9 +198,9 @@ extension ButtonStyle where Self == HoverLinkStyle {
     static var hoverLink: Self { HoverLinkStyle() }
 }
 
-/// 只有图标的按钮（列表里的 ⊖ 移除）：平时灰色，鼠标停在上面出现柔和圆角底板并变成 color
+/// 只有图标的按钮：平时三级灰，hover 出现柔和圆角底板并加深到主文字色或语义色。
 struct HoverIconStyle: ButtonStyle {
-    var color: Color = .primary
+    var color: Color = PrismColors.textPrimary
     var size: PrismIconButtonSize? = nil
     var cornerRadius: CGFloat? = nil
     var showHoverBackdrop = true
@@ -205,29 +222,27 @@ private struct HoverIconBody: View {
     let size: PrismIconButtonSize?
     let cornerRadius: CGFloat?
     let showHoverBackdrop: Bool
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.isEnabled) private var isEnabled
 
     var body: some View {
-        let isDark = colorScheme == .dark
-        let radius = cornerRadius ?? size?.cornerRadius ?? 7
-        let isSemanticColor = color != .primary && color != .secondary
+        let radius = cornerRadius ?? size?.cornerRadius ?? PrismRadius.sm
+        let isSemanticColor = color != .primary && color != .secondary && color != PrismColors.textPrimary
         HoverReader { hovering in
             let backdrop: Color = {
                 guard showHoverBackdrop && hovering else { return .clear }
                 if isSemanticColor {
-                    return color.opacity(isDark ? 0.22 : 0.14)
+                    return color.opacity(0.14)
                 }
-                return Color.primary.opacity(isDark ? 0.11 : 0.075)
+                return PrismColors.fillSecondaryHover
             }()
             configuration.label
                 .modifier(OptionalSquareFrameModifier(size: size?.hitSize))
-                .foregroundStyle(hovering ? AnyShapeStyle(color) : AnyShapeStyle(.secondary))
+                .foregroundStyle(hovering ? color : PrismColors.textSecondary)
                 .background(
                     RoundedRectangle(cornerRadius: radius, style: .continuous)
                         .fill(backdrop)
                 )
-                .opacity(isEnabled ? (configuration.isPressed ? 0.65 : 1.0) : 0.42)
+                .opacity(isEnabled ? (configuration.isPressed ? 0.65 : 1.0) : 0.45)
                 .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
                 .contentShape(Rectangle())
         }
@@ -246,7 +261,7 @@ private struct OptionalSquareFrameModifier: ViewModifier {
     }
 }
 
-/// 有颜色的按钮（“作者主页”、发邮件）：鼠标停在上面时盖一层和按钮一样形状的颜色，深色模式亮一点、浅色模式暗一点，按下再多一点
+/// 有颜色的按钮：鼠标停在上面时盖一层柔和蒙版，按下再深一点。
 struct HoverTintStyle<S: Shape>: ButtonStyle {
     let shape: S
 
@@ -264,15 +279,14 @@ private struct HoverTint<S: Shape>: ViewModifier {
         HoverReader { hovering in
             let level: Double = pressed ? 2 : hovering ? 1 : 0
             content.overlay(
-                shape.fill(colorScheme == .dark ? Color.white.opacity(0.1 * level) : Color.black.opacity(0.06 * level))
+                shape.fill(colorScheme == .dark ? Color.white.opacity(0.08 * level) : Color.black.opacity(0.05 * level))
                     .allowsHitTesting(false)
             )
         }
     }
 }
 
-/// 系统样式的按钮（“添加应用…”“一键授权”）本身没有悬停效果，盖一层和 HoverTintStyle 一样的颜色。
-/// 形状照 macOS 26 起的按钮量的：按钮的大小正好是底板，普通的圆角 6，小号 5，大号统一为 8pt 连续圆角矩形（匹配 .buttonBorderShape(.roundedRectangle(radius: 8))）
+/// 系统样式的按钮加上悬停效果（仅用于仍需保留原生风格的地方）。
 private struct NativeButtonHover: ViewModifier {
     @Environment(\.controlSize) private var controlSize
 
@@ -291,8 +305,7 @@ private struct NativeButtonHover: ViewModifier {
 }
 
 extension View {
-    /// 系统样式的按钮加上悬停效果（见 NativeButtonHover）。更早的系统按钮形状不一样，不加。
-    /// 要放在 .controlSize 前面，才知道按钮多大
+    /// 系统样式的按钮加上悬停效果。要放在 .controlSize 前面，才知道按钮多大
     @ViewBuilder func nativeButtonHover() -> some View {
         if #available(macOS 26.0, *) {
             modifier(NativeButtonHover())

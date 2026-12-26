@@ -3,11 +3,17 @@
 import AppKit
 import SwiftUI
 
+@MainActor
+private final class DownloadTaskInspectorState: ObservableObject {
+    @Published var isComputingHash = false
+}
+
 struct DownloadTaskInspectorView: View {
     let task: DownloadTaskRecord
     @ObservedObject var controller: DownloadWorkbenchController
     let onClose: () -> Void
     let onRequestDelete: (DownloadTaskRecord) -> Void
+    @StateObject private var st = DownloadTaskInspectorState()
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
@@ -71,6 +77,18 @@ struct DownloadTaskInspectorView: View {
 
                         HStack(spacing: 6) {
                             primaryControlButtons
+                            if task.status == .completed && !task.destinationPath.isEmpty && FileManager.default.fileExists(atPath: task.destinationPath) {
+                                Button(L("打开文件")) {
+                                    NSWorkspace.shared.open(URL(fileURLWithPath: task.destinationPath))
+                                }
+                                .buttonStyle(.prism(.secondary, size: .small))
+                                if ConfigStore.shared.config.archive.enabled && DownloadFormatters.isArchiveOrDMGPath(task.destinationPath) {
+                                    Button(L("归档打开")) {
+                                        ArchiveWindowController.shared.show(opening: [URL(fileURLWithPath: task.destinationPath)])
+                                    }
+                                    .buttonStyle(.prism(.secondary, size: .small))
+                                }
+                            }
                             if !task.destinationPath.isEmpty {
                                 Button(L("访达定位")) {
                                     let url = URL(fileURLWithPath: task.destinationPath)
@@ -80,9 +98,7 @@ struct DownloadTaskInspectorView: View {
                                         NSWorkspace.shared.open(url.deletingLastPathComponent())
                                     }
                                 }
-                                .nativeButtonHover()
-                                .controlSize(.regular)
-                                .frame(minHeight: 28)
+                                .buttonStyle(.prism(.secondary, size: .small))
                             }
                             Spacer(minLength: 0)
                         }
@@ -112,6 +128,11 @@ struct DownloadTaskInspectorView: View {
                                     palette: palette
                                 )
                                 Text(L("活跃 %ld 连接 · %@", task.connections, speedSummary))
+                                    .font(.system(size: 11).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            if task.childFileCount > 1 {
+                                Text(L("已完成 %ld/%ld 个文件", task.completedFileCount, task.childFileCount))
                                     .font(.system(size: 11).monospacedDigit())
                                     .foregroundStyle(.secondary)
                             }
@@ -154,24 +175,55 @@ struct DownloadTaskInspectorView: View {
                             text: L("下载分片（%@）", pct)
                         )
 
-                        if let expected = task.expectedSHA256 ?? task.verifiedSHA256 {
+                        if let expected = task.verifiedSHA256 ?? task.expectedSHA256 {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    pipelineRow(
+                                        symbol: task.verifiedSHA256 != nil ? "checkmark.circle.fill" : (task.status == .verifying ? "circle.inset.filled" : "circle"),
+                                        color: task.verifiedSHA256 != nil
+                                            ? DownloadContrastColor.successText(colorScheme)
+                                            : (task.status == .verifying ? DownloadContrastColor.primaryLinkText(colorScheme) : .secondary),
+                                        text: task.verifiedSHA256 != nil ? L("SHA-256 校验通过") : L("SHA-256 待校验")
+                                    )
+                                    Spacer(minLength: 4)
+                                    Button(L("复制摘要")) {
+                                        let pb = NSPasteboard.general
+                                        pb.clearContents()
+                                        pb.setString(expected, forType: .string)
+                                        controller.showToast(L("已复制 SHA-256 摘要"), symbol: "doc.on.doc", tint: .green)
+                                    }
+                                    .buttonStyle(.hoverLink)
+                                    .font(.system(size: 12))
+                                }
+                                if expected.count >= 20 {
+                                    Text("\(expected.prefix(12))…\(expected.suffix(8))")
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                        .padding(.leading, 20)
+                                }
+                            }
+                        } else if task.status == .completed && !task.destinationPath.isEmpty && FileManager.default.fileExists(atPath: task.destinationPath) {
                             HStack(spacing: 6) {
                                 pipelineRow(
-                                    symbol: task.verifiedSHA256 != nil ? "checkmark.circle.fill" : (task.status == .verifying ? "circle.inset.filled" : "circle"),
-                                    color: task.verifiedSHA256 != nil
-                                        ? DownloadContrastColor.successText(colorScheme)
-                                        : (task.status == .verifying ? DownloadContrastColor.primaryLinkText(colorScheme) : .secondary),
-                                    text: task.verifiedSHA256 != nil ? L("SHA-256 校验通过") : L("SHA-256 待校验")
+                                    symbol: st.isComputingHash ? "circle.inset.filled" : "checkmark.shield",
+                                    color: st.isComputingHash ? DownloadContrastColor.primaryLinkText(colorScheme) : .secondary,
+                                    text: st.isComputingHash ? L("正在计算 SHA-256…") : L("SHA-256 未校验")
                                 )
                                 Spacer(minLength: 4)
-                                Button(L("复制摘要")) {
-                                    let pb = NSPasteboard.general
-                                    pb.clearContents()
-                                    pb.setString(expected, forType: .string)
-                                    controller.showToast(L("已复制 SHA-256 摘要"), symbol: "doc.on.doc", tint: .green)
+                                if st.isComputingHash {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Button(L("计算 SHA-256")) {
+                                        st.isComputingHash = true
+                                        Task {
+                                            _ = await controller.computeAndStoreSHA256(for: task.taskID)
+                                            st.isComputingHash = false
+                                        }
+                                    }
+                                    .buttonStyle(.hoverLink)
+                                    .font(.system(size: 12))
                                 }
-                                .buttonStyle(.hoverLink)
-                                .font(.system(size: 12))
                             }
                         } else {
                             pipelineRow(
@@ -227,18 +279,22 @@ struct DownloadTaskInspectorView: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
 
                                 HStack(spacing: 8) {
-                                    if let code = task.errorCode?.lowercased(), code.contains("sha") || code.contains("checksum") {
-                                        Button(L("重下")) {
+                                    if task.originKind == .userManual {
+                                        Button(L("重新下载")) {
                                             Task {
-                                                await controller.deleteTask(task.taskID, mode: .moveToTrash)
-                                                if let url = URL(string: task.sanitizedURL), url.scheme?.hasPrefix("http") == true {
-                                                    controller.addManualDownloads(urls: [url])
-                                                }
+                                                await controller.redownloadTask(task.taskID)
                                             }
                                         }
-                                        .nativeButtonHover()
-                                        .controlSize(.regular)
-                                        .frame(minHeight: 28)
+                                        .buttonStyle(.prism(.secondary, size: .small))
+                                    }
+                                    if task.errorCode == "signed_url_expired" {
+                                        Button(L("更新链接")) {
+                                            NotificationCenter.default.post(
+                                                name: DownloadWorkbenchWindowController.openNewDownloadNotification,
+                                                object: [String]()
+                                            )
+                                        }
+                                        .buttonStyle(.prism(.secondary, size: .small))
                                     }
                                 }
                             }
@@ -271,9 +327,8 @@ struct DownloadTaskInspectorView: View {
                             Button(L("删除任务"), role: .destructive) {
                                 onRequestDelete(task)
                             }
-                            .nativeButtonHover()
-                            .controlSize(.regular)
-                            .frame(minHeight: 28)
+                            .buttonStyle(.prism(.soft, size: .small))
+                            .foregroundStyle(PrismColors.statusDangerText)
 
                             Spacer()
 
@@ -283,9 +338,7 @@ struct DownloadTaskInspectorView: View {
                                 pb.setString(controller.diagnosticSummary(for: task), forType: .string)
                                 controller.showToast(L("已复制脱敏诊断信息"), symbol: "checkmark.circle.fill", tint: .green)
                             }
-                            .nativeButtonHover()
-                            .controlSize(.regular)
-                            .frame(minHeight: 28)
+                            .buttonStyle(.prism(.secondary, size: .small))
                         }
                     }
                 }
@@ -302,16 +355,12 @@ struct DownloadTaskInspectorView: View {
             Button(L("暂停")) {
                 Task { await controller.pauseTask(task.taskID) }
             }
-            .nativeButtonHover()
-            .controlSize(.regular)
-            .frame(minHeight: 28)
+            .buttonStyle(.prism(.secondary, size: .small))
         case .paused, .failed:
             Button(task.status == .paused ? L("继续") : L("重试")) {
                 Task { await controller.resumeTask(task.taskID) }
             }
-            .nativeButtonHover()
-            .controlSize(.regular)
-            .frame(minHeight: 28)
+            .buttonStyle(.prism(.primary, size: .small))
         default:
             EmptyView()
         }
@@ -330,8 +379,8 @@ struct DownloadTaskInspectorView: View {
 
     private func segmentColor(_ state: DownloadSegmentState, palette: SettingsPalette) -> Color {
         switch state {
-        case .empty: palette.segmentedTrackFill
-        case .active: Color(red: 0x32 / 255.0, green: 0xAD / 255.0, blue: 0xE6 / 255.0)
+        case .empty: PrismColors.fillSecondaryPressed
+        case .active: PrismColors.textSecondary
         case .completed: progressTint
         }
     }
@@ -351,10 +400,10 @@ struct DownloadTaskInspectorView: View {
 
     private var progressTint: Color {
         switch task.status {
-        case .completed: .green
-        case .paused: .secondary
-        case .failed: .red
-        default: .accentColor
+        case .completed: PrismColors.statusSafeText
+        case .paused: PrismColors.textTertiary
+        case .failed: PrismColors.actionDestructive
+        default: PrismColors.actionPrimary
         }
     }
 

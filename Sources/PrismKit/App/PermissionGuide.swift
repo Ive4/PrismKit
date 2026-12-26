@@ -307,47 +307,48 @@ struct PermissionGuideView: View {
     private static let appIcon = NSApp.applicationIconImage ?? NSImage()
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
         HStack(spacing: 14) {
             icon
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(headline)
                         .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(PrismColors.textPrimary)
                     if model.total > 1 && !model.relaunching {
                         Text("\(model.step)/\(model.total)")
-                            .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(.secondary)
+                            .font(PrismTypography.numbers(11, weight: .semibold))
+                            .foregroundStyle(PrismColors.textSecondary)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1)
-                            .background(Capsule().fill(Color.primary.opacity(0.08)))
+                            .background(Capsule().fill(PrismColors.fillSecondary))
                     }
                 }
                 Text(detail)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                    .font(PrismTypography.callout)
+                    .foregroundStyle(PrismColors.textSecondary)
                 if !model.granted && !model.relaunching && model.kind.acceptsDrop {
                     Text(L("列表里没有 PrismKit？把左边的图标拖进列表"))
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
+                        .font(PrismTypography.metadata)
+                        .foregroundStyle(PrismColors.textTertiary)
                 }
             }
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 16)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(VisualEffect(material: .popover))
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(shape.fill(PrismColors.surfaceCard))
+        .clipShape(shape)
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.1))
+            shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 1)
+                .allowsHitTesting(false)
         )
         .overlay(alignment: .topTrailing) {
             Button(action: close) {
                 Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .bold))
-                    .frame(width: 24, height: 24)
+                    .font(.system(size: 10.5, weight: .bold))
             }
-            .buttonStyle(ChipButtonStyle(shape: Circle()))
+            .buttonStyle(.prism(.quiet, size: .small, width: .square))
             .help(L("关闭引导"))
             .padding(8)
         }
@@ -370,13 +371,13 @@ struct PermissionGuideView: View {
         if model.relaunching {
             Image(systemName: "arrow.clockwise.circle.fill")
                 .font(.system(size: 40))
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(PrismColors.textPrimary)
                 .frame(width: 52, height: 52)
                 .transition(.scale.combined(with: .opacity))
         } else if model.granted {
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: 40))
-                .foregroundStyle(.green)
+                .foregroundStyle(PrismColors.statusSafeText)
                 .frame(width: 52, height: 52)
                 .transition(.scale.combined(with: .opacity))
         } else {

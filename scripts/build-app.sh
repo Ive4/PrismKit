@@ -25,9 +25,14 @@ if [[ "${UNIVERSAL:-}" == "1" ]]; then
     ARCH_FLAGS=(--arch arm64 --arch x86_64)
 fi
 
+BUILD_EXTRA_FLAGS=()
+if [[ "$CONFIGURATION" == "release" ]]; then
+    BUILD_EXTRA_FLAGS=(-Xlinker -dead_strip)
+fi
+
 cd "$ROOT"
 # macOS 自带的 bash 3.2 里，空数组配 set -u 会报错，所以写成 ${A[@]+"${A[@]}"}
-swift build -c "$CONFIGURATION" ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"}
+swift build -c "$CONFIGURATION" ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} ${BUILD_EXTRA_FLAGS[@]+"${BUILD_EXTRA_FLAGS[@]}"}
 BIN_DIR="$(swift build -c "$CONFIGURATION" ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} --show-bin-path)"
 
 rm -rf "$APP"
@@ -68,14 +73,17 @@ build_finder_ext() {
     local arch="$1"
     local out="$2"
     local opt_flag="-O"
+    local linker_flags=(-Xlinker -dead_strip)
     if [[ "$CONFIGURATION" == "debug" ]]; then
         opt_flag="-Onone"
+        linker_flags=()
     fi
     xcrun swiftc -parse-as-library -application-extension "$opt_flag" \
         -module-name PrismKitFinderSync \
         -target "${arch}-apple-macos14.0" \
         -sdk "$SDK_PATH" \
         -framework AppKit -framework FinderSync -framework Foundation \
+        ${linker_flags[@]+"${linker_flags[@]}"} \
         -Xlinker -e -Xlinker _NSExtensionMain \
         "$EXT_SRC" -o "$out"
 }
@@ -89,6 +97,11 @@ if [[ "${UNIVERSAL:-}" == "1" ]]; then
     rm -f "$EXT_ARM" "$EXT_X86"
 else
     build_finder_ext "$(uname -m)" "$EXT_APP/Contents/MacOS/PrismKitFinderSync"
+fi
+
+if [[ "$CONFIGURATION" == "release" ]]; then
+    strip -x "$APP/Contents/MacOS/PrismKit"
+    strip -x "$EXT_APP/Contents/MacOS/PrismKitFinderSync"
 fi
 
 IDENTITIES="$(security find-identity -p codesigning "$KEYCHAIN" 2>/dev/null || true)"

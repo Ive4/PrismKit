@@ -260,24 +260,38 @@ struct WinShortcut: Codable, Equatable {
 }
 
 extension WinShortcut {
+    private static func isFunctionKey(_ code: CGKeyCode) -> Bool {
+        switch code {
+        case KeyCode.f1, KeyCode.f2, KeyCode.f3, KeyCode.f4, KeyCode.f5, KeyCode.f6,
+             KeyCode.f7, KeyCode.f8, KeyCode.f9, KeyCode.f10, KeyCode.f11, KeyCode.f12:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func isSystemScreenshotKey(_ code: CGKeyCode) -> Bool {
+        switch code {
+        case KeyCode.three, KeyCode.four, KeyCode.five, KeyCode.six:
+            return true
+        default:
+            return false
+        }
+    }
+
     /// 全局剪贴板/纯文本粘贴热键：必须包含修饰键或是功能键，避免误占普通打字按键。
     func canBeGlobalHotkey(layout: KeyboardLayoutKind) -> Bool {
         let flags = Self.flags(for: winModifiers, layout: layout)
-        let functions = [KeyCode.f1, KeyCode.f2, KeyCode.f3, KeyCode.f4, KeyCode.f5, KeyCode.f6,
-                         KeyCode.f7, KeyCode.f8, KeyCode.f9, KeyCode.f10, KeyCode.f11, KeyCode.f12]
-        if flags.subtracting(.maskShift).isEmpty { return functions.contains(keyCode) }
+        if flags.subtracting(.maskShift).isEmpty { return Self.isFunctionKey(keyCode) }
         return true
     }
 
     /// 截图是全局热键，不能占用普通打字、聊天应用的截图键或系统截图键。
     func canStartCapture(layout: KeyboardLayoutKind) -> Bool {
         let flags = Self.flags(for: winModifiers, layout: layout)
-        let functions = [KeyCode.f1, KeyCode.f2, KeyCode.f3, KeyCode.f4, KeyCode.f5, KeyCode.f6,
-                         KeyCode.f7, KeyCode.f8, KeyCode.f9, KeyCode.f10, KeyCode.f11, KeyCode.f12]
-        if flags.subtracting(.maskShift).isEmpty { return functions.contains(keyCode) }
+        if flags.subtracting(.maskShift).isEmpty { return Self.isFunctionKey(keyCode) }
         if keyCode == KeyCode.a, flags == .maskAlternate || flags == [.maskControl, .maskAlternate]
             || flags == [.maskControl, .maskCommand] { return false }
-        let screenKeys = [KeyCode.three, KeyCode.four, KeyCode.five, KeyCode.six]
-        return !(screenKeys.contains(keyCode) && flags.subtracting(.maskControl) == [.maskCommand, .maskShift])
+        return !(Self.isSystemScreenshotKey(keyCode) && flags.subtracting(.maskControl) == [.maskCommand, .maskShift])
     }
 }

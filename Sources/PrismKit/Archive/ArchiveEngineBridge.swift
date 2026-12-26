@@ -219,33 +219,102 @@ final class ArchiveEngineBridge: @unchecked Sendable {
         }
 
         progress(0.20)
-        var dlReq = URLRequest(url: assetURL)
-        dlReq.timeoutInterval = 120
-        dlReq.setValue("PrismKit", forHTTPHeaderField: "User-Agent")
-        let (tarballData, dlResp) = try await URLSession.shared.data(for: dlReq)
-        if let http = dlResp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            throw ArchiveEngineError.engineInstallFailed("HTTP \(http.statusCode)")
-        }
-        guard !tarballData.isEmpty else {
-            throw ArchiveEngineError.engineInstallFailed(L("下载文件为空"))
-        }
-
-        if let digest = asset.digest, digest.lowercased().hasPrefix("sha256:") {
-            let expectedHex = String(digest.dropFirst("sha256:".count)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let actualHex = SHA256.hash(data: tarballData).map { String(format: "%02x", $0) }.joined()
-            guard actualHex == expectedHex else {
-                throw ArchiveEngineError.engineInstallFailed(L("安装包 SHA-256 校验失败"))
-            }
-        }
-
-        progress(0.65)
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("PrismKit-7zz-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let tarballURL = tempDir.appendingPathComponent("7zz-release.tar.xz", isDirectory: false)
-        try tarballData.write(to: tarballURL)
+        let expectedSHA: String? = {
+            guard let digest = asset.digest, digest.lowercased().hasPrefix("sha256:") else { return nil }
+            return DownloadEngineService.normalizedSHA256(digest)
+        }()
+        let dlTaskID = UUID()
+        await MainActor.run {
+            DownloadWorkbenchController.shared.beginExternalTask(
+                taskID: dlTaskID,
+                originKind: .archive7zz,
+                title: asset.name,
+                sourceLabel: L("7zz 引擎"),
+                url: assetURL,
+                destinationPath: tarballURL.path,
+                expectedSize: 0,
+                expectedSHA256: expectedSHA
+            )
+        }
+        do {
+            let dlReq = EngineDownloadRequest(
+                taskID: dlTaskID,
+                uris: [assetURL],
+                destinationURL: tarballURL,
+                originKind: .archive7zz,
+                expectedSize: 0,
+                expectedSHA256: expectedSHA,
+                maxConnections: 4,
+                minSplitSize: "5M",
+                allowResume: false,
+                allowSessionSave: false,
+                headers: ["User-Agent": "PrismKit"]
+            )
+            let dlResult = try await DownloadEngineService.shared.downloadFile(
+                dlReq,
+                onTaskRegistered: { kind, gid in
+                    Task { @MainActor in
+                        DownloadWorkbenchController.shared.registerExternalTaskEngine(
+                            taskID: dlTaskID,
+                            engineKind: kind,
+                            aria2GID: gid
+                        )
+                    }
+                },
+                onVerifying: {
+                    Task { @MainActor in
+                        DownloadWorkbenchController.shared.markExternalTaskVerifying(taskID: dlTaskID)
+                    }
+                },
+                onProgress: { badge, done, total, bitfield, numPieces in
+                    progress(0.20 + 0.45 * min(1.0, max(0.0, badge.progress)))
+                    Task { @MainActor in
+                        DownloadWorkbenchController.shared.updateExternalTaskProgress(
+                            taskID: dlTaskID,
+                            badge: badge,
+                            completed: done,
+                            total: total,
+                            bitfield: bitfield,
+                            numPieces: numPieces
+                        )
+                    }
+                }
+            )
+            guard dlResult.bytesWritten > 0 else {
+                throw ArchiveEngineError.engineInstallFailed(L("下载文件为空"))
+            }
+            if let expectedSHA, dlResult.verifiedSHA256 == nil {
+                let actualHex = try await DownloadEngineService.computeSHA256(of: tarballURL)
+                guard actualHex == expectedSHA else {
+                    throw ArchiveEngineError.engineInstallFailed(L("安装包 SHA-256 校验失败"))
+                }
+            }
+            await MainActor.run {
+                DownloadWorkbenchController.shared.finishExternalTask(taskID: dlTaskID, result: dlResult)
+            }
+        } catch let engineErr as DownloadEngineError {
+            await MainActor.run {
+                DownloadWorkbenchController.shared.failExternalTask(taskID: dlTaskID, error: engineErr, cancelled: false)
+            }
+            if case .checksumMismatch = engineErr {
+                throw ArchiveEngineError.engineInstallFailed(L("安装包 SHA-256 校验失败"))
+            }
+            throw ArchiveEngineError.engineInstallFailed(engineErr.localizedDescription)
+        } catch {
+            let cancelled = (error is CancellationError) || Task.isCancelled
+            await MainActor.run {
+                DownloadWorkbenchController.shared.failExternalTask(taskID: dlTaskID, error: error, cancelled: cancelled)
+            }
+            throw ArchiveEngineError.engineInstallFailed(error.localizedDescription)
+        }
+
+        progress(0.65)
 
         let extractRes = try await runSimpleProcess(
             executablePath: "/usr/bin/tar",

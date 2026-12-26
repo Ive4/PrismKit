@@ -287,13 +287,22 @@ final class TranslationPanel: NSPanel {
 /// 独立翻译窗口控制器，同时管理「划词翻译」与「选中文字右键浮钮」。
 @MainActor
 final class TranslationController {
+    private static let idleTearDownDelay: TimeInterval = 60
+
     private let configStore: ConfigStore
     private let model = TranslationViewModel()
     private var panel: TranslationPanel?
+    private var idleTearDownWork: DispatchWorkItem?
     private let rightClickBubble = TranslationRightClickBubble()
 
     var isVisible: Bool { panel?.isVisible == true }
+    var isPanelLoaded: Bool { panel != nil }
+    var hasScheduledIdleTearDown: Bool { idleTearDownWork != nil }
     var onOpenSettings: () -> Void = {}
+
+    deinit {
+        idleTearDownWork?.cancel()
+    }
 
     init(configStore: ConfigStore) {
         self.configStore = configStore
@@ -347,6 +356,7 @@ final class TranslationController {
 
     func show(text: String? = nil, target: TranslationLanguage? = nil, prefilledResult: TranslationResult? = nil) {
         guard configStore.config.translation.enabled else { return }
+        cancelIdleTearDown()
         rightClickBubble.hide()
         let panel = ensurePanel()
         if let text {
@@ -364,11 +374,43 @@ final class TranslationController {
     func hide() {
         model.cancelPending()
         panel?.orderOut(nil)
+        scheduleIdleTearDown()
     }
 
     func releaseIdleMemory() {
         guard !isVisible else { return }
+        tearDownPanel()
         Task { await TranslationService.shared.clearCache() }
+    }
+
+    private func cancelIdleTearDown() {
+        idleTearDownWork?.cancel()
+        idleTearDownWork = nil
+    }
+
+    private func scheduleIdleTearDown() {
+        cancelIdleTearDown()
+        guard panel != nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, !self.isVisible else { return }
+                self.tearDownPanel()
+            }
+        }
+        idleTearDownWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.idleTearDownDelay, execute: work)
+    }
+
+    func tearDownPanel() {
+        cancelIdleTearDown()
+        guard let panel else { return }
+        panel.onEscape = {}
+        panel.onResignKey = {}
+        panel.orderOut(nil)
+        panel.contentView = nil
+        panel.close()
+        self.panel = nil
+        MemoryReclaimer.scheduleRelief()
     }
 
     /// 划词翻译：优先直接通过 AX 读取选中文本（零副作用）；读不到时模拟 ⌘C 读取剪贴板。
@@ -426,31 +468,44 @@ final class TranslationController {
 /// 翻译弹窗 SwiftUI 内容视图（不使用 @State）。
 struct TranslationView: View {
     @ObservedObject var model: TranslationViewModel
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
         VStack(spacing: 0) {
             headerBar
-            Divider().opacity(0.6)
+            Rectangle()
+                .fill(PrismColors.borderSubtle)
+                .frame(height: 0.5)
             sourceEditor
-            Divider().opacity(0.6)
+            Rectangle()
+                .fill(PrismColors.borderSubtle)
+                .frame(height: 0.5)
             resultSection
         }
         .frame(width: 520, height: 390)
-        .background(
-            VisualEffect(material: .popover)
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        )
+        .background(shape.fill(PrismColors.surfaceBase))
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.10), lineWidth: 0.8)
+            shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 1)
+                .allowsHitTesting(false)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .clipShape(shape)
     }
 
     private var headerBar: some View {
-        HStack(spacing: 8) {
-            IconBadge(symbol: "character.book.closed.fill", tint: .blue, size: 22)
+        HStack(spacing: PrismSpacing.xSmall) {
+            RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous)
+                .fill(PrismColors.fillSecondary)
+                .frame(width: 24, height: 24)
+                .overlay(
+                    RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous)
+                        .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                )
+                .overlay {
+                    Image(systemName: "character.book.closed.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(PrismColors.textPrimary)
+                }
 
             Picker("", selection: $model.sourceLanguage) {
                 ForEach(TranslationLanguage.allCases) { lang in
@@ -466,10 +521,9 @@ struct TranslationView: View {
                 model.swapLanguages()
             } label: {
                 Image(systemName: "arrow.left.arrow.right")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .frame(width: 28, height: 28)
+                    .font(.system(size: 11.5, weight: .semibold))
             }
-            .buttonStyle(HoverIconStyle(size: .row))
+            .buttonStyle(.prism(.quiet, size: .small, width: .square))
             .help(L("互换源语种与目标语种"))
 
             Picker("", selection: $model.targetLanguage) {
@@ -482,7 +536,7 @@ struct TranslationView: View {
             .controlSize(.regular)
             .frame(maxWidth: 120)
 
-            Spacer(minLength: 4)
+            Spacer(minLength: PrismSpacing.xxSmall)
 
             Menu {
                 ForEach(TranslationProviderKind.freeProviders) { provider in
@@ -498,13 +552,18 @@ struct TranslationView: View {
                     Image(systemName: "chevron.down")
                         .font(.system(size: 8.5, weight: .semibold))
                 }
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(PrismColors.textSecondary)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
                 .background(
                     Capsule(style: .continuous)
-                        .fill(Color.primary.opacity(0.06))
+                        .fill(PrismColors.fillSecondary)
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                        .allowsHitTesting(false)
                 )
             }
             .menuStyle(.borderlessButton)
@@ -515,32 +574,32 @@ struct TranslationView: View {
                 model.togglePinned()
             } label: {
                 Image(systemName: model.isPinned ? "pin.fill" : "pin")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(model.isPinned ? Color.accentColor : Color.secondary)
-                    .frame(width: 28, height: 28)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(model.isPinned ? PrismColors.textPrimary : PrismColors.textSecondary)
             }
-            .buttonStyle(HoverIconStyle(size: .row))
+            .buttonStyle(.prism(model.isPinned ? .soft : .quiet, size: .small, width: .square))
             .help(model.isPinned ? L("取消钉住窗口") : L("钉住窗口（失去焦点不关闭）"))
 
             Button {
                 model.onClose()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .frame(width: 28, height: 28)
+                    .font(.system(size: 11, weight: .semibold))
             }
-            .buttonStyle(HoverIconStyle(size: .row))
+            .buttonStyle(.prism(.quiet, size: .small, width: .square))
             .help(L("关闭（Esc）"))
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
+        .background(PrismColors.surfaceCard)
     }
 
     private var sourceEditor: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: PrismSpacing.xxSmallPlus) {
             ZStack(alignment: .topLeading) {
                 TextEditor(text: $model.sourceText)
                     .font(.system(size: 14))
+                    .foregroundStyle(PrismColors.textPrimary)
                     .scrollContentBackground(.hidden)
                     .padding(.horizontal, 10)
                     .padding(.top, 8)
@@ -549,45 +608,36 @@ struct TranslationView: View {
                 if model.sourceText.isEmpty {
                     Text(L("输入或粘贴要翻译的文字…"))
                         .font(.system(size: 14))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(PrismColors.textTertiary)
                         .padding(.horizontal, 15)
                         .padding(.top, 8)
                         .allowsHitTesting(false)
                 }
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: PrismSpacing.xSmall) {
                 if let detected = model.result?.detectedSource, model.sourceLanguage == .auto {
                     Text(L("检测到：%@", detected.title))
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                        .font(PrismTypography.metadata)
+                        .foregroundStyle(PrismColors.textSecondary)
                 }
                 Spacer(minLength: 0)
                 if !model.sourceText.isEmpty {
-                    Button {
+                    Button(L("清空")) {
                         model.clear()
-                    } label: {
-                        Text(L("清空"))
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.prism(.quiet, size: .small))
                 }
-                Button {
+                Button(L("翻译")) {
                     model.triggerTranslationNow()
-                } label: {
-                    Text(L("翻译"))
-                        .font(.system(size: 12.5, weight: .semibold))
                 }
-                .buttonStyle(.borderedProminent)
-                .nativeButtonHover()
-                .controlSize(.regular)
-                .frame(minHeight: 28)
+                .buttonStyle(.prism(.primary, size: .regular))
                 .disabled(model.sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.isTranslating)
             }
             .padding(.horizontal, 14)
-            .padding(.bottom, 8)
+            .padding(.bottom, 10)
         }
+        .background(PrismColors.surfaceBase)
     }
 
     private var resultSection: some View {
@@ -595,35 +645,31 @@ struct TranslationView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     if model.isTranslating && model.result == nil {
-                        HStack(spacing: 8) {
+                        HStack(spacing: PrismSpacing.xSmall) {
                             ProgressView().controlSize(.small)
                             Text(L("正在翻译…"))
                                 .font(.system(size: 13.5))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(PrismColors.textSecondary)
                         }
                         .padding(.top, 4)
                     } else if let error = model.errorMessage {
                         VStack(alignment: .leading, spacing: 10) {
-                            HStack(alignment: .top, spacing: 8) {
+                            HStack(alignment: .top, spacing: PrismSpacing.xSmall) {
                                 Image(systemName: "exclamationmark.triangle.fill")
-                                    .foregroundStyle(.orange)
+                                    .foregroundStyle(PrismColors.statusCheckText)
                                     .padding(.top, 2)
                                 Text(error)
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(.secondary)
+                                    .font(PrismTypography.body)
+                                    .foregroundStyle(PrismColors.textSecondary)
                                     .textSelection(.enabled)
                             }
-                            HStack(spacing: 8) {
+                            HStack(spacing: PrismSpacing.xSmall) {
                                 Button {
                                     model.triggerTranslationNow()
                                 } label: {
                                     Label(L("重试"), systemImage: "arrow.clockwise")
-                                        .font(.system(size: 12.5))
                                 }
-                                .buttonStyle(.bordered)
-                                .nativeButtonHover()
-                                .controlSize(.regular)
-                                .frame(minHeight: 28)
+                                .buttonStyle(.prism(.secondary, size: .small))
 
                                 settingsErrorActionButton
                             }
@@ -632,13 +678,14 @@ struct TranslationView: View {
                     } else if let result = model.result {
                         Text(result.translatedText)
                             .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(PrismColors.textPrimary)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
 
                         if let phonetic = result.pronunciation, !phonetic.isEmpty {
                             Text("/ \(phonetic) /")
-                                .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
+                                .font(PrismTypography.callout)
+                                .foregroundStyle(PrismColors.textSecondary)
                                 .textSelection(.enabled)
                         }
 
@@ -647,12 +694,12 @@ struct TranslationView: View {
                                 ForEach(result.dictionaryEntries.prefix(4), id: \.partOfSpeech) { entry in
                                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                                         Text(entry.partOfSpeech)
-                                            .font(.system(size: 11, weight: .semibold))
-                                            .foregroundStyle(.blue)
+                                            .font(PrismTypography.metadata.weight(.semibold))
+                                            .foregroundStyle(PrismColors.statusInfoText)
                                             .frame(width: 44, alignment: .leading)
                                         Text(entry.terms.joined(separator: "、"))
-                                            .font(.system(size: 12))
-                                            .foregroundStyle(.secondary)
+                                            .font(PrismTypography.callout)
+                                            .foregroundStyle(PrismColors.textSecondary)
                                             .textSelection(.enabled)
                                     }
                                 }
@@ -662,7 +709,7 @@ struct TranslationView: View {
                     } else {
                         Text(L("译文将显示在这里"))
                             .font(.system(size: 13.5))
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(PrismColors.textTertiary)
                             .padding(.top, 4)
                     }
                 }
@@ -672,7 +719,9 @@ struct TranslationView: View {
             }
             .frame(maxHeight: .infinity)
 
-            Divider().opacity(0.45)
+            Rectangle()
+                .fill(PrismColors.borderSubtle)
+                .frame(height: 0.5)
 
             HStack(spacing: 10) {
                 if model.isTranslating && model.result != nil {
@@ -680,20 +729,16 @@ struct TranslationView: View {
                 }
                 if let result = model.result {
                     Text("\(result.languageSummary) · \(result.providerName)")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
+                        .font(PrismTypography.metadataEmphasis)
+                        .foregroundStyle(PrismColors.textSecondary)
                 }
                 Spacer(minLength: 0)
                 Button {
                     model.speakTranslation()
                 } label: {
                     Label(L("朗读"), systemImage: "speaker.wave.2")
-                        .font(.system(size: 12.5))
                 }
-                .buttonStyle(.bordered)
-                .nativeButtonHover()
-                .controlSize(.regular)
-                .frame(minHeight: 28)
+                .buttonStyle(.prism(.secondary, size: .regular))
                 .disabled(model.result == nil)
 
                 Button {
@@ -701,18 +746,14 @@ struct TranslationView: View {
                 } label: {
                     Label(model.copiedFeedback ? L("已复制") : L("复制译文"),
                           systemImage: model.copiedFeedback ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 12.5))
                 }
-                .buttonStyle(.bordered)
-                .nativeButtonHover()
-                .controlSize(.regular)
-                .frame(minHeight: 28)
+                .buttonStyle(.prism(.secondary, size: .regular))
                 .disabled(model.result == nil)
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 8)
+            .padding(.vertical, 9)
         }
-        .background(Color.primary.opacity(colorScheme == .dark ? 0.04 : 0.025))
+        .background(PrismColors.surfaceCard)
     }
 
     @ViewBuilder
@@ -731,21 +772,13 @@ struct TranslationView: View {
         }
     }
 
-    @ViewBuilder
     private var settingsErrorActionButton: some View {
-        let button = Button {
+        Button {
             model.onOpenSettings()
         } label: {
             Label(L("引擎设置"), systemImage: "gearshape")
-                .font(.system(size: 11.5))
         }
-        .controlSize(.small)
-
-        if model.isConfigurationError {
-            button.buttonStyle(.borderedProminent)
-        } else {
-            button.buttonStyle(.bordered)
-        }
+        .buttonStyle(.prism(model.isConfigurationError ? .primary : .secondary, size: .small))
     }
 }
 
@@ -880,26 +913,23 @@ private struct RightClickTranslatePill: View {
                 HStack(spacing: 5) {
                     Image(systemName: "character.book.closed.fill")
                         .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.blue)
+                        .foregroundStyle(PrismColors.textPrimary)
                     Text(L("翻译"))
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(PrismColors.textPrimary)
                 }
                 .padding(.horizontal, 11)
                 .frame(width: 92, height: 32)
                 .background(
-                    VisualEffect(material: .menu)
-                        .clipShape(Capsule(style: .continuous))
+                    Capsule(style: .continuous)
+                        .fill(hovering ? PrismColors.surfaceCardHover : PrismColors.surfaceRaised)
                 )
                 .overlay(
                     Capsule(style: .continuous)
-                        .fill(Color.accentColor.opacity(hovering ? 0.14 : 0))
+                        .strokeBorder(hovering ? PrismColors.borderStrong : PrismColors.borderSubtle, lineWidth: 0.75)
+                        .allowsHitTesting(false)
                 )
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(Color.primary.opacity(hovering ? 0.24 : 0.14), lineWidth: 0.8)
-                )
-                .contentShape(Capsule())
+                .contentShape(Capsule(style: .continuous))
             }
         }
         .buttonStyle(.plain)

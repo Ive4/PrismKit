@@ -228,6 +228,12 @@ struct DownloadTaskRecord: Codable, Equatable, Identifiable, Sendable {
         return min(1.0, max(0.0, Double(completedBytes) / Double(totalBytes)))
     }
 
+    var isBitTorrentLike: Bool {
+        sanitizedURL.lowercased().hasPrefix("magnet:?")
+            || sourceLabel == "Torrent"
+            || sourceLabel == "Magnet"
+    }
+
     func sampledSegments(bucketCount: Int = 32) -> [DownloadSegmentState] {
         guard let bitfield, !bitfield.isEmpty, numPieces > 0, bucketCount > 0 else {
             return []
@@ -314,6 +320,33 @@ enum DownloadRedactor {
             result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: template)
         }
         return result
+    }
+
+    private static let sensitiveHeaderKeys: Set<String> = [
+        "authorization",
+        "cookie",
+        "proxy-authorization",
+        "x-api-key",
+        "x-auth-token",
+        "token",
+    ]
+
+    static func isMagnetURI(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("magnet:?") else { return false }
+        let query = String(trimmed.dropFirst("magnet:?".count))
+        return !query.isEmpty
+    }
+
+    static func hasSensitiveHeaders(_ headers: [String: String]) -> Bool {
+        guard !headers.isEmpty else { return false }
+        for (key, value) in headers where !value.isEmpty {
+            let lower = key.lowercased()
+            if sensitiveHeaderKeys.contains(lower) || lower.contains("token") || lower.contains("secret") {
+                return true
+            }
+        }
+        return false
     }
 
     static func hasSignedQuery(_ url: URL) -> Bool {

@@ -319,36 +319,19 @@ private struct PopoverPalette {
     var secondaryText: Color { base.secondaryText }
     var tertiaryText: Color { base.tertiaryText }
 
-    var selectedTabText: Color {
-        isDark ? Color.white : Color.black.opacity(0.92)
-    }
+    var selectedTabText: Color { PrismColors.textPrimary }
+    var unselectedTabText: Color { PrismColors.textSecondary }
+    var tabTrackFill: Color { PrismColors.fillSecondary }
+    var tabTrackBorder: Color { PrismColors.borderSubtle }
+    var selectedTabTint: Color { PrismColors.surfaceRaised }
 
-    var unselectedTabText: Color {
-        isDark ? Color.white.opacity(0.78) : Color.black.opacity(0.62)
-    }
-
-    var tabTrackFill: Color {
-        isDark ? Color.black.opacity(0.28) : Color.black.opacity(0.06)
-    }
-
-    var tabTrackBorder: Color {
-        isDark ? Color.white.opacity(0.14) : Color.white.opacity(0.40)
-    }
-
-    var selectedTabTint: Color {
-        isDark ? Color.white.opacity(0.18) : Color.white.opacity(0.62)
-    }
-
-    var controlGlassTint: Color? { base.controlGlassTint }
-    var toastTint: Color { base.toastTint }
-    var subTileFill: Color { base.subTileFill }
-    var trackFill: Color { base.trackFill }
-    var rowHoverFill: Color { base.rowHoverFill }
-    var dividerColor: Color { base.dividerColor }
-
-    var chartGridColor: Color {
-        isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.08)
-    }
+    var controlGlassTint: Color? { nil }
+    var toastTint: Color { PrismColors.surfaceRaised }
+    var subTileFill: Color { PrismColors.fillSecondary }
+    var trackFill: Color { PrismColors.Chart.track }
+    var rowHoverFill: Color { PrismColors.surfaceCardHover }
+    var dividerColor: Color { PrismColors.borderSubtle }
+    var chartGridColor: Color { PrismColors.borderSubtle }
 }
 
 struct PerformancePopoverView: View {
@@ -416,12 +399,9 @@ struct PerformancePopoverView: View {
                         .padding(.horizontal, 12)
                         .padding(.bottom, 10)
 
-                    LinearGradient(
-                        colors: [.clear, palette.dividerColor, .clear],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                    .frame(height: 0.75)
+                    Rectangle()
+                        .fill(palette.dividerColor)
+                        .frame(height: 0.5)
                 }
                 .background(
                     GeometryReader { geo in
@@ -461,7 +441,7 @@ struct PerformancePopoverView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 11))
-                        .foregroundStyle(palette.secondaryText)
+                        .foregroundStyle(PrismColors.statusSafeText)
                     Text(notice)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(palette.primaryText)
@@ -470,7 +450,13 @@ struct PerformancePopoverView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
-                .modifier(LiquidGlassShapeModifier(shape: Capsule(), tint: palette.toastTint, interactive: false))
+                .background(Capsule(style: .continuous).fill(PrismColors.surfaceRaised))
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(PrismColors.borderStrong, lineWidth: 1)
+                        .allowsHitTesting(false)
+                )
+                .shadow(color: Color.black.opacity(0.08), radius: 8, y: 3)
                 .padding(.horizontal, 14)
                 .padding(.bottom, 10)
                 .transition(effectiveEffectLevel == .off ? .identity : .move(edge: .bottom).combined(with: .opacity))
@@ -483,6 +469,7 @@ struct PerformancePopoverView: View {
         .environment(\.performanceEffectLevel, effectiveEffectLevel)
         .frame(width: Self.panelWidth)
         .frame(maxHeight: .infinity, alignment: .top)
+        .background(PrismColors.surfaceBase)
         .onAppear {
             monitor.configureDetailView(
                 tab: model.selectedTab,
@@ -556,7 +543,7 @@ struct PerformancePopoverView: View {
                                 tint: palette.controlGlassTint,
                                 helpText: L("打开下载中心"),
                                 effectLevel: effectiveEffectLevel,
-                                badgeColor: hasActiveDownloads ? .cyan : nil
+                                badgeColor: hasActiveDownloads ? PrismColors.Chart.sky : nil
                             ) {
                                 onDismiss()
                                 onOpenDownloads()
@@ -591,14 +578,15 @@ struct PerformancePopoverView: View {
     }
 
     private var permissionBanner: some View {
-        Button {
+        let shape = RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
+        return Button {
             onDismiss()
             onOpenSettings(.general)
         } label: {
             HStack(spacing: 7) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 11.5))
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(PrismColors.statusCheckText)
                 Text(L("部分功能缺少系统权限，点此前往授权"))
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(palette.primaryText)
@@ -609,14 +597,14 @@ struct PerformancePopoverView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(shape.fill(PrismColors.statusCheckFill))
+            .overlay(
+                shape.strokeBorder(PrismColors.statusCheckText.opacity(0.25), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            )
+            .contentShape(shape)
         }
         .buttonStyle(.plain)
-        .modifier(LiquidGlassShapeModifier(
-            shape: RoundedRectangle(cornerRadius: 12, style: .continuous),
-            tint: .orange.opacity(palette.isDark ? 0.28 : 0.22),
-            interactive: true
-        ))
     }
 
     private var tabBar: some View {
@@ -748,9 +736,9 @@ private struct PopoverActiveDownloadStrip: View {
             HStack(spacing: 8) {
                 Image(systemName: "arrow.down.circle.fill")
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(PrismContrastColor.cyan(colorScheme))
+                    .foregroundStyle(PrismColors.Chart.sky)
                 Text(summaryText)
-                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    .font(PrismTypography.numbers(11.5, weight: .medium))
                     .foregroundStyle(palette.primaryText)
                     .lineLimit(1)
                 Spacer(minLength: 4)
@@ -789,7 +777,7 @@ private struct OverviewTabView: View {
                     title: "CPU",
                     valueText: snapshot.text(.cpu, compact: true),
                     subtitle: cpuSubtitle(snapshot: snapshot, detail: detail),
-                    color: .blue,
+                    color: PrismColors.Chart.blue,
                     series: points.map(\.cpuTotal)
                 ) {
                     model.selectTab(.processor, effectLevel: effectLevel)
@@ -799,7 +787,7 @@ private struct OverviewTabView: View {
                     title: "GPU",
                     valueText: snapshot.text(.gpu, compact: true),
                     subtitle: gpuSubtitle(detail: detail),
-                    color: .indigo,
+                    color: PrismColors.Chart.purple,
                     series: points.map(\.gpu)
                 ) {
                     model.selectTab(.processor, effectLevel: effectLevel)
@@ -862,8 +850,7 @@ private struct OverviewTabView: View {
                         .minimumScaleFactor(0.85)
                     Spacer(minLength: 2)
                     Text(valueText)
-                        .font(.system(size: 14, weight: .semibold))
-                        .monospacedDigit()
+                        .font(PrismTypography.numbers(14, weight: .semibold))
                         .foregroundStyle(palette.primaryText)
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
@@ -893,9 +880,9 @@ private struct OverviewTabView: View {
     ) -> some View {
         let pressure = detail.memory?.pressure ?? .normal
         let pressureColor: Color = switch pressure {
-        case .normal: .green
-        case .warning: .orange
-        case .critical: .red
+        case .normal: PrismColors.statusSafeText
+        case .warning: PrismColors.statusCheckText
+        case .critical: PrismColors.statusDangerText
         }
         let subtitle = detail.memory?.usage.description
             ?? snapshot.memory?.description
@@ -918,15 +905,14 @@ private struct OverviewTabView: View {
                     }
                     Spacer(minLength: 2)
                     Text(snapshot.text(.memory, compact: true))
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(PrismTypography.numbers(14, weight: .semibold))
                         .foregroundStyle(palette.primaryText)
-                        .monospacedDigit()
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
                         .modifier(PopoverNumericTextModifier(value: snapshot.text(.memory, compact: true)))
                 }
 
-                MiniSparkline(values: points.map(\.memoryPercent), maxValue: 100, color: .teal)
+                MiniSparkline(values: points.map(\.memoryPercent), maxValue: 100, color: PrismColors.Chart.green)
                     .frame(height: 22)
 
                 Text(subtitle)
@@ -962,7 +948,7 @@ private struct OverviewTabView: View {
                         HStack(spacing: 5) {
                             Image(systemName: activeIface?.isWiFi == true ? "wifi" : "network")
                                 .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.cyan)
+                                .foregroundStyle(PrismColors.Chart.sky)
                             Text(activeIface?.displayName ?? L("网络"))
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundStyle(palette.primaryText)
@@ -974,9 +960,8 @@ private struct OverviewTabView: View {
                             Text("↑ \(up)")
                                 .lineLimit(1)
                         }
-                        .font(.system(size: 11))
+                        .font(PrismTypography.numbers(11, weight: .regular))
                         .foregroundStyle(palette.secondaryText)
-                        .monospacedDigit()
                     }
 
                     Spacer(minLength: 4)
@@ -984,8 +969,8 @@ private struct OverviewTabView: View {
                     MiniDualSparkline(
                         primary: points.map(\.downloadBytesPerSecond),
                         secondary: points.map(\.uploadBytesPerSecond),
-                        primaryColor: .cyan,
-                        secondaryColor: .indigo
+                        primaryColor: PrismColors.Chart.sky,
+                        secondaryColor: PrismColors.Chart.purple
                     )
                     .frame(width: 58, height: 24)
                 }
@@ -1042,17 +1027,15 @@ private struct OverviewTabView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "thermometer.medium")
                             .font(.system(size: 11))
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(PrismColors.Chart.amber)
                         VStack(alignment: .leading, spacing: 1) {
                             Text(tempText)
-                                .font(.system(size: 11.5, weight: .semibold))
+                                .font(PrismTypography.numbers(11.5, weight: .semibold))
                                 .foregroundStyle(palette.primaryText)
-                                .monospacedDigit()
                                 .modifier(PopoverNumericTextModifier(value: tempText))
                             Text(fanText)
-                                .font(.system(size: 10))
+                                .font(PrismTypography.numbers(10, weight: .regular))
                                 .foregroundStyle(palette.secondaryText)
-                                .monospacedDigit()
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.9)
                         }
@@ -1080,15 +1063,14 @@ private struct OverviewTabView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "internaldrive")
                         .font(.system(size: 11))
-                        .foregroundStyle(.blue)
+                        .foregroundStyle(PrismColors.Chart.blue)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(L("可用"))
                             .font(.system(size: 10))
                             .foregroundStyle(palette.secondaryText)
                         Text(diskText)
-                            .font(.system(size: 11.5, weight: .semibold))
+                            .font(PrismTypography.numbers(11.5, weight: .semibold))
                             .foregroundStyle(palette.primaryText)
-                            .monospacedDigit()
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1108,17 +1090,15 @@ private struct OverviewTabView: View {
                     HStack(spacing: 6) {
                         Image(systemName: batterySymbol(battery))
                             .font(.system(size: 11))
-                            .foregroundStyle(battery.isCharging ? .green : (battery.percent <= 20 ? .red : .green))
+                            .foregroundStyle(battery.isCharging ? PrismColors.statusSafeText : (battery.percent <= 20 ? PrismColors.statusDangerText : PrismColors.statusSafeText))
                         VStack(alignment: .leading, spacing: 1) {
                             Text("\(battery.percent)%")
-                                .font(.system(size: 11.5, weight: .semibold))
+                                .font(PrismTypography.numbers(11.5, weight: .semibold))
                                 .foregroundStyle(palette.primaryText)
-                                .monospacedDigit()
                                 .modifier(PopoverNumericTextModifier(value: battery.percent))
                             Text(batteryCompactSubtitle(battery))
-                                .font(.system(size: 10))
+                                .font(PrismTypography.numbers(10, weight: .regular))
                                 .foregroundStyle(palette.secondaryText)
-                                .monospacedDigit()
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1137,9 +1117,9 @@ private struct OverviewTabView: View {
         let tintColor: Color = {
             switch preset {
             case .auto: palette.secondaryText
-            case .low: .cyan
-            case .medium: .blue
-            case .high: .orange
+            case .low: PrismColors.Chart.sky
+            case .medium: PrismColors.Chart.blue
+            case .high: PrismColors.Chart.amber
             }
         }()
         let helpText: String = {
@@ -1279,9 +1259,8 @@ private struct ProcessorTabView: View {
                     .foregroundStyle(palette.primaryText)
                 Spacer(minLength: 4)
                 Text(snapshot.text(.cpu, compact: true))
-                    .font(.system(size: 14.5, weight: .semibold))
+                    .font(PrismTypography.numbers(14.5, weight: .semibold))
                     .foregroundStyle(palette.primaryText)
-                    .monospacedDigit()
                     .modifier(PopoverNumericTextModifier(value: snapshot.text(.cpu, compact: true)))
             }
 
@@ -1289,8 +1268,8 @@ private struct ProcessorTabView: View {
                 primary: points.map(\.cpuTotal),
                 secondary: points.map(\.cpuSystem),
                 maxValue: 100,
-                primaryColor: .blue,
-                secondaryColor: .orange,
+                primaryColor: PrismColors.Chart.blue,
+                secondaryColor: PrismColors.Chart.amber,
                 height: 44
             )
 
@@ -1299,13 +1278,13 @@ private struct ProcessorTabView: View {
                     compactStatBadge(
                         label: L("用户"),
                         value: breakdown.map { String(format: "%.0f%%", $0.user) } ?? "—",
-                        color: .blue
+                        color: PrismColors.Chart.blue
                     )
                     Spacer(minLength: 2)
                     compactStatBadge(
                         label: L("系统"),
                         value: breakdown.map { String(format: "%.0f%%", $0.system) } ?? "—",
-                        color: .orange
+                        color: PrismColors.Chart.amber
                     )
                 }
                 .help(breakdown.map {
@@ -1348,9 +1327,8 @@ private struct ProcessorTabView: View {
                     .foregroundStyle(palette.primaryText)
                 Spacer(minLength: 4)
                 Text(snapshot.text(.gpu, compact: true))
-                    .font(.system(size: 14.5, weight: .semibold))
+                    .font(PrismTypography.numbers(14.5, weight: .semibold))
                     .foregroundStyle(palette.primaryText)
-                    .monospacedDigit()
                     .modifier(PopoverNumericTextModifier(value: snapshot.text(.gpu, compact: true)))
             }
 
@@ -1365,7 +1343,7 @@ private struct ProcessorTabView: View {
                 AreaTrendChart(
                     primary: points.map(\.gpu),
                     maxValue: 100,
-                    primaryColor: .indigo,
+                    primaryColor: PrismColors.Chart.purple,
                     height: 44
                 )
             }
@@ -1450,8 +1428,8 @@ private struct ProcessorTabView: View {
                     .foregroundStyle(palette.primaryText)
                 Spacer(minLength: 4)
                 if isHybrid {
-                    coreLegendBadge(title: CoreCluster.performance.title, count: pCores.count, color: .blue)
-                    coreLegendBadge(title: CoreCluster.efficiency.title, count: eCores.count, color: .teal)
+                    coreLegendBadge(title: CoreCluster.performance.title, count: pCores.count, color: PrismColors.Chart.blue)
+                    coreLegendBadge(title: CoreCluster.efficiency.title, count: eCores.count, color: PrismColors.Chart.green)
                 } else if !cores.isEmpty {
                     Text(L("%ld 个核心", cores.count))
                         .font(.system(size: 10.5))
@@ -1497,8 +1475,8 @@ private struct ProcessorTabView: View {
 
         return LazyVGrid(columns: columns, spacing: 4) {
             ForEach(items, id: \.core.id) { item in
-                let color: Color = item.core.cluster == .efficiency ? .teal : .blue
-                let trackTint = color.opacity(palette.isDark ? 0.17 : 0.11)
+                let color: Color = item.core.cluster == .efficiency ? PrismColors.Chart.green : PrismColors.Chart.blue
+                let trackTint = PrismColors.Chart.track
                 VStack(spacing: 2) {
                     GeometryReader { geo in
                         let fraction = min(1, max(0, item.core.usage / 100))
@@ -1541,9 +1519,14 @@ private struct MemoryTabView: View {
         let points = monitor.detailHistory.points
         let pressure = memDetails?.pressure ?? .normal
         let pressureColor: Color = switch pressure {
-        case .normal: .green
-        case .warning: .orange
-        case .critical: .red
+        case .normal: PrismColors.statusSafeText
+        case .warning: PrismColors.statusCheckText
+        case .critical: PrismColors.statusDangerText
+        }
+        let pressureFill: Color = switch pressure {
+        case .normal: PrismColors.statusSafeFill
+        case .warning: PrismColors.statusCheckFill
+        case .critical: PrismColors.statusDangerFill
         }
 
         VStack(spacing: 10) {
@@ -1557,26 +1540,24 @@ private struct MemoryTabView: View {
                         .foregroundStyle(pressureColor)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(pressureColor.opacity(palette.isDark ? 0.22 : 0.14), in: Capsule())
+                        .background(pressureFill, in: Capsule())
                     Spacer()
                     Text(usage.map { String(format: "%.0f%%", $0.percent) } ?? "—")
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(PrismTypography.numbers(15, weight: .semibold))
                         .foregroundStyle(palette.primaryText)
-                        .monospacedDigit()
                         .modifier(PopoverNumericTextModifier(value: usage?.percent ?? -1))
                 }
 
                 if let usage {
                     Text(usage.description)
-                        .font(.system(size: 11))
+                        .font(PrismTypography.numbers(11, weight: .regular))
                         .foregroundStyle(palette.secondaryText)
-                        .monospacedDigit()
                 }
 
                 AreaTrendChart(
                     primary: points.map(\.memoryPercent),
                     maxValue: 100,
-                    primaryColor: .teal,
+                    primaryColor: PrismColors.Chart.green,
                     height: 62
                 )
 
@@ -1591,23 +1572,22 @@ private struct MemoryTabView: View {
                             ],
                             spacing: 6
                         ) {
-                            memoryCell(title: L("应用内存"), bytes: usage.app, color: .blue)
-                            memoryCell(title: L("联动内存"), bytes: usage.wired, color: .orange)
-                            memoryCell(title: L("已压缩"), bytes: usage.compressed, color: .purple)
-                            memoryCell(title: L("可回收缓存"), bytes: usage.cached, color: .teal)
+                            memoryCell(title: L("应用内存"), bytes: usage.app, color: PrismColors.Chart.blue)
+                            memoryCell(title: L("联动内存"), bytes: usage.wired, color: PrismColors.Chart.amber)
+                            memoryCell(title: L("已压缩"), bytes: usage.compressed, color: PrismColors.Chart.purple)
+                            memoryCell(title: L("可回收缓存"), bytes: usage.cached, color: PrismColors.Chart.green)
                         }
                         if let memDetails {
                             let highSwap = memDetails.swapUsed >= 1_073_741_824
                             HStack {
-                                Circle().fill(highSwap ? Color.orange : palette.tertiaryText).frame(width: 6, height: 6)
+                                Circle().fill(highSwap ? PrismColors.statusCheckText : palette.tertiaryText).frame(width: 6, height: 6)
                                 Text(L("交换空间 (Swap)"))
                                     .font(.system(size: 11))
-                                    .foregroundStyle(highSwap ? .orange : palette.secondaryText)
+                                    .foregroundStyle(highSwap ? PrismColors.statusCheckText : palette.secondaryText)
                                 Spacer()
                                 Text(swapDescription(used: memDetails.swapUsed, total: memDetails.swapTotal))
-                                    .font(.system(size: 11, weight: highSwap ? .semibold : .regular))
-                                    .foregroundStyle(highSwap ? .orange : palette.primaryText)
-                                    .monospacedDigit()
+                                    .font(PrismTypography.numbers(11, weight: highSwap ? .semibold : .regular))
+                                    .foregroundStyle(highSwap ? PrismColors.statusCheckText : palette.primaryText)
                             }
                         }
                     }
@@ -1631,10 +1611,10 @@ private struct MemoryTabView: View {
             let w = geo.size.width
             let total = max(1, usage.total)
             let segments: [(Double, Color)] = [
-                (usage.app, .blue),
-                (usage.wired, .orange),
-                (usage.compressed, .purple),
-                (usage.cached, .teal.opacity(0.65)),
+                (usage.app, PrismColors.Chart.blue),
+                (usage.wired, PrismColors.Chart.amber),
+                (usage.compressed, PrismColors.Chart.purple),
+                (usage.cached, PrismColors.Chart.green.opacity(0.75)),
             ]
             ZStack(alignment: .leading) {
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
@@ -1710,33 +1690,31 @@ private struct NetworkTabView: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     HStack(spacing: 5) {
-                        Circle().fill(.cyan).frame(width: 6, height: 6)
+                        Circle().fill(PrismColors.Chart.sky).frame(width: 6, height: 6)
                         Text(L("下载"))
                             .font(.system(size: 11))
                             .foregroundStyle(palette.secondaryText)
                         Text(snapshot.network?.fullDownload ?? "—")
-                            .font(.system(size: 12.5, weight: .semibold))
+                            .font(PrismTypography.numbers(12.5, weight: .semibold))
                             .foregroundStyle(palette.primaryText)
-                            .monospacedDigit()
                     }
                     Spacer()
                     HStack(spacing: 5) {
-                        Circle().fill(.indigo).frame(width: 6, height: 6)
+                        Circle().fill(PrismColors.Chart.purple).frame(width: 6, height: 6)
                         Text(L("上传"))
                             .font(.system(size: 11))
                             .foregroundStyle(palette.secondaryText)
                         Text(snapshot.network?.fullUpload ?? "—")
-                            .font(.system(size: 12.5, weight: .semibold))
+                            .font(PrismTypography.numbers(12.5, weight: .semibold))
                             .foregroundStyle(palette.primaryText)
-                            .monospacedDigit()
                     }
                 }
 
                 DualTrendChart(
                     download: points.map(\.downloadBytesPerSecond),
                     upload: points.map(\.uploadBytesPerSecond),
-                    primaryColor: .cyan,
-                    secondaryColor: .indigo,
+                    primaryColor: PrismColors.Chart.sky,
+                    secondaryColor: PrismColors.Chart.purple,
                     height: 76
                 )
 
@@ -1765,12 +1743,7 @@ private struct NetworkTabView: View {
                     monitor.resetNetworkSessionTotals()
                     model.showNotice(L("已清零本次会话流量统计"))
                 }
-                .buttonStyle(.plain)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(palette.primaryText)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4.5)
-                .modifier(LiquidGlassShapeModifier(shape: Capsule(), tint: palette.controlGlassTint, interactive: true))
+                .buttonStyle(.prism(.secondary, size: .small))
             }
             .padding(10)
             .modifier(PopoverCardModifier())
@@ -1790,7 +1763,7 @@ private struct NetworkTabView: View {
                             HStack(spacing: 6) {
                                 Image(systemName: iface.isWiFi ? "wifi" : "cable.connector")
                                     .font(.system(size: 11))
-                                    .foregroundStyle(iface.isActive ? .cyan : palette.secondaryText)
+                                    .foregroundStyle(iface.isActive ? PrismColors.Chart.sky : palette.secondaryText)
                                 Text("\(iface.displayName) (\(iface.id))")
                                     .font(.system(size: 11.5, weight: .medium))
                                     .foregroundStyle(palette.primaryText)
@@ -1914,12 +1887,11 @@ private struct NetworkTabView: View {
         return HoverReader { hovering in
             HStack(spacing: 6) {
                 Text(verbatim: ":\(entry.port)")
-                    .font(.system(size: 11, weight: .semibold))
-                    .monospacedDigit()
-                    .foregroundStyle(.cyan)
+                    .font(PrismTypography.numbers(11, weight: .semibold))
+                    .foregroundStyle(PrismColors.statusInfoText)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(Color.cyan.opacity(palette.isDark ? 0.16 : 0.11), in: Capsule())
+                    .background(PrismColors.statusInfoFill, in: Capsule())
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text(entry.processName)
@@ -1947,7 +1919,7 @@ private struct NetworkTabView: View {
                                 .font(.system(size: 12, weight: .medium))
                                 .frame(width: 24, height: 24)
                         }
-                        .buttonStyle(PopoverHoverIconStyle(hoverColor: .cyan))
+                        .buttonStyle(PopoverHoverIconStyle(hoverColor: PrismColors.statusInfoText))
                         .help(L("在浏览器中打开 %@", entry.localURLString))
                         .accessibilityLabel(L("在浏览器中打开 %@", entry.localURLString))
 
@@ -1956,7 +1928,7 @@ private struct NetworkTabView: View {
                         } label: {
                             Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
                                 .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(isCopied ? .green : palette.secondaryText)
+                                .foregroundStyle(isCopied ? PrismColors.statusSafeText : palette.secondaryText)
                                 .frame(width: 24, height: 24)
                         }
                         .buttonStyle(PopoverHoverIconStyle())
@@ -1974,7 +1946,7 @@ private struct NetworkTabView: View {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2.5)
-                            .modifier(LiquidGlassShapeModifier(shape: Capsule(), tint: .red.opacity(0.82), interactive: true))
+                            .background(PrismColors.actionDestructive, in: Capsule())
                             .help(L("确认结束进程 %@", entry.processName))
                         } else if hovering {
                             Button {
@@ -1984,7 +1956,7 @@ private struct NetworkTabView: View {
                                     .font(.system(size: 12, weight: .medium))
                                     .frame(width: 24, height: 24)
                             }
-                            .buttonStyle(PopoverHoverIconStyle(hoverColor: .red))
+                            .buttonStyle(PopoverHoverIconStyle(hoverColor: PrismColors.statusDangerText))
                             .help(L("结束进程 %@", entry.processName))
                             .accessibilityLabel(L("结束进程 %@", entry.processName))
                         }
@@ -2134,8 +2106,8 @@ private struct HardwareTabView: View {
     }
 
     private func batteryTint(_ percent: Int) -> Color {
-        if percent <= 15 { return .red }
-        if percent <= 30 { return .orange }
+        if percent <= 15 { return PrismColors.statusDangerText }
+        if percent <= 30 { return PrismColors.statusCheckText }
         return palette.primaryText
     }
 
@@ -2381,7 +2353,7 @@ private struct HardwareTabView: View {
                         .font(.system(size: 10.5))
                         .foregroundStyle(palette.secondaryText)
                     if let pct = fan.percent {
-                        slimLinearBar(percent: pct, color: .blue)
+                        slimLinearBar(percent: pct, color: PrismColors.Chart.blue)
                             .frame(height: 4)
                     } else {
                         Spacer(minLength: 4)
@@ -2436,7 +2408,7 @@ private struct HardwareTabView: View {
                     .minimumScaleFactor(0.85)
             }
             if let pct = fan.percent {
-                slimLinearBar(percent: pct, color: .blue)
+                slimLinearBar(percent: pct, color: PrismColors.Chart.blue)
                     .frame(height: 3)
             }
         }
@@ -2491,7 +2463,7 @@ private struct HardwareTabView: View {
                                 HStack(spacing: 6) {
                                     Image(systemName: volumeIcon(volume))
                                         .font(.system(size: 11.5))
-                                        .foregroundStyle(volume.isInternal ? .blue : .orange)
+                                        .foregroundStyle(volume.isInternal ? PrismColors.Chart.blue : PrismColors.Chart.amber)
                                     Text(volume.name)
                                         .font(.system(size: 11.5, weight: .medium))
                                         .foregroundStyle(palette.primaryText)
@@ -2515,7 +2487,7 @@ private struct HardwareTabView: View {
                                         .font(.system(size: 11.5, weight: .medium))
                                         .frame(width: 24, height: 24)
                                 }
-                                .buttonStyle(PopoverHoverIconStyle(hoverColor: .orange))
+                                .buttonStyle(PopoverHoverIconStyle(hoverColor: PrismColors.statusCheckText))
                                 .disabled(ejecting)
                                 .help(L("安全推出 %@", volume.name))
                                 .accessibilityLabel(L("安全推出 %@", volume.name))
@@ -2524,7 +2496,7 @@ private struct HardwareTabView: View {
 
                         ProgressView(value: volume.usedPercent, total: 100).controlSize(.mini)
                             .progressViewStyle(.linear)
-                            .tint(volume.usedPercent >= 90 ? .red : .blue)
+                            .tint(volume.usedPercent >= 90 ? PrismColors.statusDangerText : PrismColors.Chart.blue)
                             .animation(effectLevel == .vivid ? .easeOut(duration: 0.30) : nil, value: volume.usedPercent)
 
                         if model.inspectingBlockerVolumeIDs.contains(volume.id) {
@@ -2559,7 +2531,7 @@ private struct HardwareTabView: View {
             HStack(spacing: 6) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 10))
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(PrismColors.statusCheckText)
                 Text(blockers.isEmpty ? L("未检测到本机用户进程占用该磁盘") : L("以下进程正在占用该磁盘："))
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(palette.primaryText)
@@ -2569,10 +2541,10 @@ private struct HardwareTabView: View {
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(.orange)
+                .foregroundStyle(PrismColors.statusCheckText)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
-                .background(Color.orange.opacity(palette.isDark ? 0.18 : 0.12), in: Capsule())
+                .background(PrismColors.statusCheckFill, in: Capsule())
 
                 Button {
                     model.volumeBlockersByID.removeValue(forKey: volume.id)
@@ -2625,13 +2597,7 @@ private struct HardwareTabView: View {
                             Button(L("结束")) {
                                 terminateBlocker(blocker, for: volume)
                             }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .frame(minHeight: 24)
-                            .modifier(LiquidGlassShapeModifier(shape: Capsule(), tint: .red.opacity(0.82), interactive: true))
+                            .buttonStyle(.prism(.destructive, size: .small))
                             .help(L("确认结束进程 %@", blocker.name))
                         } else {
                             Button {
@@ -2641,7 +2607,7 @@ private struct HardwareTabView: View {
                                     .font(.system(size: 12, weight: .medium))
                                     .frame(width: 24, height: 24)
                             }
-                            .buttonStyle(PopoverHoverIconStyle(hoverColor: .red))
+                            .buttonStyle(PopoverHoverIconStyle(hoverColor: PrismColors.statusDangerText))
                             .help(L("结束进程 %@", blocker.name))
                             .accessibilityLabel(L("结束进程 %@", blocker.name))
                         }
@@ -2786,16 +2752,15 @@ private struct HardwareTabView: View {
                 if battery.isLowPowerMode {
                     Text(L("低电量模式"))
                         .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(PrismColors.statusCheckText)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1.5)
-                        .background(Color.orange.opacity(palette.isDark ? 0.22 : 0.14), in: Capsule())
+                        .background(PrismColors.statusCheckFill, in: Capsule())
                 }
                 Spacer()
                 Text("\(battery.percent)%")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(PrismTypography.numbers(13, weight: .semibold))
                     .foregroundStyle(palette.primaryText)
-                    .monospacedDigit()
                     .modifier(PopoverNumericTextModifier(value: battery.percent))
             }
 
@@ -3086,12 +3051,11 @@ private struct AppNetworkTrafficRowView: View {
 
                     HStack(spacing: 6) {
                         Text("↓\(NetworkUsage.formatCompact(app.downloadBytesPerSecond))")
-                            .foregroundStyle(showDownload ? AnyShapeStyle(.cyan) : AnyShapeStyle(palette.tertiaryText))
+                            .foregroundStyle(showDownload ? PrismColors.Chart.sky : palette.tertiaryText)
                         Text("↑\(NetworkUsage.formatCompact(app.uploadBytesPerSecond))")
-                            .foregroundStyle(showUpload ? AnyShapeStyle(.indigo) : AnyShapeStyle(palette.tertiaryText))
+                            .foregroundStyle(showUpload ? PrismColors.Chart.purple : palette.tertiaryText)
                     }
-                    .font(.system(size: 10.5, weight: .medium))
-                    .monospacedDigit()
+                    .font(PrismTypography.numbers(10.5, weight: .medium))
                     .fixedSize()
                 }
                 .frame(height: 20)
@@ -3099,23 +3063,23 @@ private struct AppNetworkTrafficRowView: View {
                 GeometryReader { geo in
                     ZStack(alignment: .leading) {
                         Capsule()
-                            .fill(palette.trackFill.opacity(0.55))
+                            .fill(palette.trackFill.opacity(0.65))
                         if ratio > 0 && (showDownload || showUpload) {
                             let activeWidth = max(3, geo.size.width * ratio)
                             HStack(spacing: 0) {
                                 if showDownload && showUpload {
-                                    Color.cyan
+                                    PrismColors.Chart.sky
                                         .frame(width: activeWidth * downloadShare)
-                                    Color.indigo
+                                    PrismColors.Chart.purple
                                         .frame(maxWidth: .infinity)
                                 } else if showDownload {
-                                    Color.cyan
+                                    PrismColors.Chart.sky
                                 } else {
-                                    Color.indigo
+                                    PrismColors.Chart.purple
                                 }
                             }
                             .frame(width: activeWidth)
-                            .opacity(hovering ? 0.85 : 0.65)
+                            .opacity(hovering ? 0.92 : 0.72)
                             .clipShape(Capsule())
                             .animation(effectLevel == .vivid ? .easeOut(duration: 0.28) : nil, value: ratio)
                         }
@@ -3202,7 +3166,7 @@ private struct ProcessRowView: View {
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 2.5)
-                                    .modifier(LiquidGlassShapeModifier(shape: Capsule(), tint: .red.opacity(0.82), interactive: true))
+                                    .background(PrismColors.actionDestructive, in: Capsule())
                                     .help(L("强制退出 %@", group.name))
                                 } else {
                                     Button {
@@ -3212,7 +3176,7 @@ private struct ProcessRowView: View {
                                             .font(.system(size: 12, weight: .medium))
                                             .frame(width: 24, height: 24)
                                     }
-                                    .buttonStyle(PopoverHoverIconStyle(hoverColor: .red))
+                                    .buttonStyle(PopoverHoverIconStyle(hoverColor: PrismColors.statusDangerText))
                                     .help(L("退出 %@", group.name))
                                     .accessibilityLabel(L("退出 %@", group.name))
                                 }
@@ -3222,21 +3186,20 @@ private struct ProcessRowView: View {
                     }
 
                     Text(formattedMetric)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .monospacedDigit()
+                        .font(PrismTypography.numbers(11.5, weight: .medium))
                         .foregroundStyle(palette.primaryText)
                         .frame(minWidth: 52, alignment: .trailing)
                 }
                 .frame(height: 20)
 
                 GeometryReader { geo in
-                    let barColor: Color = mode == .cpu ? .blue : .teal
+                    let barColor: Color = mode == .cpu ? PrismColors.Chart.blue : PrismColors.Chart.green
                     ZStack(alignment: .leading) {
                         Capsule()
-                            .fill(palette.trackFill.opacity(0.55))
+                            .fill(palette.trackFill.opacity(0.65))
                         if shareRatio > 0 {
                             Capsule()
-                                .fill(barColor.opacity(hovering ? 0.85 : 0.62))
+                                .fill(barColor.opacity(hovering ? 0.92 : 0.72))
                                 .frame(width: max(3, geo.size.width * shareRatio))
                                 .animation(effectLevel == .vivid ? .easeOut(duration: 0.28) : nil, value: shareRatio)
                         }
@@ -3295,33 +3258,33 @@ private struct CopyPillButton: View {
         Button {
             model.markCopied(id, value: text)
         } label: {
-            HStack(spacing: 4) {
-                Text(text)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(palette.primaryText)
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(copied ? .green : palette.secondaryText)
+            HoverReader { hovering in
+                HStack(spacing: 4) {
+                    Text(text)
+                        .font(PrismTypography.numbers(11.5, weight: .medium))
+                        .foregroundStyle(copied ? PrismColors.statusSafeText : palette.primaryText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(copied ? PrismColors.statusSafeText : palette.secondaryText)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .frame(minHeight: 24)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(copied ? PrismColors.statusSafeFill : (hovering ? PrismColors.fillSecondaryHover : PrismColors.fillSecondary))
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(copied ? PrismColors.statusSafeText.opacity(0.28) : PrismColors.borderSubtle, lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                )
+                .contentShape(Capsule(style: .continuous))
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .frame(minHeight: 24)
-            .overlay(
-                Capsule()
-                    .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.12), lineWidth: 0.75)
-                    .allowsHitTesting(false)
-            )
-            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .modifier(LiquidGlassShapeModifier(
-            shape: Capsule(),
-            tint: copied ? .green.opacity(0.28) : palette.controlGlassTint,
-            interactive: true
-        ))
         .help(L("点击复制"))
     }
 }
@@ -3367,18 +3330,28 @@ private struct PopoverHeaderCircleButton: View {
 
     var body: some View {
         Button(action: action) {
-            ZStack(alignment: .topTrailing) {
-                Image(systemName: symbol)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(symbolColor)
-                    .frame(width: 28, height: 28)
-                    .contentShape(Circle())
-                    .modifier(LiquidGlassShapeModifier(shape: Circle(), tint: tint, interactive: true))
-                if let badgeColor {
-                    Circle()
-                        .fill(badgeColor)
-                        .frame(width: 6, height: 6)
-                        .offset(x: -1, y: 1)
+            HoverReader { hovering in
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: symbol)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(hovering ? PrismColors.textPrimary : symbolColor)
+                        .frame(width: 28, height: 28)
+                        .background(
+                            Circle()
+                                .fill(hovering ? PrismColors.fillSecondaryHover : PrismColors.fillSecondary)
+                        )
+                        .overlay(
+                            Circle()
+                                .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                                .allowsHitTesting(false)
+                        )
+                        .contentShape(Circle())
+                    if let badgeColor {
+                        Circle()
+                            .fill(badgeColor)
+                            .frame(width: 6, height: 6)
+                            .offset(x: -1, y: 1)
+                    }
                 }
             }
         }
@@ -3390,24 +3363,21 @@ private struct PopoverHeaderCircleButton: View {
 
 private struct PopoverHoverIconStyle: ButtonStyle {
     var hoverColor: Color? = nil
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
-        let palette = PopoverPalette(colorScheme)
-        let isDark = colorScheme == .dark
         HoverReader { hovering in
             let backdrop: Color = {
                 guard hovering else { return .clear }
                 if let hoverColor {
-                    return hoverColor.opacity(isDark ? 0.22 : 0.14)
+                    return hoverColor.opacity(0.14)
                 }
-                return Color.primary.opacity(isDark ? 0.11 : 0.075)
+                return PrismColors.fillSecondaryHover
             }()
             configuration.label
-                .foregroundStyle(hovering ? (hoverColor ?? palette.primaryText) : palette.secondaryText)
+                .foregroundStyle(hovering ? (hoverColor ?? PrismColors.textPrimary) : PrismColors.textSecondary)
                 .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous)
                         .fill(backdrop)
                 )
                 .opacity(isEnabled ? (configuration.isPressed ? 0.65 : 1.0) : 0.42)
@@ -3427,26 +3397,8 @@ private struct LiquidGlassGroup<Content: View>: View {
     }
 
     var body: some View {
-        if #available(macOS 26.0, *), ScreenshotRenderMode.shouldUseLiquidGlass {
-            GlassEffectContainer(spacing: spacing) {
-                content
-            }
-        } else {
-            content
-        }
+        content
     }
-}
-
-@available(macOS 26.0, *)
-private func makeLiquidGlass(clear: Bool = false, tint: Color? = nil, interactive: Bool = true) -> Glass {
-    var glass: Glass = clear ? .clear : .regular
-    if let tint {
-        glass = glass.tint(tint)
-    }
-    if interactive {
-        glass = glass.interactive()
-    }
-    return glass
 }
 
 private struct LiquidGlassTabPillModifier: ViewModifier {
@@ -3454,92 +3406,30 @@ private struct LiquidGlassTabPillModifier: ViewModifier {
     let tint: Color
     let id: String
     let namespace: Namespace.ID
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.performanceEffectLevel) private var effectLevel
 
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *), ScreenshotRenderMode.shouldUseLiquidGlass {
-            if selected {
-                content
-                    .glassEffect(makeLiquidGlass(tint: tint, interactive: effectLevel == .vivid), in: Capsule())
-                    .glassEffectID(id, in: namespace)
-            } else {
-                content
-            }
-        } else {
-            if selected {
-                let isDark = colorScheme == .dark
-                content
-                    .background(
-                        Capsule()
-                            .fill(.ultraThinMaterial)
-                            .overlay(Capsule().fill(tint))
-                            .overlay(
-                                Capsule().strokeBorder(
-                                    LinearGradient(
-                                        colors: [
-                                            Color.white.opacity(isDark ? 0.28 : 0.78),
-                                            Color.white.opacity(isDark ? 0.06 : 0.16),
-                                        ],
-                                        startPoint: .top,
-                                        endPoint: .bottom
-                                    ),
-                                    lineWidth: 0.75
-                                )
-                            )
-                            .matchedGeometryEffect(id: id, in: namespace)
-                    )
-            } else {
-                content
-            }
-        }
-    }
-}
-
-private struct LiquidGlassShapeModifier<S: InsettableShape>: ViewModifier {
-    let shape: S
-    var clear = false
-    var tint: Color? = nil
-    var interactive = true
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.performanceEffectLevel) private var effectLevel
-
-    func body(content: Content) -> some View {
-        if #available(macOS 26.0, *), ScreenshotRenderMode.shouldUseLiquidGlass {
+        if selected {
             content
-                .glassEffect(makeLiquidGlass(clear: clear, tint: tint, interactive: interactive && effectLevel == .vivid), in: shape)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(tint)
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                        )
+                        .shadow(color: Color.black.opacity(0.06), radius: 1.5, y: 0.5)
+                        .matchedGeometryEffect(id: id, in: namespace)
+                )
         } else {
-            let isDark = colorScheme == .dark
             content
-                .background(shape.fill(.ultraThinMaterial))
-                .overlay {
-                    if let tint {
-                        shape.fill(tint).allowsHitTesting(false)
-                    }
-                }
-                .overlay {
-                    shape.strokeBorder(
-                        LinearGradient(
-                            colors: [
-                                Color.white.opacity(isDark ? 0.24 : 0.72),
-                                Color.white.opacity(isDark ? 0.05 : 0.14),
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 0.75
-                    )
-                    .allowsHitTesting(false)
-                }
         }
     }
 }
 
 private struct PopoverCardModifier: ViewModifier {
     var interactive = false
-    var cornerRadius: CGFloat = 14
+    var cornerRadius: CGFloat = PrismRadius.lg
     @StateObject private var hoverState = HoverState()
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.performanceEffectLevel) private var effectLevel
 
     private var isHovered: Bool {
@@ -3547,30 +3437,18 @@ private struct PopoverCardModifier: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        let isDark = colorScheme == .dark
-        let fillOpacity: Double = isDark
-            ? (isHovered ? 0.13 : 0.08)
-            : (isHovered ? 0.68 : 0.48)
-        let topRim: Double = isDark
-            ? (isHovered ? 0.34 : 0.22)
-            : (isHovered ? 0.90 : 0.75)
-        let bottomRim: Double = isDark ? 0.05 : 0.16
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let hoverAnimation: Animation? = effectLevel == .off ? nil : .easeOut(duration: 0.14)
 
         let styled = content
             .background(
-                shape.fill(Color.white.opacity(fillOpacity))
+                shape.fill(isHovered ? PrismColors.surfaceCardHover : PrismColors.surfaceCard)
                     .animation(hoverAnimation, value: isHovered)
             )
             .overlay(
                 shape.strokeBorder(
-                    LinearGradient(
-                        colors: [Color.white.opacity(topRim), Color.white.opacity(bottomRim)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
-                    lineWidth: 0.75
+                    isHovered ? PrismColors.borderStrong : PrismColors.borderSubtle,
+                    lineWidth: 0.5
                 )
                 .animation(hoverAnimation, value: isHovered)
                 .allowsHitTesting(false)

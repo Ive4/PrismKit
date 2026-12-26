@@ -238,4 +238,249 @@ struct Stage2EnhancementsTests {
             )
         }
     }
+
+    // MARK: - SystemLifecycleMonitor
+
+    @MainActor
+    @Test func testSystemLifecycleMonitorSubscriptionLifecycleAndState() {
+        let workspaceCenter = NotificationCenter()
+        let distributedCenter = NotificationCenter()
+        let defaultCenter = NotificationCenter()
+        var currentLowPower = false
+        var currentOnBattery = false
+
+        let monitor = SystemLifecycleMonitor(
+            workspaceCenter: workspaceCenter,
+            distributedCenter: distributedCenter,
+            defaultCenter: defaultCenter,
+            installsPowerSourceObserver: false,
+            lowPowerModeProvider: { currentLowPower },
+            onBatteryProvider: { currentOnBattery }
+        )
+
+        #expect(monitor.subscriberCount == 0)
+        #expect(!monitor.observersInstalled)
+        #expect(!monitor.isPaused)
+
+        var receivedA: [SystemLifecycleMonitor.Event] = []
+        let tokenA = monitor.addObserver { receivedA.append($0) }
+        #expect(monitor.subscriberCount == 1)
+        #expect(monitor.observersInstalled)
+
+        var receivedB: [SystemLifecycleMonitor.Event] = []
+        let tokenB = monitor.addObserver { receivedB.append($0) }
+        #expect(monitor.subscriberCount == 2)
+        #expect(monitor.observersInstalled)
+
+        workspaceCenter.post(name: NSWorkspace.willSleepNotification, object: nil)
+        #expect(monitor.asleep)
+        #expect(monitor.isPaused)
+
+        distributedCenter.post(name: NSNotification.Name("com.apple.screenIsLocked"), object: nil)
+        #expect(monitor.screenLocked)
+        #expect(monitor.isPaused)
+
+        workspaceCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+        #expect(!monitor.asleep)
+        #expect(monitor.isPaused)
+
+        distributedCenter.post(name: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil)
+        #expect(!monitor.screenLocked)
+        #expect(!monitor.isPaused)
+
+        currentLowPower = true
+        defaultCenter.post(name: .NSProcessInfoPowerStateDidChange, object: nil)
+        #expect(monitor.lowPowerMode)
+
+        monitor.handleEvent(.powerSourceChanged(onBattery: true))
+        #expect(monitor.onBattery)
+
+        #expect(receivedA == [
+            .willSleep,
+            .screenLocked,
+            .didWake,
+            .screenUnlocked,
+            .lowPowerModeChanged(true),
+            .powerSourceChanged(onBattery: true),
+        ])
+        #expect(receivedB == receivedA)
+
+        // 移除一个订阅者仍保持底层监听激活
+        monitor.removeObserver(tokenA)
+        #expect(monitor.subscriberCount == 1)
+        #expect(monitor.observersInstalled)
+
+        // 最后一个订阅者移除前处于锁屏态；归零后应自动注销并重置瞬态睡眠标记
+        monitor.handleEvent(.screenLocked)
+        #expect(monitor.isPaused)
+        monitor.removeObserver(tokenB)
+        #expect(monitor.subscriberCount == 0)
+        #expect(!monitor.observersInstalled)
+        #expect(!monitor.isPaused)
+
+        // 再次订阅时会重新同步电源状态并恢复底层监听
+        currentLowPower = false
+        currentOnBattery = false
+        let tokenC = monitor.addObserver { _ in }
+        #expect(monitor.observersInstalled)
+        #expect(!monitor.lowPowerMode)
+        #expect(!monitor.onBattery)
+        monitor.removeObserver(tokenC)
+        #expect(!monitor.observersInstalled)
+    }
+
+    // MARK: - CaptureClipboard Fallback Timer Suppression
+
+    @MainActor
+    @Test func testCaptureClipboardSuppressesFallbackTimerWhenExternalPollingActive() throws {
+        let pasteboardName = NSPasteboard.Name("PrismKitTests.CaptureClipboard.\(UUID().uuidString)")
+        let pasteboard = NSPasteboard(name: pasteboardName)
+        defer { pasteboard.releaseGlobally() }
+
+        let monitor = SystemLifecycleMonitor(
+            workspaceCenter: NotificationCenter(),
+            distributedCenter: NotificationCenter(),
+            defaultCenter: NotificationCenter(),
+            installsPowerSourceObserver: false,
+            lowPowerModeProvider: { false },
+            onBatteryProvider: { false }
+        )
+
+        let clipboard = CaptureClipboard(
+            pasteboard: pasteboard,
+            monitorsChanges: true,
+            lifecycleMonitor: monitor
+        )
+
+        // 生成最小有效 PNG 数据
+        let rep = try #require(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 1,
+            pixelsHigh: 1,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ))
+        let png = try #require(rep.representation(using: .png, properties: [:]))
+
+        // 未启用外部轮询时：复制截图后应订阅生命周期并启动 10 秒兜底定时器
+        #expect(clipboard.copy(png))
+        #expect(clipboard.containsScreenshot)
+        #expect(clipboard.isFallbackTimerActive)
+        #expect(monitor.subscriberCount == 1)
+
+        // 外部轮询接管后：立即取消兜底定时器，但继续跟踪截图与生命周期
+        clipboard.setExternalPasteboardPollingActive(true)
+        #expect(clipboard.isExternalPasteboardPollingActive)
+        #expect(!clipboard.isFallbackTimerActive)
+        #expect(monitor.subscriberCount == 1)
+
+        // 外部轮询已激活时再次复制截图：不启动兜底定时器
+        #expect(clipboard.copy(png))
+        #expect(clipboard.containsScreenshot)
+        #expect(!clipboard.isFallbackTimerActive)
+        #expect(monitor.subscriberCount == 1)
+
+        // 外部轮询停止且截图仍在剪贴板上：恢复兜底定时器
+        clipboard.setExternalPasteboardPollingActive(false)
+        #expect(clipboard.isFallbackTimerActive)
+
+        // 剪贴板被覆盖后 refreshIfNeeded 清理定时器与生命周期订阅
+        pasteboard.clearContents()
+        pasteboard.setString("replaced", forType: .string)
+        clipboard.refreshIfNeeded()
+        #expect(!clipboard.containsScreenshot)
+        #expect(!clipboard.isFallbackTimerActive)
+        #expect(monitor.subscriberCount == 0)
+        #expect(!monitor.observersInstalled)
+    }
+
+    // MARK: - MemoryReclaimer & TranslationController Idle TearDown
+
+    @Suite("内存回收与翻译面板闲置销毁", .serialized)
+    struct MemoryReclaimerAndTranslationTests {
+        @MainActor
+        @Test func testMemoryReclaimerCoalescesScheduledRelief() async throws {
+            let previousAction = MemoryReclaimer.reliefAction
+            MemoryReclaimer.cancelPendingRelief()
+            var reliefCalls = 0
+            MemoryReclaimer.reliefAction = { reliefCalls += 1 }
+            defer {
+                MemoryReclaimer.cancelPendingRelief()
+                MemoryReclaimer.reliefAction = previousAction
+            }
+
+            MemoryReclaimer.scheduleRelief(delay: 0.05)
+            MemoryReclaimer.scheduleRelief(delay: 0.05)
+            MemoryReclaimer.scheduleRelief(delay: 0.05)
+            #expect(MemoryReclaimer.hasPendingRelief)
+            #expect(reliefCalls == 0)
+
+            for _ in 0..<40 where MemoryReclaimer.hasPendingRelief {
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            #expect(!MemoryReclaimer.hasPendingRelief)
+            #expect(reliefCalls == 1)
+
+            // reliefNow 立即执行并取消尚未触发的延迟任务
+            MemoryReclaimer.scheduleRelief(delay: 10)
+            #expect(MemoryReclaimer.hasPendingRelief)
+            MemoryReclaimer.reliefNow()
+            #expect(!MemoryReclaimer.hasPendingRelief)
+            #expect(reliefCalls == 2)
+        }
+
+        @MainActor
+        @Test func testTranslationControllerIdleTearDown() throws {
+            let suite = "PrismKitTests.TranslationIdleTearDown.\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suite))
+            let previousAction = MemoryReclaimer.reliefAction
+            MemoryReclaimer.cancelPendingRelief()
+            var reliefCalls = 0
+            MemoryReclaimer.reliefAction = { reliefCalls += 1 }
+
+            let store = ConfigStore(defaults: defaults)
+            store.config.translation.enabled = true
+            let controller = TranslationController(configStore: store)
+
+            defer {
+                controller.hide()
+                controller.tearDownPanel()
+                MemoryReclaimer.cancelPendingRelief()
+                MemoryReclaimer.reliefAction = previousAction
+                defaults.removePersistentDomain(forName: suite)
+            }
+
+            #expect(!controller.isPanelLoaded)
+            #expect(!controller.hasScheduledIdleTearDown)
+
+            controller.show(text: "")
+            #expect(controller.isPanelLoaded)
+            #expect(!controller.hasScheduledIdleTearDown)
+
+            controller.hide()
+            #expect(!controller.isVisible)
+            #expect(controller.isPanelLoaded)
+            #expect(controller.hasScheduledIdleTearDown)
+
+            // 再次打开取消尚未执行的闲置回收
+            controller.show(text: "")
+            #expect(controller.isPanelLoaded)
+            #expect(!controller.hasScheduledIdleTearDown)
+
+            // 隐藏后触发闲置内存释放应销毁面板并预约内存回收
+            controller.hide()
+            #expect(controller.hasScheduledIdleTearDown)
+            controller.releaseIdleMemory()
+            #expect(!controller.isPanelLoaded)
+            #expect(!controller.hasScheduledIdleTearDown)
+            #expect(MemoryReclaimer.hasPendingRelief)
+            MemoryReclaimer.reliefNow()
+            #expect(reliefCalls == 1)
+        }
+    }
 }

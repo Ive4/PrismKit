@@ -8,6 +8,7 @@ enum DownloadSidebarGroup: String, CaseIterable, Identifiable {
     case all
     case active
     case completed
+    case failed
 
     var id: Self { self }
 
@@ -16,6 +17,7 @@ enum DownloadSidebarGroup: String, CaseIterable, Identifiable {
         case .all: L("全部")
         case .active: L("下载中")
         case .completed: L("已完成")
+        case .failed: L("已失败")
         }
     }
 
@@ -24,6 +26,7 @@ enum DownloadSidebarGroup: String, CaseIterable, Identifiable {
         case .all: "tray.full.fill"
         case .active: "arrow.down.circle.fill"
         case .completed: "checkmark.circle.fill"
+        case .failed: "exclamationmark.circle.fill"
         }
     }
 
@@ -32,6 +35,7 @@ enum DownloadSidebarGroup: String, CaseIterable, Identifiable {
         case .all: .cyan
         case .active: .blue
         case .completed: .green
+        case .failed: .red
         }
     }
 }
@@ -91,6 +95,8 @@ struct DownloadWorkbenchView: View {
                 if !task.status.isActive && task.status != .paused { return false }
             case .completed:
                 if task.status != .completed { return false }
+            case .failed:
+                if task.status != .failed { return false }
             }
             guard !q.isEmpty else { return true }
             return task.title.lowercased().contains(q)
@@ -148,17 +154,17 @@ struct DownloadWorkbenchView: View {
             HStack(spacing: 0) {
                 sidebar(palette: palette)
                     .frame(width: PrismLayout.sidebarWidth)
-                    .background { VisualEffect(material: .sidebar).ignoresSafeArea() }
+                    .background(PrismColors.surfaceCard.ignoresSafeArea())
                     .overlay(alignment: .trailing) {
                         Rectangle()
-                            .fill(palette.sidebarSeparator)
-                            .frame(width: 0.5)
+                            .fill(PrismColors.borderSubtle)
+                            .frame(width: 1)
                             .ignoresSafeArea()
                     }
 
                 mainPane(palette: palette)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(palette.canvasBackground.ignoresSafeArea())
+                    .background(PrismColors.surfaceBase.ignoresSafeArea())
             }
 
             if let toast = controller.toast {
@@ -240,6 +246,18 @@ struct DownloadWorkbenchView: View {
             ui.newDownloadInitialURLs = urls
             ui.isNewDownloadPresented = true
         }
+        .onReceive(NotificationCenter.default.publisher(for: DownloadWorkbenchWindowController.openTorrentsNotification)) { note in
+            guard let files = note.object as? [URL], !files.isEmpty else { return }
+            if config.enableMagnetBT {
+                controller.addTorrentFiles(urls: files)
+            } else {
+                var cfg = configStore.config
+                cfg.downloads.enableMagnetBT = true
+                configStore.config = cfg
+                controller.applyConfig(cfg.downloads)
+                controller.addTorrentFiles(urls: files)
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: DownloadWorkbenchWindowController.focusSearchNotification)) { _ in
             searchFocused = true
         }
@@ -258,32 +276,21 @@ struct DownloadWorkbenchView: View {
         }
     }
 
-    // MARK: - Sidebar (224pt)
+    // MARK: - Sidebar (232pt)
 
     private func sidebar(palette: SettingsPalette) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Color.clear.frame(height: PrismLayout.trafficLightClearance)
 
-            HStack(spacing: 9) {
-                IconBadge(symbol: "arrow.down.circle.fill", tint: .cyan, size: PrismLayout.sidebarHeaderIconSize)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(L("下载中心"))
-                        .font(.system(size: 13.5, weight: .semibold))
-                    Text(sidebarSubtitle)
-                        .font(.system(size: 10.5).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 14)
-            .padding(.bottom, 12)
+            PrismBrandMark(title: L("下载中心"), subtitle: sidebarSubtitle)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 14)
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(L("任务分组"))
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .font(PrismTypography.metadataEmphasis)
+                        .foregroundStyle(PrismColors.textTertiary)
                         .padding(.horizontal, 10)
                         .padding(.bottom, 2)
 
@@ -294,22 +301,30 @@ struct DownloadWorkbenchView: View {
                             title: group.title,
                             isSelected: ui.selectedGroup == group,
                             action: { ui.selectedGroup = group }
-                        ) { activeSelected in
+                        ) { _ in
                             HStack(spacing: 5) {
                                 if group == .active && controller.activeCount > 0 {
                                     Circle()
-                                        .fill(activeSelected ? Color.white : Color.blue)
+                                        .fill(PrismColors.statusInfoText)
+                                        .frame(width: 6, height: 6)
+                                } else if group == .failed && controller.failedCount > 0 {
+                                    Circle()
+                                        .fill(PrismColors.statusDangerText)
                                         .frame(width: 6, height: 6)
                                 }
                                 let count = groupCount(for: group)
                                 if count > 0 {
                                     Text("\(count)")
-                                        .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                                        .foregroundStyle(activeSelected ? Color.white.opacity(0.9) : Color.secondary)
+                                        .font(PrismTypography.metadata.weight(.semibold).monospacedDigit())
+                                        .foregroundStyle(PrismColors.textSecondary)
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 1)
                                         .background(
-                                            Capsule().fill(activeSelected ? Color.white.opacity(0.22) : Color.primary.opacity(0.07))
+                                            Capsule().fill(
+                                                ui.selectedGroup == group
+                                                ? PrismColors.fillSecondaryPressed
+                                                : PrismColors.fillSecondary
+                                            )
                                         )
                                 }
                             }
@@ -327,11 +342,11 @@ struct DownloadWorkbenchView: View {
                 palette: palette
             )
             .padding(.horizontal, 12)
-            .padding(.bottom, 8)
+            .padding(.bottom, 10)
 
             Rectangle()
-                .fill(palette.sidebarSeparator)
-                .frame(height: 0.5)
+                .fill(PrismColors.borderSubtle)
+                .frame(height: 1)
                 .padding(.horizontal, 12)
 
             HStack {
@@ -339,10 +354,9 @@ struct DownloadWorkbenchView: View {
                     ui.isLogSheetPresented = true
                 } label: {
                     Image(systemName: "terminal")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .frame(width: 30, height: 30)
+                        .font(.system(size: 13, weight: .medium))
                 }
-                .buttonStyle(HoverIconStyle(size: .toolbar))
+                .buttonStyle(.prism(.quiet, size: .small, width: .square))
                 .help(L("查看引擎日志"))
                 .accessibilityLabel(L("查看引擎日志"))
 
@@ -352,10 +366,9 @@ struct DownloadWorkbenchView: View {
                     onOpenSettings(nil)
                 } label: {
                     Image(systemName: "gearshape")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .frame(width: 30, height: 30)
+                        .font(.system(size: 13, weight: .medium))
                 }
-                .buttonStyle(HoverIconStyle(size: .toolbar))
+                .buttonStyle(.prism(.quiet, size: .small, width: .square))
                 .help(L("下载工具设置…"))
                 .accessibilityLabel(L("下载工具设置…"))
             }
@@ -379,37 +392,29 @@ struct DownloadWorkbenchView: View {
         case .all: controller.tasks.count
         case .active: controller.tasks.filter { $0.status.isActive || $0.status == .paused }.count
         case .completed: controller.tasks.filter { $0.status == .completed }.count
+        case .failed: controller.tasks.filter { $0.status == .failed }.count
         }
     }
 
-    // MARK: - Main Pane (48pt Single Top Bar + Stage Card)
+    // MARK: - Main Pane (Purge Borderless Header + Flat Stage Card)
 
     private func mainPane(palette: SettingsPalette) -> some View {
-        VStack(spacing: 12) {
-            HStack(spacing: 10) {
-                if isAllEmptyHero {
-                    Button {
-                        ui.newDownloadInitialURLs = []
-                        ui.isNewDownloadPresented = true
-                    } label: {
-                        Label(L("新建下载"), systemImage: "plus")
+        VStack(spacing: PrismSpacing.small) {
+            HStack(spacing: PrismSpacing.xSmall) {
+                HStack(alignment: .firstTextBaseline, spacing: PrismSpacing.xSmall) {
+                    Text(ui.selectedGroup.title)
+                        .font(PrismTypography.pageTitle)
+                        .foregroundStyle(PrismColors.textPrimary)
+
+                    if !controller.tasks.isEmpty {
+                        Text(String(format: L("%ld 项"), filteredTasks.count))
+                            .font(PrismTypography.metadata.monospacedDigit())
+                            .foregroundStyle(PrismColors.textTertiary)
                     }
-                    .buttonStyle(.bordered)
-                    .nativeButtonHover()
-                    .controlSize(.regular)
-                    .frame(minHeight: 28)
-                } else {
-                    Button {
-                        ui.newDownloadInitialURLs = []
-                        ui.isNewDownloadPresented = true
-                    } label: {
-                        Label(L("新建下载"), systemImage: "plus")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .nativeButtonHover()
-                    .controlSize(.regular)
-                    .frame(minHeight: 28)
                 }
+                .layoutPriority(1)
+
+                Spacer(minLength: PrismSpacing.xSmall)
 
                 PrismSearchField(
                     text: $ui.searchText,
@@ -417,6 +422,7 @@ struct DownloadWorkbenchView: View {
                     shortcutHint: "⌘F",
                     focus: $searchFocused
                 )
+                .frame(minWidth: 180, idealWidth: 230, maxWidth: 260)
 
                 Menu {
                     if controller.activeCount > 0 {
@@ -459,25 +465,36 @@ struct DownloadWorkbenchView: View {
                         ui.isLogSheetPresented = true
                     }
                 } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .frame(width: 30, height: 30)
-                        .contentShape(Rectangle())
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(PrismColors.textSecondary)
+                        .frame(width: 28, height: 28)
+                        .background(Circle().fill(PrismColors.fillSecondary))
+                        .overlay(Circle().strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5))
+                        .contentShape(Circle())
                 }
                 .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
                 .fixedSize()
                 .help(L("更多操作"))
                 .accessibilityLabel(L("更多操作"))
+
+                Button {
+                    ui.newDownloadInitialURLs = []
+                    ui.isNewDownloadPresented = true
+                } label: {
+                    Label(L("新建下载"), systemImage: "plus")
+                }
+                .buttonStyle(.prism(isAllEmptyHero ? .secondary : .primary))
             }
-            .frame(height: 36)
-            .padding(.top, 12)
+            .padding(.top, 20)
             .padding(.horizontal, PrismLayout.canvasPadding)
 
             PrismStageCard {
                 VStack(spacing: 0) {
                     if hasConditionalBanner {
                         conditionalBannerView(palette: palette)
-                        Rectangle().fill(palette.divider).frame(height: 0.5)
+                        Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
                     }
 
                     PrismInspectorSplit(
@@ -509,8 +526,8 @@ struct DownloadWorkbenchView: View {
         if let diskTask = activeDiskFailure {
             bannerStrip(
                 symbol: "externaldrive.badge.exclamationmark",
-                tint: DownloadContrastColor.dangerText(colorScheme),
-                bg: Color.red.opacity(colorScheme == .dark ? 0.13 : 0.08),
+                tint: PrismColors.statusDangerText,
+                bg: PrismColors.statusDangerFill,
                 text: diskTask.errorMessage ?? L("磁盘空间不足，请清理后重试。"),
                 primaryTitle: L("下载目录"),
                 primaryAction: { NSWorkspace.shared.open(config.resolvedDirectoryURL) },
@@ -521,8 +538,8 @@ struct DownloadWorkbenchView: View {
         } else if let socks = detectedSOCKS5Proxy {
             bannerStrip(
                 symbol: "exclamationmark.triangle.fill",
-                tint: DownloadContrastColor.warningText(colorScheme),
-                bg: Color.orange.opacity(colorScheme == .dark ? 0.12 : 0.08),
+                tint: PrismColors.statusCheckText,
+                bg: PrismColors.statusCheckFill,
                 text: L("检测到仅配置了 SOCKS5 代理（%@），aria2c 暂不支持，已自动回退原生下载。", socks),
                 primaryTitle: L("代理"),
                 primaryAction: { onOpenSettings(.downloadsProxy) },
@@ -533,8 +550,8 @@ struct DownloadWorkbenchView: View {
         } else if showsAria2MissingBanner {
             bannerStrip(
                 symbol: "bolt.circle",
-                tint: DownloadContrastColor.downloadAccentText(colorScheme),
-                bg: Color.cyan.opacity(colorScheme == .dark ? 0.12 : 0.07),
+                tint: PrismColors.statusInfoText,
+                bg: PrismColors.statusInfoFill,
                 text: L("当前使用原生单连接下载；安装 aria2 可开启多线程分片提速。"),
                 primaryTitle: L("复制命令"),
                 primaryAction: {
@@ -566,27 +583,22 @@ struct DownloadWorkbenchView: View {
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(tint)
             Text(text)
-                .font(.system(size: 11.5))
-                .foregroundStyle(.primary)
+                .font(PrismTypography.callout)
+                .foregroundStyle(PrismColors.textPrimary)
                 .lineLimit(2)
             Spacer(minLength: 8)
             if let secondaryTitle, let secondaryAction {
                 Button(secondaryTitle, action: secondaryAction)
-                    .buttonStyle(.hoverLink)
-                    .font(.system(size: 12))
+                    .buttonStyle(.prism(.quiet, size: .small))
             }
             Button(primaryTitle, action: primaryAction)
-                .buttonStyle(.bordered)
-                .nativeButtonHover()
-                .controlSize(.regular)
-                .frame(minHeight: 28)
+                .buttonStyle(.prism(.secondary, size: .small))
             if let onDismiss {
                 Button(action: onDismiss) {
                     Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .medium))
-                        .frame(width: 28, height: 28)
+                        .font(.system(size: 11, weight: .semibold))
                 }
-                .buttonStyle(HoverIconStyle(size: .row))
+                .buttonStyle(.prism(.quiet, size: .small, width: .square))
                 .accessibilityLabel(L("关闭"))
             }
         }
@@ -620,10 +632,10 @@ struct DownloadWorkbenchView: View {
                 Spacer()
                 Image(systemName: ui.searchText.isEmpty ? "tray" : "magnifyingglass")
                     .font(.system(size: 26))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(PrismColors.textTertiary)
                 Text(ui.searchText.isEmpty ? L("当前分组暂无任务") : L("没有匹配的下载任务"))
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.secondary)
+                    .font(PrismTypography.callout.weight(.medium))
+                    .foregroundStyle(PrismColors.textSecondary)
                 Button(ui.searchText.isEmpty ? L("全部") : L("清除筛选")) {
                     if ui.searchText.isEmpty {
                         ui.selectedGroup = .all
@@ -631,8 +643,7 @@ struct DownloadWorkbenchView: View {
                         ui.searchText = ""
                     }
                 }
-                .buttonStyle(.hoverLink)
-                .font(.system(size: 12))
+                .buttonStyle(.prism(.secondary, size: .small))
                 Spacer()
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -659,12 +670,24 @@ struct DownloadWorkbenchView: View {
 
         return HoverReader { hovering in
             HStack(alignment: .center, spacing: 12) {
-                IconBadge(symbol: icon.symbol, tint: icon.tint, size: 30)
+                RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+                    .fill(PrismColors.fillSecondary)
+                    .frame(width: 30, height: 30)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+                            .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                    )
+                    .overlay {
+                        Image(systemName: icon.symbol)
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(PrismColors.textSecondary)
+                    }
 
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 6) {
                         Text(task.title)
-                            .font(.system(size: 13, weight: .medium))
+                            .font(PrismTypography.rowTitle)
+                            .foregroundStyle(PrismColors.textPrimary)
                             .lineLimit(1)
                             .truncationMode(.middle)
 
@@ -678,8 +701,8 @@ struct DownloadWorkbenchView: View {
                         if task.engineKind == .nativeURLSession {
                             PrismBadgePill(
                                 text: L("原生通道"),
-                                textColor: DownloadContrastColor.warningText(colorScheme),
-                                bgTint: .orange
+                                textColor: PrismColors.statusCheckText,
+                                bgTint: PrismColors.statusCheckText
                             )
                         }
 
@@ -687,8 +710,8 @@ struct DownloadWorkbenchView: View {
 
                         if task.status == .active && task.bytesPerSec > 0 {
                             Text("\(PrismByteFormatter.format(Int64(task.bytesPerSec)))/s")
-                                .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                                .foregroundStyle(.primary)
+                                .font(PrismTypography.numbers(12, weight: .semibold))
+                                .foregroundStyle(PrismColors.textPrimary)
                         } else if hovering || showAlwaysActions {
                             rowQuickActions(task)
                         }
@@ -705,8 +728,8 @@ struct DownloadWorkbenchView: View {
 
                     HStack(spacing: 8) {
                         Text(rowMetaText(task))
-                            .font(.system(size: 11.5).monospacedDigit())
-                            .foregroundStyle(task.status == .failed ? DownloadContrastColor.dangerText(colorScheme) : .secondary)
+                            .font(PrismTypography.metadata.monospacedDigit())
+                            .foregroundStyle(task.status == .failed ? PrismColors.statusDangerText : PrismColors.textSecondary)
                             .lineLimit(1)
                             .truncationMode(.tail)
                         Spacer(minLength: 0)
@@ -717,16 +740,7 @@ struct DownloadWorkbenchView: View {
             .padding(.vertical, 11)
             .frame(minHeight: 70)
             .background(
-                ZStack(alignment: .leading) {
-                    if isSelected {
-                        Color.accentColor.opacity(colorScheme == .dark ? 0.14 : 0.08)
-                        Rectangle()
-                            .fill(Color.accentColor)
-                            .frame(width: 2.5)
-                    } else if hovering {
-                        Color.primary.opacity(colorScheme == .dark ? 0.05 : 0.032)
-                    }
-                }
+                (isSelected || hovering) ? PrismColors.surfaceCardHover : Color.clear
             )
             .contentShape(Rectangle())
             .onTapGesture {
@@ -750,10 +764,9 @@ struct DownloadWorkbenchView: View {
                     Task { await controller.pauseTask(task.taskID) }
                 } label: {
                     Image(systemName: "pause.fill")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .frame(width: 28, height: 28)
+                        .font(.system(size: 11.5, weight: .medium))
                 }
-                .buttonStyle(HoverIconStyle(size: .row))
+                .buttonStyle(.prism(.quiet, size: .small, width: .square))
                 .help(L("暂停"))
                 .accessibilityLabel(L("暂停"))
             } else if task.status == .paused {
@@ -761,10 +774,9 @@ struct DownloadWorkbenchView: View {
                     Task { await controller.resumeTask(task.taskID) }
                 } label: {
                     Image(systemName: "play.fill")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .frame(width: 28, height: 28)
+                        .font(.system(size: 11.5, weight: .medium))
                 }
-                .buttonStyle(HoverIconStyle(size: .row))
+                .buttonStyle(.prism(.quiet, size: .small, width: .square))
                 .help(L("继续"))
                 .accessibilityLabel(L("继续"))
             } else if task.status == .failed {
@@ -772,10 +784,9 @@ struct DownloadWorkbenchView: View {
                     Task { await controller.resumeTask(task.taskID) }
                 } label: {
                     Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .frame(width: 28, height: 28)
+                        .font(.system(size: 11.5, weight: .medium))
                 }
-                .buttonStyle(HoverIconStyle(size: .row))
+                .buttonStyle(.prism(.quiet, size: .small, width: .square))
                 .help(L("重试"))
                 .accessibilityLabel(L("重试"))
             } else if task.status == .completed {
@@ -784,10 +795,9 @@ struct DownloadWorkbenchView: View {
                         revealInFinder(task)
                     } label: {
                         Image(systemName: "folder")
-                            .font(.system(size: 13, weight: .medium))
-                            .frame(width: 28, height: 28)
+                            .font(.system(size: 12, weight: .medium))
                     }
-                    .buttonStyle(HoverIconStyle(size: .row))
+                    .buttonStyle(.prism(.quiet, size: .small, width: .square))
                     .help(L("访达定位"))
                     .accessibilityLabel(L("访达定位"))
                 }
@@ -798,10 +808,9 @@ struct DownloadWorkbenchView: View {
                 ui.isInspectorPresented = true
             } label: {
                 Image(systemName: "sidebar.right")
-                    .font(.system(size: 13, weight: .medium))
-                    .frame(width: 28, height: 28)
+                    .font(.system(size: 12, weight: .medium))
             }
-            .buttonStyle(HoverIconStyle(size: .row))
+            .buttonStyle(.prism(.quiet, size: .small, width: .square))
             .help(L("详情"))
             .accessibilityLabel(L("详情"))
 
@@ -809,10 +818,9 @@ struct DownloadWorkbenchView: View {
                 ui.pendingDeleteTask = task
             } label: {
                 Image(systemName: "trash")
-                    .font(.system(size: 13, weight: .medium))
-                    .frame(width: 28, height: 28)
+                    .font(.system(size: 12, weight: .medium))
             }
-            .buttonStyle(HoverIconStyle(color: .red, size: .row))
+            .buttonStyle(.prism(.quiet, size: .small, width: .square))
             .help(L("删除"))
             .accessibilityLabel(L("删除"))
         }
@@ -831,8 +839,31 @@ struct DownloadWorkbenchView: View {
             ui.selectedTaskID = task.taskID
             ui.isInspectorPresented = true
         }
+        if task.status == .completed && !task.destinationPath.isEmpty && FileManager.default.fileExists(atPath: task.destinationPath) {
+            Button(L("打开文件")) {
+                NSWorkspace.shared.open(URL(fileURLWithPath: task.destinationPath))
+            }
+            if configStore.config.archive.enabled && DownloadFormatters.isArchiveOrDMGPath(task.destinationPath) {
+                Button(L("在归档工作台打开")) {
+                    ArchiveWindowController.shared.show(opening: [URL(fileURLWithPath: task.destinationPath)])
+                }
+            }
+        }
         if !task.destinationPath.isEmpty {
             Button(L("访达定位")) { revealInFinder(task) }
+        }
+        if !task.sanitizedURL.isEmpty {
+            Button(L("复制链接")) {
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.setString(DownloadRedactor.sanitizeURLString(task.sanitizedURL), forType: .string)
+                controller.showToast(L("已复制链接"), symbol: "doc.on.doc", tint: .green)
+            }
+        }
+        if task.originKind == .userManual && (task.status == .completed || task.status == .failed) {
+            Button(L("重新下载")) {
+                Task { await controller.redownloadTask(task.taskID) }
+            }
         }
         Divider()
         Button(L("删除"), role: .destructive) { ui.pendingDeleteTask = task }
@@ -840,11 +871,11 @@ struct DownloadWorkbenchView: View {
 
     private func rowProgressTint(_ task: DownloadTaskRecord) -> Color {
         switch task.status {
-        case .completed: .green
-        case .paused: .secondary.opacity(0.45)
-        case .failed: .red
-        case .cancelled: .secondary.opacity(0.30)
-        default: .accentColor
+        case .completed: PrismColors.statusSafeText
+        case .paused: PrismColors.fillSecondaryPressed
+        case .failed: PrismColors.actionDestructive
+        case .cancelled: PrismColors.fillSecondaryPressed
+        default: PrismColors.actionPrimary
         }
     }
 
@@ -858,6 +889,9 @@ struct DownloadWorkbenchView: View {
             return L("排队中")
         case .active:
             var parts = [sizeText, pct]
+            if task.childFileCount > 1 {
+                parts.append(L("%ld/%ld 文件", task.completedFileCount, task.childFileCount))
+            }
             if let eta = task.etaSeconds, eta > 0 {
                 parts.append(DownloadFormatters.etaText(eta))
             }
@@ -871,10 +905,15 @@ struct DownloadWorkbenchView: View {
             return "\(sizeText) · \(L("正在校验 SHA-256…"))"
         case .completed:
             let rel = DownloadFormatters.relativeTimeText(task.updatedAt)
-            if task.verifiedSHA256 != nil {
-                return "\(PrismByteFormatter.format(max(task.totalBytes, task.completedBytes))) · \(L("SHA-256 已校验")) · \(rel)"
+            var parts = [PrismByteFormatter.format(max(task.totalBytes, task.completedBytes))]
+            if task.childFileCount > 1 {
+                parts.append(L("%ld/%ld 文件", task.completedFileCount, task.childFileCount))
             }
-            return "\(PrismByteFormatter.format(max(task.totalBytes, task.completedBytes))) · \(rel)"
+            if task.verifiedSHA256 != nil {
+                parts.append(L("SHA-256 已校验"))
+            }
+            parts.append(rel)
+            return parts.joined(separator: " · ")
         case .failed:
             return "\(L("下载失败")) · \(task.errorMessage ?? L("请查看诊断详情"))"
         case .cancelled:
@@ -911,9 +950,18 @@ struct DownloadWorkbenchView: View {
 
     private func handleGlobalPaste() {
         guard let raw = NSPasteboard.general.string(forType: .string) else { return }
-        let urls = DownloadWorkbenchController.parseValidHTTPURLs(from: raw)
-        guard !urls.isEmpty else { return }
-        if urls.count == 1, let single = urls.first {
+        let allowMagnet = config.enableMagnetBT
+        let parsed = DownloadWorkbenchController.parseSupportedInputs(from: raw, allowMagnet: allowMagnet)
+        let combined = parsed.httpURLs + parsed.magnetURLs
+        if combined.isEmpty {
+            let withMagnet = DownloadWorkbenchController.parseSupportedInputs(from: raw, allowMagnet: true)
+            if !withMagnet.magnetURLs.isEmpty {
+                ui.newDownloadInitialURLs = withMagnet.magnetURLs.map(\.absoluteString)
+                ui.isNewDownloadPresented = true
+            }
+            return
+        }
+        if combined.count == 1, let single = combined.first {
             controller.showToast(
                 L("已粘贴链接，立即开始下载？"),
                 symbol: "link",
@@ -924,7 +972,7 @@ struct DownloadWorkbenchView: View {
                 }
             )
         } else {
-            ui.newDownloadInitialURLs = urls.map(\.absoluteString)
+            ui.newDownloadInitialURLs = combined.map(\.absoluteString)
             ui.isNewDownloadPresented = true
         }
     }
@@ -936,21 +984,36 @@ struct DownloadWorkbenchView: View {
                 matched = true
                 provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
                     guard let data = item as? Data,
-                          let url = URL(dataRepresentation: data, relativeTo: nil),
-                          url.pathExtension.lowercased() == "txt",
-                          let text = try? String(contentsOf: url, encoding: .utf8) else { return }
-                    Task { @MainActor in
-                        let urls = DownloadWorkbenchController.parseValidHTTPURLs(from: text)
-                        guard !urls.isEmpty else { return }
-                        self.ui.newDownloadInitialURLs = urls.map(\.absoluteString)
-                        self.ui.isNewDownloadPresented = true
+                          let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
+                    let ext = url.pathExtension.lowercased()
+                    if ext == "torrent" {
+                        Task { @MainActor in
+                            if !self.config.enableMagnetBT {
+                                var cfg = self.configStore.config
+                                cfg.downloads.enableMagnetBT = true
+                                self.configStore.config = cfg
+                                self.controller.applyConfig(cfg.downloads)
+                            }
+                            self.controller.addTorrentFiles(urls: [url])
+                        }
+                    } else if ext == "txt",
+                              let text = try? String(contentsOf: url, encoding: .utf8) {
+                        Task { @MainActor in
+                            let parsed = DownloadWorkbenchController.parseSupportedInputs(from: text, allowMagnet: true)
+                            let urls = (parsed.httpURLs + parsed.magnetURLs).map(\.absoluteString)
+                            guard !urls.isEmpty else { return }
+                            self.ui.newDownloadInitialURLs = urls
+                            self.ui.isNewDownloadPresented = true
+                        }
                     }
                 }
             } else if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
                 matched = true
                 provider.loadItem(forTypeIdentifier: UTType.url.identifier, options: nil) { item, _ in
                     let url: URL? = (item as? URL) ?? (item as? Data).flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
-                    guard let url, let s = url.scheme?.lowercased(), s == "http" || s == "https" else { return }
+                    guard let url else { return }
+                    let s = url.scheme?.lowercased() ?? ""
+                    guard s == "http" || s == "https" || s == "magnet" else { return }
                     Task { @MainActor in
                         self.ui.newDownloadInitialURLs = [url.absoluteString]
                         self.ui.isNewDownloadPresented = true
@@ -962,9 +1025,10 @@ struct DownloadWorkbenchView: View {
                     let text: String? = (item as? String) ?? (item as? Data).flatMap { String(data: $0, encoding: .utf8) }
                     guard let text else { return }
                     Task { @MainActor in
-                        let urls = DownloadWorkbenchController.parseValidHTTPURLs(from: text)
+                        let parsed = DownloadWorkbenchController.parseSupportedInputs(from: text, allowMagnet: true)
+                        let urls = (parsed.httpURLs + parsed.magnetURLs).map(\.absoluteString)
                         guard !urls.isEmpty else { return }
-                        self.ui.newDownloadInitialURLs = urls.map(\.absoluteString)
+                        self.ui.newDownloadInitialURLs = urls
                         self.ui.isNewDownloadPresented = true
                     }
                 }
@@ -980,15 +1044,14 @@ private struct DownloadSidebarEnginePod: View {
     @ObservedObject var controller: DownloadWorkbenchController
     let config: DownloadConfig
     let palette: SettingsPalette
-    @Environment(\.colorScheme) private var colorScheme
 
     private var statusDisplay: (dot: Color, text: String, spinning: Bool) {
         switch controller.engineState {
-        case .aria2Running: (.green, L("aria2 运行中"), false)
-        case .aria2Starting: (.blue, L("正在启动 aria2…"), true)
-        case .nativeFallback: (.orange, L("原生回退模式"), false)
-        case .idleStandby: (.secondary.opacity(0.6), L("空闲待命"), false)
-        case .engineError: (.red, L("引擎异常"), false)
+        case .aria2Running: (PrismColors.statusSafeText, L("aria2 运行中"), false)
+        case .aria2Starting: (PrismColors.statusInfoText, L("正在启动 aria2…"), true)
+        case .nativeFallback: (PrismColors.statusCheckText, L("原生回退模式"), false)
+        case .idleStandby: (PrismColors.textTertiary, L("空闲待命"), false)
+        case .engineError: (PrismColors.statusDangerText, L("引擎异常"), false)
         }
     }
 
@@ -1007,7 +1070,7 @@ private struct DownloadSidebarEnginePod: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
         let st = statusDisplay
         let speed = controller.effectiveSpeedBytesPerSec
         let active = controller.activeCount
@@ -1022,17 +1085,18 @@ private struct DownloadSidebarEnginePod: View {
                     Circle().fill(st.dot).frame(width: 7, height: 7)
                 }
                 Text(st.text)
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(PrismTypography.metadataEmphasis)
+                    .foregroundStyle(PrismColors.textSecondary)
                     .lineLimit(1)
             }
 
             Text(active > 0 ? "↓ \(PrismByteFormatter.format(Int64(max(0, speed))))/s" : L("无活跃下载"))
-                .font(.system(size: 13, weight: .semibold).monospacedDigit())
-                .foregroundStyle(active > 0 ? .primary : .secondary)
+                .font(PrismTypography.numbers(13, weight: .semibold))
+                .foregroundStyle(active > 0 ? PrismColors.textPrimary : PrismColors.textSecondary)
 
             Text(L("%ld 活跃 · %ld 连接", active, conns))
-                .font(.system(size: 10.5).monospacedDigit())
-                .foregroundStyle(.secondary)
+                .font(PrismTypography.metadata.monospacedDigit())
+                .foregroundStyle(PrismColors.textTertiary)
 
             HStack(spacing: 4) {
                 Button {
@@ -1042,15 +1106,23 @@ private struct DownloadSidebarEnginePod: View {
                         config.speedLimitEnabled ? "\(config.speedLimitMBps) MB/s" : L("限速"),
                         systemImage: "speedometer"
                     )
-                    .font(.system(size: 12, weight: .medium).monospacedDigit())
+                    .monospacedDigit()
                     .lineLimit(1)
                     .minimumScaleFactor(0.88)
                 }
-                .nativeButtonHover()
-                .controlSize(.regular)
-                .frame(minHeight: 28)
-                .tint(config.speedLimitEnabled ? DownloadContrastColor.warningText(colorScheme) : nil)
+                .buttonStyle(.prism(config.speedLimitEnabled ? .primary : .secondary, size: .small))
                 .help(config.speedLimitEnabled ? L("限速 %ld MB/s", config.speedLimitMBps) : L("限速"))
+                .contextMenu {
+                    Button(L("不限速")) {
+                        controller.setSpeedLimit(enabled: false)
+                    }
+                    Divider()
+                    ForEach([2, 5, 10, 20, 50], id: \.self) { mbps in
+                        Button("\(mbps) MB/s") {
+                            controller.setSpeedLimit(enabled: true, mbps: mbps)
+                        }
+                    }
+                }
 
                 Spacer(minLength: 2)
 
@@ -1062,9 +1134,7 @@ private struct DownloadSidebarEnginePod: View {
                             .lineLimit(1)
                             .minimumScaleFactor(0.9)
                     }
-                    .nativeButtonHover()
-                    .controlSize(.regular)
-                    .frame(minHeight: 28)
+                    .buttonStyle(.prism(.secondary, size: .small))
                 } else if paused > 0 {
                     Button {
                         Task { await controller.resumeAll() }
@@ -1073,25 +1143,16 @@ private struct DownloadSidebarEnginePod: View {
                             .lineLimit(1)
                             .minimumScaleFactor(0.9)
                     }
-                    .nativeButtonHover()
-                    .controlSize(.regular)
-                    .frame(minHeight: 28)
+                    .buttonStyle(.prism(.secondary, size: .small))
                 }
             }
         }
-        .padding(11)
+        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(shape.fill(palette.cardFill))
+        .background(shape.fill(PrismColors.fillSecondary))
         .overlay(
-            shape.strokeBorder(
-                LinearGradient(
-                    colors: [palette.cardBorderTop, palette.cardBorderBottom],
-                    startPoint: .top,
-                    endPoint: .bottom
-                ),
-                lineWidth: 0.75
-            )
-            .allowsHitTesting(false)
+            shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                .allowsHitTesting(false)
         )
         .help(diagnosticTooltip)
     }
