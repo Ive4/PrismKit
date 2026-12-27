@@ -18,4 +18,5 @@ enum Log {
     static let statusTrio = Logger(subsystem: subsystem, category: "statusTrio")
     static let archive = Logger(subsystem: subsystem, category: "archive")
     static let download = Logger(subsystem: subsystem, category: "download")
+    static let localModel = Logger(subsystem: subsystem, category: "localModel")
 }

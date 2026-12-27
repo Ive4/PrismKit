@@ -104,6 +104,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard self?.configStore.config.archive.enabled == true else { return }
                 ArchiveWindowController.shared.show()
             },
+            openLocalModelsWorkbench: { [weak self] in
+                guard self?.configStore.config.localModels.enabled == true else { return }
+                LocalModelWindowController.shared.show()
+            },
             startScrollCapture: { [weak self] in
                 guard let self,
                       self.configStore.config.capture.enabled,
@@ -453,6 +457,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        LocalModelWindowController.shared.onOpenSettings = { [weak self] item in
+            MainActor.assumeIsolated {
+                self?.refreshPermissionsNow()
+                if let item {
+                    self?.settingsWindow.show(tab: .localModels, reveal: item)
+                } else {
+                    self?.settingsWindow.show(tab: .localModels)
+                }
+            }
+        }
+        if configStore.config.localModels.enabled && configStore.config.localModels.gatewayAutoStart {
+            MainActor.assumeIsolated {
+                LocalModelController.shared.startGatewayIfNeeded()
+                Task { await LocalModelController.shared.refreshAll() }
+            }
+        }
         startEventTapsIfPossible()
 
         if GuideTest.isRequested {
@@ -556,6 +576,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         MainActor.assumeIsolated {
+            if LocalModelController.isInstantiated {
+                LocalModelController.shared.shutdownSync()
+            }
             if DownloadWorkbenchController.isInstantiated {
                 DownloadWorkbenchController.shared.shutdownSync()
             } else if DownloadEngineService.isInstantiated {
@@ -687,6 +710,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .openDownloadWorkbench:
             guard configStore.config.downloads.enabled else { return }
             DownloadWorkbenchWindowController.shared.show()
+        case .openLocalModels:
+            guard configStore.config.localModels.enabled else { return }
+            LocalModelWindowController.shared.show()
         case .finishScrollingCapture:
             _screenCapture?.finishScrolling()
         case .cancelScrollingCapture:
@@ -754,6 +780,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if DownloadWorkbenchController.isInstantiated {
             DownloadWorkbenchController.shared.applyConfig(config.downloads)
         }
+        if !config.localModels.enabled {
+            LocalModelWindowController.shared.closeIfVisible()
+        }
+        if LocalModelController.isInstantiated {
+            LocalModelController.shared.applyConfig(config.localModels)
+        } else if config.localModels.enabled && config.localModels.gatewayAutoStart {
+            LocalModelController.shared.startGatewayIfNeeded()
+        }
         let needsLocalFileSearch = config.fileSearch.enabled
             && config.fileSearch.activated
             && config.fileSearch.searchContents
@@ -816,6 +850,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         CaptureMark.clearCaches()
         if DisplayScalingModel.isInstantiated {
             DisplayScalingModel.shared.releaseIdleCache()
+        }
+        if LocalModelController.isInstantiated {
+            LocalModelController.shared.handleMemoryPressure(level)
         }
         PerformanceMonitor.shared.releaseIdleMemory()
         statusMenu?.releaseIdleMemory()

@@ -22,6 +22,7 @@ struct SettingsItem: Identifiable {
         case statusTrioEnabled, statusTrioPlacement, statusTrioPopoverEnabled, statusTrioStyle, statusTrioScrollVolume, statusTrioSections, statusTrioLocation
         case archiveEnabled, archiveShortcut, archiveEngine, archivePresets, archiveDMGPolicy
         case downloadsEnabled, downloadsShortcut, downloadsEngine, downloadsDirectory, downloadsProxy, downloadsClipboard
+        case localModelsEnabled, localModelsShortcut, localModelsGateway, localModelsRuntimes, localModelsMemory, localModelsAlma, localModelsDirectory
         case lockMicrophone, toggleMicMute, autoSwitchInputSource, inputSourceIndicator, keepAwake, presentationMode, presentationModeShortcut, quitGuard
         case clipboardEnabled, clipboardPhoneShare, clipboardShortcuts, maxItems, clipboardMaxDays, recordImages, clipboardKeepDuplicates, clipboardStripTracking, clipboardSnippetVariables, clipboardSnippetExpansion
         case clipboardHoverPreview, clipboardDefaultFilter, clipboardBatchSeparator
@@ -184,7 +185,7 @@ extension SettingsItem {
         .init(id: .translationLanguages, tab: .translation, title: "默认翻译语种",
               keywords: "语种 语言 中文 英文 日语 韩语 自动检测 language target source"),
         .init(id: .translationProvider, tab: .translation, title: "翻译引擎",
-              keywords: "引擎 内置 google bing 必应 百度 baidu 腾讯 tencent tmt 有道 youdao 阿里 aliyun 彩云 caiyun openai deepl deepseek ollama 硅基流动 siliconflow api key llm provider engine"),
+              keywords: "引擎 内置 google bing 必应 百度 baidu 腾讯 tencent tmt 有道 youdao 阿里 aliyun 彩云 caiyun openai deepl deepseek llama.cpp mlx 本地模型 硅基流动 siliconflow api key llm provider engine"),
 
         .init(id: .displayScale, tab: .display, title: "显示器缩放",
               keywords: "缩放 分辨率 文字大小 放大 屏幕 显示器 双屏 高分屏 scale scaling resolution text size monitor screen hidpi retina dpi"),
@@ -279,6 +280,20 @@ extension SettingsItem {
               keywords: "代理 socks5 http https 直连 proxy download"),
         .init(id: .downloadsClipboard, tab: .downloads, title: "剪贴板链接轻量识别",
               keywords: "剪贴板 链接 识别 自动填入 clipboard url detect download"),
+        .init(id: .localModelsEnabled, tab: .localModels, title: "本地模型",
+              keywords: "本地模型 local model llama.cpp llama-server mlx gguf alma 工具模型 tool model"),
+        .init(id: .localModelsGateway, tab: .localModels, title: "统一 OpenAI 兼容网关",
+              keywords: "网关 gateway 11435 openai api local-tool local-vision"),
+        .init(id: .localModelsShortcut, tab: .localModels, title: "打开本地模型工作台快捷键",
+              keywords: "本地模型 快捷键 热键 local model shortcut hotkey"),
+        .init(id: .localModelsRuntimes, tab: .localModels, title: "llama.cpp 与 MLX 推理引擎",
+              keywords: "llama.cpp llama-server mlx vllm-mlx omlx mlx-lm mlx-vlm uv homebrew"),
+        .init(id: .localModelsMemory, tab: .localModels, title: "空闲自动卸载推理进程",
+              keywords: "内存回收 空闲卸载 统一内存 think 思考链 idle unload memory pressure"),
+        .init(id: .localModelsAlma, tab: .localModels, title: "Alma 联动状态",
+              keywords: "alma tool model vision model 同步 绑定 工具模型 视觉模型"),
+        .init(id: .localModelsDirectory, tab: .localModels, title: "模型托管目录",
+              keywords: "模型目录 扫描 镜像 hf-mirror hugging face modelscope 魔搭"),
         .init(id: .lockMicrophone, tab: .microphone, title: "锁定默认麦克风",
               keywords: "麦克风 蓝牙 耳机 airpods 音质 变糊 hfp 音频 输入 lock microphone audio input"),
         .init(id: .toggleMicMute, tab: .microphone, title: "全局静音快捷键",

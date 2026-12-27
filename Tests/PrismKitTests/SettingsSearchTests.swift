@@ -92,7 +92,7 @@ struct SettingsSearchTests {
     @Test func groupsCoverAllSettingsTabs() {
         let grouped = SettingsGroup.allCases.flatMap(\.tabs)
         #expect(SettingsGroup.allCases.count == 3)
-        #expect(SettingsTab.settings.count == 17)
+        #expect(SettingsTab.settings.count == 18)
         #expect(grouped == SettingsTab.settings)
         #expect(Set(grouped) == Set(SettingsTab.settings))
     }
@@ -210,7 +210,21 @@ struct SettingsSearchTests {
         #expect(SettingsItem.search("滚轮调节音量").contains { $0.id == .statusTrioScrollVolume && $0.tab == .statusTrio })
         #expect(SettingsItem.search("充电模式").contains { $0.id == .chargingMode && $0.tab == .battery })
         #expect(SettingsItem.search("AI 工作台").isEmpty)
-        #expect(SettingsItem.search("本地模型").isEmpty)
+        #expect(SettingsItem.search("本地模型").contains { $0.id == .localModelsEnabled && $0.tab == .localModels })
+        #expect(SettingsItem.search("MLX").contains { $0.id == .localModelsRuntimes && $0.tab == .localModels })
+        #expect(SettingsItem.search("llama.cpp").contains { $0.id == .localModelsRuntimes && $0.tab == .localModels })
+        #expect(SettingsItem.search("Alma").contains { $0.id == .localModelsAlma && $0.tab == .localModels })
+        let lmShortcut = WinShortcut(keyCode: KeyCode.m, modifiers: [.ctrl, .alt])
+        var lmKB = KeyboardConfig()
+        lmKB.layout = .windows
+        let lmMapper = KeyMapper(config: lmKB)
+        let lmCtx = KeyContext(
+            appKind: .normal,
+            clipboardEnabled: true,
+            localModelsEnabled: true,
+            openLocalModelsShortcut: lmShortcut
+        )
+        #expect(lmMapper.action(keyCode: KeyCode.m, flags: [.maskControl, .maskAlternate], context: lmCtx) == .command(.openLocalModels))
         #expect(SettingsItem.search("下载工具").contains { $0.id == .downloadsEnabled && $0.tab == .downloads })
         #expect(SettingsItem.search("aria2").contains { $0.id == .downloadsEngine && $0.tab == .downloads })
         #expect(SettingsItem.search("默认下载目录").contains { $0.id == .downloadsDirectory && $0.tab == .downloads })

@@ -120,5 +120,7 @@ extension SystemFeature {
               keywords: "Phone Share|LAN Share|QR Share|手机互传|扫码传文件|手机传图|扫码收发", subjects: "手机互传|扫码收发|phone share|qr share", needs: "打开|连接|互传|open|share"),
         .init(title: "打开压缩工作台", destination: .action(.openArchiveWorkbench), symbol: "doc.zipper",
               keywords: "Archive|7zip|7z|Zip|Extract|Compress|BetterZip|压缩|解压|压缩包|压缩工作台", subjects: "压缩工作台|压缩与解压|压缩包|archive|7zip", needs: "打开|压缩|解压|open|extract|compress"),
+        .init(title: "打开本地模型工作台", destination: .action(.openLocalModelsWorkbench), symbol: "cpu.fill",
+              keywords: "Local Model|llama.cpp|MLX|GGUF|Alma|本地模型|本地推理|模型网关|tool model", subjects: "本地模型|模型工作台|local models", needs: "打开|管理|下载|open|manage"),
     ]
 }

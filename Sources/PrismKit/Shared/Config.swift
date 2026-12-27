@@ -1336,6 +1336,7 @@ struct AppConfig: Codable, Equatable {
     var display = DisplayConfig()
     var general = GeneralConfig()
     var downloads = DownloadConfig()
+    var localModels = LocalModelConfig()
 
     init() {}
 
@@ -1359,6 +1360,7 @@ struct AppConfig: Codable, Equatable {
         display = c.value(.display, default: DisplayConfig())
         general = c.value(.general, default: GeneralConfig())
         downloads = c.value(.downloads, default: DownloadConfig())
+        localModels = c.value(.localModels, default: LocalModelConfig())
     }
 }
 
@@ -1401,6 +1403,8 @@ final class KeyboardHotSnapshot: @unchecked Sendable {
     let openArchiveShortcut: WinShortcut?
     let downloadsEnabled: Bool
     let openDownloadWorkbenchShortcut: WinShortcut?
+    let localModelsEnabled: Bool
+    let openLocalModelsShortcut: WinShortcut?
     let recordingEnabled: Bool
     let recordingShortcut: WinShortcut?
 
@@ -1435,6 +1439,8 @@ final class KeyboardHotSnapshot: @unchecked Sendable {
         self.openArchiveShortcut = config.archive.openShortcut
         self.downloadsEnabled = config.downloads.enabled
         self.openDownloadWorkbenchShortcut = config.downloads.openShortcut
+        self.localModelsEnabled = config.localModels.enabled
+        self.openLocalModelsShortcut = config.localModels.openShortcut
         self.recordingEnabled = config.recording.enabled
         self.recordingShortcut = config.recording.shortcut
     }

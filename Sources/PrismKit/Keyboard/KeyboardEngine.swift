@@ -215,6 +215,8 @@ final class KeyboardEngine {
                 openArchiveShortcut: hot.openArchiveShortcut,
                 downloadsEnabled: hot.downloadsEnabled,
                 openDownloadWorkbenchShortcut: hot.openDownloadWorkbenchShortcut,
+                localModelsEnabled: hot.localModelsEnabled,
+                openLocalModelsShortcut: hot.openLocalModelsShortcut,
                 searchPanelActive: searchPanelActive,
                 recordingEnabled: hot.recordingEnabled,
                 recordingShortcut: hot.recordingShortcut,

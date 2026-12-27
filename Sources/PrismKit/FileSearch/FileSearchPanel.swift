@@ -603,6 +603,8 @@ final class FileSearchController {
                 appConfig.clipboard.phoneShareEnabled
             case .openArchiveWorkbench:
                 appConfig.archive.enabled
+            case .openLocalModelsWorkbench:
+                appConfig.localModels.enabled
             case .lockScreen, .toggleDarkMode, .toggleDesktopIcons, .emptyTrash,
                  .restartFinder, .ejectExternalDrives, .toggleKeepAwake, .toggleMicMute:
                 true

@@ -227,6 +227,13 @@ struct SettingsView: View {
                 configStore: configStore,
                 otherShortcuts: configStore.config.otherGlobalShortcuts(excluding: .openDownloadWorkbench)
             )
+        case .localModels:
+            LocalModelSettingsView(
+                config: $configStore.config.localModels,
+                controller: LocalModelController.shared,
+                configStore: configStore,
+                otherShortcuts: configStore.config.otherGlobalShortcuts(excluding: .openLocalModels)
+            )
         case .display:
             DisplaySettingsView(model: DisplayScalingModel.shared, config: $configStore.config.display)
         case .microphone:
@@ -300,6 +307,10 @@ struct SettingsView: View {
             return .init(color: PrismColors.statusCheckText, help: L("%ld 失败", DownloadWorkbenchController.shared.failedCount))
         case .downloads where DownloadWorkbenchController.isInstantiated && DownloadWorkbenchController.shared.activeCount > 0:
             return .init(color: PrismColors.statusInfoText, help: L("%ld 进行中", DownloadWorkbenchController.shared.activeCount))
+        case .localModels where LocalModelController.isInstantiated && !LocalModelController.shared.runningWorkers.isEmpty:
+            return .init(color: PrismColors.statusSafeText, help: L("模型常驻内存中"))
+        case .localModels where LocalModelController.isInstantiated && LocalModelController.shared.hasActiveDownloads:
+            return .init(color: PrismColors.statusInfoText, help: L("模型下载中"))
         default:
             return nil
         }

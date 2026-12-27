@@ -1436,6 +1436,12 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
                 symbol: "doc.zipper"
             ))
         }
+        if config.localModels.enabled {
+            let lmItem = NSMenuItem(title: L("本地模型"), action: nil, keyEquivalent: "")
+            lmItem.image = NSImage(systemSymbolName: "cpu", accessibilityDescription: nil)
+            lmItem.submenu = buildLocalModelsSubmenu(snapshot: snapshot, target: target)
+            productivityItems.append(lmItem)
+        }
         appendSection(title: L("效率工具"), items: productivityItems, to: menu)
 
         // 4. 快捷控制
@@ -1984,6 +1990,74 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         guard configStore.config.archive.enabled else { return }
         MainActor.assumeIsolated { ArchiveWindowController.shared.show() }
     }
+    private static func buildLocalModelsSubmenu(snapshot: ContextMenuSnapshot, target: AnyObject?) -> NSMenu {
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+        let running = MainActor.assumeIsolated { () -> (gw: Bool, port: Int, hotCount: Int, rss: Int64) in
+            guard LocalModelController.isInstantiated else {
+                return (false, snapshot.config.localModels.gatewayPort, 0, 0)
+            }
+            let lm = LocalModelController.shared
+            return (lm.gatewayRunning, lm.gatewayPort, lm.runningWorkers.count, lm.totalHotRSSBytes)
+        }
+        let statusTitle = running.gw
+            ? L("网关 127.0.0.1:%ld · 运行中", running.port)
+            : L("网关未启动")
+        let statusRow = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
+        statusRow.isEnabled = false
+        submenu.addItem(statusRow)
+        if running.hotCount > 0 {
+            let hotRow = NSMenuItem(
+                title: L("常驻：%ld 个模型 · %@", running.hotCount, PrismByteFormatter.format(running.rss)),
+                action: nil,
+                keyEquivalent: ""
+            )
+            hotRow.isEnabled = false
+            submenu.addItem(hotRow)
+            submenu.addItem(makeMenuAction(
+                L("立即释放常驻内存"),
+                action: #selector(menuUnloadAllLocalModels),
+                target: target,
+                symbol: "memorychip"
+            ))
+        }
+        submenu.addItem(.separator())
+        submenu.addItem(makeMenuAction(
+            L("打开本地模型…"),
+            action: #selector(menuOpenLocalModels),
+            target: target,
+            symbol: "cpu"
+        ))
+        submenu.addItem(makeMenuAction(
+            L("探索与下载…"),
+            action: #selector(menuOpenLocalModelExplore),
+            target: target,
+            symbol: "arrow.down.circle"
+        ))
+        submenu.addItem(makeMenuAction(
+            L("本地模型设置…"),
+            action: #selector(menuOpenLocalModelSettings),
+            target: target,
+            symbol: "gearshape"
+        ))
+        return submenu
+    }
+    @objc private func menuOpenLocalModels() {
+        guard configStore.config.localModels.enabled else { return }
+        MainActor.assumeIsolated { LocalModelWindowController.shared.show(section: .installed) }
+    }
+    @objc private func menuOpenLocalModelExplore() {
+        guard configStore.config.localModels.enabled else { return }
+        MainActor.assumeIsolated { LocalModelWindowController.shared.show(section: .explore) }
+    }
+    @objc private func menuUnloadAllLocalModels() {
+        MainActor.assumeIsolated {
+            if LocalModelController.isInstantiated {
+                LocalModelController.shared.unloadAllModels()
+            }
+        }
+    }
+    @objc private func menuOpenLocalModelSettings() { openSettings(.localModels) }
     @objc private func menuOpenActivityMonitor() {
         NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))
     }

@@ -355,7 +355,7 @@ enum TranslationProviderKind: String, Codable, CaseIterable, Identifiable, Senda
         case .deepL:
             L("支持官方 DeepL 免费/Pro 接口，也可填写 DeepLX 等兼容代理地址")
         case .openAI:
-            L("支持 OpenAI、DeepSeek、硅基流动及本地 Ollama 等兼容对话接口")
+            L("支持 OpenAI、DeepSeek、硅基流动及本机 llama.cpp / MLX 本地网关等兼容接口")
         }
     }
 

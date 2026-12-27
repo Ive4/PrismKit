@@ -118,6 +118,7 @@ enum DownloadOriginKind: String, Codable, Equatable, Sendable {
     case userManual = "user_manual"
     case appUpdate = "app_update"
     case archive7zz = "archive_7zz"
+    case localModel = "local_model"
 
     init(from decoder: Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
