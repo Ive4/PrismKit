@@ -103,6 +103,8 @@ struct FileSearchPalette {
 
 @available(macOS 26.0, *)
 private final class SearchGlassView: NSGlassEffectView {
+    private var appliedIsDark: Bool?
+
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -112,6 +114,8 @@ private final class SearchGlassView: NSGlassEffectView {
 
     func syncAppearanceTint() {
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        guard appliedIsDark != isDark else { return }
+        appliedIsDark = isDark
         tintColor = isDark
             ? NSColor.hex(0x171615, alpha: 0.32)
             : NSColor.hex(0xF6F5F3, alpha: 0.22)

@@ -49,7 +49,9 @@ final class FileSearchController {
     private var dialog: FileDialogTarget?
     private var dialogNavigation: Task<Void, Never>?
     private var finderLookup: Task<Void, Never>?
-    private static let idleTearDownDelay: TimeInterval = 60
+    private var windowSnapshotTask: Task<Void, Never>?
+    private var pendingResize = false
+    private static let idleTearDownDelay: TimeInterval = 300
     private var idleTearDownWork: DispatchWorkItem?
     init(configStore: ConfigStore) {
         self.configStore = configStore
@@ -61,6 +63,7 @@ final class FileSearchController {
         fileTypesFade?.cancel()
         dialogNavigation?.cancel()
         finderLookup?.cancel()
+        windowSnapshotTask?.cancel()
     }
 
     /// 按配置开始或停止建立索引。
@@ -240,6 +243,8 @@ final class FileSearchController {
             index.setContentIndex(contentIndex)
         }
         dialogNavigation?.cancel()
+        windowSnapshotTask?.cancel()
+        windowSnapshotTask = nil
         dialog = configStore.config.fileSearch.fileDialogJump ? FileDialogTarget.focused() : nil
         model.finderFolder = dialog == nil ? FinderSearchFolder.current() : nil
         let dialogFolder = dialog == nil ? nil : FinderSearchFolder.forFileDialog()
@@ -249,9 +254,7 @@ final class FileSearchController {
         model.allowedQuickAction = Self.actionFilter(for: configStore.config)
         model.refreshAvailableFeatureScopes()
         model.prepareForShow(inFileDialog: dialog != nil, dialogFinderFolder: dialogFolder)
-        model.openWindowSnapshot = (configStore.config.fileSearch.searchOpenWindows && dialog == nil)
-            ? OpenWindowSearch.snapshot()
-            : []
+        model.openWindowSnapshot = []
         let target = model.preferredCompactHeights
         model.compactPresentation = .init(visible: animatesCompactTypeStrip ? .init() : target, target: target)
         model.isShown = true
@@ -265,6 +268,14 @@ final class FileSearchController {
         FrontAppTracker.shared.fileSearchPanelActive.set(true)
         panel.makeKeyAndOrderFront(nil)
         resize()
+        if configStore.config.fileSearch.searchOpenWindows && dialog == nil {
+            windowSnapshotTask = Task { @MainActor [weak self] in
+                let snapshot = await OpenWindowSearch.snapshotAsync()
+                guard !Task.isCancelled, let self, self.isVisible, self.dialog == nil,
+                      self.configStore.config.fileSearch.searchOpenWindows else { return }
+                self.model.openWindowSnapshot = snapshot
+            }
+        }
         if let dialogFolder, dialogFolder.path == nil, let id = dialogFolder.windowID {
             readFinderWindow(id, onSelection: false)
         }
@@ -272,6 +283,9 @@ final class FileSearchController {
 
     func hide() {
         finderLookup?.cancel()
+        windowSnapshotTask?.cancel()
+        windowSnapshotTask = nil
+        pendingResize = false
         FrontAppTracker.shared.fileSearchPanelActive.set(false)
         cancelFileTypesFade()
         guard let panel = _panel else {
@@ -317,6 +331,7 @@ final class FileSearchController {
 
     private func tearDownPanel() {
         cancelIdleTearDown()
+        pendingResize = false
         guard let panel = _panel else { return }
         panel.onHandleDragEnded = nil
         panel.onResignKey = nil
@@ -324,6 +339,8 @@ final class FileSearchController {
         panel.contentView = nil
         panel.close()
         _panel = nil
+        if modelLoaded { model.clearIconCache() }
+        FileSearchModel.clearTypeIconCache()
         MemoryReclaimer.scheduleRelief()
     }
 
@@ -350,7 +367,11 @@ final class FileSearchController {
         history.record(result.path)
         switch action {
         case .open:
-            NSWorkspace.shared.open(url)
+            NSWorkspace.shared.open(url, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+                if let error {
+                    Log.app.error("文件搜索：打开失败：\(error.localizedDescription, privacy: .public)")
+                }
+            }
         case .reveal:
             NSWorkspace.shared.activateFileViewerSelecting([url])
         case .openWith(let app):
@@ -521,10 +542,15 @@ final class FileSearchController {
                 self?.onSystemAction?(action)
                 return
             }
-            if let url = feature.destination.url, NSWorkspace.shared.open(url) {
-                self?.hide()
-            } else {
+            guard let url = feature.destination.url else {
                 NSSound.beep()
+                return
+            }
+            self?.hide()
+            NSWorkspace.shared.open(url, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+                if error != nil {
+                    DispatchQueue.main.async { NSSound.beep() }
+                }
             }
         }
         model.onClose = { [weak self] in self?.hide() }
@@ -545,14 +571,14 @@ final class FileSearchController {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self, self.isVisible else { return }
-                self.resize()
+                self.scheduleResize()
             }
             .store(in: &subscriptions)
         model.$isPreviewing.combineLatest(model.$folder, model.$isExpanded, model.$scope)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self, self.isVisible else { return }
-                self.resize()
+                self.scheduleResize()
             }
             .store(in: &subscriptions)
         return model
@@ -776,6 +802,17 @@ final class FileSearchController {
             barSize: model.barSize
         )
         return header + FileSearchView.margin * 2 + visible.results
+    }
+
+    private func scheduleResize() {
+        guard !pendingResize else { return }
+        pendingResize = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.pendingResize = false
+            guard self.isVisible else { return }
+            self.resize()
+        }
     }
 
     private func resize() {
@@ -1131,15 +1168,21 @@ final class FileSearchModel: ObservableObject {
     var searchOpenWindowsEnabled = true {
         didSet {
             guard searchOpenWindowsEnabled != oldValue else { return }
+            let previous = openWindowResults
             updateOpenWindows()
-            merge(resetSelection: false)
+            if openWindowResults != previous {
+                merge(resetSelection: false)
+            }
         }
     }
     var openWindowSnapshot: [OpenWindowItem] = [] {
         didSet {
             guard openWindowSnapshot != oldValue else { return }
+            let previous = openWindowResults
             updateOpenWindows()
-            merge(resetSelection: false)
+            if openWindowResults != previous {
+                merge(resetSelection: false)
+            }
         }
     }
     @Published var barSize: FileSearchBarSize = .medium
@@ -1457,8 +1500,6 @@ final class FileSearchModel: ObservableObject {
                 hoveredPath = nil
                 buttonFrames.removeAll()
                 rows = []
-                iconCache.removeAllObjects()
-                Self.clearTypeIconCache()
             }
         }
     }
@@ -1488,7 +1529,13 @@ final class FileSearchModel: ObservableObject {
     var finderFolder: FinderSearchFolder?
     @Published private(set) var directoryStatus: FileNameSearch.DirectoryStatus?
     private var parsedQuery = FileMatcher.Query("")
-    @Published private var activeNameSearch: Locked<Bool>?
+    private var activeNameSearch: Locked<Bool>? {
+        didSet {
+            let active = activeNameSearch != nil
+            if isSearchingNames != active { isSearchingNames = active }
+        }
+    }
+    @Published private(set) var isSearchingNames = false
     private var namesNeedRefresh = false
     private var pendingStaleClear: DispatchWorkItem?
     private var pendingIndexRefresh: DispatchWorkItem?
@@ -1504,8 +1551,8 @@ final class FileSearchModel: ObservableObject {
     private var deleteTimeout: DispatchWorkItem?
     private let iconCache: NSCache<NSString, NSImage> = {
         let cache = NSCache<NSString, NSImage>()
-        cache.countLimit = 300
-        cache.totalCostLimit = 16 * 1024 * 1024
+        cache.countLimit = 128
+        cache.totalCostLimit = 6 * 1024 * 1024
         return cache
     }()
     private static let typeIconCache: NSCache<NSString, NSImage> = {
@@ -1513,6 +1560,10 @@ final class FileSearchModel: ObservableObject {
         cache.countLimit = 256
         return cache
     }()
+
+    func clearIconCache() {
+        iconCache.removeAllObjects()
+    }
 
     static func clearTypeIconCache() {
         typeIconCache.removeAllObjects()
@@ -1760,7 +1811,7 @@ final class FileSearchModel: ObservableObject {
         focusSearch()
     }
 
-    var isLoadingResults: Bool { activeNameSearch != nil || searchingContent }
+    var isLoadingResults: Bool { isSearchingNames || searchingContent }
     var visiblePageRows = 10
 
     func loadMoreResults(refocus: Bool = true) {
@@ -1915,7 +1966,8 @@ final class FileSearchModel: ObservableObject {
             }
         }
         pendingContentSearch = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
+        let debounce: TimeInterval = engine == .spotlight ? 0.20 : 0.08
+        DispatchQueue.main.asyncAfter(deadline: .now() + debounce, execute: work)
     }
 
     /// 合并两路结果。同一个文件名字和内容都匹配时只列在文件名里。选中的那条尽量不动。
@@ -1923,21 +1975,22 @@ final class FileSearchModel: ObservableObject {
         let selectedID = resetSelection ? nil : selectedRow?.id
         defer {
             let kept = selectedID.flatMap { id in rows.firstIndex { $0.id == id } }
-            selection = kept ?? 0
+            let nextSelection = kept ?? 0
+            if selection != nextSelection { selection = nextSelection }
             if kept == nil { closeQuickLook() }
         }
         if inFileDialog && showsHomeFolders {
-            hasMoreResults = false
+            if hasMoreResults { hasMoreResults = false }
             rows = dialogFolderRows
             return
         }
         if showsPinnedFolders {
-            hasMoreResults = false
+            if hasMoreResults { hasMoreResults = false }
             rows = pins.folders.map(LauncherRow.project)
             return
         }
         if let translationState {
-            hasMoreResults = false
+            if hasMoreResults { hasMoreResults = false }
             rows = [.translation(translationState)]
             return
         }
@@ -1947,7 +2000,7 @@ final class FileSearchModel: ObservableObject {
             mergePanelResults(names: searchesNames ? namesFound : [], contents: contentsFound)
             return
         }
-        hasMoreResults = false
+        if hasMoreResults { hasMoreResults = false }
         let calcRows = calcResult.map { [LauncherRow.calculation($0)] } ?? []
         let windowRows = openWindowResults.map(LauncherRow.openWindow)
         switch effectiveScope {
@@ -1974,14 +2027,16 @@ final class FileSearchModel: ObservableObject {
     private func mergePanelResults(names: [FileSearchResult], contents: [FileSearchResult]) {
         let files: [FileSearchResult]
         if panelOptions.order == .relevance {
-            hasMoreResults = names.count > pageLimit || contents.count > pageLimit
+            let more = names.count > pageLimit || contents.count > pageLimit
+            if hasMoreResults != more { hasMoreResults = more }
             let names = Array(names.prefix(pageLimit))
             let paths = Set(names.map(\.path))
             files = names + contents.prefix(pageLimit).filter { !paths.contains($0.path) }
         } else {
             let paths = Set(names.map(\.path))
             let ordered = (names + contents.filter { !paths.contains($0.path) }).sorted(by: panelOptions.order.precedes)
-            hasMoreResults = ordered.count > pageLimit
+            let more = ordered.count > pageLimit
+            if hasMoreResults != more { hasMoreResults = more }
             files = Array(ordered.prefix(pageLimit))
         }
         let calcRows = calcResult.map { [LauncherRow.calculation($0)] } ?? []
@@ -2117,7 +2172,7 @@ final class FileSearchModel: ObservableObject {
     }
 
     var waitingForNames: Bool {
-        searchesNames && activeNameSearch != nil && nameResultsQuery != query
+        searchesNames && isSearchingNames && nameResultsQuery != query
     }
 
     /// 快速打字后立即回车时，只打开这一轮的结果。全文检索可能比文件名晚返回。
@@ -2307,16 +2362,19 @@ final class FileSearchModel: ObservableObject {
         cachedIcon(for: result) ?? placeholderIcon(for: result)
     }
 
-    func loadIcon(for result: FileSearchResult, completion: @escaping (NSImage) -> Void) {
+    func loadIcon(for result: FileSearchResult, isCancelled: @escaping () -> Bool = { false },
+                  completion: @escaping (NSImage) -> Void) {
         let path = result.path
         if let cached = iconCache.object(forKey: path as NSString) {
             completion(cached)
             return
         }
         Self.iconQueue.async { [weak self] in
+            guard !isCancelled() else { return }
             let image = NSWorkspace.shared.icon(forFile: path)
             let cost = max(32_768, Int(image.size.width * image.size.height * 16))
             DispatchQueue.main.async {
+                guard !isCancelled() else { return }
                 self?.iconCache.setObject(image, forKey: path as NSString, cost: cost)
                 completion(image)
             }
@@ -3215,9 +3273,16 @@ private struct FileSearchLoadMoreSentinel: View {
 private final class FileIconLoader: ObservableObject {
     @Published var image: NSImage?
     private var loadedPath: String?
+    private var requestToken: Locked<Bool>?
+
+    deinit {
+        requestToken?.set(true)
+    }
 
     func ensureLoaded(model: FileSearchModel, result: FileSearchResult) {
         guard loadedPath != result.path else { return }
+        requestToken?.set(true)
+        requestToken = nil
         loadedPath = result.path
         if let cached = model.cachedIcon(for: result) {
             image = cached
@@ -3225,8 +3290,10 @@ private final class FileIconLoader: ObservableObject {
         }
         image = nil
         let targetPath = result.path
-        model.loadIcon(for: result) { [weak self] resolved in
-            guard let self, self.loadedPath == targetPath else { return }
+        let token = Locked(false)
+        requestToken = token
+        model.loadIcon(for: result, isCancelled: token.get) { [weak self] resolved in
+            guard let self, self.loadedPath == targetPath, !token.get() else { return }
             self.image = resolved
         }
     }

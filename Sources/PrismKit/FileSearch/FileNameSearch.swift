@@ -55,6 +55,7 @@ struct FileNameSearch {
             }
             return result
         }()
+        let globalMaxBoost = boostedFolders.values.max() ?? 0
         if let input {
             let directory = scopedNetwork == nil ? (within?.canonicalSpelling(of: input.folder) ?? input.folder) : input.folder
             let entries: FolderEntries?
@@ -148,6 +149,7 @@ struct FileNameSearch {
                             knownFolder: nil,
                             knownFolderMaxBoost: nil,
                             boostedFolders: boostedFolders,
+                            globalMaxBoost: globalMaxBoost,
                             using: &local,
                             direct: false,
                             since: since,
@@ -183,6 +185,7 @@ struct FileNameSearch {
                         knownFolder: folder,
                         knownFolderMaxBoost: folderMaxBoost,
                         boostedFolders: [:],
+                        globalMaxBoost: folderMaxBoost,
                         using: &best,
                         direct: direct,
                         since: since,
@@ -196,6 +199,7 @@ struct FileNameSearch {
     private func match(pathBytes: UnsafeBufferPointer<UInt8>, entryBytes: UnsafeBufferPointer<UInt8>,
                        items: UnsafeBufferPointer<FolderEntries.Item>, namePairs: UInt64, hasPronunciations: Bool,
                        knownFolder: String?, knownFolderMaxBoost: Double?, boostedFolders: [String: Double],
+                       globalMaxBoost: Double,
                        using best: inout BestFileResults, direct: Bool, since: Double?, isCancelled: () -> Bool) {
         let mixed = query.isPlainName && !query.terms.isEmpty && (query.terms.count > 1 || !query.filters.suffixes.isEmpty)
         if !mixed, query.nameTerms == nil, query.terms.count == 1,
@@ -217,7 +221,10 @@ struct FileNameSearch {
         func add(_ i: Int, score: Double) {
             let exact = (query.isPlainName || direct)
                 && FolderEntries.hasFullName(query.fullName, at: i, bytes: entryBytes, items: items)
-            if !exact && !best.couldAcceptPartial(maxScore: score + folderMaxBoost) { return }
+            if !exact {
+                if !best.couldAcceptPartial(maxScore: score + globalMaxBoost) { return }
+                if !best.couldAcceptPartial(maxScore: score + folderMaxBoost) { return }
+            }
             let name = FolderEntries.name(at: i, bytes: entryBytes, items: items)
             let path = Self.child(name, in: folder)
             let penalty = !asksForDotName && (insideDotFolder || name.hasPrefix(".")) ? 8.0 : 0

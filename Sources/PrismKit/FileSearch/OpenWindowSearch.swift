@@ -11,6 +11,30 @@ struct OpenWindowItem: Equatable, Identifiable {
     let bundleID: String?
     let windowTitle: String
     let appIcon: NSImage?
+    let titleLower: String
+    let appLower: String
+    let titlePinyin: [UInt8]
+    let appPinyin: [UInt8]
+
+    init(
+        id: String,
+        pid: pid_t,
+        appName: String,
+        bundleID: String?,
+        windowTitle: String,
+        appIcon: NSImage?
+    ) {
+        self.id = id
+        self.pid = pid
+        self.appName = appName
+        self.bundleID = bundleID
+        self.windowTitle = windowTitle
+        self.appIcon = appIcon
+        self.titleLower = windowTitle.lowercased()
+        self.appLower = appName.lowercased()
+        self.titlePinyin = PinyinIndex.encodeSyllables(windowTitle)
+        self.appPinyin = PinyinIndex.encodeSyllables(appName)
+    }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.id == rhs.id
@@ -27,30 +51,77 @@ enum OpenWindowSearch {
     private static let windowTimeoutSeconds: Float = 0.04
     private static let minWindowSize = CGSize(width: 80, height: 60)
 
-    /// 采集当前已打开的常规应用窗口列表。仅在辅助功能已授权时查询 AX，绝不触发系统授权弹窗。
+    private struct AppCandidate: Sendable {
+        let pid: pid_t
+        let appName: String
+        let bundleID: String?
+    }
+
+    private struct RawWindow: Sendable {
+        let id: String
+        let pid: pid_t
+        let appName: String
+        let bundleID: String?
+        let windowTitle: String
+    }
+
+    /// 采集当前已打开的常规应用窗口列表（同步版）。仅在辅助功能已授权时查询 AX，绝不触发系统授权弹窗。
     @MainActor
     static func snapshot() -> [OpenWindowItem] {
         guard AXIsProcessTrusted() else { return [] }
-        let ownPID = ProcessInfo.processInfo.processIdentifier
-        var items: [OpenWindowItem] = []
+        let candidates = gatherCandidates()
+        guard !candidates.isEmpty else { return [] }
+        let rawWindows = collectWindows(from: candidates)
+        return rawWindows.isEmpty ? [] : attachIcons(to: rawWindows)
+    }
 
+    /// 异步采集当前已打开的常规应用窗口列表：跨进程 AX 查询在后台线程执行，避免阻塞呼出首帧。
+    @MainActor
+    static func snapshotAsync() async -> [OpenWindowItem] {
+        guard AXIsProcessTrusted() else { return [] }
+        let candidates = gatherCandidates()
+        guard !candidates.isEmpty else { return [] }
+        let rawWindows = await Task.detached(priority: .userInitiated) {
+            collectWindows(from: candidates, isCancelled: { Task.isCancelled })
+        }.value
+        guard !Task.isCancelled, !rawWindows.isEmpty else { return [] }
+        return attachIcons(to: rawWindows)
+    }
+
+    @MainActor
+    private static func gatherCandidates() -> [AppCandidate] {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        var candidates: [AppCandidate] = []
         for app in NSWorkspace.shared.runningApplications {
             guard app.activationPolicy == .regular,
                   !app.isTerminated,
                   app.processIdentifier != ownPID
             else { continue }
-
-            let pid = app.processIdentifier
             let appName = resolvedAppName(for: app)
             guard !appName.isEmpty else { continue }
+            candidates.append(AppCandidate(
+                pid: app.processIdentifier,
+                appName: appName,
+                bundleID: app.bundleIdentifier
+            ))
+        }
+        return candidates
+    }
 
-            let axApp = AXUIElementCreateApplication(pid)
+    nonisolated private static func collectWindows(
+        from candidates: [AppCandidate],
+        isCancelled: () -> Bool = { false }
+    ) -> [RawWindow] {
+        var items: [RawWindow] = []
+        for candidate in candidates {
+            if isCancelled() { return [] }
+            let axApp = AXUIElementCreateApplication(candidate.pid)
             AXUIElementSetMessagingTimeout(axApp, appTimeoutSeconds)
             let windows = axApp.axElements(kAXWindowsAttribute)
             guard !windows.isEmpty else { continue }
 
-            let icon = app.icon
             for (index, window) in windows.enumerated() {
+                if isCancelled() { return [] }
                 AXUIElementSetMessagingTimeout(window, windowTimeoutSeconds)
                 if let minimized: Bool = window.value(kAXMinimizedAttribute), minimized {
                     continue
@@ -63,17 +134,39 @@ enum OpenWindowSearch {
                 let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !title.isEmpty else { continue }
 
-                items.append(OpenWindowItem(
-                    id: "\(pid):\(index)",
-                    pid: pid,
-                    appName: appName,
-                    bundleID: app.bundleIdentifier,
-                    windowTitle: title,
-                    appIcon: icon
+                items.append(RawWindow(
+                    id: "\(candidate.pid):\(index)",
+                    pid: candidate.pid,
+                    appName: candidate.appName,
+                    bundleID: candidate.bundleID,
+                    windowTitle: title
                 ))
             }
         }
         return items
+    }
+
+    @MainActor
+    private static func attachIcons(to rawWindows: [RawWindow]) -> [OpenWindowItem] {
+        var iconByPID: [pid_t: NSImage?] = [:]
+        return rawWindows.map { raw in
+            let icon: NSImage?
+            if let cached = iconByPID[raw.pid] {
+                icon = cached
+            } else {
+                let resolved = AppInfo.icon(raw.bundleID) ?? NSRunningApplication(processIdentifier: raw.pid)?.icon
+                iconByPID[raw.pid] = resolved
+                icon = resolved
+            }
+            return OpenWindowItem(
+                id: raw.id,
+                pid: raw.pid,
+                appName: raw.appName,
+                bundleID: raw.bundleID,
+                windowTitle: raw.windowTitle,
+                appIcon: icon
+            )
+        }
     }
 
     /// 纯本地筛选窗口：支持窗口标题、应用名称的子串匹配与 `PinyinIndex` 拼音/首字母匹配。
@@ -149,23 +242,8 @@ enum OpenWindowSearch {
     }
 
     private nonisolated static func matchScore(item: OpenWindowItem, fullQuery: String, tokens: [PinyinIndex.Query]) -> Int? {
-        let titleLower = item.windowTitle.lowercased()
-        let appLower = item.appName.lowercased()
-
-        var titleIndex: PinyinIndex?
-        var appIndex: PinyinIndex?
-        func getTitlePinyin() -> PinyinIndex {
-            if let existing = titleIndex { return existing }
-            let created = PinyinIndex(text: item.windowTitle)
-            titleIndex = created
-            return created
-        }
-        func getAppPinyin() -> PinyinIndex {
-            if let existing = appIndex { return existing }
-            let created = PinyinIndex(text: item.appName)
-            appIndex = created
-            return created
-        }
+        let titleLower = item.titleLower
+        let appLower = item.appLower
 
         var totalScore = 0
         for token in tokens {
@@ -173,9 +251,9 @@ enum OpenWindowSearch {
                 totalScore += titleLower.hasPrefix(token.lower) ? 100 : 75
             } else if token.matchesText(appLower) {
                 totalScore += appLower.hasPrefix(token.lower) ? 85 : 65
-            } else if getTitlePinyin().matches(token) {
+            } else if PinyinIndex.matchesEncoded(token, encoded: item.titlePinyin) {
                 totalScore += 50
-            } else if getAppPinyin().matches(token) {
+            } else if PinyinIndex.matchesEncoded(token, encoded: item.appPinyin) {
                 totalScore += 40
             } else {
                 return nil

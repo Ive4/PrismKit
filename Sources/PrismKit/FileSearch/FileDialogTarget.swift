@@ -10,32 +10,67 @@ struct FileDialogTarget {
     private let panel: AXUIElement
 
     private static let axTimeout: Float = 0.15
+    private static let probeTimeout: Float = 0.06
 
     private static func timed(_ element: AXUIElement) -> AXUIElement {
         AXUIElementSetMessagingTimeout(element, axTimeout)
         return element
     }
 
-    private static func isDialog(_ element: AXUIElement) -> Bool {
-        let id = timed(element).string(kAXIdentifierAttribute)
+    private static func probeTimed(_ element: AXUIElement) -> AXUIElement {
+        AXUIElementSetMessagingTimeout(element, probeTimeout)
+        return element
+    }
+
+    private static func isDialog(_ element: AXUIElement, timeout: Float) -> Bool {
+        AXUIElementSetMessagingTimeout(element, timeout)
+        let id = element.string(kAXIdentifierAttribute)
         return id == "open-panel" || id == "save-panel"
     }
 
     static func focused() -> Self? {
         guard AXIsProcessTrusted(), let owner = NSWorkspace.shared.frontmostApplication, owner != .current else { return nil }
         let application = AXUIElementCreateApplication(owner.processIdentifier)
-        AXUIElementSetMessagingTimeout(application, 0.12)
+        AXUIElementSetMessagingTimeout(application, probeTimeout)
         guard let window = application.axElement(kAXFocusedWindowAttribute) else { return nil }
-        AXUIElementSetMessagingTimeout(window, axTimeout)
-        if isDialog(window) {
+        AXUIElementSetMessagingTimeout(window, probeTimeout)
+        if isDialog(window, timeout: probeTimeout) {
             return Self(owner: owner, application: application, panel: window)
         }
-        // 支持文稿窗口附带的表单式（beginSheetModal）打开/存储面板。
-        for sheet in window.axElements("AXSheets") where isDialog(sheet) {
-            return Self(owner: owner, application: application, panel: sheet)
+        // 支持文稿窗口附带的表单式（beginSheetModal）打开/存储面板；避免对非对话框窗口遍历全部 AXChildren。
+        var rawSheets: CFTypeRef?
+        let sheetsError = AXUIElementCopyAttributeValue(window, "AXSheets" as CFString, &rawSheets)
+        if sheetsError == .success {
+            if let array = rawSheets as? [AnyObject] {
+                let expected = AXUIElementGetTypeID()
+                for item in array {
+                    let ref: CFTypeRef = item
+                    guard CFGetTypeID(ref) == expected else { continue }
+                    let sheet = ref as! AXUIElement
+                    if isDialog(sheet, timeout: probeTimeout) {
+                        return Self(owner: owner, application: application, panel: sheet)
+                    }
+                }
+            }
+            return nil
         }
-        for child in window.axElements(kAXChildrenAttribute) where timed(child).string(kAXRoleAttribute) == kAXSheetRole && isDialog(child) {
-            return Self(owner: owner, application: application, panel: child)
+        if sheetsError == .noValue {
+            return nil
+        }
+        if sheetsError == .attributeUnsupported,
+           var node = application.axElement(kAXFocusedUIElementAttribute) {
+            for _ in 0..<6 {
+                _ = probeTimed(node)
+                if CFEqual(node, window) { break }
+                if node.string(kAXRoleAttribute) == kAXSheetRole {
+                    if isDialog(node, timeout: probeTimeout) {
+                        return Self(owner: owner, application: application, panel: node)
+                    }
+                    break
+                }
+                guard let parent = node.axElement(kAXParentAttribute) else { break }
+                node = parent
+            }
         }
         return nil
     }
