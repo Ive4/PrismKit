@@ -1,15 +1,66 @@
 // SPDX-License-Identifier: MIT
 
 import CryptoKit
+import Darwin
 import Foundation
 import Security
 
-/// 扫码互传的端到端加密与质询认证原语（ChaCha20-Poly1305 + URL `#k` 密钥 + 6 位安全码）。
-enum PhoneShareCrypto {
-    static let chunkSize = 1_048_576
-    static let maxFailedPinAttempts = 5
+/// 扫码互传的内存级自签名 TLS 身份（不写入钥匙串，不弹系统密码框）。
+struct PhoneShareTLSIdentity {
+    let identity: SecIdentity
+    let certificateDER: Data
+    let fingerprintSHA256: String
 
-    // MARK: - 随机密钥与安全码生成
+    var shortFingerprint: String {
+        String(fingerprintSHA256.prefix(16))
+    }
+
+    var formattedShortFingerprint: String {
+        let upper = shortFingerprint.uppercased()
+        var groups: [String] = []
+        var idx = upper.startIndex
+        while idx < upper.endIndex {
+            let next = upper.index(idx, offsetBy: 4, limitedBy: upper.endIndex) ?? upper.endIndex
+            groups.append(String(upper[idx..<next]))
+            idx = next
+        }
+        return groups.joined(separator: "-")
+    }
+}
+
+enum PhoneShareTLSError: Error, LocalizedError {
+    case keyGenerationFailed(String)
+    case publicKeyExportFailed(String)
+    case signingFailed(String)
+    case certificateCreationFailed
+    case identityCreationFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .keyGenerationFailed(let detail):
+            return "TLS key generation failed: \(detail)"
+        case .publicKeyExportFailed(let detail):
+            return "TLS public key export failed: \(detail)"
+        case .signingFailed(let detail):
+            return "TLS certificate signing failed: \(detail)"
+        case .certificateCreationFailed:
+            return "TLS certificate creation failed"
+        case .identityCreationFailed:
+            return "TLS identity creation failed"
+        }
+    }
+}
+
+/// 扫码互传的 TLS 身份生成与 v2 证书绑定双向认证原语（TLS 1.2/1.3 + HMAC-SHA256 双向认证 + 6 位 SAS 核验码）。
+enum PhoneShareCrypto {
+    static let uploadChunkSize = 4 * 1024 * 1024
+    static let streamReadBufferSize = 256 * 1024
+    static let maxFailedAuthAttempts = 5
+    static let maxFailedPinAttempts = maxFailedAuthAttempts
+    static let challengeTTL: TimeInterval = 45
+    static let ticketTTL: TimeInterval = 90
+
+    // MARK: - 随机密钥、nonce 与安全码生成
 
     static func makeQRKey() -> Data {
         var bytes = [UInt8](repeating: 0, count: 32)
@@ -36,11 +87,19 @@ enum PhoneShareCrypto {
         makeRandomHex(byteCount: 16)
     }
 
+    static func makeClientNonce() -> String {
+        makeRandomHex(byteCount: 16)
+    }
+
     static func makeSessionID() -> String {
         makeRandomHex(byteCount: 16)
     }
 
     static func makeUploadID() -> String {
+        makeRandomHex(byteCount: 16)
+    }
+
+    static func makeDownloadTicket() -> String {
         makeRandomHex(byteCount: 16)
     }
 
@@ -50,7 +109,223 @@ enum PhoneShareCrypto {
         return bytes.map { String(format: "%02x", $0) }.joined()
     }
 
-    // MARK: - 编码与密钥派生
+    private static func hexEncode(_ data: some Sequence<UInt8>) -> String {
+        data.map { String(format: "%02x", $0) }.joined()
+    }
+
+    // MARK: - 内存级 ECDSA P-256 自签名 TLS 证书
+
+    static func makeTLSIdentity(lanIPs: [String]) throws -> PhoneShareTLSIdentity {
+        let keyAttrs: [String: Any] = [
+            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrKeySizeInBits as String: 256,
+        ]
+        var error: Unmanaged<CFError>?
+        guard let privateKey = SecKeyCreateRandomKey(keyAttrs as CFDictionary, &error) else {
+            let msg = (error?.takeRetainedValue() as Error?)?.localizedDescription ?? "unknown"
+            throw PhoneShareTLSError.keyGenerationFailed(msg)
+        }
+        guard let publicKey = SecKeyCopyPublicKey(privateKey) else {
+            throw PhoneShareTLSError.publicKeyExportFailed("missing public key")
+        }
+        guard let publicKeyData = SecKeyCopyExternalRepresentation(publicKey, &error) as Data? else {
+            let msg = (error?.takeRetainedValue() as Error?)?.localizedDescription ?? "unknown"
+            throw PhoneShareTLSError.publicKeyExportFailed(msg)
+        }
+
+        let sigAlg = derSequence([derOID([1, 2, 840, 10045, 4, 3, 2])]) // ecdsa-with-SHA256
+        let commonName = derSequence([
+            derSet([
+                derSequence([
+                    derOID([2, 5, 4, 3]),
+                    derTLV(0x0C, Data("PrismKit PhoneShare".utf8)),
+                ]),
+            ]),
+        ])
+        let now = Date()
+        let validity = derSequence([
+            derUTCTime(now.addingTimeInterval(-3600)),
+            derUTCTime(now.addingTimeInterval(7 * 86_400)),
+        ])
+        let spki = derSequence([
+            derSequence([
+                derOID([1, 2, 840, 10045, 2, 1]), // id-ecPublicKey
+                derOID([1, 2, 840, 10045, 3, 1, 7]), // prime256v1
+            ]),
+            derBitString(publicKeyData),
+        ])
+
+        var sanEntries: [Data] = [
+            derTLV(0x82, Data("localhost".utf8)), // dNSName
+        ]
+        var seenIPs = Set<String>()
+        for candidate in ["127.0.0.1"] + lanIPs {
+            let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seenIPs.insert(trimmed).inserted,
+                  let ipv4 = ipv4Bytes(trimmed) else { continue }
+            sanEntries.append(derTLV(0x87, ipv4)) // iPAddress
+        }
+
+        let basicConstraints = derSequence([
+            derOID([2, 5, 29, 19]),
+            derTLV(0x01, Data([0xFF])), // critical = TRUE
+            derTLV(0x04, derSequence([])),
+        ])
+        let keyUsage = derSequence([
+            derOID([2, 5, 29, 15]),
+            derTLV(0x01, Data([0xFF])), // critical = TRUE
+            derTLV(0x04, derTLV(0x03, Data([0x07, 0x80]))), // digitalSignature
+        ])
+        let extendedKeyUsage = derSequence([
+            derOID([2, 5, 29, 37]),
+            derTLV(0x04, derSequence([derOID([1, 3, 6, 1, 5, 5, 7, 3, 1])])), // serverAuth
+        ])
+        let subjectAltName = derSequence([
+            derOID([2, 5, 29, 17]),
+            derTLV(0x04, derSequence(sanEntries)),
+        ])
+        let extensions = derTLV(0xA3, derSequence([
+            basicConstraints,
+            keyUsage,
+            extendedKeyUsage,
+            subjectAltName,
+        ]))
+
+        var serialBytes = [UInt8](repeating: 0, count: 16)
+        _ = SecRandomCopyBytes(kSecRandomDefault, serialBytes.count, &serialBytes)
+        serialBytes[0] &= 0x7F
+        if serialBytes[0] == 0 {
+            serialBytes[0] = 1
+        }
+
+        let tbsCertificate = derSequence([
+            derTLV(0xA0, derInteger(Data([0x02]))), // X.509 v3
+            derInteger(Data(serialBytes)),
+            sigAlg,
+            commonName,
+            validity,
+            commonName,
+            spki,
+            extensions,
+        ])
+
+        guard let signature = SecKeyCreateSignature(
+            privateKey,
+            .ecdsaSignatureMessageX962SHA256,
+            tbsCertificate as CFData,
+            &error
+        ) as Data? else {
+            let msg = (error?.takeRetainedValue() as Error?)?.localizedDescription ?? "unknown"
+            throw PhoneShareTLSError.signingFailed(msg)
+        }
+
+        let certificateDER = derSequence([
+            tbsCertificate,
+            sigAlg,
+            derBitString(signature),
+        ])
+
+        guard let certificate = SecCertificateCreateWithData(nil, certificateDER as CFData) else {
+            throw PhoneShareTLSError.certificateCreationFailed
+        }
+        guard let identity = SecIdentityCreate(nil, certificate, privateKey) else {
+            throw PhoneShareTLSError.identityCreationFailed
+        }
+
+        let fingerprint = hexEncode(SHA256.hash(data: certificateDER))
+        return PhoneShareTLSIdentity(
+            identity: identity,
+            certificateDER: certificateDER,
+            fingerprintSHA256: fingerprint
+        )
+    }
+
+    private static func ipv4Bytes(_ ip: String) -> Data? {
+        var addr = in_addr()
+        guard ip.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 else {
+            return nil
+        }
+        return withUnsafeBytes(of: &addr) { Data($0) }
+    }
+
+    private static func derLength(_ length: Int) -> Data {
+        if length < 0x80 {
+            return Data([UInt8(length)])
+        }
+        var bytes: [UInt8] = []
+        var value = length
+        while value > 0 {
+            bytes.insert(UInt8(value & 0xFF), at: 0)
+            value >>= 8
+        }
+        return Data([0x80 | UInt8(bytes.count)] + bytes)
+    }
+
+    private static func derTLV(_ tag: UInt8, _ body: Data) -> Data {
+        var out = Data([tag])
+        out.append(derLength(body.count))
+        out.append(body)
+        return out
+    }
+
+    private static func derSequence(_ parts: [Data]) -> Data {
+        var body = Data()
+        for part in parts {
+            body.append(part)
+        }
+        return derTLV(0x30, body)
+    }
+
+    private static func derSet(_ parts: [Data]) -> Data {
+        var body = Data()
+        for part in parts {
+            body.append(part)
+        }
+        return derTLV(0x31, body)
+    }
+
+    private static func derInteger(_ raw: Data) -> Data {
+        var bytes = raw
+        while bytes.count > 1 && bytes.first == 0 && (bytes[bytes.startIndex + 1] & 0x80) == 0 {
+            bytes.removeFirst()
+        }
+        if let first = bytes.first, (first & 0x80) != 0 {
+            bytes.insert(0, at: 0)
+        }
+        return derTLV(0x02, bytes)
+    }
+
+    private static func derOID(_ arcs: [UInt64]) -> Data {
+        guard arcs.count >= 2 else { return derTLV(0x06, Data()) }
+        var out = Data([UInt8(arcs[0] * 40 + arcs[1])])
+        for arc in arcs.dropFirst(2) {
+            var encoded: [UInt8] = [UInt8(arc & 0x7F)]
+            var value = arc >> 7
+            while value > 0 {
+                encoded.insert(UInt8((value & 0x7F) | 0x80), at: 0)
+                value >>= 7
+            }
+            out.append(contentsOf: encoded)
+        }
+        return derTLV(0x06, out)
+    }
+
+    private static func derBitString(_ body: Data) -> Data {
+        var content = Data([0x00])
+        content.append(body)
+        return derTLV(0x03, content)
+    }
+
+    private static func derUTCTime(_ date: Date) -> Data {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyMMddHHmmss'Z'"
+        return derTLV(0x17, Data(formatter.string(from: date).utf8))
+    }
+
+    // MARK: - 编码、指纹与 v2 TLS 绑定双向认证
 
     static func base64URLEncode(_ data: Data) -> String {
         data.base64EncodedString()
@@ -74,21 +349,75 @@ enum PhoneShareCrypto {
         String(raw.filter { $0.isASCII && $0.isNumber })
     }
 
-    static func deriveSessionKey(qrKey: Data, pin: String, token: String) -> SymmetricKey {
-        var material = Data("PrismKit-PhoneShare-v1|".utf8)
+    static func userAgentFingerprint(_ raw: String?) -> String {
+        guard let normalized = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalized.isEmpty else {
+            return ""
+        }
+        return String(hexEncode(SHA256.hash(data: Data(normalized.utf8))).prefix(16))
+    }
+
+    static func formatPairingCode(_ code: String) -> String {
+        let digits = normalizePIN(code)
+        guard digits.count == 6 else { return code }
+        return "\(digits.prefix(3)) \(digits.suffix(3))"
+    }
+
+    static func deriveSessionKey(
+        qrKey: Data,
+        pin: String,
+        token: String,
+        certFingerprint: String
+    ) -> SymmetricKey {
+        var material = Data("PrismKit-PhoneShare-v2|".utf8)
         material.append(qrKey)
         material.append(Data("|".utf8))
         material.append(Data(normalizePIN(pin).utf8))
         material.append(Data("|".utf8))
         material.append(Data(token.utf8))
+        material.append(Data("|".utf8))
+        material.append(Data(certFingerprint.lowercased().utf8))
         let digest = SHA256.hash(data: material)
         return SymmetricKey(data: Data(digest))
     }
 
-    static func authProof(sessionKey: SymmetricKey, challenge: String, token: String) -> String {
-        let message = Data("auth|\(challenge)|\(token)".utf8)
+    static func clientAuthProof(
+        sessionKey: SymmetricKey,
+        challenge: String,
+        clientNonce: String,
+        token: String,
+        certFingerprint: String
+    ) -> String {
+        let message = Data("c2s|\(challenge)|\(clientNonce)|\(token)|\(certFingerprint.lowercased())".utf8)
         let mac = HMAC<SHA256>.authenticationCode(for: message, using: sessionKey)
-        return mac.map { String(format: "%02x", $0) }.joined()
+        return hexEncode(mac)
+    }
+
+    static func serverAuthProof(
+        sessionKey: SymmetricKey,
+        challenge: String,
+        clientNonce: String,
+        token: String,
+        certFingerprint: String
+    ) -> String {
+        let message = Data("s2c|\(challenge)|\(clientNonce)|\(token)|\(certFingerprint.lowercased())".utf8)
+        let mac = HMAC<SHA256>.authenticationCode(for: message, using: sessionKey)
+        return hexEncode(mac)
+    }
+
+    static func pairingCode(
+        sessionKey: SymmetricKey,
+        challenge: String,
+        clientNonce: String,
+        certFingerprint: String
+    ) -> String {
+        let message = Data("sas|\(challenge)|\(clientNonce)|\(certFingerprint.lowercased())".utf8)
+        let mac = Array(HMAC<SHA256>.authenticationCode(for: message, using: sessionKey))
+        let value = (UInt32(mac[0] & 0x7F) << 24)
+            | (UInt32(mac[1]) << 16)
+            | (UInt32(mac[2]) << 8)
+            | UInt32(mac[3])
+        return String(format: "%06u", value % 1_000_000)
     }
 
     static func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {
@@ -102,60 +431,9 @@ enum PhoneShareCrypto {
         return diff == 0
     }
 
-    // MARK: - ChaCha20-Poly1305 AEAD 与 AAD
+    // MARK: - 浏览器端精简 JS 双向认证模块（文件与文本走 TLS 原生流式传输）
 
-    static func seal(_ plaintext: Data, key: SymmetricKey, aad: String, nonce: Data? = nil) throws -> Data {
-        let chachaNonce: ChaChaPoly.Nonce
-        if let nonce {
-            chachaNonce = try ChaChaPoly.Nonce(data: nonce)
-        } else {
-            chachaNonce = ChaChaPoly.Nonce()
-        }
-        let sealed = try ChaChaPoly.seal(
-            plaintext,
-            using: key,
-            nonce: chachaNonce,
-            authenticating: Data(aad.utf8)
-        )
-        return sealed.combined
-    }
-
-    static func open(_ combined: Data, key: SymmetricKey, aad: String) throws -> Data {
-        let sealed = try ChaChaPoly.SealedBox(combined: combined)
-        return try ChaChaPoly.open(sealed, using: key, authenticating: Data(aad.utf8))
-    }
-
-    static func aadMeta(token: String, sessionID: String) -> String {
-        "ps1|meta|\(token)|\(sessionID)"
-    }
-
-    static func aadDownloadChunk(token: String, sessionID: String, index: Int, isFinal: Bool) -> String {
-        "ps1|dl|\(token)|\(sessionID)|\(index)|\(isFinal ? 1 : 0)"
-    }
-
-    static func aadItems(token: String, sessionID: String) -> String {
-        "ps1|items|\(token)|\(sessionID)"
-    }
-
-    static func aadItemChunk(token: String, sessionID: String, itemID: String, index: Int, isFinal: Bool) -> String {
-        "ps1|item-dl|\(token)|\(sessionID)|\(itemID)|\(index)|\(isFinal ? 1 : 0)"
-    }
-
-    static func aadUploadText(token: String, sessionID: String) -> String {
-        "ps1|up-text|\(token)|\(sessionID)"
-    }
-
-    static func aadUploadInit(token: String, sessionID: String) -> String {
-        "ps1|up-init|\(token)|\(sessionID)"
-    }
-
-    static func aadUploadChunk(token: String, sessionID: String, uploadID: String, index: Int, isFinal: Bool) -> String {
-        "ps1|up-chunk|\(token)|\(sessionID)|\(uploadID)|\(index)|\(isFinal ? 1 : 0)"
-    }
-
-    // MARK: - 浏览器端纯 JS 密码学实现（不依赖 HTTPS WebCrypto）
-
-    /// 与 Swift 端严格字节对齐的纯 JS 密码学模块，在局域网明文 HTTP 网页下即可完成端到端加密。
+    /// 与 Swift 端严格字节对齐的纯 JS 密钥派生、双向 HMAC 校验与 6 位 SAS 核验码计算。
     static let inlineJS: String = #"""
     function psUtf8Encode(str) {
       if (typeof TextEncoder !== 'undefined') {
@@ -189,33 +467,6 @@ enum PhoneShareCrypto {
       return new Uint8Array(out);
     }
 
-    function psUtf8Decode(u8) {
-      if (typeof TextDecoder !== 'undefined') {
-        return new TextDecoder('utf-8', { fatal: false }).decode(u8);
-      }
-      var out = '';
-      var i = 0;
-      while (i < u8.length) {
-        var b0 = u8[i++];
-        if (b0 < 0x80) {
-          out += String.fromCharCode(b0);
-        } else if ((b0 & 0xe0) === 0xc0 && i < u8.length) {
-          var b1 = u8[i++];
-          out += String.fromCharCode(((b0 & 0x1f) << 6) | (b1 & 0x3f));
-        } else if ((b0 & 0xf0) === 0xe0 && i + 1 < u8.length) {
-          var c1 = u8[i++], c2 = u8[i++];
-          out += String.fromCharCode(((b0 & 0x0f) << 12) | ((c1 & 0x3f) << 6) | (c2 & 0x3f));
-        } else if ((b0 & 0xf8) === 0xf0 && i + 2 < u8.length) {
-          var d1 = u8[i++], d2 = u8[i++], d3 = u8[i++];
-          var cp = (((b0 & 0x07) << 18) | ((d1 & 0x3f) << 12) | ((d2 & 0x3f) << 6) | (d3 & 0x3f)) - 0x10000;
-          out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
-        } else {
-          out += '\ufffd';
-        }
-      }
-      return out;
-    }
-
     function psBase64UrlDecode(str) {
       var clean = String(str || '').replace(/-/g, '+').replace(/_/g, '/').replace(/[^A-Za-z0-9+/=]/g, '');
       while (clean.length % 4 !== 0) clean += '=';
@@ -246,6 +497,37 @@ enum PhoneShareCrypto {
         hex += (h.length === 1 ? '0' + h : h);
       }
       return hex;
+    }
+
+    function psRandomHex16() {
+      var bytes = new Uint8Array(16);
+      if (typeof crypto !== 'undefined' && crypto && crypto.getRandomValues) {
+        crypto.getRandomValues(bytes);
+      } else {
+        var seed = (Date.now() ^ (typeof performance !== 'undefined' ? Math.floor(performance.now() * 1000) : 0)) >>> 0;
+        for (var i = 0; i < bytes.length; i++) {
+          seed = (seed * 1664525 + 1013904223) >>> 0;
+          bytes[i] = ((seed >>> 24) ^ Math.floor(Math.random() * 256)) & 0xff;
+        }
+      }
+      return psHexEncode(bytes);
+    }
+
+    function psConstantTimeEqual(a, b) {
+      var sa = String(a || '');
+      var sb = String(b || '');
+      if (sa.length !== sb.length) return false;
+      var diff = 0;
+      for (var i = 0; i < sa.length; i++) {
+        diff |= sa.charCodeAt(i) ^ sb.charCodeAt(i);
+      }
+      return diff === 0;
+    }
+
+    function psFormatPairingCode(code) {
+      var digits = String(code || '').replace(/\D+/g, '');
+      if (digits.length !== 6) return String(code || '');
+      return digits.slice(0, 3) + ' ' + digits.slice(3, 6);
     }
 
     function psConcat() {
@@ -329,131 +611,40 @@ enum PhoneShareCrypto {
       return psSha256(oPad);
     }
 
-    function psDeriveKey(qrKey, pinStr, tokenStr) {
+    function psDeriveKey(qrKey, pinStr, tokenStr, certFingerprint) {
       var normPin = String(pinStr || '').replace(/\D+/g, '');
-      var prefix = psUtf8Encode('PrismKit-PhoneShare-v1|');
+      var normFp = String(certFingerprint || '').toLowerCase();
+      var prefix = psUtf8Encode('PrismKit-PhoneShare-v2|');
       var bar = psUtf8Encode('|');
-      return psSha256(psConcat(prefix, qrKey, bar, psUtf8Encode(normPin), bar, psUtf8Encode(tokenStr)));
+      return psSha256(psConcat(
+        prefix,
+        qrKey,
+        bar,
+        psUtf8Encode(normPin),
+        bar,
+        psUtf8Encode(tokenStr),
+        bar,
+        psUtf8Encode(normFp)
+      ));
     }
 
-    function psAuthProof(sessionKey, challengeStr, tokenStr) {
-      var msg = psUtf8Encode('auth|' + challengeStr + '|' + tokenStr);
+    function psClientAuthProof(sessionKey, challengeStr, clientNonceStr, tokenStr, certFingerprint) {
+      var msg = psUtf8Encode('c2s|' + challengeStr + '|' + clientNonceStr + '|' + tokenStr + '|' + String(certFingerprint || '').toLowerCase());
       return psHexEncode(psHmacSha256(sessionKey, msg));
     }
 
-    function psChaCha20Block(key, counter, nonce) {
-      var st = new Uint32Array(16);
-      st[0] = 0x61707865; st[1] = 0x3320646e; st[2] = 0x79622d32; st[3] = 0x6b206574;
-      var kdv = new DataView(key.buffer, key.byteOffset, key.byteLength);
-      for (var i = 0; i < 8; i++) st[4 + i] = kdv.getUint32(i * 4, true);
-      st[12] = counter >>> 0;
-      var ndv = new DataView(nonce.buffer, nonce.byteOffset, nonce.byteLength);
-      for (var j = 0; j < 3; j++) st[13 + j] = ndv.getUint32(j * 4, true);
-
-      var w = new Uint32Array(st);
-      function qr(a, b, c, d) {
-        w[a] = (w[a] + w[b]) >>> 0; w[d] ^= w[a]; w[d] = ((w[d] << 16) | (w[d] >>> 16)) >>> 0;
-        w[c] = (w[c] + w[d]) >>> 0; w[b] ^= w[c]; w[b] = ((w[b] << 12) | (w[b] >>> 20)) >>> 0;
-        w[a] = (w[a] + w[b]) >>> 0; w[d] ^= w[a]; w[d] = ((w[d] << 8) | (w[d] >>> 24)) >>> 0;
-        w[c] = (w[c] + w[d]) >>> 0; w[b] ^= w[c]; w[b] = ((w[b] << 7) | (w[b] >>> 25)) >>> 0;
-      }
-      for (var round = 0; round < 10; round++) {
-        qr(0, 4, 8, 12); qr(1, 5, 9, 13); qr(2, 6, 10, 14); qr(3, 7, 11, 15);
-        qr(0, 5, 10, 15); qr(1, 6, 11, 12); qr(2, 7, 8, 13); qr(3, 4, 9, 14);
-      }
-      var out = new Uint8Array(64);
-      var odv = new DataView(out.buffer);
-      for (var x = 0; x < 16; x++) odv.setUint32(x * 4, (w[x] + st[x]) >>> 0, true);
-      return out;
+    function psServerAuthProof(sessionKey, challengeStr, clientNonceStr, tokenStr, certFingerprint) {
+      var msg = psUtf8Encode('s2c|' + challengeStr + '|' + clientNonceStr + '|' + tokenStr + '|' + String(certFingerprint || '').toLowerCase());
+      return psHexEncode(psHmacSha256(sessionKey, msg));
     }
 
-    function psChaCha20Xor(key, startCounter, nonce, input) {
-      var out = new Uint8Array(input.length);
-      var ctr = startCounter >>> 0;
-      for (var off = 0; off < input.length; off += 64) {
-        var blk = psChaCha20Block(key, ctr, nonce);
-        ctr = (ctr + 1) >>> 0;
-        var end = Math.min(64, input.length - off);
-        for (var i = 0; i < end; i++) out[off + i] = input[off + i] ^ blk[i];
-      }
-      return out;
-    }
-
-    function psLeBytesToBigInt(bytes, start, len) {
-      var v = 0n;
-      for (var i = len - 1; i >= 0; i--) {
-        v = (v << 8n) | BigInt(bytes[start + i]);
-      }
-      return v;
-    }
-
-    function psPoly1305(otk32, msg) {
-      var rBytes = new Uint8Array(16);
-      rBytes.set(otk32.subarray(0, 16), 0);
-      rBytes[3] &= 15; rBytes[7] &= 15; rBytes[11] &= 15; rBytes[15] &= 15;
-      rBytes[4] &= 252; rBytes[8] &= 252; rBytes[12] &= 252;
-      var r = psLeBytesToBigInt(rBytes, 0, 16);
-      var s = psLeBytesToBigInt(otk32, 16, 16);
-      var p = (1n << 130n) - 5n;
-      var acc = 0n;
-      for (var off = 0; off < msg.length; off += 16) {
-        var take = Math.min(16, msg.length - off);
-        var n = psLeBytesToBigInt(msg, off, take) | (1n << BigInt(take * 8));
-        acc = ((acc + n) * r) % p;
-      }
-      var res = acc + s;
-      var tag = new Uint8Array(16);
-      for (var i = 0; i < 16; i++) {
-        tag[i] = Number((res >> BigInt(i * 8)) & 0xffn);
-      }
-      return tag;
-    }
-
-    function psBuildPolyData(aad, ct) {
-      var aadPad = (16 - (aad.length % 16)) % 16;
-      var ctPad = (16 - (ct.length % 16)) % 16;
-      var total = aad.length + aadPad + ct.length + ctPad + 16;
-      var buf = new Uint8Array(total);
-      buf.set(aad, 0);
-      buf.set(ct, aad.length + aadPad);
-      var dv = new DataView(buf.buffer);
-      var lenOff = aad.length + aadPad + ct.length + ctPad;
-      dv.setUint32(lenOff, aad.length >>> 0, true);
-      dv.setUint32(lenOff + 4, Math.floor(aad.length / 0x100000000), true);
-      dv.setUint32(lenOff + 8, ct.length >>> 0, true);
-      dv.setUint32(lenOff + 12, Math.floor(ct.length / 0x100000000), true);
-      return buf;
-    }
-
-    function psAeadSeal(key, nonce12, plain, aad) {
-      var otk = psChaCha20Block(key, 0, nonce12).subarray(0, 32);
-      var ct = psChaCha20Xor(key, 1, nonce12, plain);
-      var macData = psBuildPolyData(aad, ct);
-      var tag = psPoly1305(otk, macData);
-      return psConcat(nonce12, ct, tag);
-    }
-
-    function psAeadOpen(key, combined, aad) {
-      if (!combined || combined.length < 28) throw new Error('truncated');
-      var nonce12 = combined.subarray(0, 12);
-      var ct = combined.subarray(12, combined.length - 16);
-      var tag = combined.subarray(combined.length - 16);
-      var otk = psChaCha20Block(key, 0, nonce12).subarray(0, 32);
-      var macData = psBuildPolyData(aad, ct);
-      var expected = psPoly1305(otk, macData);
-      var diff = 0;
-      for (var i = 0; i < 16; i++) diff |= tag[i] ^ expected[i];
-      if (diff !== 0) throw new Error('auth_failed');
-      return psChaCha20Xor(key, 1, nonce12, ct);
-    }
-
-    function psRandomNonce12() {
-      var out = new Uint8Array(12);
-      if (typeof crypto !== 'undefined' && crypto && crypto.getRandomValues) {
-        crypto.getRandomValues(out);
-        return out;
-      }
-      throw new Error('no_csprng');
+    function psPairingCode(sessionKey, challengeStr, clientNonceStr, certFingerprint) {
+      var msg = psUtf8Encode('sas|' + challengeStr + '|' + clientNonceStr + '|' + String(certFingerprint || '').toLowerCase());
+      var mac = psHmacSha256(sessionKey, msg);
+      var value = (((mac[0] & 0x7f) << 24) | (mac[1] << 16) | (mac[2] << 8) | mac[3]) >>> 0;
+      var code = String(value % 1000000);
+      while (code.length < 6) code = '0' + code;
+      return code;
     }
     """#
 }

@@ -10,7 +10,7 @@ import Security
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// 扫码传手机：短文本直接生成离线二维码；其他内容与双向传输按需启动端到端加密（ChaCha20-Poly1305 + URL `#k` 密钥 + 6 位安全码 + 本机确认）的局域网服务。
+/// 扫码传手机：短文本直接生成离线二维码；其他内容与双向传输按需启动内存级自签名 TLS 1.2/1.3 局域网服务（证书指纹绑定 + 双向 HMAC 认证 + 6 位 SAS 核验码 + 本机确认），文件与预览走原生流式传输。
 enum ClipboardPhoneShare {
     static let maxOfflineQRUTF8Bytes = 1200
     static let maxUploadTextBytes = 2 * 1024 * 1024
@@ -21,6 +21,7 @@ enum ClipboardPhoneShare {
     struct ParsedHTTPHeader: Equatable {
         let method: String
         let path: String
+        let httpVersion: String
         let headers: [String: String]
 
         var contentLength: Int64? {
@@ -30,6 +31,28 @@ enum ClipboardPhoneShare {
 
         var expectContinue: Bool {
             headers["expect"]?.lowercased().contains("100-continue") == true
+        }
+
+        var keepAlive: Bool {
+            let tokens = (headers["connection"] ?? "")
+                .lowercased()
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            if tokens.contains("close") {
+                return false
+            }
+            if httpVersion == "HTTP/1.1" {
+                return true
+            }
+            return tokens.contains("keep-alive")
+        }
+
+        var cookies: [String: String] {
+            ClipboardPhoneShare.parseCookies(headers["cookie"])
+        }
+
+        var rangeHeader: String? {
+            headers["range"]
         }
     }
 
@@ -42,6 +65,7 @@ enum ClipboardPhoneShare {
         let method = String(parts[0]).uppercased()
         let rawTarget = String(parts[1])
         let path = rawTarget.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawTarget
+        let httpVersion = parts.count >= 3 ? String(parts[2]).uppercased() : "HTTP/1.0"
 
         var map: [String: String] = [:]
         for rawLine in lines.dropFirst() {
@@ -51,7 +75,74 @@ enum ClipboardPhoneShare {
             let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
             map[key] = val
         }
-        return ParsedHTTPHeader(method: method, path: path, headers: map)
+        return ParsedHTTPHeader(method: method, path: path, httpVersion: httpVersion, headers: map)
+    }
+
+    static func parseCookies(_ headerValue: String?) -> [String: String] {
+        guard let headerValue, !headerValue.isEmpty else { return [:] }
+        var result: [String: String] = [:]
+        for part in headerValue.split(separator: ";") {
+            guard let eq = part.firstIndex(of: "=") else { continue }
+            let key = part[..<eq].trimmingCharacters(in: .whitespaces)
+            let value = part[part.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+            guard !key.isEmpty else { continue }
+            result[key] = value
+        }
+        return result
+    }
+
+    static func parseByteRange(_ raw: String, totalLength: Int64) -> ClosedRange<Int64>? {
+        guard totalLength > 0 else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("bytes=") else { return nil }
+        let spec = String(trimmed.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+        guard !spec.isEmpty, !spec.contains(",") else { return nil }
+        let parts = spec.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        let startStr = parts[0].trimmingCharacters(in: .whitespaces)
+        let endStr = parts[1].trimmingCharacters(in: .whitespaces)
+
+        if startStr.isEmpty {
+            guard !endStr.isEmpty, let suffix = Int64(endStr), suffix > 0 else { return nil }
+            let start = max(0, totalLength - suffix)
+            return start...(totalLength - 1)
+        }
+        guard let start = Int64(startStr), start >= 0, start < totalLength else { return nil }
+        if endStr.isEmpty {
+            return start...(totalLength - 1)
+        }
+        guard let end = Int64(endStr), end >= start else { return nil }
+        return start...min(end, totalLength - 1)
+    }
+
+    static func contentDisposition(inline: Bool, filename: String) -> String {
+        let safe = sanitizeUploadFilename(filename)
+        let type = inline ? "inline" : "attachment"
+        let asciiFallbackScalars: [UnicodeScalar] = safe.unicodeScalars.map { scalar in
+            if scalar.value >= 0x20 && scalar.value <= 0x7E && scalar != "\"" && scalar != "\\" {
+                return scalar
+            }
+            return "_"
+        }
+        var asciiFallback = String(String.UnicodeScalarView(asciiFallbackScalars))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if asciiFallback.isEmpty {
+            asciiFallback = "download.bin"
+        }
+
+        let attrSafe = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$&+-.^_`|~".utf8)
+        let hexDigits = Array("0123456789ABCDEF".utf8)
+        var encoded = ""
+        for byte in safe.utf8 {
+            if attrSafe.contains(byte) {
+                encoded.append(Character(UnicodeScalar(byte)))
+            } else {
+                encoded.append("%")
+                encoded.append(Character(UnicodeScalar(hexDigits[Int(byte >> 4)])))
+                encoded.append(Character(UnicodeScalar(hexDigits[Int(byte & 0x0F)])))
+            }
+        }
+        return "\(type); filename=\"\(asciiFallback)\"; filename*=UTF-8''\(encoded)"
     }
 
     static func normalizePeerIP(_ raw: String) -> String {
@@ -274,12 +365,13 @@ enum PhoneSharePresenter {
     }
 }
 
-// MARK: - 局域网端到端加密 HTTP 服务
+// MARK: - 局域网 TLS 1.2/1.3 双向认证与原生流式互传服务
 
 struct PhoneShareApprovalRequest: Identifiable, Equatable, Sendable {
     let id: String
     let peerIP: String
     let deviceName: String
+    let pairingCode: String
 }
 
 struct PhoneShareApprovedClient: Identifiable, Equatable, Sendable {
@@ -371,10 +463,20 @@ final class PhoneShareHTTPServer {
         let id: String
         let peerIP: String
         let deviceName: String
+        let uaFingerprint: String
+        let pairingCode: String
         var status: Status
     }
 
-    private struct PendingEncryptedUpload {
+    private struct DownloadTicket {
+        let id: String
+        let sessionID: String
+        let peerIP: String
+        let itemID: String
+        var expiresAt: Date
+    }
+
+    private struct PendingUpload {
         let uploadID: String
         let sessionID: String
         let filename: String
@@ -398,21 +500,28 @@ final class PhoneShareHTTPServer {
     let qrKey: Data
     let pin: String
     let requireMacApproval: Bool
+    private let tlsIdentity: PhoneShareTLSIdentity?
+    private let tlsInitError: Error?
     private let sessionKey: SymmetricKey
     private let downloadsDirectory: URL
     private let queue = DispatchQueue(label: "io.github.prismkit.phoneshare.http")
     private var listener: NWListener?
     private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
-    private var pendingChallenges: [String: (peerIP: String, createdAt: Date)] = [:]
-    private var failedPinAttempts = 0
+    private var pendingChallenges: [String: (peerIP: String, clientNonce: String, createdAt: Date)] = [:]
+    private var failedAuthAttempts = 0
     private var sessions: [String: ClientSession] = [:]
     private var sessionOrder: [String] = []
-    private var activeUploads: [String: PendingEncryptedUpload] = [:]
+    private var downloadTickets: [String: DownloadTicket] = [:]
+    private var activeUploads: [String: PendingUpload] = [:]
     private var qrCollapsed = false
     private var stopped = false
 
     var qrKeyFragment: String { PhoneShareCrypto.base64URLEncode(qrKey) }
     var requiresPIN: Bool { !pin.isEmpty }
+    var tlsCertificateDER: Data { tlsIdentity?.certificateDER ?? Data() }
+    var certFingerprintSHA256: String { tlsIdentity?.fingerprintSHA256 ?? "" }
+    var certShortFingerprint: String { tlsIdentity?.shortFingerprint ?? "" }
+    var certFormattedFingerprint: String { tlsIdentity?.formattedShortFingerprint ?? "" }
 
     var onReceivedText: ((String) -> Void)?
     var onReceivedFile: ((URL, String, Int64, Bool) -> Void)?
@@ -429,6 +538,8 @@ final class PhoneShareHTTPServer {
         qrKey: Data = PhoneShareCrypto.makeQRKey(),
         pin: String = PhoneShareCrypto.makePIN(),
         requireMacApproval: Bool = true,
+        lanIPs: [String] = [],
+        tlsIdentity: PhoneShareTLSIdentity? = nil,
         downloadsDirectory: URL? = nil
     ) {
         self.initialPayload = payload
@@ -436,7 +547,24 @@ final class PhoneShareHTTPServer {
         self.qrKey = qrKey
         self.pin = PhoneShareCrypto.normalizePIN(pin)
         self.requireMacApproval = requireMacApproval
-        self.sessionKey = PhoneShareCrypto.deriveSessionKey(qrKey: qrKey, pin: self.pin, token: token)
+        if let tlsIdentity {
+            self.tlsIdentity = tlsIdentity
+            self.tlsInitError = nil
+        } else {
+            do {
+                self.tlsIdentity = try PhoneShareCrypto.makeTLSIdentity(lanIPs: lanIPs)
+                self.tlsInitError = nil
+            } catch {
+                self.tlsIdentity = nil
+                self.tlsInitError = error
+            }
+        }
+        self.sessionKey = PhoneShareCrypto.deriveSessionKey(
+            qrKey: qrKey,
+            pin: self.pin,
+            token: token,
+            certFingerprint: self.tlsIdentity?.fingerprintSHA256 ?? ""
+        )
         self.downloadsDirectory = downloadsDirectory
             ?? FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -477,10 +605,6 @@ final class PhoneShareHTTPServer {
         return OutgoingEntry(item: item, payload: payload)
     }
 
-    private var currentLegacyPayload: PhoneSharePayload {
-        outgoingEntries.first?.payload ?? .receiveOnly
-    }
-
     func addPayload(_ payload: PhoneSharePayload, isTemporaryArchive: Bool = false) {
         if case .receiveOnly = payload { return }
         queue.async { [weak self] in
@@ -503,6 +627,7 @@ final class PhoneShareHTTPServer {
             guard let self, !self.stopped else { return }
             guard let idx = self.outgoingEntries.firstIndex(where: { $0.item.id == id }) else { return }
             let removed = self.outgoingEntries.remove(at: idx)
+            self.downloadTickets = self.downloadTickets.filter { $0.value.itemID != id }
             if removed.item.isTemporaryArchive, case .file(let url, _, _, _) = removed.payload {
                 try? FileManager.default.removeItem(at: url)
             }
@@ -515,6 +640,7 @@ final class PhoneShareHTTPServer {
     func clearOutgoingItems() {
         queue.async { [weak self] in
             guard let self, !self.stopped else { return }
+            self.downloadTickets.removeAll()
             for entry in self.outgoingEntries where entry.item.isTemporaryArchive {
                 if case .file(let url, _, _, _) = entry.payload {
                     try? FileManager.default.removeItem(at: url)
@@ -536,8 +662,20 @@ final class PhoneShareHTTPServer {
     func start(onReady: @escaping (Result<UInt16, Error>) -> Void) {
         queue.async { [weak self] in
             guard let self, !self.stopped else { return }
+            guard let tlsIdentity = self.tlsIdentity,
+                  let secIdentity = sec_identity_create(tlsIdentity.identity) else {
+                let err = self.tlsInitError ?? PhoneShareTLSError.identityCreationFailed
+                DispatchQueue.main.async { onReady(.failure(err)) }
+                return
+            }
             do {
-                let params = NWParameters.tcp
+                let tlsOptions = NWProtocolTLS.Options()
+                let secOpts = tlsOptions.securityProtocolOptions
+                sec_protocol_options_set_local_identity(secOpts, secIdentity)
+                sec_protocol_options_set_min_tls_protocol_version(secOpts, .TLSv12)
+                sec_protocol_options_add_tls_application_protocol(secOpts, "http/1.1")
+
+                let params = NWParameters(tls: tlsOptions)
                 params.allowLocalEndpointReuse = true
                 let listener = try NWListener(using: params, on: .any)
                 self.listener = listener
@@ -585,6 +723,7 @@ final class PhoneShareHTTPServer {
             session.status = .rejected
             self.sessions[sessionID] = session
             self.cleanupUploads(for: sessionID)
+            self.downloadTickets = self.downloadTickets.filter { $0.value.sessionID != sessionID }
             self.notifyClientsChanged()
         }
     }
@@ -606,6 +745,7 @@ final class PhoneShareHTTPServer {
             session.status = .rejected
             self.sessions[sessionID] = session
             self.cleanupUploads(for: sessionID)
+            self.downloadTickets = self.downloadTickets.filter { $0.value.sessionID != sessionID }
             self.notifyClientsChanged()
         }
     }
@@ -628,6 +768,7 @@ final class PhoneShareHTTPServer {
             try? FileManager.default.removeItem(at: upload.tempURL)
         }
         activeUploads.removeAll()
+        downloadTickets.removeAll()
         for entry in outgoingEntries where entry.item.isTemporaryArchive {
             if case .file(let url, _, _, _) = entry.payload {
                 try? FileManager.default.removeItem(at: url)
@@ -692,6 +833,16 @@ final class PhoneShareHTTPServer {
     }
 
     private func readRequest(from connection: NWConnection, buffer: Data) {
+        if let headerEnd = buffer.range(of: Data("\r\n\r\n".utf8)) {
+            let headerData = Data(buffer[..<headerEnd.upperBound])
+            let leftover = Data(buffer[headerEnd.upperBound...])
+            handleHTTPRequest(headerData: headerData, leftover: leftover, on: connection)
+            return
+        }
+        if buffer.count > 16_384 {
+            sendSimpleError(400, reason: "Bad Request", on: connection)
+            return
+        }
         connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, isComplete, error in
             guard let self, !self.stopped else {
                 connection.cancel()
@@ -716,10 +867,22 @@ final class PhoneShareHTTPServer {
                 return
             }
             if isComplete {
-                self.sendSimpleError(400, reason: "Bad Request", on: connection)
+                if accumulated.isEmpty {
+                    self.finish(connection)
+                } else {
+                    self.sendSimpleError(400, reason: "Bad Request", on: connection)
+                }
                 return
             }
             self.readRequest(from: connection, buffer: accumulated)
+        }
+    }
+
+    private func afterResponse(keepAlive: Bool, leftover: Data, on connection: NWConnection) {
+        if keepAlive && !stopped {
+            readRequest(from: connection, buffer: leftover)
+        } else {
+            finish(connection)
         }
     }
 
@@ -732,6 +895,7 @@ final class PhoneShareHTTPServer {
         let path = parsed.path
         let basePath = "/\(token)"
         let peerIP = Self.peerIP(of: connection)
+        let keepAlive = parsed.keepAlive
 
         if method == "GET" || method == "HEAD" {
             let isHead = method == "HEAD"
@@ -746,80 +910,71 @@ final class PhoneShareHTTPServer {
                     contentType: "text/html; charset=utf-8",
                     contentDisposition: nil,
                     headOnly: isHead,
+                    keepAlive: keepAlive,
+                    leftover: leftover,
                     on: connection
                 )
                 return
             }
             if path == "\(basePath)/auth-status" {
-                guard let session = matchingSession(headers: parsed.headers, peerIP: peerIP) else {
+                guard let session = matchingSession(headers: parsed.headers, cookies: parsed.cookies, peerIP: peerIP) else {
                     sendSimpleError(403, reason: "Forbidden", on: connection)
                     return
                 }
                 notifyActivity()
                 switch session.status {
                 case .pending:
-                    sendJSON(["status": "pending"], on: connection)
+                    sendJSON(["status": "pending"], keepAlive: keepAlive, leftover: leftover, on: connection)
                 case .approved:
-                    sendJSON(["status": "approved"], on: connection)
+                    sendJSON(["status": "approved"], keepAlive: keepAlive, leftover: leftover, on: connection)
                 case .rejected:
                     sendJSON(["status": "rejected"], statusCode: 403, reason: "Forbidden", on: connection)
                 }
                 return
             }
             if path == "\(basePath)/items" {
-                guard let session = approvedSession(headers: parsed.headers, peerIP: peerIP) else {
+                guard approvedSession(headers: parsed.headers, cookies: parsed.cookies, peerIP: peerIP) != nil else {
                     sendSimpleError(403, reason: "Forbidden", on: connection)
                     return
                 }
                 notifyActivity()
-                serveEncryptedItems(sessionID: session.id, headOnly: isHead, on: connection)
+                serveItemsJSON(headOnly: isHead, keepAlive: keepAlive, leftover: leftover, on: connection)
                 return
             }
-            let itemChunkPrefix = "\(basePath)/item/"
-            if path.hasPrefix(itemChunkPrefix) {
-                guard let session = approvedSession(headers: parsed.headers, peerIP: peerIP) else {
-                    sendSimpleError(403, reason: "Forbidden", on: connection)
+            let downloadPrefix = "\(basePath)/download/"
+            if path.hasPrefix(downloadPrefix) {
+                let ticketID = String(path.dropFirst(downloadPrefix.count))
+                guard !ticketID.isEmpty, !ticketID.contains("/") else {
+                    sendSimpleError(404, reason: "Not Found", on: connection)
                     return
                 }
-                let rest = String(path.dropFirst(itemChunkPrefix.count))
-                let parts = rest.split(separator: "/", omittingEmptySubsequences: false)
-                guard parts.count == 3, parts[1] == "chunk",
-                      let chunkIndex = Int(parts[2]), chunkIndex >= 0 else {
-                    sendSimpleError(400, reason: "Bad Request", on: connection)
-                    return
-                }
-                notifyActivity()
-                serveEncryptedItemChunk(
-                    itemID: String(parts[0]),
-                    index: chunkIndex,
-                    sessionID: session.id,
+                serveTicketedItem(
+                    ticketID: ticketID,
+                    inline: false,
+                    parsed: parsed,
+                    peerIP: peerIP,
                     headOnly: isHead,
+                    leftover: leftover,
                     on: connection
                 )
                 return
             }
-            if path == "\(basePath)/meta" {
-                guard let session = approvedSession(headers: parsed.headers, peerIP: peerIP) else {
-                    sendSimpleError(403, reason: "Forbidden", on: connection)
+            let previewPrefix = "\(basePath)/preview/"
+            if path.hasPrefix(previewPrefix) {
+                let ticketID = String(path.dropFirst(previewPrefix.count))
+                guard !ticketID.isEmpty, !ticketID.contains("/") else {
+                    sendSimpleError(404, reason: "Not Found", on: connection)
                     return
                 }
-                notifyActivity()
-                serveEncryptedMeta(sessionID: session.id, headOnly: isHead, on: connection)
-                return
-            }
-            let chunkPrefix = "\(basePath)/chunk/"
-            if path.hasPrefix(chunkPrefix) {
-                guard let session = approvedSession(headers: parsed.headers, peerIP: peerIP) else {
-                    sendSimpleError(403, reason: "Forbidden", on: connection)
-                    return
-                }
-                let idxText = String(path.dropFirst(chunkPrefix.count))
-                guard !idxText.isEmpty, let chunkIndex = Int(idxText), chunkIndex >= 0 else {
-                    sendSimpleError(400, reason: "Bad Request", on: connection)
-                    return
-                }
-                notifyActivity()
-                serveEncryptedChunk(index: chunkIndex, sessionID: session.id, headOnly: isHead, on: connection)
+                serveTicketedItem(
+                    ticketID: ticketID,
+                    inline: true,
+                    parsed: parsed,
+                    peerIP: peerIP,
+                    headOnly: isHead,
+                    leftover: leftover,
+                    on: connection
+                )
                 return
             }
             sendSimpleError(404, reason: "Not Found", on: connection)
@@ -828,14 +983,29 @@ final class PhoneShareHTTPServer {
 
         if method == "POST" {
             if path == "\(basePath)/challenge" {
-                handleChallenge(peerIP: peerIP, on: connection)
-                return
-            }
-            guard let contentLength = parsed.contentLength, contentLength >= 0 else {
-                sendSimpleError(411, reason: "Length Required", on: connection)
+                guard let contentLength = parsed.contentLength, contentLength >= 2 else {
+                    sendSimpleError(411, reason: "Length Required", on: connection)
+                    return
+                }
+                guard contentLength <= 1024 else {
+                    sendSimpleError(413, reason: "Payload Too Large", on: connection)
+                    return
+                }
+                receiveFixedBody(
+                    expectedLength: Int(contentLength),
+                    initialBuffer: leftover,
+                    expectContinue: parsed.expectContinue,
+                    on: connection
+                ) { [weak self] body, remaining in
+                    self?.handleChallenge(body: body, peerIP: peerIP, keepAlive: keepAlive, leftover: remaining, on: connection)
+                }
                 return
             }
             if path == "\(basePath)/auth" {
+                guard let contentLength = parsed.contentLength, contentLength >= 0 else {
+                    sendSimpleError(411, reason: "Length Required", on: connection)
+                    return
+                }
                 guard contentLength <= 4096 else {
                     sendSimpleError(413, reason: "Payload Too Large", on: connection)
                     return
@@ -845,20 +1015,53 @@ final class PhoneShareHTTPServer {
                     initialBuffer: leftover,
                     expectContinue: parsed.expectContinue,
                     on: connection
-                ) { [weak self] body in
-                    self?.handleAuth(body: body, headers: parsed.headers, peerIP: peerIP, on: connection)
+                ) { [weak self] body, remaining in
+                    self?.handleAuth(body: body, headers: parsed.headers, peerIP: peerIP, keepAlive: keepAlive, leftover: remaining, on: connection)
                 }
                 return
             }
 
-            guard let session = approvedSession(headers: parsed.headers, peerIP: peerIP) else {
+            guard let session = approvedSession(headers: parsed.headers, cookies: parsed.cookies, peerIP: peerIP) else {
                 sendSimpleError(403, reason: "Forbidden", on: connection)
                 return
             }
 
+            let itemPrefix = "\(basePath)/item/"
+            if path.hasPrefix(itemPrefix) {
+                let rest = String(path.dropFirst(itemPrefix.count))
+                let parts = rest.split(separator: "/", omittingEmptySubsequences: false)
+                guard parts.count == 2, parts[1] == "ticket", !parts[0].isEmpty else {
+                    sendSimpleError(404, reason: "Not Found", on: connection)
+                    return
+                }
+                let itemID = String(parts[0])
+                let contentLength = parsed.contentLength ?? 0
+                guard contentLength >= 0, contentLength <= 1024 else {
+                    sendSimpleError(413, reason: "Payload Too Large", on: connection)
+                    return
+                }
+                if contentLength == 0 {
+                    handleIssueTicket(itemID: itemID, session: session, keepAlive: keepAlive, leftover: leftover, on: connection)
+                } else {
+                    receiveFixedBody(
+                        expectedLength: Int(contentLength),
+                        initialBuffer: leftover,
+                        expectContinue: parsed.expectContinue,
+                        on: connection
+                    ) { [weak self] _, remaining in
+                        self?.handleIssueTicket(itemID: itemID, session: session, keepAlive: keepAlive, leftover: remaining, on: connection)
+                    }
+                }
+                return
+            }
+
+            guard let contentLength = parsed.contentLength, contentLength >= 0 else {
+                sendSimpleError(411, reason: "Length Required", on: connection)
+                return
+            }
+
             if path == "\(basePath)/upload-text" {
-                let maxEnvelope = Int64(ClipboardPhoneShare.maxUploadTextBytes + 28)
-                guard contentLength >= 28, contentLength <= maxEnvelope else {
+                guard contentLength <= Int64(ClipboardPhoneShare.maxUploadTextBytes) else {
                     sendSimpleError(413, reason: "Payload Too Large", on: connection)
                     return
                 }
@@ -867,14 +1070,14 @@ final class PhoneShareHTTPServer {
                     initialBuffer: leftover,
                     expectContinue: parsed.expectContinue,
                     on: connection
-                ) { [weak self] body in
-                    self?.handleEncryptedTextUpload(body, sessionID: session.id, on: connection)
+                ) { [weak self] body, remaining in
+                    self?.handleTextUpload(body, keepAlive: keepAlive, leftover: remaining, on: connection)
                 }
                 return
             }
 
             if path == "\(basePath)/upload-file/init" {
-                guard contentLength >= 28, contentLength <= 16_384 else {
+                guard contentLength >= 2, contentLength <= 16_384 else {
                     sendSimpleError(413, reason: "Payload Too Large", on: connection)
                     return
                 }
@@ -883,8 +1086,8 @@ final class PhoneShareHTTPServer {
                     initialBuffer: leftover,
                     expectContinue: parsed.expectContinue,
                     on: connection
-                ) { [weak self] body in
-                    self?.handleEncryptedFileInit(body, sessionID: session.id, on: connection)
+                ) { [weak self] body, remaining in
+                    self?.handleFileInit(body, sessionID: session.id, keepAlive: keepAlive, leftover: remaining, on: connection)
                 }
                 return
             }
@@ -899,26 +1102,21 @@ final class PhoneShareHTTPServer {
                 }
                 let finalFlagRaw = (parsed.headers["x-chunk-final"] ?? "0").lowercased()
                 let isFinal = finalFlagRaw == "1" || finalFlagRaw == "true"
-                let maxEnvelope = Int64(PhoneShareCrypto.chunkSize + 28)
-                guard contentLength >= 28, contentLength <= maxEnvelope else {
+                guard contentLength <= Int64(PhoneShareCrypto.uploadChunkSize) else {
                     sendSimpleError(413, reason: "Payload Too Large", on: connection)
                     return
                 }
-                receiveFixedBody(
-                    expectedLength: Int(contentLength),
+                handleFileChunkStream(
+                    expectedLength: contentLength,
                     initialBuffer: leftover,
                     expectContinue: parsed.expectContinue,
+                    sessionID: session.id,
+                    uploadID: uploadID,
+                    chunkIndex: chunkIndex,
+                    isFinal: isFinal,
+                    keepAlive: keepAlive,
                     on: connection
-                ) { [weak self] body in
-                    self?.handleEncryptedFileChunk(
-                        body,
-                        sessionID: session.id,
-                        uploadID: uploadID,
-                        chunkIndex: chunkIndex,
-                        isFinal: isFinal,
-                        on: connection
-                    )
-                }
+                )
                 return
             }
 
@@ -929,68 +1127,128 @@ final class PhoneShareHTTPServer {
         sendSimpleError(405, reason: "Method Not Allowed", on: connection)
     }
 
-    private func matchingSession(headers: [String: String], peerIP: String) -> ClientSession? {
+    private func matchingSession(
+        headers: [String: String],
+        cookies: [String: String],
+        peerIP: String
+    ) -> ClientSession? {
         guard let sessionID = headers["x-session"],
               let session = sessions[sessionID],
               session.peerIP == peerIP else {
             return nil
         }
+        if let cookieSID = cookies["ps_sid"],
+           !PhoneShareCrypto.constantTimeEquals(cookieSID, session.id) {
+            return nil
+        }
+        let reqUAFP = PhoneShareCrypto.userAgentFingerprint(headers["user-agent"])
+        if !session.uaFingerprint.isEmpty && !reqUAFP.isEmpty && session.uaFingerprint != reqUAFP {
+            return nil
+        }
         return session
     }
 
-    private func approvedSession(headers: [String: String], peerIP: String) -> ClientSession? {
-        guard let session = matchingSession(headers: headers, peerIP: peerIP),
+    private func approvedSession(
+        headers: [String: String],
+        cookies: [String: String],
+        peerIP: String
+    ) -> ClientSession? {
+        guard let session = matchingSession(headers: headers, cookies: cookies, peerIP: peerIP),
               session.status == .approved else {
             return nil
         }
         return session
     }
 
-    private func handleChallenge(peerIP: String, on connection: NWConnection) {
-        if failedPinAttempts >= PhoneShareCrypto.maxFailedPinAttempts {
+    private func handleChallenge(
+        body: Data,
+        peerIP: String,
+        keepAlive: Bool,
+        leftover: Data,
+        on connection: NWConnection
+    ) {
+        if failedAuthAttempts >= PhoneShareCrypto.maxFailedAuthAttempts {
             sendJSON(["error": "locked", "remaining": 0], statusCode: 429, reason: "Too Many Requests", on: connection)
             return
         }
+        guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let rawNonce = obj["clientNonce"] as? String else {
+            sendJSON(["error": "invalid_nonce"], statusCode: 400, reason: "Bad Request", on: connection)
+            return
+        }
+        let clientNonce = rawNonce.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard (16...64).contains(clientNonce.count), clientNonce.allSatisfy(\.isHexDigit) else {
+            sendJSON(["error": "invalid_nonce"], statusCode: 400, reason: "Bad Request", on: connection)
+            return
+        }
+
         let now = Date()
-        pendingChallenges = pendingChallenges.filter { now.timeIntervalSince($0.value.createdAt) <= 60 }
-        if pendingChallenges.count >= 32, let oldest = pendingChallenges.min(by: { $0.value.createdAt < $1.value.createdAt })?.key {
+        pendingChallenges = pendingChallenges.filter { now.timeIntervalSince($0.value.createdAt) <= PhoneShareCrypto.challengeTTL }
+        if pendingChallenges.count >= 32,
+           let oldest = pendingChallenges.min(by: { $0.value.createdAt < $1.value.createdAt })?.key {
             pendingChallenges.removeValue(forKey: oldest)
         }
         let challenge = PhoneShareCrypto.makeChallenge()
-        pendingChallenges[challenge] = (peerIP: peerIP, createdAt: now)
+        pendingChallenges[challenge] = (peerIP: peerIP, clientNonce: clientNonce, createdAt: now)
         notifyActivity()
-        sendJSON(["challenge": challenge, "requirePin": requiresPIN], on: connection)
+        sendJSON(
+            [
+                "challenge": challenge,
+                "certFingerprint": certFingerprintSHA256,
+                "requirePin": requiresPIN,
+                "requireApproval": requireMacApproval,
+            ],
+            keepAlive: keepAlive,
+            leftover: leftover,
+            on: connection
+        )
     }
 
-    private func handleAuth(body: Data, headers: [String: String], peerIP: String, on connection: NWConnection) {
-        if failedPinAttempts >= PhoneShareCrypto.maxFailedPinAttempts {
+    private func handleAuth(
+        body: Data,
+        headers: [String: String],
+        peerIP: String,
+        keepAlive: Bool,
+        leftover: Data,
+        on connection: NWConnection
+    ) {
+        if failedAuthAttempts >= PhoneShareCrypto.maxFailedAuthAttempts {
             sendJSON(["error": "locked", "remaining": 0], statusCode: 429, reason: "Too Many Requests", on: connection)
             return
         }
         guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
               let challenge = obj["challenge"] as? String,
+              let rawNonce = obj["clientNonce"] as? String,
               let proof = obj["proof"] as? String,
               let challengeEntry = pendingChallenges.removeValue(forKey: challenge),
               challengeEntry.peerIP == peerIP,
-              Date().timeIntervalSince(challengeEntry.createdAt) <= 60 else {
+              Date().timeIntervalSince(challengeEntry.createdAt) <= PhoneShareCrypto.challengeTTL else {
+            sendJSON(["error": "invalid_challenge"], statusCode: 403, reason: "Forbidden", on: connection)
+            return
+        }
+        let clientNonce = rawNonce.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard PhoneShareCrypto.constantTimeEquals(challengeEntry.clientNonce, clientNonce) else {
             sendJSON(["error": "invalid_challenge"], statusCode: 403, reason: "Forbidden", on: connection)
             return
         }
 
-        let expected = PhoneShareCrypto.authProof(sessionKey: sessionKey, challenge: challenge, token: token)
-        guard PhoneShareCrypto.constantTimeEquals(proof.lowercased(), expected) else {
-            if !requiresPIN {
-                sendJSON(["error": "invalid_key"], statusCode: 403, reason: "Forbidden", on: connection)
-                return
-            }
-            failedPinAttempts += 1
-            let remaining = max(0, PhoneShareCrypto.maxFailedPinAttempts - failedPinAttempts)
+        let expectedClient = PhoneShareCrypto.clientAuthProof(
+            sessionKey: sessionKey,
+            challenge: challenge,
+            clientNonce: clientNonce,
+            token: token,
+            certFingerprint: certFingerprintSHA256
+        )
+        guard PhoneShareCrypto.constantTimeEquals(proof.lowercased(), expectedClient) else {
+            failedAuthAttempts += 1
+            let remaining = max(0, PhoneShareCrypto.maxFailedAuthAttempts - failedAuthAttempts)
             if remaining == 0 {
                 let lockCB = onPinLocked
                 DispatchQueue.main.async { lockCB?() }
                 sendJSON(["error": "locked", "remaining": 0], statusCode: 429, reason: "Too Many Requests", on: connection)
             } else {
-                sendJSON(["error": "invalid_pin", "remaining": remaining], statusCode: 403, reason: "Forbidden", on: connection)
+                let errCode = requiresPIN ? "invalid_pin" : "invalid_key"
+                sendJSON(["error": errCode, "remaining": remaining], statusCode: 403, reason: "Forbidden", on: connection)
             }
             return
         }
@@ -1005,30 +1263,66 @@ final class PhoneShareHTTPServer {
             return
         }
 
-        failedPinAttempts = 0
+        failedAuthAttempts = 0
         notifyActivity()
+        let serverProof = PhoneShareCrypto.serverAuthProof(
+            sessionKey: sessionKey,
+            challenge: challenge,
+            clientNonce: clientNonce,
+            token: token,
+            certFingerprint: certFingerprintSHA256
+        )
+        let pairingCode = PhoneShareCrypto.pairingCode(
+            sessionKey: sessionKey,
+            challenge: challenge,
+            clientNonce: clientNonce,
+            certFingerprint: certFingerprintSHA256
+        )
         let sessionID = PhoneShareCrypto.makeSessionID()
         let deviceName = Self.extractDeviceName(
             explicit: obj["device"] as? String,
             userAgent: headers["user-agent"]
         )
+        let uaFingerprint = PhoneShareCrypto.userAgentFingerprint(headers["user-agent"])
         let status: ClientSession.Status = requireMacApproval ? .pending : .approved
         sessions[sessionID] = ClientSession(
             id: sessionID,
             peerIP: peerIP,
             deviceName: deviceName,
+            uaFingerprint: uaFingerprint,
+            pairingCode: pairingCode,
             status: status
         )
         sessionOrder.append(sessionID)
         notifyClientsChanged()
 
+        let cookieHeader = ["Set-Cookie": "ps_sid=\(sessionID); Path=/\(token); Secure; HttpOnly; SameSite=Strict"]
         if requireMacApproval {
-            let req = PhoneShareApprovalRequest(id: sessionID, peerIP: peerIP, deviceName: deviceName)
+            let req = PhoneShareApprovalRequest(
+                id: sessionID,
+                peerIP: peerIP,
+                deviceName: deviceName,
+                pairingCode: pairingCode
+            )
             let cb = onApprovalRequested
             DispatchQueue.main.async { cb?(req) }
-            sendJSON(["status": "pending", "sessionId": sessionID], statusCode: 202, reason: "Accepted", on: connection)
+            sendJSON(
+                ["status": "pending", "sessionId": sessionID, "serverProof": serverProof],
+                statusCode: 202,
+                reason: "Accepted",
+                extraHeaders: cookieHeader,
+                keepAlive: keepAlive,
+                leftover: leftover,
+                on: connection
+            )
         } else {
-            sendJSON(["status": "approved", "sessionId": sessionID], on: connection)
+            sendJSON(
+                ["status": "approved", "sessionId": sessionID, "serverProof": serverProof],
+                extraHeaders: cookieHeader,
+                keepAlive: keepAlive,
+                leftover: leftover,
+                on: connection
+            )
         }
     }
 
@@ -1054,9 +1348,18 @@ final class PhoneShareHTTPServer {
             guard let session = sessions[id] else { continue }
             switch session.status {
             case .pending:
-                pending.append(PhoneShareApprovalRequest(id: session.id, peerIP: session.peerIP, deviceName: session.deviceName))
+                pending.append(PhoneShareApprovalRequest(
+                    id: session.id,
+                    peerIP: session.peerIP,
+                    deviceName: session.deviceName,
+                    pairingCode: session.pairingCode
+                ))
             case .approved:
-                approved.append(PhoneShareApprovedClient(id: session.id, peerIP: session.peerIP, deviceName: session.deviceName))
+                approved.append(PhoneShareApprovedClient(
+                    id: session.id,
+                    peerIP: session.peerIP,
+                    deviceName: session.deviceName
+                ))
             case .rejected:
                 break
             }
@@ -1075,7 +1378,7 @@ final class PhoneShareHTTPServer {
         initialBuffer: Data,
         expectContinue: Bool,
         on connection: NWConnection,
-        onComplete: @escaping (Data) -> Void
+        onComplete: @escaping (Data, Data) -> Void
     ) {
         let startReading: () -> Void = { [weak self] in
             self?.accumulateBody(expectedLength: expectedLength, current: initialBuffer, on: connection, onComplete: onComplete)
@@ -1091,17 +1394,19 @@ final class PhoneShareHTTPServer {
         expectedLength: Int,
         current: Data,
         on connection: NWConnection,
-        onComplete: @escaping (Data) -> Void
+        onComplete: @escaping (Data, Data) -> Void
     ) {
-        var buffer = current
-        if buffer.count > expectedLength {
-            buffer = Data(buffer.prefix(expectedLength))
-        }
-        if buffer.count >= expectedLength {
-            onComplete(buffer)
+        if current.count >= expectedLength {
+            let body = Data(current.prefix(expectedLength))
+            let remaining = Data(current.dropFirst(expectedLength))
+            onComplete(body, remaining)
             return
         }
-        connection.receive(minimumIncompleteLength: 1, maximumLength: min(65_536, expectedLength - buffer.count)) { [weak self] data, _, isComplete, error in
+        var buffer = current
+        connection.receive(
+            minimumIncompleteLength: 1,
+            maximumLength: min(65_536, expectedLength - buffer.count)
+        ) { [weak self] data, _, isComplete, error in
             guard let self, !self.stopped else {
                 connection.cancel()
                 return
@@ -1111,11 +1416,12 @@ final class PhoneShareHTTPServer {
                 return
             }
             if let data, !data.isEmpty {
-                let remaining = expectedLength - buffer.count
-                buffer.append(contentsOf: data.prefix(remaining))
+                buffer.append(data)
             }
             if buffer.count >= expectedLength {
-                onComplete(buffer)
+                let body = Data(buffer.prefix(expectedLength))
+                let remaining = Data(buffer.dropFirst(expectedLength))
+                onComplete(body, remaining)
                 return
             }
             if isComplete {
@@ -1137,44 +1443,11 @@ final class PhoneShareHTTPServer {
         })
     }
 
-    // MARK: - 加密下行与上行处理
+    // MARK: - TLS 原生流式下行与上行处理
 
-    private func readPlainChunk(of payload: PhoneSharePayload, index: Int) -> (data: Data, isFinal: Bool)? {
-        let chunkSize = PhoneShareCrypto.chunkSize
-        let totalBytes = payload.byteCount
-        guard payload.kindString != "receiveOnly" else { return nil }
-        let chunkCount = max(1, Int((totalBytes + Int64(chunkSize) - 1) / Int64(chunkSize)))
-        guard index >= 0, index < chunkCount else { return nil }
-        let startOffset = Int64(index) * Int64(chunkSize)
-        let readCount = Int(min(Int64(chunkSize), max(0, totalBytes - startOffset)))
-
-        let plainChunk: Data
-        switch payload {
-        case .receiveOnly:
-            return nil
-        case .text(let string):
-            let full = Data(string.utf8)
-            plainChunk = Data(full[Int(startOffset)..<Int(startOffset) + readCount])
-        case .data(let data, _, _):
-            plainChunk = Data(data[Int(startOffset)..<Int(startOffset) + readCount])
-        case .file(let url, _, _, _):
-            guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-            defer { try? handle.close() }
-            do {
-                try handle.seek(toOffset: UInt64(startOffset))
-                plainChunk = (readCount > 0 ? try handle.read(upToCount: readCount) : Data()) ?? Data()
-            } catch {
-                return nil
-            }
-        }
-        return (plainChunk, index == chunkCount - 1)
-    }
-
-    private func serveEncryptedItems(sessionID: String, headOnly: Bool, on connection: NWConnection) {
-        let chunkSize = PhoneShareCrypto.chunkSize
+    private func serveItemsJSON(headOnly: Bool, keepAlive: Bool, leftover: Data, on connection: NWConnection) {
         let serializedItems: [[String: Any]] = outgoingEntries.map { entry in
             let item = entry.item
-            let chunkCount = max(1, Int((item.byteCount + Int64(chunkSize) - 1) / Int64(chunkSize)))
             var obj: [String: Any] = [
                 "id": item.id,
                 "kind": item.kind,
@@ -1182,8 +1455,6 @@ final class PhoneShareHTTPServer {
                 "filename": item.filename,
                 "mimeType": item.mimeType,
                 "byteCount": item.byteCount,
-                "chunkSize": chunkSize,
-                "chunkCount": chunkCount,
             ]
             if let inlineText = item.inlineText {
                 obj["inlineText"] = inlineText
@@ -1194,100 +1465,298 @@ final class PhoneShareHTTPServer {
             "revision": itemsRevision,
             "items": serializedItems,
         ]
-        guard let jsonData = try? JSONSerialization.data(withJSONObject: body),
-              let sealed = try? PhoneShareCrypto.seal(
-                jsonData,
-                key: sessionKey,
-                aad: PhoneShareCrypto.aadItems(token: token, sessionID: sessionID)
-              ) else {
-            sendSimpleError(500, reason: "Encrypt Failed", on: connection)
+        guard let jsonData = try? JSONSerialization.data(withJSONObject: body) else {
+            sendSimpleError(500, reason: "Encode Failed", on: connection)
             return
         }
-        sendBytes(sealed, contentType: "application/octet-stream", contentDisposition: nil, headOnly: headOnly, on: connection)
+        sendBytes(
+            jsonData,
+            contentType: "application/json; charset=utf-8",
+            contentDisposition: nil,
+            headOnly: headOnly,
+            keepAlive: keepAlive,
+            leftover: leftover,
+            on: connection
+        )
     }
 
-    private func serveEncryptedItemChunk(
+    private func handleIssueTicket(
         itemID: String,
-        index: Int,
-        sessionID: String,
-        headOnly: Bool,
+        session: ClientSession,
+        keepAlive: Bool,
+        leftover: Data,
         on connection: NWConnection
     ) {
-        guard let entry = outgoingEntries.first(where: { $0.item.id == itemID }),
-              let chunk = readPlainChunk(of: entry.payload, index: index) else {
+        guard outgoingEntries.contains(where: { $0.item.id == itemID }) else {
             sendSimpleError(404, reason: "Not Found", on: connection)
             return
         }
-        guard let sealed = try? PhoneShareCrypto.seal(
-            chunk.data,
-            key: sessionKey,
-            aad: PhoneShareCrypto.aadItemChunk(
-                token: token,
-                sessionID: sessionID,
-                itemID: itemID,
-                index: index,
-                isFinal: chunk.isFinal
-            )
-        ) else {
-            sendSimpleError(500, reason: "Encrypt Failed", on: connection)
-            return
+        let now = Date()
+        downloadTickets = downloadTickets.filter { $0.value.expiresAt >= now }
+        if downloadTickets.count >= 64,
+           let oldest = downloadTickets.min(by: { $0.value.expiresAt < $1.value.expiresAt })?.key {
+            downloadTickets.removeValue(forKey: oldest)
         }
-        sendBytes(sealed, contentType: "application/octet-stream", contentDisposition: nil, headOnly: headOnly, on: connection)
+        let ticketID = PhoneShareCrypto.makeDownloadTicket()
+        downloadTickets[ticketID] = DownloadTicket(
+            id: ticketID,
+            sessionID: session.id,
+            peerIP: session.peerIP,
+            itemID: itemID,
+            expiresAt: now.addingTimeInterval(PhoneShareCrypto.ticketTTL)
+        )
+        notifyActivity()
+        sendJSON(
+            [
+                "ticket": ticketID,
+                "downloadUrl": "/\(token)/download/\(ticketID)",
+                "previewUrl": "/\(token)/preview/\(ticketID)",
+            ],
+            keepAlive: keepAlive,
+            leftover: leftover,
+            on: connection
+        )
     }
 
-    private func serveEncryptedMeta(sessionID: String, headOnly: Bool, on connection: NWConnection) {
-        let payload = currentLegacyPayload
+    private func serveTicketedItem(
+        ticketID: String,
+        inline: Bool,
+        parsed: ClipboardPhoneShare.ParsedHTTPHeader,
+        peerIP: String,
+        headOnly: Bool,
+        leftover: Data,
+        on connection: NWConnection
+    ) {
+        let now = Date()
+        downloadTickets = downloadTickets.filter { $0.value.expiresAt >= now }
+        guard var ticket = downloadTickets[ticketID],
+              ticket.peerIP == peerIP,
+              let session = sessions[ticket.sessionID],
+              session.status == .approved,
+              session.peerIP == peerIP else {
+            sendSimpleError(403, reason: "Forbidden", on: connection)
+            return
+        }
+        if let cookieSID = parsed.cookies["ps_sid"],
+           !PhoneShareCrypto.constantTimeEquals(cookieSID, ticket.sessionID) {
+            sendSimpleError(403, reason: "Forbidden", on: connection)
+            return
+        }
+        ticket.expiresAt = now.addingTimeInterval(PhoneShareCrypto.ticketTTL)
+        downloadTickets[ticketID] = ticket
+
+        guard let entry = outgoingEntries.first(where: { $0.item.id == ticket.itemID }) else {
+            downloadTickets.removeValue(forKey: ticketID)
+            sendSimpleError(404, reason: "Not Found", on: connection)
+            return
+        }
+        notifyActivity()
+        streamPayload(
+            entry.payload,
+            inline: inline,
+            rangeHeader: parsed.rangeHeader,
+            headOnly: headOnly,
+            keepAlive: parsed.keepAlive,
+            leftover: leftover,
+            on: connection
+        )
+    }
+
+    private func streamPayload(
+        _ payload: PhoneSharePayload,
+        inline: Bool,
+        rangeHeader: String?,
+        headOnly: Bool,
+        keepAlive: Bool,
+        leftover: Data,
+        on connection: NWConnection
+    ) {
         let totalBytes = payload.byteCount
-        let chunkSize = PhoneShareCrypto.chunkSize
-        let chunkCount = payload.kindString == "receiveOnly"
-            ? 0
-            : max(1, Int((totalBytes + Int64(chunkSize) - 1) / Int64(chunkSize)))
-        let meta: [String: Any] = [
-            "kind": payload.kindString,
-            "filename": payload.resolvedFilename,
-            "mimeType": payload.resolvedMimeType,
-            "byteCount": totalBytes,
-            "chunkSize": chunkSize,
-            "chunkCount": chunkCount,
-        ]
-        guard let jsonData = try? JSONSerialization.data(withJSONObject: meta),
-              let sealed = try? PhoneShareCrypto.seal(
-                jsonData,
-                key: sessionKey,
-                aad: PhoneShareCrypto.aadMeta(token: token, sessionID: sessionID)
-              ) else {
-            sendSimpleError(500, reason: "Encrypt Failed", on: connection)
+        let statusCode: Int
+        let reason: String
+        let byteRange: ClosedRange<Int64>?
+        var extraHeaders: [String: String] = ["Accept-Ranges": "bytes"]
+
+        if let rangeHeader {
+            guard let parsedRange = ClipboardPhoneShare.parseByteRange(rangeHeader, totalLength: totalBytes) else {
+                sendSimpleError(
+                    416,
+                    reason: "Range Not Satisfiable",
+                    extraHeaders: ["Content-Range": "bytes */\(totalBytes)"],
+                    on: connection
+                )
+                return
+            }
+            statusCode = 206
+            reason = "Partial Content"
+            byteRange = parsedRange
+            extraHeaders["Content-Range"] = "bytes \(parsedRange.lowerBound)-\(parsedRange.upperBound)/\(totalBytes)"
+        } else {
+            statusCode = 200
+            reason = "OK"
+            byteRange = totalBytes > 0 ? 0...(totalBytes - 1) : nil
+        }
+
+        let responseLength: Int64 = byteRange.map { $0.upperBound - $0.lowerBound + 1 } ?? 0
+        let contentDisposition = ClipboardPhoneShare.contentDisposition(
+            inline: inline,
+            filename: payload.resolvedFilename
+        )
+        let contentType = payload.resolvedMimeType
+
+        // 准备读取句柄（在发送响应头之前完成，确保打开失败时可返回 500）
+        let memoryData: Data?
+        let fileHandle: FileHandle?
+        if headOnly || responseLength == 0 {
+            memoryData = nil
+            fileHandle = nil
+        } else {
+            switch payload {
+            case .receiveOnly:
+                sendSimpleError(404, reason: "Not Found", on: connection)
+                return
+            case .text(let s):
+                memoryData = Data(s.utf8)
+                fileHandle = nil
+            case .data(let d, _, _):
+                memoryData = d
+                fileHandle = nil
+            case .file(let url, _, _, _):
+                guard let handle = try? FileHandle(forReadingFrom: url) else {
+                    sendSimpleError(500, reason: "Read Failed", on: connection)
+                    return
+                }
+                do {
+                    try handle.seek(toOffset: UInt64(byteRange?.lowerBound ?? 0))
+                } catch {
+                    try? handle.close()
+                    sendSimpleError(500, reason: "Read Failed", on: connection)
+                    return
+                }
+                memoryData = nil
+                fileHandle = handle
+            }
+        }
+
+        var header = "HTTP/1.1 \(statusCode) \(reason)\r\nContent-Type: \(contentType)\r\nContent-Length: \(responseLength)\r\nContent-Disposition: \(contentDisposition)\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+        for (key, value) in extraHeaders {
+            header += "\(key): \(value)\r\n"
+        }
+        if keepAlive {
+            header += "Connection: keep-alive\r\nKeep-Alive: timeout=30\r\n\r\n"
+        } else {
+            header += "Connection: close\r\n\r\n"
+        }
+        let headerData = Data(header.utf8)
+
+        if headOnly || responseLength == 0 {
+            connection.send(content: headerData, isComplete: !keepAlive, completion: .contentProcessed { [weak self] error in
+                guard let self, error == nil else {
+                    self?.finish(connection)
+                    return
+                }
+                self.afterResponse(keepAlive: keepAlive, leftover: leftover, on: connection)
+            })
             return
         }
-        sendBytes(sealed, contentType: "application/octet-stream", contentDisposition: nil, headOnly: headOnly, on: connection)
+
+        let startOffset = byteRange?.lowerBound ?? 0
+        connection.send(content: headerData, isComplete: false, completion: .contentProcessed { [weak self] error in
+            guard let self, error == nil, !self.stopped else {
+                try? fileHandle?.close()
+                self?.finish(connection)
+                return
+            }
+            self.pumpPayloadChunks(
+                memoryData: memoryData,
+                fileHandle: fileHandle,
+                offset: startOffset,
+                remaining: responseLength,
+                keepAlive: keepAlive,
+                leftover: leftover,
+                on: connection
+            )
+        })
     }
 
-    private func serveEncryptedChunk(index: Int, sessionID: String, headOnly: Bool, on connection: NWConnection) {
-        let payload = currentLegacyPayload
-        guard let chunk = readPlainChunk(of: payload, index: index) else {
-            sendSimpleError(404, reason: "Not Found", on: connection)
+    private func pumpPayloadChunks(
+        memoryData: Data?,
+        fileHandle: FileHandle?,
+        offset: Int64,
+        remaining: Int64,
+        keepAlive: Bool,
+        leftover: Data,
+        on connection: NWConnection
+    ) {
+        guard !stopped else {
+            try? fileHandle?.close()
+            finish(connection)
             return
         }
-        guard let sealed = try? PhoneShareCrypto.seal(
-            chunk.data,
-            key: sessionKey,
-            aad: PhoneShareCrypto.aadDownloadChunk(token: token, sessionID: sessionID, index: index, isFinal: chunk.isFinal)
-        ) else {
-            sendSimpleError(500, reason: "Encrypt Failed", on: connection)
+        guard remaining > 0 else {
+            try? fileHandle?.close()
+            afterResponse(keepAlive: keepAlive, leftover: leftover, on: connection)
             return
         }
-        sendBytes(sealed, contentType: "application/octet-stream", contentDisposition: nil, headOnly: headOnly, on: connection)
+        let toRead = Int(min(Int64(PhoneShareCrypto.streamReadBufferSize), remaining))
+        let chunk: Data
+        if let fileHandle {
+            guard let readData = try? fileHandle.read(upToCount: toRead), !readData.isEmpty else {
+                try? fileHandle.close()
+                finish(connection)
+                return
+            }
+            chunk = readData
+        } else if let memoryData {
+            let startIdx = Int(offset)
+            let endIdx = min(memoryData.count, startIdx + toRead)
+            guard startIdx < endIdx else {
+                finish(connection)
+                return
+            }
+            chunk = Data(memoryData[startIdx..<endIdx])
+        } else {
+            finish(connection)
+            return
+        }
+
+        let nextOffset = offset + Int64(chunk.count)
+        let nextRemaining = remaining - Int64(chunk.count)
+        let isLast = nextRemaining <= 0
+
+        connection.send(
+            content: chunk,
+            isComplete: isLast && !keepAlive,
+            completion: .contentProcessed { [weak self] error in
+                guard let self, error == nil, !self.stopped else {
+                    try? fileHandle?.close()
+                    self?.finish(connection)
+                    return
+                }
+                if isLast {
+                    try? fileHandle?.close()
+                    self.afterResponse(keepAlive: keepAlive, leftover: leftover, on: connection)
+                } else {
+                    self.pumpPayloadChunks(
+                        memoryData: memoryData,
+                        fileHandle: fileHandle,
+                        offset: nextOffset,
+                        remaining: nextRemaining,
+                        keepAlive: keepAlive,
+                        leftover: leftover,
+                        on: connection
+                    )
+                }
+            }
+        )
     }
 
-    private func handleEncryptedTextUpload(_ envelope: Data, sessionID: String, on connection: NWConnection) {
-        guard let plain = try? PhoneShareCrypto.open(
-            envelope,
-            key: sessionKey,
-            aad: PhoneShareCrypto.aadUploadText(token: token, sessionID: sessionID)
-        ) else {
-            sendSimpleError(403, reason: "Decrypt Failed", on: connection)
-            return
-        }
+    private func handleTextUpload(
+        _ plain: Data,
+        keepAlive: Bool,
+        leftover: Data,
+        on connection: NWConnection
+    ) {
         guard let raw = String(data: plain, encoding: .utf8) else {
             sendSimpleError(400, reason: "Invalid UTF-8", on: connection)
             return
@@ -1300,30 +1769,23 @@ final class PhoneShareHTTPServer {
         notifyActivity()
         let callback = onReceivedText
         DispatchQueue.main.async { callback?(trimmed) }
-        sendJSON(["ok": true], on: connection)
+        sendJSON(["ok": true], keepAlive: keepAlive, leftover: leftover, on: connection)
     }
 
-    private func handleEncryptedFileInit(_ envelope: Data, sessionID: String, on connection: NWConnection) {
-        guard let plain = try? PhoneShareCrypto.open(
-            envelope,
-            key: sessionKey,
-            aad: PhoneShareCrypto.aadUploadInit(token: token, sessionID: sessionID)
-        ) else {
-            sendSimpleError(403, reason: "Decrypt Failed", on: connection)
-            return
-        }
+    private func handleFileInit(
+        _ plain: Data,
+        sessionID: String,
+        keepAlive: Bool,
+        leftover: Data,
+        on connection: NWConnection
+    ) {
         guard let obj = try? JSONSerialization.jsonObject(with: plain) as? [String: Any],
-              let rawName = obj["filename"] as? String else {
+              let rawName = obj["filename"] as? String,
+              let num = obj["size"] as? NSNumber else {
             sendSimpleError(400, reason: "Invalid Metadata", on: connection)
             return
         }
-        let expectedSize: Int64
-        if let num = obj["size"] as? NSNumber {
-            expectedSize = num.int64Value
-        } else {
-            sendSimpleError(400, reason: "Invalid Metadata", on: connection)
-            return
-        }
+        let expectedSize = num.int64Value
         guard expectedSize >= 0, expectedSize <= ClipboardPhoneShare.maxUploadFileBytes else {
             sendSimpleError(413, reason: "Payload Too Large", on: connection)
             return
@@ -1350,7 +1812,7 @@ final class PhoneShareHTTPServer {
         }
 
         let uploadID = PhoneShareCrypto.makeUploadID()
-        activeUploads[uploadID] = PendingEncryptedUpload(
+        activeUploads[uploadID] = PendingUpload(
             uploadID: uploadID,
             sessionID: sessionID,
             filename: sanitized,
@@ -1360,18 +1822,21 @@ final class PhoneShareHTTPServer {
             handle: handle
         )
         notifyActivity()
-        sendJSON(["uploadId": uploadID], on: connection)
+        sendJSON(["uploadId": uploadID], keepAlive: keepAlive, leftover: leftover, on: connection)
     }
 
-    private func handleEncryptedFileChunk(
-        _ envelope: Data,
+    private func handleFileChunkStream(
+        expectedLength: Int64,
+        initialBuffer: Data,
+        expectContinue: Bool,
         sessionID: String,
         uploadID: String,
         chunkIndex: Int,
         isFinal: Bool,
+        keepAlive: Bool,
         on connection: NWConnection
     ) {
-        guard var upload = activeUploads[uploadID], upload.sessionID == sessionID else {
+        guard let upload = activeUploads[uploadID], upload.sessionID == sessionID else {
             sendSimpleError(404, reason: "Unknown Upload", on: connection)
             return
         }
@@ -1380,36 +1845,150 @@ final class PhoneShareHTTPServer {
             sendSimpleError(409, reason: "Unexpected Chunk Index", on: connection)
             return
         }
-        let aad = PhoneShareCrypto.aadUploadChunk(
-            token: token,
-            sessionID: sessionID,
-            uploadID: uploadID,
-            index: chunkIndex,
-            isFinal: isFinal
-        )
-        guard let plain = try? PhoneShareCrypto.open(envelope, key: sessionKey, aad: aad) else {
-            abortUpload(uploadID)
-            sendSimpleError(403, reason: "Decrypt Failed", on: connection)
-            return
-        }
-        let nextReceived = upload.receivedBytes + Int64(plain.count)
-        guard nextReceived <= upload.expectedSize else {
+        guard upload.receivedBytes + expectedLength <= upload.expectedSize else {
             abortUpload(uploadID)
             sendSimpleError(413, reason: "Size Exceeded", on: connection)
             return
         }
-        do {
-            if !plain.isEmpty {
-                try upload.handle.write(contentsOf: plain)
-            }
-        } catch {
-            abortUpload(uploadID)
-            sendSimpleError(500, reason: "Write Failed", on: connection)
+
+        let startStreaming: () -> Void = { [weak self] in
+            self?.streamUploadBodySlice(
+                remaining: expectedLength,
+                pendingBuffer: initialBuffer,
+                sessionID: sessionID,
+                uploadID: uploadID,
+                isFinal: isFinal,
+                keepAlive: keepAlive,
+                on: connection
+            )
+        }
+        if expectContinue && initialBuffer.isEmpty {
+            sendContinue(on: connection, then: startStreaming)
+        } else {
+            startStreaming()
+        }
+    }
+
+    private func streamUploadBodySlice(
+        remaining: Int64,
+        pendingBuffer: Data,
+        sessionID: String,
+        uploadID: String,
+        isFinal: Bool,
+        keepAlive: Bool,
+        on connection: NWConnection
+    ) {
+        guard var upload = activeUploads[uploadID], upload.sessionID == sessionID else {
+            sendSimpleError(404, reason: "Unknown Upload", on: connection)
             return
         }
 
+        if remaining == 0 {
+            finalizeFileChunk(uploadID: uploadID, isFinal: isFinal, keepAlive: keepAlive, leftover: pendingBuffer, on: connection)
+            return
+        }
+
+        if !pendingBuffer.isEmpty {
+            let take = Int(min(Int64(pendingBuffer.count), remaining))
+            let piece = pendingBuffer.prefix(take)
+            let rest = Data(pendingBuffer.dropFirst(take))
+            do {
+                try upload.handle.write(contentsOf: piece)
+            } catch {
+                abortUpload(uploadID)
+                sendSimpleError(500, reason: "Write Failed", on: connection)
+                return
+            }
+            upload.receivedBytes += Int64(take)
+            activeUploads[uploadID] = upload
+            let nextRemaining = remaining - Int64(take)
+            if nextRemaining == 0 {
+                finalizeFileChunk(uploadID: uploadID, isFinal: isFinal, keepAlive: keepAlive, leftover: rest, on: connection)
+            } else {
+                streamUploadBodySlice(
+                    remaining: nextRemaining,
+                    pendingBuffer: Data(),
+                    sessionID: sessionID,
+                    uploadID: uploadID,
+                    isFinal: isFinal,
+                    keepAlive: keepAlive,
+                    on: connection
+                )
+            }
+            return
+        }
+
+        let maxRead = Int(min(65_536, remaining))
+        connection.receive(minimumIncompleteLength: 1, maximumLength: maxRead) { [weak self] data, _, isComplete, error in
+            guard let self, !self.stopped else {
+                connection.cancel()
+                return
+            }
+            if error != nil {
+                self.abortUpload(uploadID)
+                self.finish(connection)
+                return
+            }
+            guard var currentUpload = self.activeUploads[uploadID], currentUpload.sessionID == sessionID else {
+                self.sendSimpleError(404, reason: "Unknown Upload", on: connection)
+                return
+            }
+            if let data, !data.isEmpty {
+                do {
+                    try currentUpload.handle.write(contentsOf: data)
+                } catch {
+                    self.abortUpload(uploadID)
+                    self.sendSimpleError(500, reason: "Write Failed", on: connection)
+                    return
+                }
+                currentUpload.receivedBytes += Int64(data.count)
+                self.activeUploads[uploadID] = currentUpload
+                let nextRemaining = remaining - Int64(data.count)
+                if nextRemaining == 0 {
+                    self.finalizeFileChunk(uploadID: uploadID, isFinal: isFinal, keepAlive: keepAlive, leftover: Data(), on: connection)
+                    return
+                }
+                self.streamUploadBodySlice(
+                    remaining: nextRemaining,
+                    pendingBuffer: Data(),
+                    sessionID: sessionID,
+                    uploadID: uploadID,
+                    isFinal: isFinal,
+                    keepAlive: keepAlive,
+                    on: connection
+                )
+                return
+            }
+            if isComplete {
+                self.abortUpload(uploadID)
+                self.sendSimpleError(400, reason: "Incomplete Upload", on: connection)
+                return
+            }
+            self.streamUploadBodySlice(
+                remaining: remaining,
+                pendingBuffer: Data(),
+                sessionID: sessionID,
+                uploadID: uploadID,
+                isFinal: isFinal,
+                keepAlive: keepAlive,
+                on: connection
+            )
+        }
+    }
+
+    private func finalizeFileChunk(
+        uploadID: String,
+        isFinal: Bool,
+        keepAlive: Bool,
+        leftover: Data,
+        on connection: NWConnection
+    ) {
+        guard var upload = activeUploads[uploadID] else {
+            sendSimpleError(404, reason: "Unknown Upload", on: connection)
+            return
+        }
         if isFinal {
-            guard nextReceived == upload.expectedSize else {
+            guard upload.receivedBytes == upload.expectedSize else {
                 abortUpload(uploadID)
                 sendSimpleError(400, reason: "Size Mismatch", on: connection)
                 return
@@ -1422,22 +2001,21 @@ final class PhoneShareHTTPServer {
                 notifyActivity()
                 let callback = onReceivedFile
                 let finalName = destURL.lastPathComponent
-                let totalBytes = nextReceived
+                let totalBytes = upload.receivedBytes
                 let copyFlag = upload.copyToClipboard
                 DispatchQueue.main.async {
                     callback?(destURL, finalName, totalBytes, copyFlag)
                 }
-                sendJSON(["ok": true, "filename": finalName], on: connection)
+                sendJSON(["ok": true, "filename": finalName], keepAlive: keepAlive, leftover: leftover, on: connection)
             } catch {
                 try? FileManager.default.removeItem(at: upload.tempURL)
                 sendSimpleError(500, reason: "Save Failed", on: connection)
             }
         } else {
             upload.nextChunkIndex += 1
-            upload.receivedBytes = nextReceived
             activeUploads[uploadID] = upload
             notifyActivity()
-            sendJSON(["ok": true], on: connection)
+            sendJSON(["ok": true], keepAlive: keepAlive, leftover: leftover, on: connection)
         }
     }
 
@@ -1452,20 +2030,41 @@ final class PhoneShareHTTPServer {
         _ object: [String: Any],
         statusCode: Int = 200,
         reason: String = "OK",
+        extraHeaders: [String: String] = [:],
+        keepAlive: Bool = false,
+        leftover: Data = Data(),
         on connection: NWConnection
     ) {
         let data = (try? JSONSerialization.data(withJSONObject: object)) ?? Data("{\"ok\":true}".utf8)
-        let header = "HTTP/1.1 \(statusCode) \(reason)\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: \(data.count)\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+        let effectiveKeepAlive = keepAlive && statusCode < 400
+        var header = "HTTP/1.1 \(statusCode) \(reason)\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: \(data.count)\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+        for (key, value) in extraHeaders {
+            header += "\(key): \(value)\r\n"
+        }
+        header += effectiveKeepAlive ? "Connection: keep-alive\r\nKeep-Alive: timeout=30\r\n\r\n" : "Connection: close\r\n\r\n"
         var packet = Data(header.utf8)
         packet.append(data)
-        connection.send(content: packet, isComplete: true, completion: .contentProcessed { [weak self] _ in
-            self?.finish(connection)
+        connection.send(content: packet, isComplete: !effectiveKeepAlive, completion: .contentProcessed { [weak self] error in
+            guard let self, error == nil else {
+                self?.finish(connection)
+                return
+            }
+            self.afterResponse(keepAlive: effectiveKeepAlive, leftover: leftover, on: connection)
         })
     }
 
-    private func sendSimpleError(_ code: Int, reason: String, on connection: NWConnection) {
+    private func sendSimpleError(
+        _ code: Int,
+        reason: String,
+        extraHeaders: [String: String] = [:],
+        on connection: NWConnection
+    ) {
         let body = Data("\(code) \(reason)\n".utf8)
-        let header = "HTTP/1.1 \(code) \(reason)\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        var header = "HTTP/1.1 \(code) \(reason)\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\n"
+        for (key, value) in extraHeaders {
+            header += "\(key): \(value)\r\n"
+        }
+        header += "Connection: close\r\n\r\n"
         var packet = Data(header.utf8)
         packet.append(body)
         connection.send(content: packet, isComplete: true, completion: .contentProcessed { [weak self] _ in
@@ -1477,20 +2076,30 @@ final class PhoneShareHTTPServer {
         _ data: Data,
         contentType: String,
         contentDisposition: String?,
+        extraHeaders: [String: String] = [:],
         headOnly: Bool,
+        keepAlive: Bool,
+        leftover: Data,
         on connection: NWConnection
     ) {
-        var header = "HTTP/1.1 200 OK\r\nContent-Type: \(contentType)\r\nContent-Length: \(data.count)\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n"
+        var header = "HTTP/1.1 200 OK\r\nContent-Type: \(contentType)\r\nContent-Length: \(data.count)\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
         if let contentDisposition {
             header += "Content-Disposition: \(contentDisposition)\r\n"
         }
-        header += "\r\n"
+        for (key, value) in extraHeaders {
+            header += "\(key): \(value)\r\n"
+        }
+        header += keepAlive ? "Connection: keep-alive\r\nKeep-Alive: timeout=30\r\n\r\n" : "Connection: close\r\n\r\n"
         var packet = Data(header.utf8)
         if !headOnly {
             packet.append(data)
         }
-        connection.send(content: packet, isComplete: true, completion: .contentProcessed { [weak self] _ in
-            self?.finish(connection)
+        connection.send(content: packet, isComplete: !keepAlive, completion: .contentProcessed { [weak self] error in
+            guard let self, error == nil else {
+                self?.finish(connection)
+                return
+            }
+            self.afterResponse(keepAlive: keepAlive, leftover: leftover, on: connection)
         })
     }
 
@@ -1499,26 +2108,29 @@ final class PhoneShareHTTPServer {
         connection.cancel()
     }
 
-    // MARK: - 手机端零泄漏端到端加密网页
+    // MARK: - 手机端 TLS 双向认证与原生流式传输网页
 
     private func renderHTMLPage() -> String {
         let titleText = escapeHTML(L("手机互传"))
-        let subtitleText = escapeHTML(L("PrismKit 局域网端到端加密双向快传"))
-        let missingKeyText = escapeHTML(L("缺少端到端密钥，请重新用手机扫描 Mac 屏幕上的完整二维码。"))
+        let subtitleText = escapeHTML(L("PrismKit 局域网 TLS 双向认证极速互传"))
+        let missingKeyText = escapeHTML(L("缺少连接密钥，请重新用手机扫描 Mac 屏幕上的完整二维码。"))
+        let fingerprintMismatchText = escapeHTML(L("证书指纹不匹配，可能存在中间人拦截，已中止连接。"))
+        let serverAuthFailedText = escapeHTML(L("Mac 身份校验失败，已中止连接。"))
         let qrCollapsedErrorText = escapeHTML(L("二维码已在 Mac 上收起锁定，如需连接新设备请在 Mac 点击「显示二维码」。"))
-        let autoConnectingText = escapeHTML(L("正在建立端到端加密连接…"))
+        let autoConnectingText = escapeHTML(L("正在建立 TLS 双向认证连接…"))
         let pinHeadingText = escapeHTML(L("输入 6 位安全码解锁"))
-        let pinHintText = escapeHTML(L("所有文本与文件将在浏览器本地完成 ChaCha20-Poly1305 加解密，不经明文网络传输。"))
+        let pinHintText = escapeHTML(L("连接已通过 TLS 证书指纹绑定与双向认证，文本与文件将走原生高速通道传输。"))
         let pinPlaceholderText = escapeHTML(L("6 位数字安全码"))
         let verifyBtnText = escapeHTML(L("验证并连接"))
         let verifyingText = escapeHTML(L("正在校验安全码…"))
-        let pendingText = escapeHTML(L("安全码已通过，请在 Mac 上点击「允许连接」…"))
+        let pendingText = escapeHTML(L("请核对下方 6 位核验码与 Mac 窗口一致后，在 Mac 上点击「允许」…"))
+        let pairingCodeLabel = escapeHTML(L("核验码"))
         let rejectedText = escapeHTML(L("Mac 已拒绝或断开此次连接"))
         let lockedText = escapeHTML(L("安全码错误次数过多，本次链接已锁定，请在 Mac 上重新生成。"))
         let invalidPinPrefix = escapeHTML(L("安全码错误，还可尝试"))
         let remainingUnit = escapeHTML(L("次"))
         let enterPinPrompt = escapeHTML(L("请输入 6 位数字安全码"))
-        let e2eeBadgeText = escapeHTML(L("已连接 Mac · 端到端加密"))
+        let e2eeBadgeText = escapeHTML(L("已连接 Mac · TLS 安全通道"))
         let fromMacHeading = escapeHTML(L("来自 Mac"))
         let fromMacEmptyText = escapeHTML(L("在 Mac 窗口拖入文件、发送剪贴板或输入文字，这里会实时显示。"))
         let sendToMacHeading = escapeHTML(L("发送到 Mac"))
@@ -1534,15 +2146,15 @@ final class PhoneShareHTTPServer {
         let shareSaveText = escapeHTML(L("分享 / 存相册"))
         let textPlaceholder = escapeHTML(L("输入或粘贴文字、链接或图片，直接发往 Mac…"))
         let sendTextBtn = escapeHTML(L("发送文字到 Mac"))
-        let sendingText = escapeHTML(L("正在加密发送…"))
+        let sendingText = escapeHTML(L("正在发送…"))
         let sentTextDone = escapeHTML(L("已发送到 Mac 剪贴板"))
         let sentFileDone = escapeHTML(L("已保存到 Mac 下载目录"))
         let sentReceiptPrefix = escapeHTML(L("已发送"))
         let sendFailedText = escapeHTML(L("发送失败，请重试"))
         let emptyInputText = escapeHTML(L("请先输入文字"))
         let sessionLostText = escapeHTML(L("连接已失效或被 Mac 断开，请重新扫码"))
-        let downloadingText = escapeHTML(L("正在解密下载…"))
-        let loadingPreviewText = escapeHTML(L("正在解密预览…"))
+        let downloadingText = escapeHTML(L("正在启动下载…"))
+        let loadingPreviewText = escapeHTML(L("正在加载预览…"))
         let sentHistoryHeading = escapeHTML(L("本次已发送"))
         let pastedImageNamePrefix = escapeHTML(L("粘贴图片"))
 
@@ -1565,7 +2177,7 @@ final class PhoneShareHTTPServer {
             body { background: #101216; color: #f3f4f6; }
             .card { background: #1b1e25 !important; border-color: rgba(255,255,255,0.08) !important; }
             .item-card { background: #14171d !important; border-color: rgba(255,255,255,0.09) !important; }
-            .text-box, .input-box, .pin-input { background: #101319 !important; border-color: rgba(255,255,255,0.14) !important; color: #e5e7eb !important; }
+            .text-box, .input-box, .pin-input, .sas-box { background: #101319 !important; border-color: rgba(255,255,255,0.14) !important; color: #e5e7eb !important; }
             .btn.secondary { background: #272c36 !important; color: #e5e7eb !important; }
             .progress-wrap { background: #272c36 !important; }
             .pick-tile { background: #232833 !important; border-color: rgba(255,255,255,0.1) !important; color: #e5e7eb !important; }
@@ -1598,6 +2210,16 @@ final class PhoneShareHTTPServer {
             border: 1px solid rgba(0,0,0,0.14); background: #f8fafc;
             font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
             font-size: 24px; font-weight: 700; letter-spacing: 8px; text-align: center;
+          }
+          .sas-box {
+            margin-top: 12px; padding: 14px 16px; border-radius: 12px;
+            border: 1px solid rgba(37, 99, 235, 0.25); background: #eff6ff;
+            text-align: center;
+          }
+          .sas-label { font-size: 12px; color: #6b7280; margin-bottom: 4px; }
+          .sas-code {
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            font-size: 32px; font-weight: 800; letter-spacing: 4px; color: #2563eb;
           }
           .text-box {
             margin: 0; padding: 10px 12px; border-radius: 10px;
@@ -1659,12 +2281,12 @@ final class PhoneShareHTTPServer {
             </div>
 
             <div id="step-connecting" class="card hidden">
-              <div class="badge">&#128274; E2EE</div>
+              <div class="badge">&#128274; TLS</div>
               <div class="status" style="font-size:14px;color:inherit;margin-top:10px;">\(autoConnectingText)</div>
             </div>
 
             <div id="step-pin" class="card hidden">
-              <div class="badge">&#128274; E2EE</div>
+              <div class="badge">&#128274; TLS</div>
               <h2 style="font-size:17px;margin:12px 0 4px;">\(pinHeadingText)</h2>
               <div class="sub">\(pinHintText)</div>
               <input id="pin-input" class="pin-input" type="tel" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="\(pinPlaceholderText)" onkeydown="if(event.key==='Enter'){submitPin();}"/>
@@ -1673,8 +2295,12 @@ final class PhoneShareHTTPServer {
             </div>
 
             <div id="step-pending" class="card hidden">
-              <div class="badge">&#128274; E2EE</div>
-              <div id="pending-text" class="status" style="font-size:15px;color:inherit;margin-top:12px;">\(pendingText)</div>
+              <div class="badge">&#128274; TLS</div>
+              <div id="pending-text" class="status" style="font-size:14px;color:inherit;margin-top:12px;">\(pendingText)</div>
+              <div class="sas-box">
+                <div class="sas-label">\(pairingCodeLabel)</div>
+                <div id="sas-code" class="sas-code">--- ---</div>
+              </div>
             </div>
 
             <div id="step-main" class="hidden" style="display:flex;flex-direction:column;gap:12px;">
@@ -1720,14 +2346,14 @@ final class PhoneShareHTTPServer {
 
           var TOKEN = '\(token)';
           var REQUIRE_PIN = \(requiresPIN ? "true" : "false");
-          var CHUNK_SIZE = \(PhoneShareCrypto.chunkSize);
+          var CHUNK_SIZE = \(PhoneShareCrypto.uploadChunkSize);
           var QR_KEY = null;
-          var SESSION_KEY = null;
+          var QR_FP = '';
           var SESSION_ID = null;
           var pollTimer = null;
           var itemsTimer = null;
           var lastRevision = -1;
-          var imageURLCache = {};
+          var itemURLCache = {};
           var sentReceipts = [];
           var pasteCounter = 0;
 
@@ -1738,14 +2364,33 @@ final class PhoneShareHTTPServer {
             else el.classList.add('hidden');
           }
 
+          function showFatal(msg) {
+            showEl('step-connecting', false);
+            showEl('step-pin', false);
+            showEl('step-pending', false);
+            showEl('step-main', false);
+            showEl('conn-badge', false);
+            showEl('step-error', true);
+            document.getElementById('fatal-error-text').textContent = msg;
+          }
+
           function initKey() {
             var hash = window.location.hash || '';
             var match = hash.match(/(?:^|[#&])k=([A-Za-z0-9_-]+)/);
+            var fpMatch = hash.match(/(?:^|[#&])fp=([A-Fa-f0-9]+)/);
             if (match) {
               try {
                 var decoded = psBase64UrlDecode(match[1]);
                 if (decoded.length === 32) QR_KEY = decoded;
               } catch (e) { QR_KEY = null; }
+            }
+            if (fpMatch) {
+              QR_FP = fpMatch[1].toLowerCase();
+            }
+            if (window.history && window.history.replaceState) {
+              try {
+                window.history.replaceState(null, '', window.location.pathname + window.location.search);
+              } catch (e) {}
             }
             if (!QR_KEY) {
               showEl('step-error', true);
@@ -1791,43 +2436,51 @@ final class PhoneShareHTTPServer {
               status.textContent = '\(escapeJS(verifyingText))';
             }
             try {
-              SESSION_KEY = psDeriveKey(QR_KEY, digits, TOKEN);
-              var chResp = await fetch('/' + TOKEN + '/challenge', { method: 'POST' });
+              var clientNonce = psRandomHex16();
+              var chResp = await fetch('/' + TOKEN + '/challenge', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ clientNonce: clientNonce })
+              });
               if (chResp.status === 429) {
-                showEl('step-connecting', false);
-                showEl('step-error', true);
-                document.getElementById('fatal-error-text').textContent = '\(escapeJS(lockedText))';
+                showFatal('\(escapeJS(lockedText))');
                 return;
               }
               if (!chResp.ok) throw new Error('challenge_' + chResp.status);
               var chJson = await chResp.json();
-              var proof = psAuthProof(SESSION_KEY, chJson.challenge, TOKEN);
+              var certFp = String(chJson.certFingerprint || '').toLowerCase();
+              if (!certFp || (QR_FP && certFp.indexOf(QR_FP) !== 0)) {
+                showFatal('\(escapeJS(fingerprintMismatchText))');
+                return;
+              }
+
+              var sessionKey = psDeriveKey(QR_KEY, digits, TOKEN, certFp);
+              var clientProof = psClientAuthProof(sessionKey, chJson.challenge, clientNonce, TOKEN, certFp);
+              var expectedServerProof = psServerAuthProof(sessionKey, chJson.challenge, clientNonce, TOKEN, certFp);
+              var pairingCode = psPairingCode(sessionKey, chJson.challenge, clientNonce, certFp);
+
               var authResp = await fetch('/' + TOKEN + '/auth', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ challenge: chJson.challenge, proof: proof, device: guessDeviceName() })
+                body: JSON.stringify({
+                  challenge: chJson.challenge,
+                  clientNonce: clientNonce,
+                  proof: clientProof,
+                  device: guessDeviceName()
+                })
               });
               var authJson = await authResp.json().catch(function() { return {}; });
               if (authResp.status === 429) {
-                showEl('step-connecting', false);
-                showEl('step-pin', false);
-                showEl('step-error', true);
-                document.getElementById('fatal-error-text').textContent = '\(escapeJS(lockedText))';
+                showFatal('\(escapeJS(lockedText))');
                 return;
               }
               if (authResp.status === 403) {
-                SESSION_KEY = null;
                 if (authJson.error === 'qr_collapsed') {
-                  showEl('step-connecting', false);
-                  showEl('step-pin', false);
-                  showEl('step-error', true);
-                  document.getElementById('fatal-error-text').textContent = '\(escapeJS(qrCollapsedErrorText))';
+                  showFatal('\(escapeJS(qrCollapsedErrorText))');
                   return;
                 }
                 if (!REQUIRE_PIN) {
-                  showEl('step-connecting', false);
-                  showEl('step-error', true);
-                  document.getElementById('fatal-error-text').textContent = '\(escapeJS(missingKeyText))';
+                  showFatal('\(escapeJS(missingKeyText))');
                   return;
                 }
                 if (btn) btn.disabled = false;
@@ -1841,20 +2494,24 @@ final class PhoneShareHTTPServer {
                 return;
               }
               if (!authResp.ok) throw new Error('auth_' + authResp.status);
+              if (!psConstantTimeEqual(String(authJson.serverProof || '').toLowerCase(), expectedServerProof)) {
+                showFatal('\(escapeJS(serverAuthFailedText))');
+                return;
+              }
               SESSION_ID = authJson.sessionId;
               showEl('step-connecting', false);
               showEl('step-pin', false);
               if (authJson.status === 'approved') {
                 await enterMain();
               } else {
+                var codeEl = document.getElementById('sas-code');
+                if (codeEl) codeEl.textContent = psFormatPairingCode(pairingCode);
                 showEl('step-pending', true);
                 pollApproval();
               }
             } catch (e) {
               if (!REQUIRE_PIN) {
-                showEl('step-connecting', false);
-                showEl('step-error', true);
-                document.getElementById('fatal-error-text').textContent = '\(escapeJS(sessionLostText))';
+                showFatal('\(escapeJS(sessionLostText))');
                 return;
               }
               if (btn) btn.disabled = false;
@@ -1872,9 +2529,7 @@ final class PhoneShareHTTPServer {
                 headers: { 'X-Session': SESSION_ID }
               });
               if (resp.status === 403) {
-                showEl('step-pending', false);
-                showEl('step-error', true);
-                document.getElementById('fatal-error-text').textContent = '\(escapeJS(rejectedText))';
+                showFatal('\(escapeJS(rejectedText))');
                 return;
               }
               var data = await resp.json();
@@ -1910,23 +2565,23 @@ final class PhoneShareHTTPServer {
             }
           });
 
-          async function downloadItemBlob(item, onProgress) {
-            var count = Math.max(1, item.chunkCount || 1);
-            var parts = [];
-            for (var i = 0; i < count; i++) {
-              var resp = await fetch('/' + TOKEN + '/item/' + encodeURIComponent(item.id) + '/chunk/' + i, {
-                headers: { 'X-Session': SESSION_ID }
-              });
-              if (resp.status === 403) throw new Error('session_lost');
-              if (!resp.ok) throw new Error('chunk_' + resp.status);
-              var buf = await resp.arrayBuffer();
-              var isFinal = (i === count - 1) ? 1 : 0;
-              var aad = psUtf8Encode('ps1|item-dl|' + TOKEN + '|' + SESSION_ID + '|' + item.id + '|' + i + '|' + isFinal);
-              var plain = psAeadOpen(SESSION_KEY, new Uint8Array(buf), aad);
-              parts.push(plain);
-              if (onProgress) onProgress((i + 1) / count);
-            }
-            return new Blob(parts, { type: item.mimeType || 'application/octet-stream' });
+          async function requestItemTicket(itemId) {
+            var resp = await fetch('/' + TOKEN + '/item/' + encodeURIComponent(itemId) + '/ticket', {
+              method: 'POST',
+              headers: { 'X-Session': SESSION_ID }
+            });
+            if (resp.status === 403) throw new Error('session_lost');
+            if (!resp.ok) throw new Error('ticket_' + resp.status);
+            return await resp.json();
+          }
+
+          function triggerNativeDownload(url, filename) {
+            var a = document.createElement('a');
+            a.href = url;
+            a.download = filename || '';
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
           }
 
           function escText(s) {
@@ -1948,29 +2603,15 @@ final class PhoneShareHTTPServer {
 
           function handleSessionLost() {
             if (itemsTimer) { clearInterval(itemsTimer); itemsTimer = null; }
-            showEl('conn-badge', false);
-            showEl('step-main', false);
-            showEl('step-error', true);
-            document.getElementById('fatal-error-text').textContent = '\(escapeJS(sessionLostText))';
+            showFatal('\(escapeJS(sessionLostText))');
           }
 
-          function canShareFile(file) {
+          function canShareFiles() {
             try {
-              return !!(navigator.canShare && navigator.share && navigator.canShare({ files: [file] }));
+              return !!(navigator.canShare && navigator.share);
             } catch (e) {
               return false;
             }
-          }
-
-          function triggerBlobDownload(blob, filename) {
-            var url = URL.createObjectURL(blob);
-            var a = document.createElement('a');
-            a.href = url;
-            a.download = filename || 'download.bin';
-            document.body.appendChild(a);
-            a.click();
-            document.body.removeChild(a);
-            setTimeout(function() { URL.revokeObjectURL(url); }, 1500);
           }
 
           async function refreshMacItems() {
@@ -1981,9 +2622,7 @@ final class PhoneShareHTTPServer {
                 return;
               }
               if (!resp.ok) return;
-              var buf = await resp.arrayBuffer();
-              var plain = psAeadOpen(SESSION_KEY, new Uint8Array(buf), psUtf8Encode('ps1|items|' + TOKEN + '|' + SESSION_ID));
-              var data = JSON.parse(psUtf8Decode(plain));
+              var data = await resp.json();
               if (data.revision === lastRevision) return;
               lastRevision = data.revision;
               renderMacItems(data.items || []);
@@ -2032,7 +2671,7 @@ final class PhoneShareHTTPServer {
                 };
                 actions.appendChild(copyBtn);
 
-                var loadAndBind = function(fullText) {
+                var bindTextActions = function(fullText) {
                   pre.textContent = fullText;
                   if (isSingleHTTPURL(fullText)) {
                     var openA = document.createElement('a');
@@ -2046,8 +2685,14 @@ final class PhoneShareHTTPServer {
                   var dlTxt = document.createElement('button');
                   dlTxt.className = 'btn secondary';
                   dlTxt.textContent = '\(escapeJS(downloadTxtText))';
-                  dlTxt.onclick = function() {
-                    triggerBlobDownload(new Blob([psUtf8Encode(fullText)], { type: 'text/plain;charset=utf-8' }), item.filename || 'clipboard.txt');
+                  dlTxt.onclick = async function() {
+                    try {
+                      var t = await requestItemTicket(item.id);
+                      triggerNativeDownload(t.downloadUrl, item.filename || 'clipboard.txt');
+                    } catch (e) {
+                      if (e.message === 'session_lost') handleSessionLost();
+                      else { status.style.color = '#ef4444'; status.textContent = '\(escapeJS(sendFailedText))'; }
+                    }
                   };
                   actions.appendChild(dlTxt);
                 };
@@ -2056,11 +2701,15 @@ final class PhoneShareHTTPServer {
                 card.appendChild(status);
 
                 if (item.inlineText != null) {
-                  loadAndBind(item.inlineText);
+                  bindTextActions(item.inlineText);
                 } else {
-                  downloadItemBlob(item).then(function(b) { return b.arrayBuffer(); }).then(function(ab) {
-                    loadAndBind(psUtf8Decode(new Uint8Array(ab)));
-                  }).catch(function(e) {
+                  requestItemTicket(item.id).then(function(t) {
+                    return fetch(t.previewUrl).then(function(r) {
+                      if (r.status === 403) throw new Error('session_lost');
+                      if (!r.ok) throw new Error('preview_' + r.status);
+                      return r.text();
+                    });
+                  }).then(bindTextActions).catch(function(e) {
                     if (e.message === 'session_lost') handleSessionLost();
                   });
                 }
@@ -2092,37 +2741,60 @@ final class PhoneShareHTTPServer {
                 card.appendChild(imgActions);
                 card.appendChild(imgStatus);
 
-                var bindImageBlob = function(blob) {
-                  var url = imageURLCache[item.id] || URL.createObjectURL(blob);
-                  imageURLCache[item.id] = url;
-                  imgEl.src = url;
-                  imgStatus.textContent = '';
+                var bindImageTicket = function(ticket) {
+                  itemURLCache[item.id] = ticket;
+                  imgEl.onload = function() { imgStatus.textContent = ''; };
+                  imgEl.src = ticket.previewUrl;
                   imgActions.innerHTML = '';
 
                   var fname = item.filename || 'image.png';
-                  var fileObj = null;
-                  try { fileObj = new File([blob], fname, { type: blob.type || 'image/png' }); } catch (e) {}
-
-                  if (fileObj && canShareFile(fileObj)) {
+                  if (canShareFiles()) {
                     var shareBtn = document.createElement('button');
                     shareBtn.className = 'btn primary';
                     shareBtn.textContent = '\(escapeJS(shareSaveText))';
-                    shareBtn.onclick = function() {
-                      navigator.share({ files: [fileObj], title: fname }).catch(function() {});
+                    shareBtn.onclick = async function() {
+                      try {
+                        var t = await requestItemTicket(item.id);
+                        var r = await fetch(t.previewUrl);
+                        if (!r.ok) throw new Error('fetch_' + r.status);
+                        var blob = await r.blob();
+                        var fileObj = new File([blob], fname, { type: blob.type || item.mimeType || 'image/png' });
+                        if (navigator.canShare({ files: [fileObj] })) {
+                          await navigator.share({ files: [fileObj], title: fname });
+                          return;
+                        }
+                        triggerNativeDownload(t.downloadUrl, fname);
+                      } catch (e) {
+                        if (e && e.name === 'AbortError') return;
+                        if (e && e.message === 'session_lost') { handleSessionLost(); return; }
+                        triggerNativeDownload(ticket.downloadUrl, fname);
+                      }
                     };
                     imgActions.appendChild(shareBtn);
                   }
                   var saveBtn = document.createElement('button');
-                  saveBtn.className = (fileObj && canShareFile(fileObj)) ? 'btn secondary' : 'btn primary';
+                  saveBtn.className = canShareFiles() ? 'btn secondary' : 'btn primary';
                   saveBtn.textContent = '\(escapeJS(saveImageText))';
-                  saveBtn.onclick = function() { triggerBlobDownload(blob, fname); };
+                  saveBtn.onclick = async function() {
+                    try {
+                      var t = await requestItemTicket(item.id);
+                      triggerNativeDownload(t.downloadUrl, fname);
+                    } catch (e) {
+                      if (e.message === 'session_lost') handleSessionLost();
+                      else { imgStatus.style.color = '#ef4444'; imgStatus.textContent = '\(escapeJS(sendFailedText))'; }
+                    }
+                  };
                   imgActions.appendChild(saveBtn);
                 };
 
-                downloadItemBlob(item).then(bindImageBlob).catch(function(e) {
-                  if (e.message === 'session_lost') handleSessionLost();
-                  else imgStatus.textContent = '\(escapeJS(sendFailedText))';
-                });
+                if (itemURLCache[item.id]) {
+                  bindImageTicket(itemURLCache[item.id]);
+                } else {
+                  requestItemTicket(item.id).then(bindImageTicket).catch(function(e) {
+                    if (e.message === 'session_lost') handleSessionLost();
+                    else imgStatus.textContent = '\(escapeJS(sendFailedText))';
+                  });
+                }
               } else {
                 var fTitle = document.createElement('div');
                 fTitle.className = 'file-name';
@@ -2148,22 +2820,8 @@ final class PhoneShareHTTPServer {
                   fStatus.style.color = '#6b7280';
                   fStatus.textContent = '\(escapeJS(downloadingText))';
                   try {
-                    var blob = await downloadItemBlob(item, function(pct) {
-                      fStatus.textContent = '\(escapeJS(downloadingText)) ' + Math.round(pct * 100) + '%';
-                    });
-                    var fname = item.filename || 'download.bin';
-                    var fileObj = null;
-                    try { fileObj = new File([blob], fname, { type: blob.type || 'application/octet-stream' }); } catch (e) {}
-                    if (fileObj && canShareFile(fileObj)) {
-                      var shareLink = document.createElement('button');
-                      shareLink.className = 'btn secondary';
-                      shareLink.textContent = '\(escapeJS(shareSaveText))';
-                      shareLink.onclick = function() {
-                        navigator.share({ files: [fileObj], title: fname }).catch(function() {});
-                      };
-                      if (fActions.children.length < 2) fActions.appendChild(shareLink);
-                    }
-                    triggerBlobDownload(blob, fname);
+                    var ticket = await requestItemTicket(item.id);
+                    triggerNativeDownload(ticket.downloadUrl, item.filename || 'download.bin');
                     fStatus.textContent = '';
                   } catch (e) {
                     if (e.message === 'session_lost') { handleSessionLost(); return; }
@@ -2260,12 +2918,10 @@ final class PhoneShareHTTPServer {
             status.style.color = '#6b7280';
             status.textContent = '\(escapeJS(sendingText))';
             try {
-              var aad = psUtf8Encode('ps1|up-text|' + TOKEN + '|' + SESSION_ID);
-              var sealed = psAeadSeal(SESSION_KEY, psRandomNonce12(), psUtf8Encode(text), aad);
               var resp = await fetch('/' + TOKEN + '/upload-text', {
                 method: 'POST',
-                headers: { 'X-Session': SESSION_ID, 'Content-Type': 'application/octet-stream' },
-                body: sealed
+                headers: { 'X-Session': SESSION_ID, 'Content-Type': 'text/plain; charset=utf-8' },
+                body: text
               });
               if (resp.status === 403) { handleSessionLost(); return; }
               if (!resp.ok) throw new Error('HTTP ' + resp.status);
@@ -2293,7 +2949,7 @@ final class PhoneShareHTTPServer {
               status.style.color = '#6b7280';
               status.textContent = '\(escapeJS(sendingText)) (' + (i + 1) + '/' + files.length + ') ' + f.name;
               try {
-                await uploadEncryptedFile(f, function(pct) {
+                await uploadFile(f, function(pct) {
                   bar.style.width = Math.round(((i + pct) / files.length) * 100) + '%';
                 });
                 addReceipt(f.name);
@@ -2312,18 +2968,12 @@ final class PhoneShareHTTPServer {
             if (inputEl) inputEl.value = '';
           }
 
-          async function uploadEncryptedFile(file, onProgress) {
+          async function uploadFile(file, onProgress) {
             var metaObj = { filename: file.name || 'upload.bin', size: file.size || 0, copyClipboard: true };
-            var metaSealed = psAeadSeal(
-              SESSION_KEY,
-              psRandomNonce12(),
-              psUtf8Encode(JSON.stringify(metaObj)),
-              psUtf8Encode('ps1|up-init|' + TOKEN + '|' + SESSION_ID)
-            );
             var initResp = await fetch('/' + TOKEN + '/upload-file/init', {
               method: 'POST',
-              headers: { 'X-Session': SESSION_ID, 'Content-Type': 'application/octet-stream' },
-              body: metaSealed
+              headers: { 'X-Session': SESSION_ID, 'Content-Type': 'application/json' },
+              body: JSON.stringify(metaObj)
             });
             if (initResp.status === 403) throw new Error('session_lost');
             if (!initResp.ok) throw new Error('init_' + initResp.status);
@@ -2334,10 +2984,7 @@ final class PhoneShareHTTPServer {
             for (var idx = 0; idx < chunkCount; idx++) {
               var start = idx * CHUNK_SIZE;
               var end = Math.min(total, start + CHUNK_SIZE);
-              var buf = await file.slice(start, end).arrayBuffer();
               var isFinal = (idx === chunkCount - 1);
-              var aad = psUtf8Encode('ps1|up-chunk|' + TOKEN + '|' + SESSION_ID + '|' + uploadId + '|' + idx + '|' + (isFinal ? 1 : 0));
-              var sealed = psAeadSeal(SESSION_KEY, psRandomNonce12(), new Uint8Array(buf), aad);
               var chunkResp = await fetch('/' + TOKEN + '/upload-file/chunk', {
                 method: 'POST',
                 headers: {
@@ -2347,7 +2994,7 @@ final class PhoneShareHTTPServer {
                   'X-Chunk-Final': isFinal ? '1' : '0',
                   'Content-Type': 'application/octet-stream'
                 },
-                body: sealed
+                body: file.slice(start, end)
               });
               if (chunkResp.status === 403) throw new Error('session_lost');
               if (!chunkResp.ok) throw new Error('chunk_' + chunkResp.status);
@@ -2402,7 +3049,14 @@ private final class PhoneShareViewModel: ObservableObject {
     enum Mode: Equatable {
         case offlineQR
         case startingLAN
-        case lanReady(port: UInt16, token: String, qrKeyFragment: String, pin: String)
+        case lanReady(
+            port: UInt16,
+            token: String,
+            qrKeyFragment: String,
+            pin: String,
+            certShortFingerprint: String,
+            certFormattedFingerprint: String
+        )
         case expired
         case error(String)
     }
@@ -2433,19 +3087,19 @@ private final class PhoneShareViewModel: ObservableObject {
     }
 
     var currentShareURL: String? {
-        guard case .lanReady(let port, let token, let qrKeyFragment, _) = mode,
+        guard case .lanReady(let port, let token, let qrKeyFragment, _, let certShortFingerprint, _) = mode,
               let addr = addresses.first(where: { $0.id == selectedAddressID }) ?? addresses.first else {
             return nil
         }
-        return "http://\(addr.ip):\(port)/\(token)#k=\(qrKeyFragment)"
+        return "https://\(addr.ip):\(port)/\(token)#k=\(qrKeyFragment)&fp=\(certShortFingerprint)"
     }
 
     var displayURL: String? {
-        guard case .lanReady(let port, let token, _, _) = mode,
+        guard case .lanReady(let port, let token, _, _, _, _) = mode,
               let addr = addresses.first(where: { $0.id == selectedAddressID }) ?? addresses.first else {
             return nil
         }
-        return "http://\(addr.ip):\(port)/\(token)"
+        return "https://\(addr.ip):\(port)/\(token)"
     }
 
     func refreshQR(offlinePayload: String?) {
@@ -2482,7 +3136,7 @@ private final class PhoneShareWindowController: NSObject, NSWindowDelegate {
             presentWindow()
             return
         }
-        viewModel.detail = L("扫码即连，Mac 与手机双向加密互传文件与文字")
+        viewModel.detail = L("扫码即连，Mac 与手机通过 TLS 双向认证极速互传")
         startLANServer(initialPayload: .receiveOnly)
     }
 
@@ -2810,7 +3464,8 @@ private final class PhoneShareWindowController: NSObject, NSWindowDelegate {
         let server = PhoneShareHTTPServer(
             payload: .receiveOnly,
             pin: useStrict ? PhoneShareCrypto.makePIN() : "",
-            requireMacApproval: useStrict
+            requireMacApproval: true,
+            lanIPs: addresses.map(\.ip)
         )
         server.onActivity = { [weak self, weak server] in
             guard let self, let server, self.server === server else { return }
@@ -2877,7 +3532,9 @@ private final class PhoneShareWindowController: NSObject, NSWindowDelegate {
                     port: port,
                     token: server.token,
                     qrKeyFragment: server.qrKeyFragment,
-                    pin: server.pin
+                    pin: server.pin,
+                    certShortFingerprint: server.certShortFingerprint,
+                    certFormattedFingerprint: server.certFormattedFingerprint
                 )
                 self.viewModel.refreshQR(offlinePayload: nil)
                 self.scheduleAutoStop()
@@ -3217,14 +3874,30 @@ private struct PhoneShareWindowView: View {
                 .buttonStyle(.prism(.quiet, size: .small))
             }
 
-            if case .lanReady(_, _, _, let pin) = model.mode {
+            if case .lanReady(_, _, _, let pin, _, let certFormattedFingerprint) = model.mode {
                 HStack(spacing: 5) {
                     Image(systemName: "lock.shield.fill")
                         .font(.system(size: 11))
                         .foregroundStyle(PrismColors.statusSafeText)
-                    Text(pin.isEmpty ? L("端到端加密 · 扫码即连") : L("端到端加密 · 安全码验证"))
+                    Text(pin.isEmpty ? L("TLS 加密 · 扫码确认连接") : L("TLS 加密 · 安全码 + 核验码"))
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(PrismColors.textSecondary)
+                }
+
+                if !certFormattedFingerprint.isEmpty {
+                    Text(L("证书指纹 %@", certFormattedFingerprint))
+                        .font(PrismTypography.monospaced(10, weight: .regular))
+                        .foregroundStyle(PrismColors.textTertiary)
+                        .lineLimit(1)
+                        .textSelection(.enabled)
+                }
+
+                if !model.isQRCollapsed {
+                    Text(L("首次扫码如提示证书警告，点击「继续访问」即可"))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(PrismColors.textTertiary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 if !pin.isEmpty && (!model.isQRCollapsed || model.approvedClients.isEmpty) {
@@ -3303,6 +3976,19 @@ private struct PhoneShareWindowView: View {
                                 .foregroundStyle(PrismColors.textPrimary)
                                 .lineLimit(1)
                             HStack(spacing: 6) {
+                                Text(L("核验码"))
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(PrismColors.textSecondary)
+                                Spacer(minLength: 0)
+                                Text(PhoneShareCrypto.formatPairingCode(req.pairingCode))
+                                    .font(PrismTypography.monospaced(15, weight: .bold))
+                                    .foregroundStyle(PrismColors.actionPrimary)
+                                    .textSelection(.enabled)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(PrismColors.surfaceBase, in: RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous))
+                            HStack(spacing: 6) {
                                 Button(L("拒绝")) { onRejectClient(req.id) }
                                     .buttonStyle(.prism(.secondary, size: .small))
                                 Button(L("允许")) { onApproveClient(req.id) }
@@ -3344,7 +4030,7 @@ private struct PhoneShareWindowView: View {
             Spacer(minLength: 4)
 
             Toggle(
-                L("需要安全码确认"),
+                L("同时需要 6 位安全码"),
                 isOn: Binding(
                     get: { model.strictSecurity },
                     set: { onToggleStrictSecurity($0) }
@@ -3529,10 +4215,10 @@ private struct PhoneShareWindowView: View {
             return L("离线文字二维码（无局域网）")
         case .startingLAN:
             return L("正在启动局域网互传服务…")
-        case .lanReady(_, _, _, let pin):
+        case .lanReady(_, _, _, let pin, _, _):
             return pin.isEmpty
-                ? L("手机相机扫码即可直连互传")
-                : L("扫码后输入安全码并在本机确认")
+                ? L("手机扫码后比对核验码并在本机确认")
+                : L("扫码后输入安全码，比对核验码并在本机确认")
         case .expired:
             return L("长时间未操作已自动关闭")
         case .error:

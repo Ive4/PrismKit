@@ -4,8 +4,37 @@ import CoreGraphics
 import CryptoKit
 import Foundation
 import JavaScriptCore
+import Security
 import Testing
 @testable import PrismKit
+
+private final class PinnedTLSURLSessionDelegate: NSObject, URLSessionDelegate {
+    private let expectedCertificateDER: Data
+
+    init(expectedCertificateDER: Data) {
+        self.expectedCertificateDER = expectedCertificateDER
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              let serverTrust = challenge.protectionSpace.serverTrust,
+              let chain = SecTrustCopyCertificateChain(serverTrust) as? [SecCertificate],
+              let leaf = chain.first else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+        let leafDER = SecCertificateCopyData(leaf) as Data
+        if leafDER == expectedCertificateDER {
+            completionHandler(.useCredential, URLCredential(trust: serverTrust))
+        } else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+        }
+    }
+}
 
 @Suite("棱镜联动功能测试")
 struct PrismLinkageTests {
@@ -278,9 +307,40 @@ struct PrismLinkageTests {
         #expect(reloaded.snippetTriggerEntries.isEmpty)
     }
 
-    // MARK: - 5. 局域网手机互传（ChaCha20-Poly1305 互通、PIN 认证与本机确认闭环）
+    // MARK: - 5. 局域网手机互传（TLS 证书绑定、双向 HMAC 认证、6 位 SAS 核验码与原生流式互传）
 
-    @Test func phoneShareCryptoRFC8439AndSwiftJSInterop() throws {
+    private func makePinnedSession(certificateDER: Data) -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        let delegate = PinnedTLSURLSessionDelegate(expectedCertificateDER: certificateDER)
+        return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+    }
+
+    private func performChallenge(
+        session: URLSession,
+        port: UInt16,
+        token: String,
+        clientNonce: String
+    ) async throws -> (HTTPURLResponse, [String: Any]) {
+        var req = URLRequest(url: URL(string: "https://127.0.0.1:\(port)/\(token)/challenge")!)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["clientNonce": clientNonce])
+        let (data, resp) = try await session.data(for: req)
+        let httpResp = try #require(resp as? HTTPURLResponse)
+        let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        return (httpResp, obj)
+    }
+
+    @Test func phoneShareCryptoMutualAuthAndTLSIdentity() throws {
+        let tlsID = try PhoneShareCrypto.makeTLSIdentity(lanIPs: ["192.168.1.50"])
+        #expect(!tlsID.certificateDER.isEmpty)
+        #expect(tlsID.fingerprintSHA256.count == 64)
+        #expect(tlsID.shortFingerprint.count == 16)
+        #expect(tlsID.formattedShortFingerprint.split(separator: "-").count == 4)
+        #expect(SecCertificateCreateWithData(nil, tlsID.certificateDER as CFData) != nil)
+
         let context = try #require(JSContext())
         var jsException: String?
         context.exceptionHandler = { _, exc in
@@ -288,109 +348,107 @@ struct PrismLinkageTests {
         }
         context.evaluateScript(PhoneShareCrypto.inlineJS)
         context.evaluateScript("""
-        function testDeriveKey(qrArr, pin, token) {
-          return Array.prototype.slice.call(psDeriveKey(new Uint8Array(qrArr), pin, token));
+        function testDeriveKey(qrArr, pin, token, fp) {
+          return Array.prototype.slice.call(psDeriveKey(new Uint8Array(qrArr), pin, token, fp));
         }
-        function testAuthProof(keyArr, challenge, token) {
-          return psAuthProof(new Uint8Array(keyArr), challenge, token);
+        function testClientProof(keyArr, challenge, clientNonce, token, fp) {
+          return psClientAuthProof(new Uint8Array(keyArr), challenge, clientNonce, token, fp);
         }
-        function testSeal(keyArr, nonceArr, plainArr, aadArr) {
-          return Array.prototype.slice.call(
-            psAeadSeal(new Uint8Array(keyArr), new Uint8Array(nonceArr), new Uint8Array(plainArr), new Uint8Array(aadArr))
-          );
+        function testServerProof(keyArr, challenge, clientNonce, token, fp) {
+          return psServerAuthProof(new Uint8Array(keyArr), challenge, clientNonce, token, fp);
         }
-        function testOpen(keyArr, combinedArr, aadArr) {
-          return Array.prototype.slice.call(
-            psAeadOpen(new Uint8Array(keyArr), new Uint8Array(combinedArr), new Uint8Array(aadArr))
-          );
+        function testPairingCode(keyArr, challenge, clientNonce, fp) {
+          return psPairingCode(new Uint8Array(keyArr), challenge, clientNonce, fp);
         }
         """)
         #expect(jsException == nil)
 
-        // 1. 密钥派生与 challenge HMAC 校验（Swift <-> JS 字节完全一致）
         let qrKey = Data((0..<32).map { UInt8(($0 * 7 + 3) & 0xFF) })
-        let token = "tok_rfc8439_check"
-        let pin = "123 456"
+        let token = "tok_tls_v2_check"
         let challenge = "00112233445566778899aabbccddeeff"
+        let clientNonce = "ffeeddccbbaa99887766554433221100"
+        let fp = tlsID.fingerprintSHA256
 
-        let swiftKey = PhoneShareCrypto.deriveSessionKey(qrKey: qrKey, pin: pin, token: token)
-        let swiftKeyBytes = swiftKey.withUnsafeBytes { Array($0) }
-        let jsKeyVal = context.objectForKeyedSubscript("testDeriveKey").call(withArguments: [
-            qrKey.map(Int.init),
-            pin,
-            token,
-        ])
-        #expect(jsException == nil)
-        let jsKeyBytes = try #require(jsKeyVal?.toArray() as? [Int]).map(UInt8.init)
-        #expect(jsKeyBytes == swiftKeyBytes)
-
-        let swiftProof = PhoneShareCrypto.authProof(sessionKey: swiftKey, challenge: challenge, token: token)
-        let jsProof = context.objectForKeyedSubscript("testAuthProof").call(withArguments: [
-            swiftKeyBytes.map(Int.init),
-            challenge,
-            token,
-        ])?.toString()
-        #expect(jsException == nil)
-        #expect(jsProof == swiftProof)
-
-        // 2. ChaCha20-Poly1305 AEAD 与 Apple CryptoKit 逐字节互通（含空数据、中文 Emoji、跨 64B 多块）
-        let cases: [(Data, Data, String)] = [
-            (Data(), Data(repeating: 0x07, count: 12), "ps1|empty|aad"),
-            (Data("你好 PrismKit 🔒🚀 ChaCha20-Poly1305!".utf8), Data((100..<112).map(UInt8.init)), "ps1|up-text|tok|sid"),
-            (Data((0..<260).map { UInt8($0 & 0xFF) }), Data((200..<212).map(UInt8.init)), "ps1|up-chunk|tok|sid|u|1|1"),
-        ]
-        for (plain, nonce, aad) in cases {
-            let swiftCombined = try PhoneShareCrypto.seal(plain, key: swiftKey, aad: aad, nonce: nonce)
-            let jsCombinedVal = context.objectForKeyedSubscript("testSeal").call(withArguments: [
-                swiftKeyBytes.map(Int.init),
-                nonce.map(Int.init),
-                plain.map(Int.init),
-                Data(aad.utf8).map(Int.init),
+        for pin in ["123 456", ""] {
+            let swiftKey = PhoneShareCrypto.deriveSessionKey(qrKey: qrKey, pin: pin, token: token, certFingerprint: fp)
+            let swiftKeyBytes = swiftKey.withUnsafeBytes { Array($0) }
+            let jsKeyVal = context.objectForKeyedSubscript("testDeriveKey").call(withArguments: [
+                qrKey.map(Int.init), pin, token, fp,
             ])
             #expect(jsException == nil)
-            let jsCombined = Data(try #require(jsCombinedVal?.toArray() as? [Int]).map(UInt8.init))
-            // 逐字节对齐 CryptoKit 输出（等同 RFC 8439 §2.8）
-            #expect(jsCombined == swiftCombined)
+            let jsKeyBytes = try #require(jsKeyVal?.toArray() as? [Int]).map(UInt8.init)
+            #expect(jsKeyBytes == swiftKeyBytes)
 
-            // JS 解密 Swift 密文
-            let jsOpenedVal = context.objectForKeyedSubscript("testOpen").call(withArguments: [
-                swiftKeyBytes.map(Int.init),
-                swiftCombined.map(Int.init),
-                Data(aad.utf8).map(Int.init),
-            ])
-            #expect(jsException == nil)
-            let jsOpened = Data(try #require(jsOpenedVal?.toArray() as? [Int]).map(UInt8.init))
-            #expect(jsOpened == plain)
+            let swiftC2S = PhoneShareCrypto.clientAuthProof(
+                sessionKey: swiftKey, challenge: challenge, clientNonce: clientNonce, token: token, certFingerprint: fp
+            )
+            let jsC2S = context.objectForKeyedSubscript("testClientProof").call(withArguments: [
+                swiftKeyBytes.map(Int.init), challenge, clientNonce, token, fp,
+            ])?.toString()
+            #expect(jsC2S == swiftC2S)
 
-            // Swift 解密 JS 密文
-            let swiftOpened = try PhoneShareCrypto.open(jsCombined, key: swiftKey, aad: aad)
-            #expect(swiftOpened == plain)
+            let swiftS2C = PhoneShareCrypto.serverAuthProof(
+                sessionKey: swiftKey, challenge: challenge, clientNonce: clientNonce, token: token, certFingerprint: fp
+            )
+            let jsS2C = context.objectForKeyedSubscript("testServerProof").call(withArguments: [
+                swiftKeyBytes.map(Int.init), challenge, clientNonce, token, fp,
+            ])?.toString()
+            #expect(jsS2C == swiftS2C)
+            #expect(swiftC2S != swiftS2C)
 
-            // 篡改密文/tag 或 AAD，双方均必须拒绝
-            var tampered = [UInt8](swiftCombined)
-            tampered[tampered.count - 1] ^= 0x01
-            #expect(throws: (any Error).self) {
-                _ = try PhoneShareCrypto.open(Data(tampered), key: swiftKey, aad: aad)
-            }
-            jsException = nil
-            _ = context.objectForKeyedSubscript("testOpen").call(withArguments: [
-                swiftKeyBytes.map(Int.init),
-                tampered.map(Int.init),
-                Data(aad.utf8).map(Int.init),
-            ])
-            #expect(jsException != nil)
-            jsException = nil
+            let swiftCode = PhoneShareCrypto.pairingCode(
+                sessionKey: swiftKey, challenge: challenge, clientNonce: clientNonce, certFingerprint: fp
+            )
+            let jsCode = context.objectForKeyedSubscript("testPairingCode").call(withArguments: [
+                swiftKeyBytes.map(Int.init), challenge, clientNonce, fp,
+            ])?.toString()
+            #expect(swiftCode.count == 6)
+            #expect(jsCode == swiftCode)
+
+            // 篡改证书指纹或 clientNonce 必须改变派生密钥、证明与核验码
+            let tamperedFP = String(fp.dropLast()) + (fp.last == "0" ? "1" : "0")
+            let tamperedKey = PhoneShareCrypto.deriveSessionKey(qrKey: qrKey, pin: pin, token: token, certFingerprint: tamperedFP)
+            #expect(tamperedKey.withUnsafeBytes { Array($0) } != swiftKeyBytes)
+            let tamperedNonceProof = PhoneShareCrypto.clientAuthProof(
+                sessionKey: swiftKey, challenge: challenge, clientNonce: "0123456789abcdef0123456789abcdef", token: token, certFingerprint: fp
+            )
+            #expect(tamperedNonceProof != swiftC2S)
+            let tamperedNonceCode = PhoneShareCrypto.pairingCode(
+                sessionKey: swiftKey, challenge: challenge, clientNonce: "0123456789abcdef0123456789abcdef", certFingerprint: fp
+            )
+            #expect(tamperedNonceCode != swiftCode)
         }
+        #expect(PhoneShareCrypto.formatPairingCode("042918") == "042 918")
     }
 
-    @Test func phoneShareSanitizationAndHTTPServerLoopback() async throws {
-        let headerRaw = "POST /tok/upload-file/chunk?x=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nX-Filename: report.txt\r\nExpect: 100-continue\r\n\r\n"
+    @Test func phoneShareSanitizationAndTLSServerLoopback() async throws {
+        let headerRaw = "POST /tok/upload-file/chunk?x=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nCookie: foo=bar; ps_sid=abc123\r\nRange: bytes=0-9\r\nExpect: 100-continue\r\n\r\n"
         let parsed = try #require(ClipboardPhoneShare.parseHTTPHeaders(Data(headerRaw.utf8)))
         #expect(parsed.method == "POST")
         #expect(parsed.path == "/tok/upload-file/chunk")
+        #expect(parsed.httpVersion == "HTTP/1.1")
+        #expect(parsed.keepAlive)
         #expect(parsed.contentLength == 5)
         #expect(parsed.expectContinue)
-        #expect(parsed.headers["x-filename"] == "report.txt")
+        #expect(parsed.cookies["ps_sid"] == "abc123")
+        #expect(parsed.cookies["foo"] == "bar")
+        #expect(parsed.rangeHeader == "bytes=0-9")
+
+        let closeRaw = "GET /tok HTTP/1.1\r\nConnection: close\r\n\r\n"
+        let parsedClose = try #require(ClipboardPhoneShare.parseHTTPHeaders(Data(closeRaw.utf8)))
+        #expect(!parsedClose.keepAlive)
+
+        #expect(ClipboardPhoneShare.parseByteRange("bytes=0-5", totalLength: 10) == 0...5)
+        #expect(ClipboardPhoneShare.parseByteRange("bytes=4-", totalLength: 10) == 4...9)
+        #expect(ClipboardPhoneShare.parseByteRange("bytes=-3", totalLength: 10) == 7...9)
+        #expect(ClipboardPhoneShare.parseByteRange("bytes=0-99", totalLength: 10) == 0...9)
+        #expect(ClipboardPhoneShare.parseByteRange("bytes=10-12", totalLength: 10) == nil)
+        #expect(ClipboardPhoneShare.parseByteRange("bytes=0-1,2-3", totalLength: 10) == nil)
+
+        let disp = ClipboardPhoneShare.contentDisposition(inline: false, filename: "秘密 报告.txt")
+        #expect(disp.hasPrefix("attachment; filename=\""))
+        #expect(disp.contains("filename*=UTF-8''"))
+        #expect(disp.contains("%E7%A7%98%E5%AF%86"))
 
         #expect(ClipboardPhoneShare.normalizePeerIP("::ffff:127.0.0.1") == "127.0.0.1")
         #expect(ClipboardPhoneShare.normalizePeerIP("fe80::1%en0") == "fe80::1")
@@ -410,15 +468,17 @@ struct PrismLinkageTests {
         let unique = ClipboardPhoneShare.uniqueDownloadURL(in: tempDir, filename: "note.txt")
         #expect(unique.lastPathComponent == "note (2).txt")
 
-        let secretText = "机密内容 Mac->Phone 🔐"
+        let secretText = "机密内容 Mac->Phone 🔐 0123456789"
+        let secretData = Data(secretText.utf8)
         let fixedQRKey = PhoneShareCrypto.makeQRKey()
         let fixedPIN = "654321"
         let server = PhoneShareHTTPServer(
-            payload: .text(secretText),
+            payload: .data(secretData, filename: "秘密 报告.txt", mimeType: "text/plain; charset=utf-8"),
             token: "testtok123",
             qrKey: fixedQRKey,
             pin: fixedPIN,
             requireMacApproval: true,
+            lanIPs: ["127.0.0.1"],
             downloadsDirectory: tempDir
         )
         let receivedTexts = Locked<[String]>([])
@@ -441,87 +501,111 @@ struct PrismLinkageTests {
         }
         defer { server.stop() }
 
-        let session = URLSession(configuration: .ephemeral)
+        let session = makePinnedSession(certificateDER: server.tlsCertificateDER)
         defer { session.finishTasksAndInvalidate() }
 
-        // 1. HTML 外壳零明文泄漏，且无效 token 拒绝
-        let homeURL = URL(string: "http://127.0.0.1:\(port)/testtok123")!
+        // 1. HTTPS HTML 外壳零明文泄漏，且无效 token 或无票据下载拒绝
+        let homeURL = URL(string: "https://127.0.0.1:\(port)/testtok123")!
         let (homeData, homeResp) = try await session.data(from: homeURL)
         #expect((homeResp as? HTTPURLResponse)?.statusCode == 200)
         let html = try #require(String(data: homeData, encoding: .utf8))
-        #expect(html.contains("ChaCha20-Poly1305"))
+        #expect(html.contains("TLS"))
+        #expect(!html.contains("psAeadOpen"))
         #expect(!html.contains(secretText))
         #expect(!html.contains(fixedPIN))
         #expect(!html.contains(server.qrKeyFragment))
 
-        let badURL = URL(string: "http://127.0.0.1:\(port)/wrongtok")!
-        let (_, badResp) = try await session.data(from: badURL)
+        let (_, badResp) = try await session.data(from: URL(string: "https://127.0.0.1:\(port)/wrongtok")!)
         #expect((badResp as? HTTPURLResponse)?.statusCode == 404)
 
-        // 2. 未鉴权访问数据接口或旧版无加密路由一律拒绝
-        let unauthMetaURL = URL(string: "http://127.0.0.1:\(port)/testtok123/meta")!
-        let (_, unauthMetaResp) = try await session.data(from: unauthMetaURL)
-        #expect((unauthMetaResp as? HTTPURLResponse)?.statusCode == 403)
+        let (_, noTicketResp) = try await session.data(from: URL(string: "https://127.0.0.1:\(port)/testtok123/download")!)
+        #expect((noTicketResp as? HTTPURLResponse)?.statusCode == 404)
 
-        let (_, legacyDownloadResp) = try await session.data(from: URL(string: "http://127.0.0.1:\(port)/testtok123/download")!)
-        #expect((legacyDownloadResp as? HTTPURLResponse)?.statusCode == 404)
+        let unauthItemsURL = URL(string: "https://127.0.0.1:\(port)/testtok123/items")!
+        let (_, unauthItemsResp) = try await session.data(from: unauthItemsURL)
+        #expect((unauthItemsResp as? HTTPURLResponse)?.statusCode == 403)
 
-        // 3. 错误 PIN 校验被拒并返回剩余次数
-        var chalReq1 = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/testtok123/challenge")!)
-        chalReq1.httpMethod = "POST"
-        let (chalData1, chalResp1) = try await session.data(for: chalReq1)
-        #expect((chalResp1 as? HTTPURLResponse)?.statusCode == 200)
-        let ch1 = try #require((try JSONSerialization.jsonObject(with: chalData1) as? [String: Any])?["challenge"] as? String)
+        var unauthTicketReq = URLRequest(url: URL(string: "https://127.0.0.1:\(port)/testtok123/item/abc/ticket")!)
+        unauthTicketReq.httpMethod = "POST"
+        let (_, unauthTicketResp) = try await session.data(for: unauthTicketReq)
+        #expect((unauthTicketResp as? HTTPURLResponse)?.statusCode == 403)
 
-        let wrongKey = PhoneShareCrypto.deriveSessionKey(qrKey: fixedQRKey, pin: "000000", token: "testtok123")
-        var badAuthReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/testtok123/auth")!)
+        // 2. 错误 PIN 校验被拒并返回剩余次数
+        let nonce1 = PhoneShareCrypto.makeClientNonce()
+        let (chalResp1, chalObj1) = try await performChallenge(session: session, port: port, token: "testtok123", clientNonce: nonce1)
+        #expect(chalResp1.statusCode == 200)
+        let ch1 = try #require(chalObj1["challenge"] as? String)
+        let certFP = try #require(chalObj1["certFingerprint"] as? String)
+        #expect(certFP == server.certFingerprintSHA256)
+
+        let wrongKey = PhoneShareCrypto.deriveSessionKey(qrKey: fixedQRKey, pin: "000000", token: "testtok123", certFingerprint: certFP)
+        var badAuthReq = URLRequest(url: URL(string: "https://127.0.0.1:\(port)/testtok123/auth")!)
         badAuthReq.httpMethod = "POST"
         badAuthReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
         badAuthReq.httpBody = try JSONSerialization.data(withJSONObject: [
             "challenge": ch1,
-            "proof": PhoneShareCrypto.authProof(sessionKey: wrongKey, challenge: ch1, token: "testtok123"),
+            "clientNonce": nonce1,
+            "proof": PhoneShareCrypto.clientAuthProof(
+                sessionKey: wrongKey, challenge: ch1, clientNonce: nonce1, token: "testtok123", certFingerprint: certFP
+            ),
         ])
         let (badAuthData, badAuthResp) = try await session.data(for: badAuthReq)
         #expect((badAuthResp as? HTTPURLResponse)?.statusCode == 403)
         let badAuthObj = try #require(try JSONSerialization.jsonObject(with: badAuthData) as? [String: Any])
-        #expect((badAuthObj["remaining"] as? Int) == PhoneShareCrypto.maxFailedPinAttempts - 1)
+        #expect((badAuthObj["remaining"] as? Int) == PhoneShareCrypto.maxFailedAuthAttempts - 1)
 
-        // 4. 正确 PIN 质询后进入待 Mac 确认状态，批准前仍禁止读取数据
-        var chalReq2 = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/testtok123/challenge")!)
-        chalReq2.httpMethod = "POST"
-        let (chalData2, _) = try await session.data(for: chalReq2)
-        let ch2 = try #require((try JSONSerialization.jsonObject(with: chalData2) as? [String: Any])?["challenge"] as? String)
+        // 3. 正确双向认证：校验证书绑定 serverProof、SAS 核验码与安全 Cookie，批准前拒绝读取
+        let nonce2 = PhoneShareCrypto.makeClientNonce()
+        let (_, chalObj2) = try await performChallenge(session: session, port: port, token: "testtok123", clientNonce: nonce2)
+        let ch2 = try #require(chalObj2["challenge"] as? String)
 
-        let validKey = PhoneShareCrypto.deriveSessionKey(qrKey: fixedQRKey, pin: fixedPIN, token: "testtok123")
-        var goodAuthReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/testtok123/auth")!)
+        let validKey = PhoneShareCrypto.deriveSessionKey(qrKey: fixedQRKey, pin: fixedPIN, token: "testtok123", certFingerprint: certFP)
+        let expectedServerProof = PhoneShareCrypto.serverAuthProof(
+            sessionKey: validKey, challenge: ch2, clientNonce: nonce2, token: "testtok123", certFingerprint: certFP
+        )
+        let expectedPairingCode = PhoneShareCrypto.pairingCode(
+            sessionKey: validKey, challenge: ch2, clientNonce: nonce2, certFingerprint: certFP
+        )
+        var goodAuthReq = URLRequest(url: URL(string: "https://127.0.0.1:\(port)/testtok123/auth")!)
         goodAuthReq.httpMethod = "POST"
         goodAuthReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
         goodAuthReq.httpBody = try JSONSerialization.data(withJSONObject: [
             "challenge": ch2,
-            "proof": PhoneShareCrypto.authProof(sessionKey: validKey, challenge: ch2, token: "testtok123"),
+            "clientNonce": nonce2,
+            "proof": PhoneShareCrypto.clientAuthProof(
+                sessionKey: validKey, challenge: ch2, clientNonce: nonce2, token: "testtok123", certFingerprint: certFP
+            ),
             "device": "iPhone Test",
         ])
         let (goodAuthData, goodAuthResp) = try await session.data(for: goodAuthReq)
-        #expect((goodAuthResp as? HTTPURLResponse)?.statusCode == 202)
+        let goodAuthHTTP = try #require(goodAuthResp as? HTTPURLResponse)
+        #expect(goodAuthHTTP.statusCode == 202)
         let goodAuthObj = try #require(try JSONSerialization.jsonObject(with: goodAuthData) as? [String: Any])
         #expect((goodAuthObj["status"] as? String) == "pending")
+        #expect((goodAuthObj["serverProof"] as? String) == expectedServerProof)
         let sid = try #require(goodAuthObj["sessionId"] as? String)
+        let setCookie = try #require(goodAuthHTTP.value(forHTTPHeaderField: "Set-Cookie"))
+        #expect(setCookie.contains("ps_sid=\(sid)"))
+        #expect(setCookie.contains("Secure"))
+        #expect(setCookie.contains("HttpOnly"))
+        #expect(setCookie.contains("SameSite=Strict"))
 
         for _ in 0..<40 where approvals.get().isEmpty {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         #expect(approvals.get().first?.id == sid)
         #expect(approvals.get().first?.deviceName == "iPhone Test")
+        #expect(approvals.get().first?.pairingCode == expectedPairingCode)
 
-        // 未点击「允许连接」前仍 403
-        var pendingMetaReq = URLRequest(url: unauthMetaURL)
-        pendingMetaReq.setValue(sid, forHTTPHeaderField: "X-Session")
-        let (_, pendingMetaResp) = try await session.data(for: pendingMetaReq)
-        #expect((pendingMetaResp as? HTTPURLResponse)?.statusCode == 403)
+        // 未批准前 403
+        var pendingItemsReq = URLRequest(url: unauthItemsURL)
+        pendingItemsReq.setValue(sid, forHTTPHeaderField: "X-Session")
+        let (_, pendingItemsResp) = try await session.data(for: pendingItemsReq)
+        #expect((pendingItemsResp as? HTTPURLResponse)?.statusCode == 403)
 
-        // 5. Mac 批准连接 -> 解密 /meta 和 /chunk/0 获取来自 Mac 的文本
+        // 4. Mac 批准连接 -> /items JSON -> /item/<id>/ticket -> /download/<ticket> 全量 + Range + UTF-8 文件名
         server.approveSession(sid)
-        var statusReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/testtok123/auth-status")!)
+        var statusReq = URLRequest(url: URL(string: "https://127.0.0.1:\(port)/testtok123/auth-status")!)
         statusReq.setValue(sid, forHTTPHeaderField: "X-Session")
         var approvedReady = false
         for _ in 0..<40 {
@@ -536,80 +620,91 @@ struct PrismLinkageTests {
         }
         #expect(approvedReady)
 
-        let (sealedMeta, metaResp) = try await session.data(for: pendingMetaReq)
-        #expect((metaResp as? HTTPURLResponse)?.statusCode == 200)
-        let plainMeta = try PhoneShareCrypto.open(
-            sealedMeta,
-            key: validKey,
-            aad: PhoneShareCrypto.aadMeta(token: "testtok123", sessionID: sid)
-        )
-        let metaObj = try #require(try JSONSerialization.jsonObject(with: plainMeta) as? [String: Any])
-        #expect((metaObj["kind"] as? String) == "text")
-        #expect((metaObj["chunkCount"] as? Int) == 1)
+        // 伪造不匹配 Cookie 必须返回 403
+        var forgedCookieReq = pendingItemsReq
+        forgedCookieReq.setValue("ps_sid=forged_wrong_sid", forHTTPHeaderField: "Cookie")
+        let (_, forgedResp) = try await session.data(for: forgedCookieReq)
+        #expect((forgedResp as? HTTPURLResponse)?.statusCode == 403)
 
-        var chunkReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/testtok123/chunk/0")!)
-        chunkReq.setValue(sid, forHTTPHeaderField: "X-Session")
-        let (sealedChunk, chunkResp) = try await session.data(for: chunkReq)
-        #expect((chunkResp as? HTTPURLResponse)?.statusCode == 200)
-        let plainChunk = try PhoneShareCrypto.open(
-            sealedChunk,
-            key: validKey,
-            aad: PhoneShareCrypto.aadDownloadChunk(token: "testtok123", sessionID: sid, index: 0, isFinal: true)
-        )
-        #expect(String(data: plainChunk, encoding: .utf8) == secretText)
+        let (itemsData, itemsResp) = try await session.data(for: pendingItemsReq)
+        #expect((itemsResp as? HTTPURLResponse)?.statusCode == 200)
+        let itemsObj = try #require(try JSONSerialization.jsonObject(with: itemsData) as? [String: Any])
+        let items = try #require(itemsObj["items"] as? [[String: Any]])
+        let itemID = try #require(items.first?["id"] as? String)
 
-        // 6. 加密发送文字到 Mac 剪贴板
-        var textReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/testtok123/upload-text")!)
+        var ticketReq = URLRequest(url: URL(string: "https://127.0.0.1:\(port)/testtok123/item/\(itemID)/ticket")!)
+        ticketReq.httpMethod = "POST"
+        ticketReq.setValue(sid, forHTTPHeaderField: "X-Session")
+        let (ticketData, ticketResp) = try await session.data(for: ticketReq)
+        #expect((ticketResp as? HTTPURLResponse)?.statusCode == 200)
+        let ticketObj = try #require(try JSONSerialization.jsonObject(with: ticketData) as? [String: Any])
+        let downloadPath = try #require(ticketObj["downloadUrl"] as? String)
+        let downloadURL = URL(string: "https://127.0.0.1:\(port)\(downloadPath)")!
+
+        // 无 Cookie 下载（模拟系统下载器交接）仍允许凭有效票据流式下载
+        let (fullDownloadData, fullDownloadResp) = try await session.data(from: downloadURL)
+        let fullHTTP = try #require(fullDownloadResp as? HTTPURLResponse)
+        #expect(fullHTTP.statusCode == 200)
+        #expect(fullDownloadData == secretData)
+        let dlDisp = try #require(fullHTTP.value(forHTTPHeaderField: "Content-Disposition"))
+        #expect(dlDisp.contains("filename*=UTF-8''"))
+        #expect(dlDisp.contains("%E7%A7%98%E5%AF%86"))
+
+        // Range 206 Partial Content
+        var rangeReq = URLRequest(url: downloadURL)
+        rangeReq.setValue("bytes=0-5", forHTTPHeaderField: "Range")
+        let (rangeData, rangeResp) = try await session.data(for: rangeReq)
+        let rangeHTTP = try #require(rangeResp as? HTTPURLResponse)
+        #expect(rangeHTTP.statusCode == 206)
+        #expect(rangeHTTP.value(forHTTPHeaderField: "Content-Range") == "bytes 0-5/\(secretData.count)")
+        #expect(rangeData == secretData.prefix(6))
+
+        // 伪造 Cookie 访问下载票据也必须 403
+        var forgedDLReq = URLRequest(url: downloadURL)
+        forgedDLReq.setValue("ps_sid=forged_wrong_sid", forHTTPHeaderField: "Cookie")
+        let (_, forgedDLResp) = try await session.data(for: forgedDLReq)
+        #expect((forgedDLResp as? HTTPURLResponse)?.statusCode == 403)
+
+        // 5. 明文 TLS 上传文字到 Mac 剪贴板
+        var textReq = URLRequest(url: URL(string: "https://127.0.0.1:\(port)/testtok123/upload-text")!)
         textReq.httpMethod = "POST"
         textReq.setValue(sid, forHTTPHeaderField: "X-Session")
-        textReq.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        textReq.httpBody = try PhoneShareCrypto.seal(
-            Data("你好端到端加密".utf8),
-            key: validKey,
-            aad: PhoneShareCrypto.aadUploadText(token: "testtok123", sessionID: sid)
-        )
+        textReq.setValue("text/plain; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        textReq.httpBody = Data("你好 TLS 高速互传".utf8)
         let (_, textResp) = try await session.data(for: textReq)
         #expect((textResp as? HTTPURLResponse)?.statusCode == 200)
         for _ in 0..<40 where receivedTexts.get().isEmpty {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
-        #expect(receivedTexts.get() == ["你好端到端加密"])
+        #expect(receivedTexts.get() == ["你好 TLS 高速互传"])
 
-        // 7. 多分片加密上传文件到临时下载目录
-        let fullPayload = Data((0..<3072).map { UInt8(($0 * 13 + 5) & 0xFF) })
+        // 6. 多分片跨 64KB 接收窗口原生流式上传文件
+        let fullPayload = Data((0..<150_000).map { UInt8(($0 * 13 + 5) & 0xFF) })
         let initMeta = try JSONSerialization.data(withJSONObject: [
             "filename": "秘密 报告.bin",
             "size": fullPayload.count,
             "copyClipboard": false,
         ])
-        var initReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/testtok123/upload-file/init")!)
+        var initReq = URLRequest(url: URL(string: "https://127.0.0.1:\(port)/testtok123/upload-file/init")!)
         initReq.httpMethod = "POST"
         initReq.setValue(sid, forHTTPHeaderField: "X-Session")
-        initReq.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        initReq.httpBody = try PhoneShareCrypto.seal(
-            initMeta,
-            key: validKey,
-            aad: PhoneShareCrypto.aadUploadInit(token: "testtok123", sessionID: sid)
-        )
+        initReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        initReq.httpBody = initMeta
         let (initRespData, initResp) = try await session.data(for: initReq)
         #expect((initResp as? HTTPURLResponse)?.statusCode == 200)
         let uploadID = try #require((try JSONSerialization.jsonObject(with: initRespData) as? [String: Any])?["uploadId"] as? String)
 
-        let part0 = fullPayload.prefix(2000)
-        let part1 = fullPayload.dropFirst(2000)
-        for (idx, slice, isFinal) in [(0, Data(part0), false), (1, Data(part1), true)] {
-            var upChunkReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/testtok123/upload-file/chunk")!)
+        let part0 = Data(fullPayload.prefix(90_000))
+        let part1 = Data(fullPayload.dropFirst(90_000))
+        for (idx, slice, isFinal) in [(0, part0, false), (1, part1, true)] {
+            var upChunkReq = URLRequest(url: URL(string: "https://127.0.0.1:\(port)/testtok123/upload-file/chunk")!)
             upChunkReq.httpMethod = "POST"
             upChunkReq.setValue(sid, forHTTPHeaderField: "X-Session")
             upChunkReq.setValue(uploadID, forHTTPHeaderField: "X-Upload-Id")
             upChunkReq.setValue("\(idx)", forHTTPHeaderField: "X-Chunk-Index")
             upChunkReq.setValue(isFinal ? "1" : "0", forHTTPHeaderField: "X-Chunk-Final")
             upChunkReq.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-            upChunkReq.httpBody = try PhoneShareCrypto.seal(
-                slice,
-                key: validKey,
-                aad: PhoneShareCrypto.aadUploadChunk(token: "testtok123", sessionID: sid, uploadID: uploadID, index: idx, isFinal: isFinal)
-            )
+            upChunkReq.httpBody = slice
             let (_, upChunkResp) = try await session.data(for: upChunkReq)
             #expect((upChunkResp as? HTTPURLResponse)?.statusCode == 200)
         }
@@ -625,90 +720,90 @@ struct PrismLinkageTests {
         #expect(saved.3 == false)
         #expect(try Data(contentsOf: saved.0) == fullPayload)
 
-        // 8. Mac 断开会话后立刻拒绝继续读取
+        // 7. Mac 断开会话后立刻拒绝继续读取 /items 与已签发下载票据
         server.revokeSession(sid)
-        var revoked = false
+        var revokedItems = false
         for _ in 0..<40 {
-            let (_, revokedResp) = try await session.data(for: pendingMetaReq)
+            let (_, revokedResp) = try await session.data(for: pendingItemsReq)
             if (revokedResp as? HTTPURLResponse)?.statusCode == 403 {
-                revoked = true
+                revokedItems = true
                 break
             }
             try await Task.sleep(nanoseconds: 10_000_000)
         }
-        #expect(revoked)
+        #expect(revokedItems)
+        let (_, revokedDLResp) = try await session.data(from: downloadURL)
+        #expect((revokedDLResp as? HTTPURLResponse)?.statusCode == 403)
 
-        // 9. 验证连续输错 5 次安全码自动锁定
-        let lockServer = PhoneShareHTTPServer(
-            payload: .receiveOnly,
-            token: "locktok",
-            qrKey: fixedQRKey,
-            pin: "123456",
-            requireMacApproval: false,
-            downloadsDirectory: tempDir
-        )
-        let pinLockedFlag = Locked(false)
-        lockServer.onPinLocked = { pinLockedFlag.set(true) }
-        let lockPort: UInt16 = try await withCheckedThrowingContinuation { cont in
-            lockServer.start { cont.resume(with: $0) }
-        }
-        defer { lockServer.stop() }
+        // 8. 验证 PIN 与非 PIN 模式下连续输错 5 次均自动锁定
+        for lockPin in ["123456", ""] {
+            let tok = lockPin.isEmpty ? "locktok_nopin" : "locktok_pin"
+            let lockServer = PhoneShareHTTPServer(
+                payload: .receiveOnly,
+                token: tok,
+                qrKey: fixedQRKey,
+                pin: lockPin,
+                requireMacApproval: false,
+                lanIPs: ["127.0.0.1"],
+                downloadsDirectory: tempDir
+            )
+            let pinLockedFlag = Locked(false)
+            lockServer.onPinLocked = { pinLockedFlag.set(true) }
+            let lockPort: UInt16 = try await withCheckedThrowingContinuation { cont in
+                lockServer.start { cont.resume(with: $0) }
+            }
+            defer { lockServer.stop() }
+            let lockSession = makePinnedSession(certificateDER: lockServer.tlsCertificateDER)
+            defer { lockSession.finishTasksAndInvalidate() }
 
-        let badLockKey = PhoneShareCrypto.deriveSessionKey(qrKey: fixedQRKey, pin: "999999", token: "locktok")
-        for attempt in 1...PhoneShareCrypto.maxFailedPinAttempts {
-            var cReq = URLRequest(url: URL(string: "http://127.0.0.1:\(lockPort)/locktok/challenge")!)
-            cReq.httpMethod = "POST"
-            let (cData, cResp) = try await session.data(for: cReq)
-            #expect((cResp as? HTTPURLResponse)?.statusCode == 200)
-            let cVal = try #require((try JSONSerialization.jsonObject(with: cData) as? [String: Any])?["challenge"] as? String)
+            let badLockKey = PhoneShareCrypto.deriveSessionKey(
+                qrKey: fixedQRKey,
+                pin: lockPin.isEmpty ? "999999" : "999999",
+                token: tok,
+                certFingerprint: lockServer.certFingerprintSHA256
+            )
+            for attempt in 1...PhoneShareCrypto.maxFailedAuthAttempts {
+                let cn = PhoneShareCrypto.makeClientNonce()
+                let (cResp, cObj) = try await performChallenge(session: lockSession, port: lockPort, token: tok, clientNonce: cn)
+                #expect(cResp.statusCode == 200)
+                let cVal = try #require(cObj["challenge"] as? String)
 
-            var aReq = URLRequest(url: URL(string: "http://127.0.0.1:\(lockPort)/locktok/auth")!)
-            aReq.httpMethod = "POST"
-            aReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            aReq.httpBody = try JSONSerialization.data(withJSONObject: [
-                "challenge": cVal,
-                "proof": PhoneShareCrypto.authProof(sessionKey: badLockKey, challenge: cVal, token: "locktok"),
-            ])
-            let (_, aResp) = try await session.data(for: aReq)
-            let expectedCode = attempt == PhoneShareCrypto.maxFailedPinAttempts ? 429 : 403
-            #expect((aResp as? HTTPURLResponse)?.statusCode == expectedCode)
+                var aReq = URLRequest(url: URL(string: "https://127.0.0.1:\(lockPort)/\(tok)/auth")!)
+                aReq.httpMethod = "POST"
+                aReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                aReq.httpBody = try JSONSerialization.data(withJSONObject: [
+                    "challenge": cVal,
+                    "clientNonce": cn,
+                    "proof": PhoneShareCrypto.clientAuthProof(
+                        sessionKey: badLockKey,
+                        challenge: cVal,
+                        clientNonce: cn,
+                        token: tok,
+                        certFingerprint: lockServer.certFingerprintSHA256
+                    ),
+                ])
+                let (_, aResp) = try await lockSession.data(for: aReq)
+                let expectedCode = attempt == PhoneShareCrypto.maxFailedAuthAttempts ? 429 : 403
+                #expect((aResp as? HTTPURLResponse)?.statusCode == expectedCode)
+            }
+            let (postResp, _) = try await performChallenge(
+                session: lockSession,
+                port: lockPort,
+                token: tok,
+                clientNonce: PhoneShareCrypto.makeClientNonce()
+            )
+            #expect(postResp.statusCode == 429)
+            for _ in 0..<40 where !pinLockedFlag.get() {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            #expect(pinLockedFlag.get())
         }
-        var postLockChal = URLRequest(url: URL(string: "http://127.0.0.1:\(lockPort)/locktok/challenge")!)
-        postLockChal.httpMethod = "POST"
-        let (_, postLockResp) = try await session.data(for: postLockChal)
-        #expect((postLockResp as? HTTPURLResponse)?.statusCode == 429)
-        for _ in 0..<40 where !pinLockedFlag.get() {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-        #expect(pinLockedFlag.get())
     }
 
     @Test func phoneShareDirectScanAndMultiItemBidirectionalSync() async throws {
-        // 1. JS <-> Swift interop with empty PIN (default scan-to-connect mode)
-        let context = try #require(JSContext())
-        var jsException: String?
-        context.exceptionHandler = { _, exc in
-            jsException = exc?.toString()
-        }
-        context.evaluateScript(PhoneShareCrypto.inlineJS)
-        context.evaluateScript("""
-        function testDeriveKeyEmptyPin(qrArr, token) {
-          return Array.prototype.slice.call(psDeriveKey(new Uint8Array(qrArr), '', token));
-        }
-        """)
         let qrKey = PhoneShareCrypto.makeQRKey()
         let token = "direct_tok_01"
-        let swiftKey = PhoneShareCrypto.deriveSessionKey(qrKey: qrKey, pin: "", token: token)
-        let swiftKeyBytes = swiftKey.withUnsafeBytes { Array($0) }
-        let jsKeyVal = context.objectForKeyedSubscript("testDeriveKeyEmptyPin").call(withArguments: [
-            qrKey.map(Int.init),
-            token,
-        ])
-        #expect(jsException == nil)
-        let jsKeyBytes = try #require(jsKeyVal?.toArray() as? [Int]).map(UInt8.init)
-        #expect(jsKeyBytes == swiftKeyBytes)
 
-        // 2. Direct connect server (pin = "", requireMacApproval = false)
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("PrismLinkageDirectShare-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -720,6 +815,7 @@ struct PrismLinkageTests {
             qrKey: qrKey,
             pin: "",
             requireMacApproval: false,
+            lanIPs: ["127.0.0.1"],
             downloadsDirectory: tempDir
         )
         #expect(!server.requiresPIN)
@@ -732,25 +828,26 @@ struct PrismLinkageTests {
         }
         defer { server.stop() }
 
-        let session = URLSession(configuration: .ephemeral)
+        let session = makePinnedSession(certificateDER: server.tlsCertificateDER)
         defer { session.finishTasksAndInvalidate() }
 
-        // Challenge reports requirePin = false
-        var chReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/\(token)/challenge")!)
-        chReq.httpMethod = "POST"
-        let (chData, chResp) = try await session.data(for: chReq)
-        #expect((chResp as? HTTPURLResponse)?.statusCode == 200)
-        let chObj = try #require(try JSONSerialization.jsonObject(with: chData) as? [String: Any])
+        let cn = PhoneShareCrypto.makeClientNonce()
+        let (chResp, chObj) = try await performChallenge(session: session, port: port, token: token, clientNonce: cn)
+        #expect(chResp.statusCode == 200)
         #expect((chObj["requirePin"] as? Bool) == false)
         let challenge = try #require(chObj["challenge"] as? String)
+        let certFP = try #require(chObj["certFingerprint"] as? String)
 
-        // Auth immediately approves without PIN or Mac prompt
-        var authReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/\(token)/auth")!)
+        let swiftKey = PhoneShareCrypto.deriveSessionKey(qrKey: qrKey, pin: "", token: token, certFingerprint: certFP)
+        var authReq = URLRequest(url: URL(string: "https://127.0.0.1:\(port)/\(token)/auth")!)
         authReq.httpMethod = "POST"
         authReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
         authReq.httpBody = try JSONSerialization.data(withJSONObject: [
             "challenge": challenge,
-            "proof": PhoneShareCrypto.authProof(sessionKey: swiftKey, challenge: challenge, token: token),
+            "clientNonce": cn,
+            "proof": PhoneShareCrypto.clientAuthProof(
+                sessionKey: swiftKey, challenge: challenge, clientNonce: cn, token: token, certFingerprint: certFP
+            ),
             "device": "iPhone Direct",
         ])
         let (authData, authResp) = try await session.data(for: authReq)
@@ -759,7 +856,7 @@ struct PrismLinkageTests {
         #expect((authObj["status"] as? String) == "approved")
         let sid = try #require(authObj["sessionId"] as? String)
 
-        // Dynamically enqueue a text snippet and binary payload while connected
+        // 动态添加文本和二进制文件
         let binaryPayload = Data((0..<512).map { UInt8($0 & 0xFF) })
         server.addPayload(.text("双向文本 123"))
         server.addPayload(.data(binaryPayload, filename: "demo.bin", mimeType: "application/octet-stream"))
@@ -767,54 +864,57 @@ struct PrismLinkageTests {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
 
-        // Fetch encrypted /items list
-        var itemsReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/\(token)/items")!)
+        // 获取 /items JSON 列表
+        var itemsReq = URLRequest(url: URL(string: "https://127.0.0.1:\(port)/\(token)/items")!)
         itemsReq.setValue(sid, forHTTPHeaderField: "X-Session")
-        let (sealedItems, itemsResp) = try await session.data(for: itemsReq)
+        let (itemsData, itemsResp) = try await session.data(for: itemsReq)
         #expect((itemsResp as? HTTPURLResponse)?.statusCode == 200)
-        let plainItems = try PhoneShareCrypto.open(
-            sealedItems,
-            key: swiftKey,
-            aad: PhoneShareCrypto.aadItems(token: token, sessionID: sid)
-        )
-        let itemsObj = try #require(try JSONSerialization.jsonObject(with: plainItems) as? [String: Any])
+        let itemsObj = try #require(try JSONSerialization.jsonObject(with: itemsData) as? [String: Any])
         let items = try #require(itemsObj["items"] as? [[String: Any]])
         #expect(items.count == 2)
         #expect((items[0]["filename"] as? String) == "demo.bin")
         #expect((items[1]["inlineText"] as? String) == "双向文本 123")
 
-        // Download encrypted item chunk by itemID
+        // 申请票据并下载二进制与文本项（顺序多次复用 Keep-Alive 连接）
         let binID = try #require(items[0]["id"] as? String)
-        var chunkReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/\(token)/item/\(binID)/chunk/0")!)
-        chunkReq.setValue(sid, forHTTPHeaderField: "X-Session")
-        let (sealedChunk, chunkResp) = try await session.data(for: chunkReq)
-        #expect((chunkResp as? HTTPURLResponse)?.statusCode == 200)
-        let plainChunk = try PhoneShareCrypto.open(
-            sealedChunk,
-            key: swiftKey,
-            aad: PhoneShareCrypto.aadItemChunk(token: token, sessionID: sid, itemID: binID, index: 0, isFinal: true)
-        )
-        #expect(plainChunk == binaryPayload)
+        var binTicketReq = URLRequest(url: URL(string: "https://127.0.0.1:\(port)/\(token)/item/\(binID)/ticket")!)
+        binTicketReq.httpMethod = "POST"
+        binTicketReq.setValue(sid, forHTTPHeaderField: "X-Session")
+        let (binTicketData, binTicketResp) = try await session.data(for: binTicketReq)
+        #expect((binTicketResp as? HTTPURLResponse)?.statusCode == 200)
+        let binTicketObj = try #require(try JSONSerialization.jsonObject(with: binTicketData) as? [String: Any])
+        let binDLURL = URL(string: "https://127.0.0.1:\(port)\(try #require(binTicketObj["downloadUrl"] as? String))")!
+        let (binData, binResp) = try await session.data(from: binDLURL)
+        #expect((binResp as? HTTPURLResponse)?.statusCode == 200)
+        #expect(binData == binaryPayload)
 
-        // Remove one item and confirm revision/list update
+        let textID = try #require(items[1]["id"] as? String)
+        var textTicketReq = URLRequest(url: URL(string: "https://127.0.0.1:\(port)/\(token)/item/\(textID)/ticket")!)
+        textTicketReq.httpMethod = "POST"
+        textTicketReq.setValue(sid, forHTTPHeaderField: "X-Session")
+        let (textTicketData, _) = try await session.data(for: textTicketReq)
+        let textTicketObj = try #require(try JSONSerialization.jsonObject(with: textTicketData) as? [String: Any])
+        let textPreviewURL = URL(string: "https://127.0.0.1:\(port)\(try #require(textTicketObj["previewUrl"] as? String))")!
+        let (textData, textResp) = try await session.data(from: textPreviewURL)
+        #expect((textResp as? HTTPURLResponse)?.statusCode == 200)
+        #expect(String(data: textData, encoding: .utf8) == "双向文本 123")
+
+        // 移除条目后旧票据立即失效且 revision 递增
         server.removeOutgoingItem(binID)
         for _ in 0..<40 where (outgoingUpdates.get().last?.count ?? 0) != 1 {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
-        let (sealedItemsAfter, _) = try await session.data(for: itemsReq)
-        let plainAfter = try PhoneShareCrypto.open(
-            sealedItemsAfter,
-            key: swiftKey,
-            aad: PhoneShareCrypto.aadItems(token: token, sessionID: sid)
-        )
-        let afterObj = try #require(try JSONSerialization.jsonObject(with: plainAfter) as? [String: Any])
+        let (_, removedTicketResp) = try await session.data(from: binDLURL)
+        #expect((removedTicketResp as? HTTPURLResponse)?.statusCode == 403 || (removedTicketResp as? HTTPURLResponse)?.statusCode == 404)
+
+        let (itemsAfterData, _) = try await session.data(for: itemsReq)
+        let afterObj = try #require(try JSONSerialization.jsonObject(with: itemsAfterData) as? [String: Any])
         let afterItems = try #require(afterObj["items"] as? [[String: Any]])
         #expect(afterItems.count == 1)
         #expect((afterObj["revision"] as? Int ?? 0) > (itemsObj["revision"] as? Int ?? 0))
     }
 
     @Test func phoneShareQRAutoCollapseAndCollapsedLock() async throws {
-        // Pure peer-blocking policy checks
         #expect(!ClipboardPhoneShare.shouldBlockNewPeerWhenCollapsed(
             qrCollapsed: false,
             hasApprovedSessions: true,
@@ -843,14 +943,17 @@ struct PrismLinkageTests {
 
         let qrKey = PhoneShareCrypto.makeQRKey()
         let token = "collapse_tok_01"
-        let swiftKey = PhoneShareCrypto.deriveSessionKey(qrKey: qrKey, pin: "", token: token)
         let server = PhoneShareHTTPServer(
             payload: .receiveOnly,
             token: token,
             qrKey: qrKey,
             pin: "",
             requireMacApproval: false,
+            lanIPs: ["127.0.0.1"],
             downloadsDirectory: tempDir
+        )
+        let swiftKey = PhoneShareCrypto.deriveSessionKey(
+            qrKey: qrKey, pin: "", token: token, certFingerprint: server.certFingerprintSHA256
         )
         let scannedCount = Locked(0)
         server.onQRScanned = {
@@ -861,37 +964,37 @@ struct PrismLinkageTests {
         }
         defer { server.stop() }
 
-        let session = URLSession(configuration: .ephemeral)
+        let session = makePinnedSession(certificateDER: server.tlsCertificateDER)
         defer { session.finishTasksAndInvalidate() }
 
-        // HEAD request must NOT trigger onQRScanned
-        var headReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/\(token)")!)
+        var headReq = URLRequest(url: URL(string: "https://127.0.0.1:\(port)/\(token)")!)
         headReq.httpMethod = "HEAD"
         let (_, headResp) = try await session.data(for: headReq)
         #expect((headResp as? HTTPURLResponse)?.statusCode == 200)
         try await Task.sleep(nanoseconds: 50_000_000)
         #expect(scannedCount.get() == 0)
 
-        // GET request MUST trigger onQRScanned
-        let (_, getResp) = try await session.data(from: URL(string: "http://127.0.0.1:\(port)/\(token)")!)
+        let (_, getResp) = try await session.data(from: URL(string: "https://127.0.0.1:\(port)/\(token)")!)
         #expect((getResp as? HTTPURLResponse)?.statusCode == 200)
         for _ in 0..<40 where scannedCount.get() == 0 {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         #expect(scannedCount.get() == 1)
 
-        // Authenticate initial client, collapse QR, then verify same-IP refresh still succeeds
         func authenticate() async throws -> Int {
-            var chReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/\(token)/challenge")!)
-            chReq.httpMethod = "POST"
-            let (chData, _) = try await session.data(for: chReq)
-            let challenge = try #require((try JSONSerialization.jsonObject(with: chData) as? [String: Any])?["challenge"] as? String)
-            var authReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/\(token)/auth")!)
+            let cn = PhoneShareCrypto.makeClientNonce()
+            let (_, chObj) = try await performChallenge(session: session, port: port, token: token, clientNonce: cn)
+            let challenge = try #require(chObj["challenge"] as? String)
+            let fp = try #require(chObj["certFingerprint"] as? String)
+            var authReq = URLRequest(url: URL(string: "https://127.0.0.1:\(port)/\(token)/auth")!)
             authReq.httpMethod = "POST"
             authReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
             authReq.httpBody = try JSONSerialization.data(withJSONObject: [
                 "challenge": challenge,
-                "proof": PhoneShareCrypto.authProof(sessionKey: swiftKey, challenge: challenge, token: token),
+                "clientNonce": cn,
+                "proof": PhoneShareCrypto.clientAuthProof(
+                    sessionKey: swiftKey, challenge: challenge, clientNonce: cn, token: token, certFingerprint: fp
+                ),
                 "device": "iPhone Refresh",
             ])
             let (_, authResp) = try await session.data(for: authReq)
