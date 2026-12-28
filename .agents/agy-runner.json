@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "displayName": "PrismKit",
+  "services": [],
+  "deliveries": [
+    {
+      "artifactPatterns": [
+        "build/PrismKit.app"
+      ],
+      "command": "bash scripts/build-app.sh",
+      "cwd": ".",
+      "id": "macos-app",
+      "name": "macOS App",
+      "notifyOnFinish": true,
+      "postActions": [
+        {
+          "id": "install",
+          "kind": "install_macos_app",
+          "label": "安装"
+        }
+      ]
+    },
+    {
+      "artifactPatterns": [
+        "dist/PrismKit-*.dmg"
+      ],
+      "command": "bash scripts/release.sh",
+      "cwd": ".",
+      "id": "macos-dmg",
+      "name": "Release DMG",
+      "notifyOnFinish": true,
+      "postActions": [
+        {
+          "id": "open",
+          "kind": "open_file",
+          "label": "打开"
+        }
+      ]
+    }
+  ]
+}
