@@ -79,6 +79,17 @@ struct LocalModelConfig: Codable, Equatable, Sendable {
     static let toolAlias = "local-tool"
     static let visionAlias = "local-vision"
 
+    static func normalizeModelID(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("mlx:") {
+            return "mlx-" + trimmed.dropFirst(4)
+        }
+        if trimmed.hasPrefix("gguf:") {
+            return "gguf-" + trimmed.dropFirst(5)
+        }
+        return trimmed
+    }
+
     init() {}
 
     init(from decoder: Decoder) throws {
@@ -95,8 +106,8 @@ struct LocalModelConfig: Codable, Equatable, Sendable {
         preferredMLXEngine = c.value(.preferredMLXEngine, default: d.preferredMLXEngine)
         customLlamaServerPath = c.value(.customLlamaServerPath, default: d.customLlamaServerPath)
         customMLXExecutablePath = c.value(.customMLXExecutablePath, default: d.customMLXExecutablePath)
-        activeToolModelID = c.value(.activeToolModelID, default: d.activeToolModelID)
-        activeVisionModelID = c.value(.activeVisionModelID, default: d.activeVisionModelID)
+        activeToolModelID = Self.normalizeModelID(c.value(.activeToolModelID, default: d.activeToolModelID))
+        activeVisionModelID = Self.normalizeModelID(c.value(.activeVisionModelID, default: d.activeVisionModelID))
         idleUnloadEnabled = c.value(.idleUnloadEnabled, default: d.idleUnloadEnabled)
         idleTimeoutSeconds = min(max(c.value(.idleTimeoutSeconds, default: d.idleTimeoutSeconds), 60), 3600)
         unloadOnMemoryPressure = c.value(.unloadOnMemoryPressure, default: d.unloadOnMemoryPressure)
@@ -331,6 +342,12 @@ struct LocalInstalledModel: Identifiable, Codable, Equatable, Sendable {
     var contextLength: Int?
     var supportsVision: Bool
     var supportsTools: Bool
+    var capabilities: [LocalModelCapability]
+    var architectureDensity: LocalModelDensity
+    var activeParameterSize: String?
+    var expertCount: Int?
+    var activeExpertCount: Int?
+    var traits: [LocalModelTrait]
     var sourceOrigin: String
     var sourceRepo: String?
     var isReadonlyExternal: Bool
@@ -352,6 +369,12 @@ struct LocalInstalledModel: Identifiable, Codable, Equatable, Sendable {
         contextLength: Int? = nil,
         supportsVision: Bool = false,
         supportsTools: Bool = false,
+        capabilities: [LocalModelCapability] = [],
+        architectureDensity: LocalModelDensity = .unknown,
+        activeParameterSize: String? = nil,
+        expertCount: Int? = nil,
+        activeExpertCount: Int? = nil,
+        traits: [LocalModelTrait] = [],
         sourceOrigin: String,
         sourceRepo: String? = nil,
         isReadonlyExternal: Bool = false,
@@ -372,6 +395,12 @@ struct LocalInstalledModel: Identifiable, Codable, Equatable, Sendable {
         self.contextLength = contextLength
         self.supportsVision = supportsVision
         self.supportsTools = supportsTools
+        self.capabilities = capabilities
+        self.architectureDensity = architectureDensity
+        self.activeParameterSize = activeParameterSize
+        self.expertCount = expertCount
+        self.activeExpertCount = activeExpertCount
+        self.traits = traits
         self.sourceOrigin = sourceOrigin
         self.sourceRepo = sourceRepo
         self.isReadonlyExternal = isReadonlyExternal
@@ -395,6 +424,20 @@ struct LocalInstalledModel: Identifiable, Codable, Equatable, Sendable {
         contextLength = try? c.decodeIfPresent(Int.self, forKey: .contextLength)
         supportsVision = c.value(.supportsVision, default: false)
         supportsTools = c.value(.supportsTools, default: false)
+        let decodedCaps = c.value(.capabilities, default: [LocalModelCapability]())
+        if decodedCaps.isEmpty {
+            var fallback: [LocalModelCapability] = [.text]
+            if supportsVision { fallback.append(.vision) }
+            if supportsTools { fallback.append(.tools) }
+            capabilities = fallback
+        } else {
+            capabilities = decodedCaps
+        }
+        architectureDensity = c.value(.architectureDensity, default: .unknown)
+        activeParameterSize = try? c.decodeIfPresent(String.self, forKey: .activeParameterSize)
+        expertCount = try? c.decodeIfPresent(Int.self, forKey: .expertCount)
+        activeExpertCount = try? c.decodeIfPresent(Int.self, forKey: .activeExpertCount)
+        traits = c.value(.traits, default: [LocalModelTrait]())
         sourceOrigin = c.value(.sourceOrigin, default: "managed")
         sourceRepo = try? c.decodeIfPresent(String.self, forKey: .sourceRepo)
         isReadonlyExternal = c.value(.isReadonlyExternal, default: false)
@@ -402,6 +445,82 @@ struct LocalInstalledModel: Identifiable, Codable, Equatable, Sendable {
         discoveredAt = c.value(.discoveredAt, default: Date())
         sha256 = try? c.decodeIfPresent(String.self, forKey: .sha256)
         shardCount = max(1, c.value(.shardCount, default: 1))
+    }
+
+    var effectiveCapabilities: [LocalModelCapability] {
+        if !capabilities.isEmpty { return capabilities }
+        var derived: [LocalModelCapability] = [.text]
+        if supportsVision { derived.append(.vision) }
+        if supportsTools { derived.append(.tools) }
+        return derived
+    }
+
+    var pickerSummaryLabel: String {
+        var parts: [String] = [displayName, backend.shortBadge]
+        let capText = effectiveCapabilities.prefix(3).map(\.title).joined(separator: "/")
+        if !capText.isEmpty {
+            parts.append(capText)
+        }
+        if let densityText = architectureDensity.badgeText(
+            activeParameterSize: activeParameterSize,
+            expertCount: expertCount,
+            activeExpertCount: activeExpertCount
+        ) {
+            parts.append(densityText)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    static func conciseDisplayTitle(from raw: String) -> String {
+        var result = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !result.isEmpty else { return "" }
+        if result.contains("/") {
+            let parts = result.split(separator: "/").map(String.init).filter { !$0.isEmpty }
+            if let leaf = parts.last {
+                result = leaf
+            }
+        }
+        if result.contains("--") {
+            let parts = result.components(separatedBy: "--").filter { !$0.isEmpty }
+            if let leaf = parts.last {
+                result = leaf
+            }
+        }
+        if let regex = try? NSRegularExpression(pattern: #"[-_](?:mlx|gguf)$"#, options: [.caseInsensitive]) {
+            let range = NSRange(result.startIndex..., in: result)
+            let stripped = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
+            if !stripped.isEmpty {
+                result = stripped
+            }
+        }
+        return result.trimmingCharacters(in: CharacterSet(charactersIn: "-_ \t"))
+    }
+
+    static func shortBadgeTitle(from raw: String) -> String {
+        var result = conciseDisplayTitle(from: raw)
+        guard !result.isEmpty else { return "" }
+        if let moeRegex = try? NSRegularExpression(pattern: #"[-_]A\d+(?:\.\d+)?B\b"#, options: [.caseInsensitive]) {
+            let range = NSRange(result.startIndex..., in: result)
+            result = moeRegex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
+        }
+        if let suffixRegex = try? NSRegularExpression(pattern: #"[-_](?:instruct|chat)\b"#, options: [.caseInsensitive]) {
+            let range = NSRange(result.startIndex..., in: result)
+            result = suffixRegex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
+        }
+        if let dupHyphenRegex = try? NSRegularExpression(pattern: #"-{2,}"#) {
+            let range = NSRange(result.startIndex..., in: result)
+            result = dupHyphenRegex.stringByReplacingMatches(in: result, range: range, withTemplate: "-")
+        }
+        let trimmed = result.trimmingCharacters(in: CharacterSet(charactersIn: "-_ \t"))
+        return trimmed.isEmpty ? conciseDisplayTitle(from: raw) : trimmed
+    }
+
+    var conciseDisplayName: String {
+        Self.conciseDisplayTitle(from: displayName)
+    }
+
+    var shortBadgeName: String {
+        Self.shortBadgeTitle(from: displayName)
     }
 
     var originDisplayName: String {
@@ -456,6 +575,7 @@ struct LocalRuntimeStatus: Equatable, Sendable {
     var mlxExecutablePath: String?
     var mlxEngineLabel: String?
     var mlxPythonPath: String?
+    var mlxVLMServerPath: String? = nil
     var hasMLXVLM: Bool = false
     var uvPath: String?
     var brewPath: String?
@@ -479,6 +599,12 @@ struct LocalUnmanagedCandidate: Identifiable, Equatable, Sendable {
     let contextLength: Int?
     let supportsVision: Bool
     let supportsTools: Bool
+    var capabilities: [LocalModelCapability] = []
+    var architectureDensity: LocalModelDensity = .unknown
+    var activeParameterSize: String? = nil
+    var expertCount: Int? = nil
+    var activeExpertCount: Int? = nil
+    var traits: [LocalModelTrait] = []
     let sourceOrigin: String
     let sourceRepo: String?
     let shardCount: Int
@@ -577,15 +703,46 @@ struct LocalRemoteModelCandidate: Identifiable, Equatable, Sendable {
     let updatedAt: String?
     let pipelineTag: String?
     let tags: [String]
+    var architecture: String? = nil
+    var architectures: [String] = []
     var variants: [LocalRemoteVariant]
 
+    var profile: LocalModelProfile {
+        LocalModelProfileClassifier.classify(
+            LocalModelClassificationSignals(
+                name: title,
+                repoID: repoID,
+                architecture: architecture,
+                architectures: architectures,
+                pipelineTag: pipelineTag,
+                tags: tags,
+                hasMMProj: variants.contains(where: \.includesMMProj)
+            )
+        )
+    }
+
+    var capabilities: [LocalModelCapability] {
+        profile.capabilities
+    }
+
+    var architectureDensity: LocalModelDensity {
+        profile.density
+    }
+
+    var activeParameterSize: String? {
+        profile.activeParameterSize
+    }
+
+    var traits: [LocalModelTrait] {
+        profile.traits
+    }
+
+    var parameterSize: String? {
+        LocalModelScanner.extractParameterSizeHint(from: repoID)
+    }
+
     var supportsVision: Bool {
-        let lowerTags = Set(tags.map { $0.lowercased() })
-        return lowerTags.contains("image-text-to-text")
-            || lowerTags.contains("vision")
-            || lowerTags.contains("multimodal")
-            || lowerTags.contains("vlm")
-            || (pipelineTag?.lowercased().contains("image-text") == true)
+        capabilities.contains(.vision)
     }
 }
 
@@ -697,6 +854,11 @@ struct LocalAlmaConnectionStatus: Equatable, Sendable {
     var isBoundToPrismToolAlias: Bool {
         guard let providerID, let currentToolModel else { return false }
         return currentToolModel == "\(providerID):\(LocalModelConfig.toolAlias)"
+    }
+
+    var isBoundToPrismProvider: Bool {
+        guard let providerID, !providerID.isEmpty, let currentToolModel else { return false }
+        return currentToolModel.hasPrefix("\(providerID):")
     }
 
     var isBoundToPrismVisionAlias: Bool {

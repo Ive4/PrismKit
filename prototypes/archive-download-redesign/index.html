@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>PrismKit · 解压工作台 &amp; 下载中心 重构原型</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <div class="studio-shell">
+    <!-- Prototype Studio Header (outside macOS window) -->
+    <header class="studio-header" aria-label="原型控制栏">
+      <div class="studio-brand">
+        <span class="studio-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/>
+            <path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/>
+          </svg>
+        </span>
+        <div class="studio-brand-text">
+          <span class="studio-title">PrismKit 原型评审</span>
+          <span class="studio-sub">Warm Graphite · DESIGN.md</span>
+        </div>
+      </div>
+
+      <div class="studio-segmented" role="tablist" aria-label="切换工作台">
+        <button type="button" class="seg-btn active" data-workbench="archive" role="tab" aria-selected="true">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M2.5 5.5h11v7.5a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1V5.5z"/>
+            <path d="M1.8 3h12.4v2.5H1.8z"/>
+            <path d="M6.5 8.5h3"/>
+          </svg>
+          <span>解压与归档工作台</span>
+        </button>
+        <button type="button" class="seg-btn" data-workbench="download" role="tab" aria-selected="false">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M8 2.5v7.5"/>
+            <path d="M4.8 7.2L8 10.4l3.2-3.2"/>
+            <path d="M2.5 12.5h11"/>
+          </svg>
+          <span>下载中心</span>
+        </button>
+      </div>
+
+      <div class="studio-scenarios" id="scenarioSwitcher" aria-label="切换场景"></div>
+
+      <div class="studio-actions">
+        <div class="studio-segmented compact" role="group" aria-label="外观模式">
+          <button type="button" class="seg-btn" data-theme-set="light" aria-pressed="true" title="浅色模式">浅色</button>
+          <button type="button" class="seg-btn" data-theme-set="dark" aria-pressed="false" title="深色模式">深色</button>
+        </div>
+        <button type="button" class="prism-btn secondary sm" id="toggleNotesBtn" aria-expanded="false">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="8" cy="8" r="6"/>
+            <path d="M8 7.5v3.5"/>
+            <circle cx="8" cy="5" r="0.6" fill="currentColor" stroke="none"/>
+          </svg>
+          <span>设计说明</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Studio Stage -->
+    <main class="studio-stage">
+      <div class="mac-window" id="macWindow" role="application" aria-label="PrismKit 窗口预览">
+        <!-- App Titlebar (Traffic Lights + Integrated Document Tabs for Archive / Compact Drag Bar for Download) -->
+        <div class="mac-titlebar" id="macTitlebar">
+          <div class="traffic-lights" aria-hidden="true">
+            <span class="tl tl-red"></span>
+            <span class="tl tl-yellow"></span>
+            <span class="tl tl-green"></span>
+          </div>
+          <div class="titlebar-content" id="titlebarContent"></div>
+        </div>
+
+        <!-- Active Workbench Body -->
+        <div class="mac-body" id="workbenchRoot"></div>
+
+        <!-- Floating Toast (PrismFloatingToast) -->
+        <div class="prism-toast-layer" id="toastLayer" aria-live="polite"></div>
+
+        <!-- Popover / Dialog Portal inside window -->
+        <div class="popover-portal" id="popoverPortal"></div>
+      </div>
+
+      <!-- Design Notes Slide-Over -->
+      <aside class="notes-drawer" id="notesDrawer" aria-hidden="true" aria-label="重构设计说明">
+        <div class="notes-drawer-header">
+          <div>
+            <h2>UI 与交互重构说明</h2>
+            <p class="notes-sub">针对现版客户端痛点的核心改进</p>
+          </div>
+          <button type="button" class="prism-btn quiet sm icon-only" id="closeNotesBtn" aria-label="关闭设计说明">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+              <path d="M4 4l8 8M12 4l-8 8"/>
+            </svg>
+          </button>
+        </div>
+        <div class="notes-drawer-body" id="notesBody"></div>
+      </aside>
+    </main>
+  </div>
+</body>
+</html>

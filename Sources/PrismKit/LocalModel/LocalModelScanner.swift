@@ -35,9 +35,14 @@ struct GGUFHeaderMetadata: Equatable, Sendable {
     var architecture: String?
     var name: String?
     var sizeLabel: String?
+    var finetune: String?
     var contextLength: Int?
+    var expertCount: Int?
+    var activeExpertCount: Int?
     var hasChatTemplate: Bool = false
     var supportsTools: Bool = false
+    var supportsThinking: Bool = false
+    var tags: [String] = []
 }
 
 // MARK: - Disk Scanner & Metadata Inspector
@@ -115,6 +120,12 @@ final class LocalModelScanner: @unchecked Sendable {
                     contextLength: cand.contextLength,
                     supportsVision: cand.supportsVision,
                     supportsTools: cand.supportsTools,
+                    capabilities: cand.capabilities,
+                    architectureDensity: cand.architectureDensity,
+                    activeParameterSize: cand.activeParameterSize,
+                    expertCount: cand.expertCount,
+                    activeExpertCount: cand.activeExpertCount,
+                    traits: cand.traits,
                     sourceOrigin: "managed",
                     sourceRepo: cand.sourceRepo,
                     isReadonlyExternal: false,
@@ -155,6 +166,12 @@ final class LocalModelScanner: @unchecked Sendable {
                         contextLength: inspected.contextLength,
                         supportsVision: inspected.supportsVision,
                         supportsTools: inspected.supportsTools,
+                        capabilities: inspected.capabilities,
+                        architectureDensity: inspected.architectureDensity,
+                        activeParameterSize: inspected.activeParameterSize,
+                        expertCount: inspected.expertCount,
+                        activeExpertCount: inspected.activeExpertCount,
+                        traits: inspected.traits,
                         sourceOrigin: record.sourceOrigin,
                         sourceRepo: inspected.sourceRepo ?? record.sourceRepo,
                         isReadonlyExternal: true,
@@ -275,6 +292,12 @@ final class LocalModelScanner: @unchecked Sendable {
             contextLength: inspected.contextLength,
             supportsVision: inspected.supportsVision,
             supportsTools: inspected.supportsTools,
+            capabilities: inspected.capabilities,
+            architectureDensity: inspected.architectureDensity,
+            activeParameterSize: inspected.activeParameterSize,
+            expertCount: inspected.expertCount,
+            activeExpertCount: inspected.activeExpertCount,
+            traits: inspected.traits,
             sourceOrigin: "custom_import",
             sourceRepo: inspected.sourceRepo,
             isReadonlyExternal: true,
@@ -563,6 +586,12 @@ final class LocalModelScanner: @unchecked Sendable {
                         contextLength: cand.contextLength,
                         supportsVision: cand.supportsVision,
                         supportsTools: cand.supportsTools,
+                        capabilities: cand.capabilities,
+                        architectureDensity: cand.architectureDensity,
+                        activeParameterSize: cand.activeParameterSize,
+                        expertCount: cand.expertCount,
+                        activeExpertCount: cand.activeExpertCount,
+                        traits: cand.traits,
                         sourceOrigin: cand.sourceOrigin,
                         sourceRepo: sourceRepoOverride ?? cand.sourceRepo,
                         shardCount: cand.shardCount
@@ -601,6 +630,12 @@ final class LocalModelScanner: @unchecked Sendable {
                 contextLength: match.contextLength,
                 supportsVision: match.supportsVision,
                 supportsTools: match.supportsTools,
+                capabilities: match.capabilities,
+                architectureDensity: match.architectureDensity,
+                activeParameterSize: match.activeParameterSize,
+                expertCount: match.expertCount,
+                activeExpertCount: match.activeExpertCount,
+                traits: match.traits,
                 sourceOrigin: match.sourceOrigin,
                 sourceRepo: sourceRepoOverride ?? match.sourceRepo,
                 shardCount: match.shardCount
@@ -625,18 +660,53 @@ final class LocalModelScanner: @unchecked Sendable {
         let (hfRepo, derivedName) = resolveDisplayName(for: dir)
 
         var architecture: String?
+        var architectures: [String] = []
         var quantization: String?
         var contextLength: Int?
-        var supportsVision = lowerNames.contains("preprocessor_config.json") || lowerNames.contains("video_preprocessor_config.json")
+        var hasVisionConfig = lowerNames.contains("video_preprocessor_config.json")
+        var hasAudioConfig = false
+        let hasPoolingOrEmbeddingFiles = lowerNames.contains("modules.json")
+            || lowerNames.contains("sentence_bert_config.json")
+            || lowerNames.contains("1_pooling")
+        var hasExplicitMoEConfig = false
+        var hasDenseTextConfig = false
+        var expertCount: Int?
+        var activeExpertCount: Int?
+        var hasChatTemplate = false
         var supportsTools = false
+        var supportsThinking = false
+
+        func inspectMoEDict(_ dict: [String: Any]) {
+            let expertTotalKeys = ["num_local_experts", "n_routed_experts", "num_experts", "moe_num_experts"]
+            for key in expertTotalKeys {
+                if let count = dict[key] as? Int, count > 1 {
+                    expertCount = max(expertCount ?? 0, count)
+                    hasExplicitMoEConfig = true
+                }
+            }
+            let activeKeys = ["num_experts_per_tok", "num_selected_experts"]
+            for key in activeKeys {
+                if let count = dict[key] as? Int, count > 0 {
+                    activeExpertCount = max(activeExpertCount ?? 0, count)
+                    hasExplicitMoEConfig = true
+                }
+            }
+            if dict["moe_intermediate_size"] != nil {
+                hasExplicitMoEConfig = true
+            }
+        }
 
         let configURL = dir.appendingPathComponent("config.json")
         if let cfgData = try? Data(contentsOf: configURL),
            let obj = try? JSONSerialization.jsonObject(with: cfgData) as? [String: Any] {
             if let modelType = obj["model_type"] as? String {
                 architecture = modelType
-            } else if let archs = obj["architectures"] as? [String], let first = archs.first {
-                architecture = first
+            }
+            if let archs = obj["architectures"] as? [String] {
+                architectures = archs
+                if architecture == nil, let first = archs.first {
+                    architecture = first
+                }
             }
             if let qObj = obj["quantization"] as? [String: Any], let bits = qObj["bits"] as? Int {
                 quantization = "\(bits)-bit"
@@ -648,17 +718,73 @@ final class LocalModelScanner: @unchecked Sendable {
             } else if let textCfg = obj["text_config"] as? [String: Any], let ctx = textCfg["max_position_embeddings"] as? Int {
                 contextLength = ctx
             }
-            if obj["vision_config"] != nil || obj["visual"] != nil {
-                supportsVision = true
+            if obj["hidden_size"] != nil || obj["num_hidden_layers"] != nil {
+                hasDenseTextConfig = true
+            }
+            if let textCfg = obj["text_config"] as? [String: Any] {
+                if textCfg["hidden_size"] != nil || textCfg["num_hidden_layers"] != nil {
+                    hasDenseTextConfig = true
+                }
+                inspectMoEDict(textCfg)
+            }
+            if let ffnCfg = obj["ffn_config"] as? [String: Any] {
+                inspectMoEDict(ffnCfg)
+            }
+            inspectMoEDict(obj)
+
+            if obj["vision_config"] != nil || obj["visual"] != nil || obj["vision_tower"] != nil || obj["image_token_index"] != nil {
+                hasVisionConfig = true
+            }
+            if obj["audio_config"] != nil || obj["audio_tower"] != nil || obj["talker_config"] != nil || obj["speech_config"] != nil || obj["num_mel_bins"] != nil || obj["n_mels"] != nil {
+                hasAudioConfig = true
             }
         }
 
+        // Inspect preprocessor_config.json contents so Whisper / audio feature extractors are NOT mislabeled as vision
+        if lowerNames.contains("preprocessor_config.json"),
+           let preURL = contents.first(where: { $0.lastPathComponent.lowercased() == "preprocessor_config.json" }),
+           let preData = try? Data(contentsOf: preURL),
+           let preObj = try? JSONSerialization.jsonObject(with: preData) as? [String: Any] {
+            let hasImageProcessor = preObj["image_processor_type"] != nil
+                || preObj["image_mean"] != nil
+                || preObj["do_resize"] != nil
+                || preObj["crop_size"] != nil
+            if hasImageProcessor {
+                hasVisionConfig = true
+            }
+            let featType = (preObj["feature_extractor_type"] as? String ?? "").lowercased()
+            let isAudioFeat = featType.contains("whisper") || featType.contains("wav2vec") || featType.contains("audio") || featType.contains("speech")
+            let hasAudioFields = preObj["sampling_rate"] != nil || preObj["n_mels"] != nil || preObj["num_mel_bins"] != nil
+            if isAudioFeat || (!hasImageProcessor && hasAudioFields) {
+                hasAudioConfig = true
+            }
+        }
+
+        // Check both tokenizer_config.json and chat_template.jinja for template capabilities
         let tokConfigURL = dir.appendingPathComponent("tokenizer_config.json")
         if let tokData = try? Data(contentsOf: tokConfigURL),
            let tokText = String(data: tokData, encoding: .utf8) {
             let lower = tokText.lowercased()
+            if lower.contains("chat_template") {
+                hasChatTemplate = true
+            }
             if lower.contains("tool_call") || lower.contains("tools") || lower.contains("function_call") {
                 supportsTools = true
+            }
+            if lower.contains("<think>") || lower.contains("enable_thinking") || lower.contains("reasoning_content") {
+                supportsThinking = true
+            }
+        }
+        let jinjaURL = dir.appendingPathComponent("chat_template.jinja")
+        if let jinjaData = try? Data(contentsOf: jinjaURL),
+           let jinjaText = String(data: jinjaData, encoding: .utf8) {
+            hasChatTemplate = true
+            let lower = jinjaText.lowercased()
+            if lower.contains("tool_call") || lower.contains("tools") || lower.contains("function_call") {
+                supportsTools = true
+            }
+            if lower.contains("<think>") || lower.contains("enable_thinking") || lower.contains("reasoning_content") {
+                supportsThinking = true
             }
         }
 
@@ -672,6 +798,26 @@ final class LocalModelScanner: @unchecked Sendable {
         }
         let shards = contents.filter { $0.pathExtension.lowercased() == "safetensors" }.count
 
+        let profile = LocalModelProfileClassifier.classify(
+            LocalModelClassificationSignals(
+                name: derivedName,
+                repoID: hfRepo,
+                architecture: architecture,
+                architectures: architectures,
+                hasVisionConfig: hasVisionConfig,
+                hasAudioConfig: hasAudioConfig,
+                hasPoolingOrEmbeddingFiles: hasPoolingOrEmbeddingFiles,
+                hasExplicitMoEConfig: hasExplicitMoEConfig,
+                hasDenseTextConfig: hasDenseTextConfig,
+                expertCount: expertCount,
+                activeExpertCount: activeExpertCount,
+                hasChatTemplate: hasChatTemplate,
+                chatTemplateSupportsTools: supportsTools,
+                chatTemplateSupportsThinking: supportsThinking
+            )
+        )
+        let supportsVision = hasVisionConfig || profile.capabilities.contains(.vision)
+
         return LocalUnmanagedCandidate(
             displayName: derivedName,
             backend: .mlx,
@@ -683,7 +829,13 @@ final class LocalModelScanner: @unchecked Sendable {
             parameterSize: paramSize,
             contextLength: contextLength,
             supportsVision: supportsVision,
-            supportsTools: supportsTools,
+            supportsTools: supportsTools || profile.capabilities.contains(.tools),
+            capabilities: profile.capabilities,
+            architectureDensity: profile.density,
+            activeParameterSize: profile.activeParameterSize,
+            expertCount: profile.expertCount,
+            activeExpertCount: profile.activeExpertCount,
+            traits: profile.traits,
             sourceOrigin: origin,
             sourceRepo: hfRepo,
             shardCount: max(1, shards)
@@ -729,6 +881,24 @@ final class LocalModelScanner: @unchecked Sendable {
             let quant = extractQuantizationHint(from: primaryName)
             let paramSize = meta.sizeLabel ?? extractParameterSizeHint(from: primaryName)
 
+            let profile = LocalModelProfileClassifier.classify(
+                LocalModelClassificationSignals(
+                    name: displayName,
+                    repoID: hfRepo,
+                    architecture: meta.architecture,
+                    tags: meta.tags,
+                    finetuneHint: meta.finetune,
+                    hasMMProj: companionMMProj != nil,
+                    isLocalGGUFWithoutMMProj: companionMMProj == nil,
+                    hasDenseTextConfig: meta.architecture != nil,
+                    expertCount: meta.expertCount,
+                    activeExpertCount: meta.activeExpertCount,
+                    hasChatTemplate: meta.hasChatTemplate,
+                    chatTemplateSupportsTools: meta.supportsTools,
+                    chatTemplateSupportsThinking: meta.supportsThinking
+                )
+            )
+
             results.append(
                 LocalUnmanagedCandidate(
                     displayName: displayName,
@@ -742,6 +912,12 @@ final class LocalModelScanner: @unchecked Sendable {
                     contextLength: meta.contextLength,
                     supportsVision: companionMMProj != nil,
                     supportsTools: meta.supportsTools,
+                    capabilities: profile.capabilities,
+                    architectureDensity: profile.density,
+                    activeParameterSize: profile.activeParameterSize,
+                    expertCount: profile.expertCount,
+                    activeExpertCount: profile.activeExpertCount,
+                    traits: profile.traits,
                     sourceOrigin: origin,
                     sourceRepo: hfRepo,
                     shardCount: max(1, sortedShards.count)
@@ -827,7 +1003,7 @@ final class LocalModelScanner: @unchecked Sendable {
         guard readU64() != nil else { return result } // tensor count
         guard let kvCount = readU64() else { return result }
 
-        let limit = min(kvCount, 128)
+        let limit = min(kvCount, 256)
         for _ in 0..<limit {
             guard let key = readString(maxLength: 512), let valueType = readU32() else { break }
             if key == "general.architecture", valueType == 8 {
@@ -836,6 +1012,34 @@ final class LocalModelScanner: @unchecked Sendable {
                 result.name = readString(maxLength: 512)
             } else if key == "general.size_label", valueType == 8 {
                 result.sizeLabel = readString(maxLength: 64)
+            } else if key == "general.finetune", valueType == 8 {
+                result.finetune = readString(maxLength: 128)
+            } else if key == "general.tags", valueType == 9 {
+                guard let elemType = readU32(), let count = readU64(), count <= 4096 else { break }
+                if elemType == 8 {
+                    var parsedTags: [String] = []
+                    var ok = true
+                    for idx in 0..<count {
+                        guard let tag = readString(maxLength: 256) else { ok = false; break }
+                        if idx < 32 { parsedTags.append(tag) }
+                    }
+                    if !ok { break }
+                    result.tags = parsedTags
+                } else {
+                    var ok = true
+                    for _ in 0..<count {
+                        if !skipValue(type: elemType) { ok = false; break }
+                    }
+                    if !ok { break }
+                }
+            } else if key.hasSuffix(".expert_count"), (valueType == 4 || valueType == 5) {
+                if let val = readU32(), val > 0, val <= 16384 {
+                    result.expertCount = Int(val)
+                }
+            } else if key.hasSuffix(".expert_used_count"), (valueType == 4 || valueType == 5) {
+                if let val = readU32(), val > 0, val <= 16384 {
+                    result.activeExpertCount = Int(val)
+                }
             } else if key.hasSuffix(".context_length"), (valueType == 4 || valueType == 5) {
                 if let ctx = readU32(), ctx > 0, ctx <= 2_000_000 {
                     result.contextLength = Int(ctx)
@@ -845,6 +1049,7 @@ final class LocalModelScanner: @unchecked Sendable {
                     result.hasChatTemplate = !tpl.isEmpty
                     let lower = tpl.lowercased()
                     result.supportsTools = lower.contains("tool_call") || lower.contains("tools") || lower.contains("function_call")
+                    result.supportsThinking = lower.contains("<think>") || lower.contains("enable_thinking") || lower.contains("reasoning_content")
                 } else {
                     break
                 }
@@ -868,7 +1073,7 @@ final class LocalModelScanner: @unchecked Sendable {
             .replacingOccurrences(of: #"[^a-z0-9._-]+"#, with: "-", options: .regularExpression)
             .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
         let hash = SHA256.hash(data: Data(path.utf8)).prefix(3).map { String(format: "%02x", $0) }.joined()
-        return "\(prefix):\(slug.isEmpty ? "model" : String(slug.prefix(48)))-\(hash)"
+        return "\(prefix)-\(slug.isEmpty ? "model" : String(slug.prefix(48)))-\(hash)"
     }
 
     static func resolveDisplayName(for dir: URL) -> (hfRepo: String?, displayName: String) {

@@ -5,6 +5,7 @@ import Foundation
 // MARK: - Alma REST Integrator
 
 final class LocalModelAlmaIntegrator: @unchecked Sendable {
+    static let defaultProviderID = "prismkit-local"
     static let providerDisplayName = "PrismKit Local"
 
     private let session: URLSession
@@ -15,8 +16,8 @@ final class LocalModelAlmaIntegrator: @unchecked Sendable {
         } else {
             let cfg = URLSessionConfiguration.ephemeral
             cfg.connectionProxyDictionary = [:]
-            cfg.timeoutIntervalForRequest = 4.0
-            cfg.timeoutIntervalForResource = 8.0
+            cfg.timeoutIntervalForRequest = 10.0
+            cfg.timeoutIntervalForResource = 20.0
             self.session = URLSession(configuration: cfg)
         }
     }
@@ -68,6 +69,16 @@ final class LocalModelAlmaIntegrator: @unchecked Sendable {
             }
         }
 
+        if status.currentToolModel == nil,
+           let tmURL = URL(string: "\(base)/api/tool-model"),
+           let (tmData, tmCode) = try? await requestJSON(url: tmURL),
+           (200...299).contains(tmCode),
+           let tmObj = try? JSONSerialization.jsonObject(with: tmData) as? [String: Any],
+           (tmObj["isAutoDetected"] as? Bool) == false,
+           let model = tmObj["model"] as? String, !model.isEmpty {
+            status.currentToolModel = model
+        }
+
         return status
     }
 
@@ -87,17 +98,22 @@ final class LocalModelAlmaIntegrator: @unchecked Sendable {
             throw NSError(domain: "LocalModelAlma", code: listCode, userInfo: [NSLocalizedDescriptionKey: L("无法读取 Alma Provider 列表（HTTP %ld）。", listCode)])
         }
 
+        let (modelIDs, availableModels) = Self.buildProviderModelsPayload(config: config, installedModels: installedModels)
+
         let providerID: String
         if let existing = Self.findPrismProvider(in: providers, gatewayBaseURL: gatewayBaseURL),
            let id = existing["id"] as? String, !id.isEmpty {
             providerID = id
         } else {
             let createBody: [String: Any] = [
+                "id": Self.defaultProviderID,
                 "name": Self.providerDisplayName,
                 "type": "custom",
                 "apiKey": "prismkit-local",
                 "baseURL": gatewayBaseURL,
+                "apiFormat": "openai-chat",
                 "enabled": true,
+                "models": modelIDs,
             ]
             let (createdData, createdCode) = try await requestJSON(url: providersURL, method: "POST", bodyObject: createBody)
             guard (200...299).contains(createdCode),
@@ -108,21 +124,62 @@ final class LocalModelAlmaIntegrator: @unchecked Sendable {
             providerID = newID
         }
 
-        let (modelIDs, availableModels) = Self.buildProviderModelsPayload(config: config, installedModels: installedModels)
         guard let updateURL = URL(string: "\(base)/api/providers/\(providerID)") else {
             throw NSError(domain: "LocalModelAlma", code: -1, userInfo: [NSLocalizedDescriptionKey: L("Alma Provider 地址无效。")])
         }
         let updateBody: [String: Any] = [
             "name": Self.providerDisplayName,
             "enabled": true,
+            "apiKey": "prismkit-local",
             "baseURL": gatewayBaseURL,
             "apiFormat": "openai-chat",
             "models": modelIDs,
-            "availableModels": availableModels,
         ]
         let (_, updateCode) = try await requestJSON(url: updateURL, method: "PUT", bodyObject: updateBody)
         guard (200...299).contains(updateCode) else {
             throw NSError(domain: "LocalModelAlma", code: updateCode, userInfo: [NSLocalizedDescriptionKey: L("同步 Alma 模型列表失败（HTTP %ld）。", updateCode)])
+        }
+
+        guard let modelsURL = URL(string: "\(base)/api/providers/\(providerID)/models") else {
+            throw NSError(domain: "LocalModelAlma", code: -1, userInfo: [NSLocalizedDescriptionKey: L("Alma Provider 地址无效。")])
+        }
+        let modelsBody: [String: Any] = [
+            "models": modelIDs,
+            "availableModels": availableModels,
+        ]
+        let (_, modelsCode) = try await requestJSON(url: modelsURL, method: "PUT", bodyObject: modelsBody)
+        guard (200...299).contains(modelsCode) else {
+            throw NSError(domain: "LocalModelAlma", code: modelsCode, userInfo: [NSLocalizedDescriptionKey: L("同步 Alma 模型列表失败（HTTP %ld）。", modelsCode)])
+        }
+
+        // Migrate legacy virtual alias bindings (local-tool / local-vision) to concrete model IDs
+        let enabledModels = installedModels.filter(\.enabled)
+        let activeToolID = LocalModelConfig.normalizeModelID(config.activeToolModelID)
+        let activeVisionID = LocalModelConfig.normalizeModelID(config.activeVisionModelID)
+        let legacyToolRef = "\(providerID):\(LocalModelConfig.toolAlias)"
+        let legacyVisionRef = "\(providerID):\(LocalModelConfig.visionAlias)"
+        if let settingsURL = URL(string: "\(base)/api/settings"),
+           let (getData, getCode) = try? await requestJSON(url: settingsURL),
+           (200...299).contains(getCode),
+           var currentSettings = (try? JSONSerialization.jsonObject(with: getData)) as? [String: Any] {
+            var needsPut = false
+            if let tm = currentSettings["toolModel"] as? [String: Any],
+               (tm["model"] as? String) == legacyToolRef,
+               !activeToolID.isEmpty,
+               enabledModels.contains(where: { LocalModelConfig.normalizeModelID($0.id) == activeToolID }) {
+                currentSettings = Self.applyingBinding(role: "tool", providerID: providerID, modelID: activeToolID, to: currentSettings)
+                needsPut = true
+            }
+            if let vm = currentSettings["visionModel"] as? [String: Any],
+               (vm["model"] as? String) == legacyVisionRef,
+               !activeVisionID.isEmpty,
+               enabledModels.contains(where: { LocalModelConfig.normalizeModelID($0.id) == activeVisionID }) {
+                currentSettings = Self.applyingBinding(role: "vision", providerID: providerID, modelID: activeVisionID, to: currentSettings)
+                needsPut = true
+            }
+            if needsPut {
+                _ = try? await requestJSON(url: settingsURL, method: "PUT", bodyObject: currentSettings)
+            }
         }
         return providerID
     }
@@ -146,9 +203,11 @@ final class LocalModelAlmaIntegrator: @unchecked Sendable {
             throw NSError(domain: "LocalModelAlma", code: getCode, userInfo: [NSLocalizedDescriptionKey: L("读取 Alma 设置失败（HTTP %ld）。", getCode)])
         }
 
+        let targetID = role == "tool" ? config.activeToolModelID : config.activeVisionModelID
         let updatedSettings = Self.applyingBinding(
             role: role,
             providerID: providerID,
+            modelID: targetID,
             to: currentSettings
         )
         let (_, putCode) = try await requestJSON(url: settingsURL, method: "PUT", bodyObject: updatedSettings)
@@ -161,6 +220,9 @@ final class LocalModelAlmaIntegrator: @unchecked Sendable {
     // MARK: - Pure Static Payload Builders (Unit-Testable)
 
     static func findPrismProvider(in providers: [[String: Any]], gatewayBaseURL: String) -> [String: Any]? {
+        if let exactID = providers.first(where: { ($0["id"] as? String) == defaultProviderID }) {
+            return exactID
+        }
         let normalizedTarget = gatewayBaseURL.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         if let exactURL = providers.first(where: {
             let url = ($0["baseURL"] as? String ?? "").lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -179,45 +241,47 @@ final class LocalModelAlmaIntegrator: @unchecked Sendable {
         var modelIDs: [String] = []
         var availableModels: [[String: Any]] = []
 
-        func makeCapabilities(vision: Bool, contextWindow: Int) -> [String: Any] {
-            [
+        func makeCapabilities(vision: Bool, reasoning: Bool, contextWindow: Int) -> [String: Any] {
+            var caps: [String: Any] = [
                 "vision": vision,
                 "imageOutput": false,
                 "functionCalling": true,
                 "jsonMode": true,
                 "streaming": true,
-                "reasoning": false,
+                "reasoning": reasoning,
                 "contextWindow": contextWindow,
                 "maxOutputTokens": 8192,
                 "pricing": ["input": 0, "output": 0, "cacheRead": 0],
             ]
+            if reasoning {
+                caps["reasoningLevels"] = ["none", "low", "medium", "high"]
+            }
+            return caps
         }
 
-        if let toolTarget = enabled.first(where: { $0.id == config.activeToolModelID }) {
-            modelIDs.append(LocalModelConfig.toolAlias)
-            availableModels.append([
-                "id": LocalModelConfig.toolAlias,
-                "name": "Local Tool (\(toolTarget.displayName))",
-                "capabilities": makeCapabilities(vision: toolTarget.supportsVision, contextWindow: config.contextLength),
-            ])
-        }
-        if let visionTarget = enabled.first(where: { $0.id == config.activeVisionModelID }) {
-            modelIDs.append(LocalModelConfig.visionAlias)
-            availableModels.append([
-                "id": LocalModelConfig.visionAlias,
-                "name": "Local Vision (\(visionTarget.displayName))",
-                "capabilities": makeCapabilities(vision: true, contextWindow: config.contextLength),
-            ])
-        }
-        for model in enabled {
-            if !modelIDs.contains(model.id) {
-                modelIDs.append(model.id)
+        func appendEntry(id: String, name: String, caps: [String: Any]) {
+            if !modelIDs.contains(id) {
+                modelIDs.append(id)
             }
             availableModels.append([
-                "id": model.id,
-                "name": "\(model.displayName) · \(model.backend.shortBadge)",
-                "capabilities": makeCapabilities(vision: model.supportsVision, contextWindow: model.contextLength ?? config.contextLength),
+                "id": id,
+                "name": name,
+                "isManual": true,
+                "apiFormat": "openai-chat",
+                "capabilities": caps,
+                "capabilityOverrides": caps,
             ])
+        }
+
+        let allowReasoning = !config.disableThinkingForToolAlias
+        for model in enabled {
+            let normalizedID = LocalModelConfig.normalizeModelID(model.id)
+            let caps = makeCapabilities(
+                vision: model.supportsVision,
+                reasoning: allowReasoning,
+                contextWindow: model.contextLength ?? config.contextLength
+            )
+            appendEntry(id: normalizedID, name: "\(model.shortBadgeName) · \(model.backend.shortBadge)", caps: caps)
         }
         return (modelIDs, availableModels)
     }
@@ -225,18 +289,21 @@ final class LocalModelAlmaIntegrator: @unchecked Sendable {
     static func applyingBinding(
         role: String,
         providerID: String,
+        modelID: String? = nil,
         to currentSettings: [String: Any]
     ) -> [String: Any] {
         var next = currentSettings
         if role == "tool" {
+            let target = (modelID?.isEmpty == false) ? LocalModelConfig.normalizeModelID(modelID!) : LocalModelConfig.toolAlias
             next["toolModel"] = [
-                "model": "\(providerID):\(LocalModelConfig.toolAlias)",
-                "thinking": "off",
+                "model": "\(providerID):\(target)",
+                "thinking": "least",
             ]
         } else if role == "vision" {
+            let target = (modelID?.isEmpty == false) ? LocalModelConfig.normalizeModelID(modelID!) : LocalModelConfig.visionAlias
             next["visionModel"] = [
                 "enabled": true,
-                "model": "\(providerID):\(LocalModelConfig.visionAlias)",
+                "model": "\(providerID):\(target)",
             ]
         }
         return next

@@ -59,6 +59,14 @@ final class PerformancePopoverModel: ObservableObject {
     @Published var expandedSensors = false
     @Published var expandedListeningPorts = false
     @Published var downloadsEnabled = true
+    @Published var isLauncherVisible = false
+    @Published var launcherPage: PopoverLauncherPage = .primary
+    @Published var isEditingLauncher = false
+    @Published var selectedSwapIndex: Int?
+    @Published var localModelRunningCount: Int = 0
+    @Published var localModelGatewayRunning = false
+    @Published var screenPinCount: Int = 0
+    @Published var screenPinsHidden = false
     @Published var copiedTextID: String?
     @Published var pendingForceQuitID: String?
     @Published var pendingTerminatePortID: String?
@@ -74,9 +82,11 @@ final class PerformancePopoverModel: ObservableObject {
 
     var collapsedBodyHeights: [PerformancePopoverTab: CGFloat] = [:]
     var lastMeasuredBodyHeights: [PerformancePopoverTab: CGFloat] = [:]
+    var lastMeasuredLauncherHeight: CGFloat?
 
     var isCurrentTabExpanded: Bool {
-        switch selectedTab {
+        guard !isLauncherVisible else { return false }
+        return switch selectedTab {
         case .network: expandedListeningPorts
         case .hardware: expandedSensors
         default: false
@@ -90,6 +100,10 @@ final class PerformancePopoverModel: ObservableObject {
     private var noticeWorkItem: DispatchWorkItem?
 
     func selectTab(_ tab: PerformancePopoverTab, animated: Bool = true, effectLevel: PerformanceEffectLevel = .standard) {
+        if isLauncherVisible {
+            exitLauncherEditing()
+            isLauncherVisible = false
+        }
         guard selectedTab != tab else { return }
         let cases = PerformancePopoverTab.allCases
         let oldIndex = cases.firstIndex(of: selectedTab) ?? 0
@@ -105,6 +119,53 @@ final class PerformancePopoverModel: ObservableObject {
         } else {
             selectedTab = tab
         }
+    }
+
+    func setLauncherVisible(_ visible: Bool, animated: Bool = true, effectLevel: PerformanceEffectLevel = .standard) {
+        if !visible {
+            exitLauncherEditing()
+        } else {
+            refreshLauncherLiveStatus()
+        }
+        guard isLauncherVisible != visible else { return }
+        if animated && effectLevel != .off && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let animation: Animation = effectLevel == .vivid
+                ? .spring(response: 0.24, dampingFraction: 0.90)
+                : .easeOut(duration: 0.18)
+            withAnimation(animation) {
+                isLauncherVisible = visible
+            }
+        } else {
+            isLauncherVisible = visible
+        }
+    }
+
+    func toggleLauncher(effectLevel: PerformanceEffectLevel = .standard) {
+        setLauncherVisible(!isLauncherVisible, effectLevel: effectLevel)
+    }
+
+    func exitLauncherEditing() {
+        isEditingLauncher = false
+        selectedSwapIndex = nil
+    }
+
+    func refreshLauncherLiveStatus() {
+        if LocalModelController.isInstantiated {
+            let lm = LocalModelController.shared
+            localModelRunningCount = lm.runningWorkers.count
+            localModelGatewayRunning = lm.gatewayRunning
+        } else {
+            localModelRunningCount = 0
+            localModelGatewayRunning = false
+        }
+        let pins = ScreenPins.shared
+        screenPinCount = pins.windows.count
+        screenPinsHidden = pinHiddenState(pins: pins, count: screenPinCount)
+        MicrophoneLocker.shared.refreshMuteState()
+    }
+
+    private func pinHiddenState(pins: ScreenPins, count: Int) -> Bool {
+        count > 0 && pins.arePinsHidden
     }
 
     func markCopied(_ id: String, value: String) {
@@ -200,6 +261,9 @@ final class PerformancePopoverModel: ObservableObject {
         volumeBlockersByID.removeAll()
         inspectingBlockerVolumeIDs.removeAll()
         lastMeasuredBodyHeights.removeAll()
+        isLauncherVisible = false
+        isEditingLauncher = false
+        selectedSwapIndex = nil
         actionNotice = nil
     }
 }
@@ -348,10 +412,14 @@ struct PerformancePopoverView: View {
     @ObservedObject var monitor: PerformanceMonitor
     @ObservedObject var state: AppState
     @ObservedObject var model: PerformancePopoverModel
+    let configStore: ConfigStore?
     @ObservedObject private var downloadController = DownloadWorkbenchController.shared
+    @ObservedObject private var areaRecorder = AreaRecorder.shared
+    let launcherCallbacks: PopoverLauncherCallbacks
     let onOpenSettings: (SettingsTab?) -> Void
     var onOpenDownloads: () -> Void = {}
     let onDismiss: () -> Void
+    var onDismissImmediate: () -> Void = {}
     @Namespace private var tabNamespace
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -360,6 +428,14 @@ struct PerformancePopoverView: View {
 
     private var hasActiveDownloads: Bool {
         model.downloadsEnabled && downloadController.activeCount > 0
+    }
+
+    private var launcherBadgeColor: Color? {
+        if model.isLauncherVisible { return nil }
+        if areaRecorder.isRecording { return PrismColors.actionDestructive }
+        if hasActiveDownloads { return PrismColors.Chart.sky }
+        if model.localModelRunningCount > 0 || model.localModelGatewayRunning { return PrismColors.statusSafeText }
+        return nil
     }
 
     private var effectiveEffectLevel: PerformanceEffectLevel {
@@ -395,9 +471,11 @@ struct PerformancePopoverView: View {
                             .padding(.bottom, 9)
                     }
 
-                    tabBar
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, 10)
+                    if !model.isLauncherVisible {
+                        tabBar
+                            .padding(.horizontal, 12)
+                            .padding(.bottom, 10)
+                    }
 
                     Rectangle()
                         .fill(palette.dividerColor)
@@ -414,23 +492,44 @@ struct PerformancePopoverView: View {
                 }
 
                 ZStack(alignment: .top) {
-                    PopoverTabScrollPage(
-                        tab: model.selectedTab,
-                        bottomPadding: 12,
-                        needsScrolling: model.needsScrolling
-                    ) {
-                        tabContent(for: model.selectedTab)
+                    if model.isLauncherVisible {
+                        PopoverLauncherView(
+                            model: model,
+                            configStore: configStore,
+                            downloadController: downloadController,
+                            callbacks: launcherCallbacks,
+                            onOpenSettings: onOpenSettings,
+                            onDismissImmediate: onDismissImmediate
+                        )
+                        .id("popoverLauncher")
+                        .transition(effectiveEffectLevel == .off ? .identity : .opacity)
+                    } else {
+                        PopoverTabScrollPage(
+                            tab: model.selectedTab,
+                            bottomPadding: 12,
+                            needsScrolling: model.needsScrolling
+                        ) {
+                            tabContent(for: model.selectedTab)
+                        }
+                        .id(model.selectedTab)
+                        .transition(tabTransition)
                     }
-                    .id(model.selectedTab)
-                    .transition(tabTransition)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .onPreferenceChange(PopoverTabHeightsKey.self) { heights in
-                    guard let height = heights[model.selectedTab], height > 0 else { return }
+                    guard !model.isLauncherVisible, let height = heights[model.selectedTab], height > 0 else { return }
                     model.lastMeasuredBodyHeights[model.selectedTab] = height
                     if !model.isCurrentTabExpanded {
                         model.collapsedBodyHeights[model.selectedTab] = height
                     }
+                    if abs(model.measuredContentHeight - height) > 0.5 {
+                        model.measuredContentHeight = height
+                    }
+                }
+                .onPreferenceChange(PopoverLauncherHeightKey.self) { height in
+                    guard height > 0 else { return }
+                    model.lastMeasuredLauncherHeight = height
+                    guard model.isLauncherVisible else { return }
                     if abs(model.measuredContentHeight - height) > 0.5 {
                         model.measuredContentHeight = height
                     }
@@ -494,19 +593,14 @@ struct PerformancePopoverView: View {
     }
 
     enum PopoverHeaderAction: String, CaseIterable, Equatable, Sendable {
-        case downloads
+        case launcher
         case activityMonitor
         case settings
     }
 
-    static func headerActions(downloadsEnabled: Bool) -> [PopoverHeaderAction] {
-        var actions: [PopoverHeaderAction] = []
-        if downloadsEnabled {
-            actions.append(.downloads)
-        }
-        actions.append(.activityMonitor)
-        actions.append(.settings)
-        return actions
+    static func headerActions(downloadsEnabled: Bool = true) -> [PopoverHeaderAction] {
+        _ = downloadsEnabled
+        return [.launcher, .activityMonitor, .settings]
     }
 
     private var headerBar: some View {
@@ -536,17 +630,17 @@ struct PerformancePopoverView: View {
                         id: \.self
                     ) { action in
                         switch action {
-                        case .downloads:
+                        case .launcher:
                             PopoverHeaderCircleButton(
-                                symbol: "arrow.down.circle",
+                                symbol: model.isLauncherVisible ? "square.grid.3x3.fill" : "square.grid.3x3",
                                 symbolColor: palette.primaryText,
                                 tint: palette.controlGlassTint,
-                                helpText: L("打开下载中心"),
+                                helpText: model.isLauncherVisible ? L("返回系统监控") : L("快捷工具九宫格"),
                                 effectLevel: effectiveEffectLevel,
-                                badgeColor: hasActiveDownloads ? PrismColors.Chart.sky : nil
+                                badgeColor: launcherBadgeColor,
+                                isActive: model.isLauncherVisible
                             ) {
-                                onDismiss()
-                                onOpenDownloads()
+                                model.toggleLauncher(effectLevel: effectiveEffectLevel)
                             }
                         case .activityMonitor:
                             PopoverHeaderCircleButton(
@@ -3326,6 +3420,7 @@ private struct PopoverHeaderCircleButton: View {
     let helpText: String
     let effectLevel: PerformanceEffectLevel
     var badgeColor: Color? = nil
+    var isActive = false
     let action: () -> Void
 
     var body: some View {
@@ -3334,23 +3429,38 @@ private struct PopoverHeaderCircleButton: View {
                 ZStack(alignment: .topTrailing) {
                     Image(systemName: symbol)
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(hovering ? PrismColors.textPrimary : symbolColor)
+                        .foregroundStyle(
+                            isActive
+                                ? PrismColors.onActionPrimary
+                                : (hovering ? PrismColors.textPrimary : symbolColor)
+                        )
                         .frame(width: 28, height: 28)
                         .background(
                             Circle()
-                                .fill(hovering ? PrismColors.fillSecondaryHover : PrismColors.fillSecondary)
+                                .fill(
+                                    isActive
+                                        ? PrismColors.actionPrimary
+                                        : (hovering ? PrismColors.fillSecondaryHover : PrismColors.fillSecondary)
+                                )
                         )
                         .overlay(
                             Circle()
-                                .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                                .strokeBorder(
+                                    isActive ? PrismColors.actionPrimary : PrismColors.borderSubtle,
+                                    lineWidth: 0.5
+                                )
                                 .allowsHitTesting(false)
                         )
                         .contentShape(Circle())
                     if let badgeColor {
                         Circle()
                             .fill(badgeColor)
-                            .frame(width: 6, height: 6)
-                            .offset(x: -1, y: 1)
+                            .frame(width: 7, height: 7)
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(PrismColors.surfaceBase, lineWidth: 1.5)
+                            )
+                            .offset(x: 0.5, y: -0.5)
                     }
                 }
             }

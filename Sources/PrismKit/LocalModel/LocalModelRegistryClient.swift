@@ -10,6 +10,14 @@ struct LocalRegistrySearchResult: Sendable {
     let totalCount: Int
 }
 
+struct LocalRemoteRepoInspection: Sendable {
+    let variants: [LocalRemoteVariant]
+    let pipelineTag: String?
+    let tags: [String]
+    let architecture: String?
+    let architectures: [String]
+}
+
 // MARK: - Remote Registry Client (Hugging Face / HF-Mirror & ModelScope)
 
 final class LocalModelRegistryClient: @unchecked Sendable {
@@ -32,6 +40,7 @@ final class LocalModelRegistryClient: @unchecked Sendable {
         query: String,
         source: LocalModelRegistrySource,
         format: LocalModelFormatFilter,
+        capability: LocalModelCapabilityFilter = .all,
         sort: LocalModelSortOrder,
         hfBaseURL: String,
         offset: Int = 0,
@@ -43,6 +52,7 @@ final class LocalModelRegistryClient: @unchecked Sendable {
             return try await searchHuggingFace(
                 query: trimmed,
                 format: format,
+                capability: capability,
                 sort: sort,
                 baseURL: hfBaseURL,
                 offset: offset,
@@ -52,6 +62,7 @@ final class LocalModelRegistryClient: @unchecked Sendable {
             return try await searchModelScope(
                 query: trimmed,
                 format: format,
+                capability: capability,
                 sort: sort,
                 offset: offset,
                 limit: limit
@@ -62,11 +73,96 @@ final class LocalModelRegistryClient: @unchecked Sendable {
     private func searchHuggingFace(
         query: String,
         format: LocalModelFormatFilter,
+        capability: LocalModelCapabilityFilter,
         sort: LocalModelSortOrder,
         baseURL: String,
         offset: Int,
         limit: Int
     ) async throws -> LocalRegistrySearchResult {
+        if capability == .audio && query.isEmpty {
+            let half = max(6, limit / 2)
+            async let asrRes = fetchHuggingFacePage(
+                query: "",
+                format: format,
+                pipelineTag: "automatic-speech-recognition",
+                sort: sort,
+                baseURL: baseURL,
+                offset: offset / 2,
+                limit: half
+            )
+            async let ttsRes = fetchHuggingFacePage(
+                query: "",
+                format: format,
+                pipelineTag: "text-to-speech",
+                sort: sort,
+                baseURL: baseURL,
+                offset: offset / 2,
+                limit: half
+            )
+            let (asr, tts) = try await (asrRes, ttsRes)
+            var merged: [LocalRemoteModelCandidate] = []
+            var seen: Set<String> = []
+            for item in (asr.candidates + tts.candidates) where !seen.contains(item.id) {
+                seen.insert(item.id)
+                if capability.matches(item.capabilities) {
+                    merged.append(item)
+                }
+            }
+            switch sort {
+            case .downloads: merged.sort { $0.downloads > $1.downloads }
+            case .likes: merged.sort { $0.likes > $1.likes }
+            case .recent: merged.sort { ($0.updatedAt ?? "") > ($1.updatedAt ?? "") }
+            }
+            return LocalRegistrySearchResult(
+                candidates: merged,
+                hasMore: asr.rawCount >= half || tts.rawCount >= half,
+                totalCount: offset + asr.rawCount + tts.rawCount
+            )
+        }
+
+        var pipelineTag: String?
+        var effectiveQuery = query
+        var effectiveLimit = limit
+        if query.isEmpty {
+            switch capability {
+            case .text: pipelineTag = "text-generation"
+            case .vision: pipelineTag = "image-text-to-text"
+            case .embedding: pipelineTag = "feature-extraction"
+            case .imageGeneration: pipelineTag = "text-to-image"
+            case .code: effectiveQuery = "coder"
+            case .reasoning, .tools: effectiveLimit = max(limit, 60)
+            case .all, .audio: break
+            }
+        }
+
+        let page = try await fetchHuggingFacePage(
+            query: effectiveQuery,
+            format: format,
+            pipelineTag: pipelineTag,
+            sort: sort,
+            baseURL: baseURL,
+            offset: offset,
+            limit: effectiveLimit
+        )
+        let filtered = capability == .all
+            ? page.candidates
+            : page.candidates.filter { capability.matches($0.capabilities) }
+        return LocalRegistrySearchResult(
+            candidates: filtered,
+            hasMore: page.rawCount >= effectiveLimit,
+            totalCount: offset + page.rawCount
+        )
+    }
+
+    private func fetchHuggingFacePage(
+        query: String,
+        format: LocalModelFormatFilter,
+        pipelineTag: String?,
+        sort: LocalModelSortOrder,
+        baseURL: String,
+        offset: Int,
+        limit: Int
+    ) async throws -> (candidates: [LocalRemoteModelCandidate], rawCount: Int) {
         guard var comps = URLComponents(string: "\(baseURL)/api/models") else {
             throw URLError(.badURL)
         }
@@ -75,9 +171,13 @@ final class LocalModelRegistryClient: @unchecked Sendable {
             URLQueryItem(name: "sort", value: sort.hfSortKey),
             URLQueryItem(name: "direction", value: "-1"),
             URLQueryItem(name: "full", value: "true"),
+            URLQueryItem(name: "config", value: "true"),
         ]
         if offset > 0 {
             items.append(URLQueryItem(name: "offset", value: String(offset)))
+        }
+        if let pipelineTag, !pipelineTag.isEmpty {
+            items.append(URLQueryItem(name: "pipeline_tag", value: pipelineTag))
         }
         switch format {
         case .mlx:
@@ -104,7 +204,7 @@ final class LocalModelRegistryClient: @unchecked Sendable {
         }
 
         guard let array = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-            return LocalRegistrySearchResult(candidates: [], hasMore: false, totalCount: 0)
+            return ([], 0)
         }
 
         let candidates: [LocalRemoteModelCandidate] = array.compactMap { row in
@@ -124,6 +224,9 @@ final class LocalModelRegistryClient: @unchecked Sendable {
             if backends.isEmpty {
                 backends = format == .mlx ? [.mlx] : [.llamaCpp]
             }
+            let cfgObj = row["config"] as? [String: Any]
+            let arch = cfgObj?["model_type"] as? String
+            let archs = (cfgObj?["architectures"] as? [String]) ?? []
             let parts = repoID.split(separator: "/", maxSplits: 1)
             let author = (row["author"] as? String) ?? (parts.count > 1 ? String(parts[0]) : "")
             let title = parts.count > 1 ? String(parts[1]) : repoID
@@ -139,20 +242,19 @@ final class LocalModelRegistryClient: @unchecked Sendable {
                 updatedAt: row["lastModified"] as? String,
                 pipelineTag: row["pipeline_tag"] as? String,
                 tags: tags,
+                architecture: arch,
+                architectures: archs,
                 variants: []
             )
         }
 
-        return LocalRegistrySearchResult(
-            candidates: candidates,
-            hasMore: array.count >= limit,
-            totalCount: offset + array.count
-        )
+        return (candidates, array.count)
     }
 
     private func searchModelScope(
         query: String,
         format: LocalModelFormatFilter,
+        capability: LocalModelCapabilityFilter,
         sort: LocalModelSortOrder,
         offset: Int,
         limit: Int
@@ -160,11 +262,29 @@ final class LocalModelRegistryClient: @unchecked Sendable {
         guard let url = URL(string: "https://modelscope.cn/api/v1/dolphin/models") else {
             throw URLError(.badURL)
         }
+        let capabilitySeed: String? = {
+            guard query.isEmpty else { return nil }
+            switch capability {
+            case .vision: return "VL"
+            case .audio: return "whisper"
+            case .code: return "coder"
+            case .embedding: return "embedding"
+            case .imageGeneration: return "flux"
+            case .reasoning: return "R1"
+            case .all, .text, .tools: return nil
+            }
+        }()
         let effectiveQuery: String
-        switch format {
-        case .mlx: effectiveQuery = query.isEmpty ? "mlx" : query
-        case .gguf: effectiveQuery = query.isEmpty ? "gguf" : query
-        case .all: effectiveQuery = query.isEmpty ? "gguf" : query
+        if !query.isEmpty {
+            effectiveQuery = query
+        } else if let seed = capabilitySeed {
+            effectiveQuery = seed
+        } else {
+            switch format {
+            case .mlx: effectiveQuery = "mlx"
+            case .gguf: effectiveQuery = "gguf"
+            case .all: effectiveQuery = "gguf"
+            }
         }
         let pageNumber = (offset / max(1, limit)) + 1
         let body: [String: Any] = [
@@ -195,7 +315,7 @@ final class LocalModelRegistryClient: @unchecked Sendable {
         }
         let totalCount = modelObj["TotalCount"] as? Int ?? (offset + rows.count)
 
-        let candidates: [LocalRemoteModelCandidate] = rows.compactMap { row in
+        let rawCandidates: [LocalRemoteModelCandidate] = rows.compactMap { row in
             guard let path = row["Path"] as? String, let name = row["Name"] as? String else { return nil }
             let repoID = "\(path)/\(name)"
             let lower = repoID.lowercased()
@@ -205,7 +325,18 @@ final class LocalModelRegistryClient: @unchecked Sendable {
             if backends.isEmpty {
                 backends = format == .mlx ? [.mlx] : [.llamaCpp]
             }
-            let tags = (row["Tags"] as? [String]) ?? []
+            var tags = (row["Tags"] as? [String]) ?? []
+            if let taskObjects = row["Tasks"] as? [[String: Any]] {
+                for t in taskObjects {
+                    if let n = t["Name"] as? String, !n.isEmpty { tags.append(n) }
+                    if let cn = t["ChineseName"] as? String, !cn.isEmpty { tags.append(cn) }
+                }
+            } else if let taskNames = row["Tasks"] as? [String] {
+                tags.append(contentsOf: taskNames)
+            }
+            if let domain = row["Domain"] as? String, !domain.isEmpty {
+                tags.append(domain)
+            }
             return LocalRemoteModelCandidate(
                 id: "ms:\(repoID)",
                 repoID: repoID,
@@ -223,8 +354,11 @@ final class LocalModelRegistryClient: @unchecked Sendable {
                 variants: []
             )
         }
+        let filtered = capability == .all
+            ? rawCandidates
+            : rawCandidates.filter { capability.matches($0.capabilities) }
         return LocalRegistrySearchResult(
-            candidates: candidates,
+            candidates: filtered,
             hasMore: (offset + rows.count) < totalCount,
             totalCount: totalCount
         )
@@ -232,20 +366,29 @@ final class LocalModelRegistryClient: @unchecked Sendable {
 
     // MARK: - Variant / File Manifest Inspection
 
+    func fetchRepoInspection(
+        repoID: String,
+        source: LocalModelRegistrySource,
+        hfBaseURL: String
+    ) async throws -> LocalRemoteRepoInspection {
+        switch source {
+        case .huggingface:
+            return try await fetchHuggingFaceInspection(repoID: repoID, baseURL: hfBaseURL)
+        case .modelscope:
+            let variants = try await fetchModelScopeVariants(repoID: repoID)
+            return LocalRemoteRepoInspection(variants: variants, pipelineTag: nil, tags: [], architecture: nil, architectures: [])
+        }
+    }
+
     func fetchVariants(
         repoID: String,
         source: LocalModelRegistrySource,
         hfBaseURL: String
     ) async throws -> [LocalRemoteVariant] {
-        switch source {
-        case .huggingface:
-            return try await fetchHuggingFaceVariants(repoID: repoID, baseURL: hfBaseURL)
-        case .modelscope:
-            return try await fetchModelScopeVariants(repoID: repoID)
-        }
+        try await fetchRepoInspection(repoID: repoID, source: source, hfBaseURL: hfBaseURL).variants
     }
 
-    private func fetchHuggingFaceVariants(repoID: String, baseURL: String) async throws -> [LocalRemoteVariant] {
+    private func fetchHuggingFaceInspection(repoID: String, baseURL: String) async throws -> LocalRemoteRepoInspection {
         let encodedRepo = repoID
             .split(separator: "/")
             .map { $0.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0) }
@@ -263,7 +406,7 @@ final class LocalModelRegistryClient: @unchecked Sendable {
 
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let siblings = root["siblings"] as? [[String: Any]] else {
-            return []
+            return LocalRemoteRepoInspection(variants: [], pipelineTag: nil, tags: [], architecture: nil, architectures: [])
         }
 
         let entries: [LocalRemoteFileSpec] = siblings.compactMap { sib in
@@ -284,7 +427,14 @@ final class LocalModelRegistryClient: @unchecked Sendable {
             )
         }
 
-        return Self.buildVariants(repoID: repoID, entries: entries)
+        let cfgObj = root["config"] as? [String: Any]
+        return LocalRemoteRepoInspection(
+            variants: Self.buildVariants(repoID: repoID, entries: entries),
+            pipelineTag: root["pipeline_tag"] as? String,
+            tags: (root["tags"] as? [String]) ?? [],
+            architecture: cfgObj?["model_type"] as? String,
+            architectures: (cfgObj?["architectures"] as? [String]) ?? []
+        )
     }
 
     private func fetchModelScopeVariants(repoID: String) async throws -> [LocalRemoteVariant] {

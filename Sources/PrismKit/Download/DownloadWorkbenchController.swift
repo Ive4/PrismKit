@@ -46,6 +46,7 @@ final class DownloadWorkbenchController: ObservableObject {
     @Published var lastError: String?
     @Published var toast: DownloadToastItem?
     @Published private(set) var diagnosticLogs: [String] = []
+    @Published private(set) var speedHistory: [Double] = Array(repeating: 0, count: 20)
 
     let engine: DownloadEngineService
     private let persistenceURL: URL
@@ -57,6 +58,8 @@ final class DownloadWorkbenchController: ObservableObject {
     private var rawHeadersByID: [UUID: [String: String]] = [:]
     private var lastCheckedPasteboardChangeCount = -1
     private var toastClearTask: Task<Void, Never>?
+    private var sparklineTask: Task<Void, Never>?
+    private var isWindowVisible = false
     private var lastProgressPushAt: TimeInterval = 0
 
     private static let maxDiagnosticLogs = 200
@@ -163,6 +166,7 @@ final class DownloadWorkbenchController: ObservableObject {
                 self.engineState = self.engine.currentEngineState()
                 self.globalSpeedBytesPerSec = 0
                 self.activeConnections = 0
+                self.recordSpeedSample()
             }
         }
         engine.onEngineStateChanged = { [weak self] state in
@@ -180,8 +184,10 @@ final class DownloadWorkbenchController: ObservableObject {
                     return
                 }
                 self.lastProgressPushAt = now
-                self.globalSpeedBytesPerSec = stat.downloadSpeedBytes
+                self.globalSpeedBytesPerSec = active.isEmpty ? 0 : stat.downloadSpeedBytes
                 self.activeConnections = active.reduce(0) { $0 + $1.connections }
+                self.recordSpeedSample()
+                self.syncSparklineTimer()
                 for snap in active {
                     if let idx = self.tasks.firstIndex(where: { $0.aria2GID == snap.gid }) {
                         self.tasks[idx].completedBytes = snap.completedLength
@@ -538,7 +544,9 @@ final class DownloadWorkbenchController: ObservableObject {
     }
 
     func setWindowVisible(_ visible: Bool) {
+        isWindowVisible = visible
         engine.setWindowVisible(visible)
+        syncSparklineTimer()
     }
 
     func toggleSpeedLimit() {
@@ -803,6 +811,7 @@ final class DownloadWorkbenchController: ObservableObject {
                 $0.status = .active
                 $0.statusText = L("正在下载…")
             }
+            self.syncSparklineTimer()
             do {
                 let result = try await self.engine.downloadFile(
                     req,
@@ -909,6 +918,7 @@ final class DownloadWorkbenchController: ObservableObject {
                     $0.statusText = L("已完成")
                 }
                 self.appendDiagnosticLog("completed \(finalTitle) (\(result.bytesWritten) B) via \(result.engineKind.rawValue)")
+                self.resetSpeedIfIdle()
                 self.savePersistedTasks()
                 DownloadCompletionNotifier.notifyCompletion(
                     title: L("下载完成"),
@@ -928,6 +938,7 @@ final class DownloadWorkbenchController: ObservableObject {
                     $0.etaSeconds = nil
                     $0.connections = 0
                 }
+                self.resetSpeedIfIdle()
                 self.savePersistedTasks()
                 self.pumpQueue()
             } catch {
@@ -956,6 +967,7 @@ final class DownloadWorkbenchController: ObservableObject {
                     $0.statusText = L("下载失败")
                 }
                 self.appendDiagnosticLog("failed \(params.destURL.lastPathComponent): \(msg)")
+                self.resetSpeedIfIdle()
                 self.savePersistedTasks()
                 self.pumpQueue()
             }
@@ -1010,6 +1022,7 @@ final class DownloadWorkbenchController: ObservableObject {
             tasks.insert(record, at: 0)
         }
         appendDiagnosticLog("external task started [\(originKind.rawValue)] \(title)")
+        syncSparklineTimer()
         savePersistedTasks()
     }
 
@@ -1068,6 +1081,7 @@ final class DownloadWorkbenchController: ObservableObject {
             $0.completedFileCount = 1
             $0.statusText = L("已完成")
         }
+        resetSpeedIfIdle()
         savePersistedTasks()
     }
 
@@ -1088,6 +1102,7 @@ final class DownloadWorkbenchController: ObservableObject {
         if !cancelled {
             appendDiagnosticLog("external task failed: \(msg)")
         }
+        resetSpeedIfIdle()
         savePersistedTasks()
     }
 
@@ -1109,6 +1124,7 @@ final class DownloadWorkbenchController: ObservableObject {
             $0.connections = 0
             $0.statusText = L("已暂停（断点已保留）")
         }
+        resetSpeedIfIdle()
         savePersistedTasks()
         pumpQueue()
     }
@@ -1268,28 +1284,79 @@ final class DownloadWorkbenchController: ObservableObject {
         rawTorrentDataByID.removeValue(forKey: taskID)
         rawHeadersByID.removeValue(forKey: taskID)
         tasks.removeAll { $0.taskID == taskID }
+        resetSpeedIfIdle()
         savePersistedTasks()
         pumpQueue()
     }
 
     func pauseAll() async {
-        for task in tasks where task.status.isActive {
-            await pauseTask(task.taskID)
+        let ids = tasks.filter { $0.status.isActive }.map(\.taskID)
+        for id in ids {
+            await pauseTask(id)
+        }
+        globalSpeedBytesPerSec = 0
+        activeConnections = 0
+        recordSpeedSample()
+        syncSparklineTimer()
+    }
+
+    func recordSpeedSample() {
+        let mbps = max(0, effectiveSpeedBytesPerSec / 1_048_576.0)
+        speedHistory.append(mbps)
+        if speedHistory.count > 20 {
+            speedHistory.removeFirst(speedHistory.count - 20)
+        }
+    }
+
+    private func resetSpeedIfIdle() {
+        guard activeCount == 0 else { return }
+        globalSpeedBytesPerSec = 0
+        activeConnections = 0
+        recordSpeedSample()
+        syncSparklineTimer()
+    }
+
+    private func syncSparklineTimer() {
+        let shouldRun = isWindowVisible && (activeCount > 0 || speedHistory.contains { $0 > 0 })
+        if !shouldRun {
+            sparklineTask?.cancel()
+            sparklineTask = nil
+            return
+        }
+        guard sparklineTask == nil else { return }
+        sparklineTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled, let self else { break }
+                if self.activeCount == 0 {
+                    self.globalSpeedBytesPerSec = 0
+                    self.activeConnections = 0
+                }
+                self.recordSpeedSample()
+                if !self.isWindowVisible || (self.activeCount == 0 && self.speedHistory.allSatisfy { $0 == 0 }) {
+                    break
+                }
+            }
+            self?.sparklineTask = nil
         }
     }
 
     func resumeAll() async {
-        for task in tasks where task.status == .paused {
-            await resumeTask(task.taskID)
+        let ids = tasks.filter { $0.status == .paused }.map(\.taskID)
+        for id in ids {
+            await resumeTask(id)
         }
     }
 
     func clearCompleted() {
         tasks.removeAll { $0.status.isTerminal }
+        resetSpeedIfIdle()
         savePersistedTasks()
     }
 
     func shutdownSync() {
+        sparklineTask?.cancel()
+        sparklineTask = nil
         pendingQueue.removeAll()
         for task in activeManualTasks.values {
             task.cancel()

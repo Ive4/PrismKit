@@ -33,13 +33,22 @@ struct LocalModelBenchmarkView: View {
                         }
                         ForEach(controller.installedModels) { m in
                             let hot = controller.runningWorkers.contains { $0.modelID == m.id }
-                            Text(hot ? "\(m.displayName) · \(m.backend.shortBadge) · \(L("已热驻"))" : "\(m.displayName) · \(m.backend.shortBadge)")
+                            Text(hot ? "\(m.pickerSummaryLabel) · \(L("已热驻"))" : m.pickerSummaryLabel)
                                 .tag(m.id)
                         }
                     }
                     .labelsHidden()
-                    .frame(maxWidth: 300)
+                    .frame(maxWidth: 360)
                     .disabled(controller.benchmarkIsRunning)
+
+                    if let selectedModel {
+                        LocalModelDensityBadge(
+                            density: selectedModel.architectureDensity,
+                            activeParameterSize: selectedModel.activeParameterSize,
+                            expertCount: selectedModel.expertCount,
+                            activeExpertCount: selectedModel.activeExpertCount
+                        )
+                    }
 
                     Spacer(minLength: 8)
 
@@ -72,6 +81,14 @@ struct LocalModelBenchmarkView: View {
                         }
                         .padding(14)
                     }
+                }
+
+                if let selectedModel {
+                    LocalModelCapabilityStrip(
+                        capabilities: selectedModel.effectiveCapabilities,
+                        traits: selectedModel.traits,
+                        style: .compactRow
+                    )
                 }
 
                 PrismSegmentedControl(

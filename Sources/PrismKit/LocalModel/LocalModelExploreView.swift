@@ -32,6 +32,7 @@ struct LocalModelExploreView: View {
                 if controller.isSearching && !controller.searchResults.isEmpty {
                     ProgressView().controlSize(.mini)
                 }
+                LocalModelGuidePopoverButton()
                 PrismIconButton(
                     symbol: "arrow.clockwise",
                     size: .row,
@@ -243,6 +244,24 @@ struct LocalModelExploreView: View {
                     .font(PrismTypography.metadata)
                     .foregroundStyle(PrismColors.statusDangerText)
             }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(LocalModelCapabilityFilter.allCases) { filter in
+                        PrismChipButton(
+                            title: filter.title,
+                            symbol: filter.symbol,
+                            size: .compact,
+                            tint: .blue,
+                            isSelected: controller.exploreCapability == filter
+                        ) {
+                            guard controller.exploreCapability != filter else { return }
+                            controller.exploreCapability = filter
+                            Task { await controller.performSearch(reset: true) }
+                        }
+                    }
+                }
+            }
         }
         .padding(16)
     }
@@ -250,7 +269,7 @@ struct LocalModelExploreView: View {
     private func candidateRow(_ item: LocalRemoteModelCandidate) -> some View {
         let isLoading = controller.loadingVariantIDs.contains(item.repoID)
         return HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 6) {
                     Text(item.repoID)
                         .font(.system(size: 13, weight: .semibold, design: .monospaced))
@@ -265,10 +284,26 @@ struct LocalModelExploreView: View {
                             bgTint: .purple
                         )
                     }
-                    if item.supportsVision {
-                        PrismBadgePill(text: L("视觉"), textColor: PrismColors.statusInfoText, bgTint: .blue)
+                    if let param = item.parameterSize, !param.isEmpty {
+                        PrismBadgePill(
+                            text: param,
+                            textColor: PrismColors.statusNeutralText,
+                            bgTint: .secondary,
+                            monospacedDigits: true
+                        )
                     }
+                    LocalModelDensityBadge(
+                        density: item.architectureDensity,
+                        activeParameterSize: item.activeParameterSize
+                    )
                 }
+
+                LocalModelCapabilityStrip(
+                    capabilities: item.capabilities,
+                    traits: item.traits,
+                    style: .compactRow,
+                    showInstructBadge: true
+                )
 
                 HStack(spacing: 10) {
                     if item.downloads > 0 {
@@ -305,14 +340,16 @@ struct LocalModelExploreView: View {
     }
 
     private func openVariantPicker(for item: LocalRemoteModelCandidate) async {
-        guard let variants = await controller.fetchVariants(for: item.repoID, source: item.source) else { return }
-        if variants.isEmpty {
+        guard let inspection = await controller.fetchRepoInspection(for: item.repoID, source: item.source) else { return }
+        if inspection.variants.isEmpty {
             controller.showToast(L("未在仓库中找到可用 GGUF 或 MLX 权重文件"), symbol: "exclamationmark.triangle.fill", tint: .orange, isError: true)
             return
         }
         var copy = item
-        copy.variants = variants
-        ui.selectedVariantID = variants.first?.id
+        copy.variants = inspection.variants
+        if copy.architecture == nil { copy.architecture = inspection.architecture }
+        if copy.architectures.isEmpty { copy.architectures = inspection.architectures }
+        ui.selectedVariantID = LocalQuantizationGuide.recommendedVariantID(in: inspection.variants) ?? inspection.variants.first?.id
         ui.selectedCandidateForSheet = copy
     }
 
@@ -324,7 +361,8 @@ struct LocalModelExploreView: View {
         }
         let targetSource = parsed.source ?? controller.exploreSource
         Task {
-            guard let variants = await controller.fetchVariants(for: parsed.repoID, source: targetSource), !variants.isEmpty else {
+            guard let inspection = await controller.fetchRepoInspection(for: parsed.repoID, source: targetSource),
+                  !inspection.variants.isEmpty else {
                 ui.directInputError = L("未在该仓库中找到可用的 GGUF 或 MLX 文件。")
                 return
             }
@@ -334,15 +372,17 @@ struct LocalModelExploreView: View {
                 author: "",
                 title: parsed.repoID,
                 source: targetSource,
-                backends: Array(Set(variants.map(\.backend))),
+                backends: Array(Set(inspection.variants.map(\.backend))),
                 downloads: 0,
                 likes: 0,
                 updatedAt: nil,
-                pipelineTag: nil,
-                tags: [],
-                variants: variants
+                pipelineTag: inspection.pipelineTag,
+                tags: inspection.tags,
+                architecture: inspection.architecture,
+                architectures: inspection.architectures,
+                variants: inspection.variants
             )
-            ui.selectedVariantID = variants.first?.id
+            ui.selectedVariantID = LocalQuantizationGuide.recommendedVariantID(in: inspection.variants) ?? inspection.variants.first?.id
             ui.selectedCandidateForSheet = cand
         }
     }
@@ -443,16 +483,38 @@ struct LocalModelExploreView: View {
     }
 
     private func variantPickerSheet(_ candidate: LocalRemoteModelCandidate) -> some View {
-        let activeID = ui.selectedVariantID ?? candidate.variants.first?.id
+        let recommendedID = LocalQuantizationGuide.recommendedVariantID(in: candidate.variants)
+        let activeID = ui.selectedVariantID ?? recommendedID ?? candidate.variants.first?.id
         let active = candidate.variants.first { $0.id == activeID } ?? candidate.variants.first
+        let specialWarning: String? = {
+            if candidate.traits.contains(.base) {
+                return L("提示：这是未经过对话微调的基座模型（Base），不适合直接聊天。")
+            }
+            if candidate.capabilities.contains(.embedding) && !candidate.capabilities.contains(.text) {
+                return L("提示：这是向量/重排模型（Embedding），用于检索而非聊天。")
+            }
+            if candidate.capabilities.contains(.imageGeneration) && !candidate.capabilities.contains(.text) {
+                return L("提示：这是生图模型，不能用于常规文本对话或 Alma 工具模型。")
+            }
+            return nil
+        }()
+
         return VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text(L("选择要下载的版本"))
                         .font(PrismTypography.sectionTitle)
                     Text(candidate.repoID)
                         .font(PrismTypography.monospaced(11.5))
                         .foregroundStyle(PrismColors.textSecondary)
+                    LocalModelCapabilityStrip(
+                        capabilities: candidate.capabilities,
+                        density: candidate.architectureDensity,
+                        activeParameterSize: candidate.activeParameterSize,
+                        traits: candidate.traits,
+                        style: .detailFlow
+                    )
+                    .padding(.top, 2)
                 }
                 Spacer()
                 Button(L("关闭")) { ui.selectedCandidateForSheet = nil }
@@ -460,21 +522,49 @@ struct LocalModelExploreView: View {
                     .keyboardShortcut(.cancelAction)
             }
 
+            if let warning = specialWarning {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(PrismColors.statusCheckText)
+                    Text(warning)
+                        .font(PrismTypography.metadata)
+                        .foregroundStyle(PrismColors.statusCheckText)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 8).fill(PrismColors.statusCheckFill))
+            }
+
             ScrollView(.vertical) {
                 VStack(spacing: 6) {
                     ForEach(candidate.variants) { v in
                         let selected = v.id == active?.id
+                        let quantInfo = LocalQuantizationGuide.info(for: v.quantization ?? v.label)
+                        let isRecommended = v.id == recommendedID
                         Button {
                             ui.selectedVariantID = v.id
                         } label: {
                             HStack(spacing: 10) {
                                 Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                                     .foregroundStyle(selected ? PrismColors.textPrimary : PrismColors.textTertiary)
-                                VStack(alignment: .leading, spacing: 2) {
+                                VStack(alignment: .leading, spacing: 3) {
                                     HStack(spacing: 6) {
                                         Text(v.label)
                                             .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
                                         PrismBadgePill(text: v.backend.shortBadge, textColor: PrismContrastColor.purple(.light), bgTint: .purple)
+                                        if isRecommended {
+                                            PrismBadgePill(text: L("推荐"), symbol: "star.fill", textColor: PrismColors.statusSafeText, bgTint: .green)
+                                        }
+                                        if let quantInfo {
+                                            PrismBadgePill(
+                                                text: quantInfo.tierTitle,
+                                                textColor: quantInfo.isRecommendedBalance ? PrismColors.statusSafeText : PrismColors.statusNeutralText,
+                                                bgTint: quantInfo.isRecommendedBalance ? .green : .secondary
+                                            )
+                                            .help(quantInfo.summary)
+                                        }
                                         if v.includesMMProj {
                                             PrismBadgePill(text: L("含视觉投影"), textColor: PrismColors.statusInfoText, bgTint: .blue)
                                         }
@@ -517,7 +607,7 @@ struct LocalModelExploreView: View {
             }
         }
         .padding(20)
-        .frame(width: 520)
+        .frame(width: 560)
         .background(PrismColors.surfaceBase)
     }
 

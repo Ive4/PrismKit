@@ -22,10 +22,11 @@ enum LocalModelRuntimeError: LocalizedError, Sendable {
                 return L("未检测到 MLX 运行环境（vllm-mlx / oMLX / mlx-lm），请先一键配置或指定路径。")
             }
         case .processExited(let code, let tail):
-            if tail.isEmpty {
+            let summary = LocalModelRuntimeManager.summarizeErrorTail(tail)
+            if summary.isEmpty {
                 return L("推理进程已意外退出（退出码 %ld）。", Int(code))
             }
-            return L("推理进程启动失败（退出码 %ld）：%@", Int(code), tail)
+            return L("推理进程启动失败（退出码 %ld）：%@", Int(code), summary)
         case .startupTimeout(let name):
             return L("模型 %@ 加载超时，请查看诊断日志确认内存与参数。", name)
         case .portAllocationFailed:
@@ -44,6 +45,34 @@ struct LocalWorkerLease: Sendable {
     let isOMLXOrVLM: Bool
 }
 
+struct LocalWorkerLaunchSpec: Equatable, Sendable {
+    let executable: String
+    let args: [String]
+    let engineLabel: String
+    let healthPaths: [String]
+    let environment: [String: String]
+
+    init(
+        executable: String,
+        args: [String],
+        engineLabel: String,
+        healthPaths: [String],
+        environment: [String: String] = [:]
+    ) {
+        self.executable = executable
+        self.args = args
+        self.engineLabel = engineLabel
+        self.healthPaths = healthPaths
+        self.environment = environment
+    }
+}
+
+enum LocalWorkerHealthProbe: Equatable, Sendable {
+    case notReady
+    case ready
+    case failed(String)
+}
+
 // MARK: - Runtime Manager & Process Supervisor
 
 final class LocalModelRuntimeManager: @unchecked Sendable {
@@ -53,6 +82,7 @@ final class LocalModelRuntimeManager: @unchecked Sendable {
     private var workersByModelID: [String: LocalRunningWorker] = [:]
     private var startingTasks: [String: Task<LocalRunningWorker, Error>] = [:]
     private var stderrTails: [String: String] = [:]
+    private var helpOutputCache: [String: String] = [:]
     private var idleTimer: DispatchSourceTimer?
     private var currentConfigProvider: @Sendable () -> LocalModelConfig
 
@@ -131,7 +161,7 @@ final class LocalModelRuntimeManager: @unchecked Sendable {
         func findVLLMMLX() -> String? {
             Self.resolveExecutable(
                 custom: "",
-                candidates: ["\(venvBin)/vllm-mlx", "/opt/homebrew/bin/vllm-mlx", "\(home)/.local/bin/vllm-mlx"],
+                candidates: ["\(venvBin)/vllm-mlx", "/opt/homebrew/bin/vllm-mlx", "/usr/local/bin/vllm-mlx", "\(home)/.local/bin/vllm-mlx"],
                 commandName: "vllm-mlx"
             )
         }
@@ -145,11 +175,19 @@ final class LocalModelRuntimeManager: @unchecked Sendable {
         func findMLXLMServer() -> String? {
             Self.resolveExecutable(
                 custom: "",
-                candidates: ["\(venvBin)/mlx_lm.server", "/opt/homebrew/bin/mlx_lm.server", "\(home)/.local/bin/mlx_lm.server"],
+                candidates: ["\(venvBin)/mlx_lm.server", "/opt/homebrew/bin/mlx_lm.server", "/usr/local/bin/mlx_lm.server", "\(home)/.local/bin/mlx_lm.server"],
                 commandName: "mlx_lm.server"
             )
         }
+        func findMLXVLMServer() -> String? {
+            Self.resolveExecutable(
+                custom: "",
+                candidates: ["\(venvBin)/mlx_vlm.server", "/opt/homebrew/bin/mlx_vlm.server", "/usr/local/bin/mlx_vlm.server", "\(home)/.local/bin/mlx_vlm.server"],
+                commandName: "mlx_vlm.server"
+            )
+        }
 
+        let vlmServerPath = findMLXVLMServer()
         let customMLX = cfg.customMLXExecutablePath.trimmingCharacters(in: .whitespacesAndNewlines)
         if !customMLX.isEmpty, fm.isExecutableFile(atPath: (customMLX as NSString).expandingTildeInPath) {
             let expanded = (customMLX as NSString).expandingTildeInPath
@@ -161,6 +199,9 @@ final class LocalModelRuntimeManager: @unchecked Sendable {
             } else if lower.contains("omlx") {
                 mlxKind = .omlx
                 mlxLabel = "oMLX"
+            } else if lower.contains("mlx_vlm") || lower.contains("mlx-vlm") {
+                mlxKind = .mlxLM
+                mlxLabel = "mlx-vlm"
             } else {
                 mlxKind = .mlxLM
                 mlxLabel = "mlx-lm"
@@ -183,10 +224,19 @@ final class LocalModelRuntimeManager: @unchecked Sendable {
                     mlxKind = .mlxLM; mlxPath = p; mlxLabel = "mlx-lm"; break
                 }
             }
+            if mlxPath == nil, let vlm = vlmServerPath {
+                mlxKind = .mlxLM
+                mlxPath = vlm
+                mlxLabel = "mlx-vlm"
+            }
+        }
+
+        if mlxPython == nil, let scriptPath = mlxPath ?? vlmServerPath {
+            mlxPython = Self.parseShebangPython(at: scriptPath)
         }
 
         let hasVLM: Bool = {
-            if fm.isExecutableFile(atPath: "\(venvBin)/mlx_vlm.server") { return true }
+            if vlmServerPath != nil { return true }
             if let py = mlxPython {
                 return Self.pythonHasModule(pythonPath: py, moduleName: "mlx_vlm")
             }
@@ -200,6 +250,7 @@ final class LocalModelRuntimeManager: @unchecked Sendable {
             mlxExecutablePath: mlxPath,
             mlxEngineLabel: mlxLabel,
             mlxPythonPath: mlxPython,
+            mlxVLMServerPath: vlmServerPath,
             hasMLXVLM: hasVLM,
             uvPath: uvPath,
             brewPath: brewPath
@@ -278,7 +329,7 @@ final class LocalModelRuntimeManager: @unchecked Sendable {
         }
     }
 
-    func acquireWorker(for model: LocalInstalledModel) async throws -> LocalWorkerLease {
+    func acquireWorker(for model: LocalInstalledModel, contextLengthOverride: Int? = nil) async throws -> LocalWorkerLease {
         // Fast path: reuse healthy existing worker
         if let existing = lock.withLock({ () -> LocalRunningWorker? in
             guard var w = workersByModelID[model.id],
@@ -300,7 +351,7 @@ final class LocalModelRuntimeManager: @unchecked Sendable {
                 return inflight
             }
             let created = Task<LocalRunningWorker, Error> {
-                try await self.spawnWorker(for: model)
+                try await self.spawnWorker(for: model, contextLengthOverride: contextLengthOverride)
             }
             startingTasks[model.id] = created
             return created
@@ -414,7 +465,7 @@ final class LocalModelRuntimeManager: @unchecked Sendable {
 
     // MARK: - Spawning Logic
 
-    private func spawnWorker(for model: LocalInstalledModel) async throws -> LocalRunningWorker {
+    private func spawnWorker(for model: LocalInstalledModel, contextLengthOverride: Int? = nil) async throws -> LocalRunningWorker {
         let cfg = currentConfigProvider()
         let runtimes = detectRuntimes(config: cfg)
 
@@ -429,23 +480,62 @@ final class LocalModelRuntimeManager: @unchecked Sendable {
         guard let port = Self.allocateFreeLoopbackPort() else {
             throw LocalModelRuntimeError.portAllocationFailed
         }
-        let ctx = max(2048, min(cfg.contextLength, model.contextLength ?? cfg.contextLength))
+        let rawCtx = contextLengthOverride ?? cfg.contextLength
+        let ctx = max(2048, min(rawCtx, model.contextLength ?? rawCtx))
 
-        let (executable, args, engineLabel, healthPaths) = try buildLaunchSpec(
+        let spec = try buildLaunchSpec(
             model: model,
             runtimes: runtimes,
+            config: cfg,
             port: port,
             contextLength: ctx
         )
 
-        onLogLine?(model.backend.title, "INFO", "Spawning \(engineLabel): \(executable) \(args.joined(separator: " "))")
+        do {
+            return try await launchAndAwaitWorker(model: model, spec: spec, port: port, contextLength: ctx)
+        } catch LocalModelRuntimeError.processExited(let code, let tail) {
+            let lowerTail = tail.lowercased()
+            let canFallbackToVLM = model.backend == .mlx
+                && spec.engineLabel != "mlx-vlm"
+                && cfg.customMLXExecutablePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && (runtimes.mlxVLMServerPath != nil || runtimes.hasMLXVLM)
+                && (lowerTail.contains("not supported") || lowerTail.contains("mlx_lm.models"))
+            guard canFallbackToVLM else {
+                throw LocalModelRuntimeError.processExited(code, tail)
+            }
+            onLogLine?(model.backend.title, "WARN", "\(spec.engineLabel) failed to load \(model.displayName), retrying with mlx-vlm: \(Self.summarizeErrorTail(tail))")
+            guard let retryPort = Self.allocateFreeLoopbackPort() else {
+                throw LocalModelRuntimeError.portAllocationFailed
+            }
+            let retrySpec = try buildLaunchSpec(
+                model: model,
+                runtimes: runtimes,
+                config: cfg,
+                port: retryPort,
+                contextLength: ctx,
+                forceMLXVLM: true
+            )
+            return try await launchAndAwaitWorker(model: model, spec: retrySpec, port: retryPort, contextLength: ctx)
+        }
+    }
+
+    private func launchAndAwaitWorker(
+        model: LocalInstalledModel,
+        spec: LocalWorkerLaunchSpec,
+        port: Int,
+        contextLength: Int
+    ) async throws -> LocalRunningWorker {
+        onLogLine?(model.backend.title, "INFO", "Spawning \(spec.engineLabel): \(spec.executable) \(spec.args.joined(separator: " "))")
 
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: executable)
-        proc.arguments = args
+        proc.executableURL = URL(fileURLWithPath: spec.executable)
+        proc.arguments = spec.args
         var env = ProcessInfo.processInfo.environment
         let extraPath = ["/opt/homebrew/bin", "/usr/local/bin", Self.managedMLXEnvURL().appendingPathComponent("bin").path]
         env["PATH"] = (extraPath + [env["PATH"] ?? "/usr/bin:/bin"]).joined(separator: ":")
+        for (k, v) in spec.environment where env[k] == nil {
+            env[k] = v
+        }
         proc.environment = env
 
         let stderrPipe = Pipe()
@@ -494,26 +584,28 @@ final class LocalModelRuntimeManager: @unchecked Sendable {
             processesByModelID[modelID] = proc
         }
 
-        // Poll health endpoint up to 90s
-        let deadline = Date().addingTimeInterval(90)
+        // Poll health endpoint up to 120s
+        let deadline = Date().addingTimeInterval(120)
         while Date() < deadline {
             if !proc.isRunning {
                 let tail = lock.withLock { stderrTails[modelID] ?? "" }
                 _ = lock.withLock { processesByModelID.removeValue(forKey: modelID) }
                 throw LocalModelRuntimeError.processExited(proc.terminationStatus, tail)
             }
-            for hp in healthPaths {
-                if await isHTTPReady(urlString: "http://127.0.0.1:\(port)\(hp)") {
+            for hp in spec.healthPaths {
+                let probe = await probeHealth(urlString: "http://127.0.0.1:\(port)\(hp)")
+                switch probe {
+                case .ready:
                     let now = Date()
                     let worker = LocalRunningWorker(
                         modelID: model.id,
                         displayName: model.displayName,
                         backend: model.backend,
-                        engineLabel: engineLabel,
+                        engineLabel: spec.engineLabel,
                         pid: proc.processIdentifier,
                         port: port,
                         rssBytes: Self.processRSSBytes(pid: proc.processIdentifier),
-                        contextLength: ctx,
+                        contextLength: contextLength,
                         activeRequests: 0,
                         startedAt: now,
                         lastUsedAt: now,
@@ -522,8 +614,14 @@ final class LocalModelRuntimeManager: @unchecked Sendable {
                     lock.withLock {
                         workersByModelID[modelID] = worker
                     }
-                    Log.localModel.notice("Worker ready model=\(model.displayName, privacy: .public) engine=\(engineLabel, privacy: .public) port=\(port)")
+                    Log.localModel.notice("Worker ready model=\(model.displayName, privacy: .public) engine=\(spec.engineLabel, privacy: .public) port=\(port)")
                     return worker
+                case .failed(let reason):
+                    Self.terminateGracefully(proc)
+                    _ = lock.withLock { processesByModelID.removeValue(forKey: modelID) }
+                    throw LocalModelRuntimeError.processExited(1, reason)
+                case .notReady:
+                    break
                 }
             }
             try await Task.sleep(nanoseconds: 250_000_000)
@@ -534,12 +632,14 @@ final class LocalModelRuntimeManager: @unchecked Sendable {
         throw LocalModelRuntimeError.startupTimeout(model.displayName)
     }
 
-    private func buildLaunchSpec(
+    func buildLaunchSpec(
         model: LocalInstalledModel,
         runtimes: LocalRuntimeStatus,
+        config: LocalModelConfig = LocalModelConfig(),
         port: Int,
-        contextLength: Int
-    ) throws -> (executable: String, args: [String], engineLabel: String, healthPaths: [String]) {
+        contextLength: Int,
+        forceMLXVLM: Bool = false
+    ) throws -> LocalWorkerLaunchSpec {
         switch model.backend {
         case .llamaCpp:
             guard let llama = runtimes.llamaServerPath else {
@@ -556,36 +656,184 @@ final class LocalModelRuntimeManager: @unchecked Sendable {
             if let mmproj = model.mmprojPath, FileManager.default.fileExists(atPath: mmproj) {
                 args += ["--mmproj", mmproj]
             }
-            return (llama, args, "llama-server", ["/health"])
+            return LocalWorkerLaunchSpec(executable: llama, args: args, engineLabel: "llama-server", healthPaths: ["/health"])
 
         case .mlx:
+            let useVLM = forceMLXVLM || Self.shouldPreferMLXVLM(
+                model: model,
+                runtimes: runtimes,
+                customMLXExecutablePath: config.customMLXExecutablePath,
+                preferredEngine: config.preferredMLXEngine
+            )
+            if useVLM {
+                let vlmEnv: [String: String] = [
+                    "APC_ENABLED": "1",
+                    "APC_DISK_MAX_GB": "1.5",
+                    "PREFILL_STEP_SIZE": "4096",
+                ]
+                if let vlmBin = runtimes.mlxVLMServerPath ?? (runtimes.mlxEngineLabel == "mlx-vlm" ? runtimes.mlxExecutablePath : nil) {
+                    let args = ["--host", "127.0.0.1", "--port", String(port), "--model", model.canonicalPath]
+                    return LocalWorkerLaunchSpec(executable: vlmBin, args: args, engineLabel: "mlx-vlm", healthPaths: ["/health"], environment: vlmEnv)
+                }
+                if let py = runtimes.mlxPythonPath {
+                    let args = ["-m", "mlx_vlm.server", "--host", "127.0.0.1", "--port", String(port), "--model", model.canonicalPath]
+                    return LocalWorkerLaunchSpec(executable: py, args: args, engineLabel: "mlx-vlm", healthPaths: ["/health"], environment: vlmEnv)
+                }
+                throw LocalModelRuntimeError.runtimeMissing(.mlx)
+            }
+
             guard let mlxPath = runtimes.mlxExecutablePath, let kind = runtimes.mlxEngineKind else {
                 throw LocalModelRuntimeError.runtimeMissing(.mlx)
             }
             switch kind {
             case .vllmMLX, .auto:
-                let helpText = Self.readFirstLine(executable: mlxPath, args: ["--help"]) ?? ""
-                if helpText.lowercased().contains("serve") || helpText.isEmpty {
-                    let args = ["serve", model.canonicalPath, "--host", "127.0.0.1", "--port", String(port)]
-                    return (mlxPath, args, "vllm-mlx", ["/health", "/v1/models"])
+                let execName = URL(fileURLWithPath: mlxPath).lastPathComponent.lowercased()
+                let isKnownVLLMMLX = execName == "vllm-mlx"
+                let helpText = isKnownVLLMMLX ? "" : cachedHelpOutput(executable: mlxPath)
+                let usesServe = isKnownVLLMMLX || helpText.lowercased().contains("serve") || helpText.isEmpty
+                if usesServe {
+                    var args = ["serve", model.canonicalPath, "--host", "127.0.0.1", "--port", String(port)]
+                    if model.supportsTools && (isKnownVLLMMLX || helpText.contains("--enable-auto-tool-choice")) {
+                        args += ["--enable-auto-tool-choice", "--tool-call-parser", "auto"]
+                    }
+                    return LocalWorkerLaunchSpec(executable: mlxPath, args: args, engineLabel: "vllm-mlx", healthPaths: ["/health", "/v1/models"])
                 }
                 let args = ["--model", model.canonicalPath, "--host", "127.0.0.1", "--port", String(port)]
-                return (mlxPath, args, "vllm-mlx", ["/health", "/v1/models"])
+                return LocalWorkerLaunchSpec(executable: mlxPath, args: args, engineLabel: "vllm-mlx", healthPaths: ["/health", "/v1/models"])
 
             case .omlx:
                 let parentDir = URL(fileURLWithPath: model.canonicalPath).deletingLastPathComponent().path
                 let args = ["serve", "--host", "127.0.0.1", "--port", String(port), "--model-dir", parentDir]
-                return (mlxPath, args, "oMLX", ["/health", "/v1/models"])
+                return LocalWorkerLaunchSpec(executable: mlxPath, args: args, engineLabel: "oMLX", healthPaths: ["/health", "/v1/models"])
 
             case .mlxLM:
-                if model.supportsVision, runtimes.hasMLXVLM, let py = runtimes.mlxPythonPath {
-                    let args = ["-m", "mlx_vlm.server", "--port", String(port)]
-                    return (py, args, "mlx-vlm", ["/v1/models", "/health"])
-                }
                 let args = ["--host", "127.0.0.1", "--port", String(port), "--model", model.canonicalPath]
-                return (mlxPath, args, "mlx-lm", ["/v1/models", "/health"])
+                return LocalWorkerLaunchSpec(executable: mlxPath, args: args, engineLabel: "mlx-lm", healthPaths: ["/health", "/v1/models"])
             }
         }
+    }
+
+    static func shouldPreferMLXVLM(
+        model: LocalInstalledModel,
+        runtimes: LocalRuntimeStatus,
+        customMLXExecutablePath: String = "",
+        preferredEngine: LocalMLXEnginePreference = .auto
+    ) -> Bool {
+        guard model.backend == .mlx else { return false }
+        let canUseVLM = runtimes.mlxVLMServerPath != nil || runtimes.hasMLXVLM || runtimes.mlxEngineLabel == "mlx-vlm"
+        guard canUseVLM else { return false }
+        if runtimes.mlxEngineLabel == "mlx-vlm" {
+            return true
+        }
+        if !customMLXExecutablePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return false
+        }
+        if preferredEngine == .omlx && runtimes.mlxEngineKind == .omlx {
+            return false
+        }
+        if model.supportsVision {
+            return true
+        }
+        guard let (modelType, architectures) = readModelConfigType(at: model.canonicalPath),
+              let sitePackages = findSitePackagesURL(from: runtimes) else {
+            return false
+        }
+        let fm = FileManager.default
+        let resolvedLMType = resolveMLXLMMappedType(modelType: modelType, architectures: architectures)
+        let lmModelsDir = sitePackages.appendingPathComponent("mlx_lm/models", isDirectory: true)
+        let vlmModelsDir = sitePackages.appendingPathComponent("mlx_vlm/models", isDirectory: true)
+        let hasLM = modelModuleExists(in: lmModelsDir, candidates: [resolvedLMType, modelType], fm: fm)
+        let hasVLM = modelModuleExists(in: vlmModelsDir, candidates: [modelType], fm: fm)
+        return !hasLM && hasVLM
+    }
+
+    static func evaluateHealthResponse(statusCode: Int, data: Data) -> LocalWorkerHealthProbe {
+        guard statusCode == 200 else { return .notReady }
+        if !data.isEmpty, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let failures = obj["preload_failures"] as? [String: Any], !failures.isEmpty {
+                var detail = "Model preload failed"
+                for (key, value) in failures {
+                    if let dict = value as? [String: Any],
+                       let err = dict["error"] as? String,
+                       !err.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        detail = err.trimmingCharacters(in: .whitespacesAndNewlines)
+                        break
+                    } else if let str = value as? String, !str.isEmpty {
+                        detail = str
+                        break
+                    } else {
+                        detail = "\(key): \(value)"
+                    }
+                }
+                return .failed(detail)
+            }
+            if (obj["preload_in_progress"] as? Bool) == true {
+                return .notReady
+            }
+            if let ready = obj["model_ready"] as? Bool, !ready {
+                return .notReady
+            }
+            if let loaded = obj["model_loaded"] as? Bool, !loaded {
+                return .notReady
+            }
+            if let status = (obj["status"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                if ["loading", "starting", "initializing"].contains(status) {
+                    return .notReady
+                }
+                if ["error", "failed", "unhealthy"].contains(status) {
+                    let msg = (obj["error"] as? String) ?? (obj["message"] as? String) ?? status
+                    return .failed(msg)
+                }
+            }
+        }
+        return .ready
+    }
+
+    static func summarizeErrorTail(_ tail: String) -> String {
+        let lines = tail
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return "" }
+
+        let noisePrefixes = [
+            "info:",
+            "warning:",
+            "warnings.warn(",
+            "shutting down",
+            "application shutdown",
+            "finished server process",
+        ]
+        let errorKeywords = [
+            "error:",
+            "exception:",
+            "valueerror",
+            "modulenotfounderror",
+            "runtimeerror",
+            "importerror",
+            "keyerror",
+            "out of memory",
+            "invalid choice",
+            "unrecognized arguments",
+            "failed to load",
+        ]
+
+        func isNoise(_ lower: String) -> Bool {
+            noisePrefixes.contains { lower.hasPrefix($0) }
+        }
+
+        for line in lines.reversed() {
+            let lower = line.lowercased()
+            if isNoise(lower) { continue }
+            if errorKeywords.contains(where: { lower.contains($0) }) {
+                return line.count > 240 ? String(line.prefix(240)) : line
+            }
+        }
+        if let fallback = lines.reversed().first(where: { !$0.lowercased().hasPrefix("info:") }) {
+            return fallback.count > 240 ? String(fallback.prefix(240)) : fallback
+        }
+        let last = lines.last ?? ""
+        return last.count > 240 ? String(last.prefix(240)) : last
     }
 
     private func buildLease(for model: LocalInstalledModel, worker: LocalRunningWorker) -> LocalWorkerLease {
@@ -602,13 +850,92 @@ final class LocalModelRuntimeManager: @unchecked Sendable {
         return LocalWorkerLease(worker: worker, upstreamModelID: upstreamModel, isOMLXOrVLM: isVLMOrOMLX)
     }
 
-    private func isHTTPReady(urlString: String) async -> Bool {
-        guard let url = URL(string: urlString) else { return false }
+    private func probeHealth(urlString: String) async -> LocalWorkerHealthProbe {
+        guard let url = URL(string: urlString) else { return .notReady }
         var req = URLRequest(url: url)
         req.timeoutInterval = 1.5
-        guard let (_, resp) = try? await session.data(for: req),
-              let http = resp as? HTTPURLResponse else { return false }
-        return http.statusCode == 200
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse else { return .notReady }
+        return Self.evaluateHealthResponse(statusCode: http.statusCode, data: data)
+    }
+
+    private func cachedHelpOutput(executable: String) -> String {
+        if let cached = lock.withLock({ helpOutputCache[executable] }) {
+            return cached
+        }
+        let output = Self.readCommandOutput(executable: executable, args: ["--help"], maxBytes: 4096) ?? ""
+        lock.withLock {
+            helpOutputCache[executable] = output
+        }
+        return output
+    }
+
+    private static func readModelConfigType(at modelPath: String) -> (String, [String])? {
+        let configURL = URL(fileURLWithPath: modelPath).appendingPathComponent("config.json")
+        guard let data = try? Data(contentsOf: configURL),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        let rawType = (obj["model_type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            ?? ((obj["text_config"] as? [String: Any])?["model_type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let modelType = rawType, !modelType.isEmpty else { return nil }
+        let architectures = (obj["architectures"] as? [String]) ?? []
+        return (modelType, architectures)
+    }
+
+    private static func findSitePackagesURL(from runtimes: LocalRuntimeStatus) -> URL? {
+        let fm = FileManager.default
+        let candidates = [runtimes.mlxPythonPath, runtimes.mlxVLMServerPath, runtimes.mlxExecutablePath].compactMap { $0 }
+        for path in candidates {
+            let venvRoot = URL(fileURLWithPath: path).deletingLastPathComponent().deletingLastPathComponent()
+            let libDir = venvRoot.appendingPathComponent("lib", isDirectory: true)
+            guard let items = try? fm.contentsOfDirectory(at: libDir, includingPropertiesForKeys: nil) else { continue }
+            for item in items where item.lastPathComponent.hasPrefix("python") {
+                let sp = item.appendingPathComponent("site-packages", isDirectory: true)
+                if fm.fileExists(atPath: sp.path) {
+                    return sp
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func resolveMLXLMMappedType(modelType: String, architectures: [String]) -> String {
+        for arch in architectures {
+            if modelType == "bailing_hybrid" && arch == "BailingMoeV3ForCausalLM" {
+                return "bailing_moe_v3"
+            }
+        }
+        let remapping: [String: String] = [
+            "mistral": "llama",
+            "llava": "mistral3",
+            "phi-msft": "phixtral",
+            "falcon_mamba": "mamba",
+            "joyai_llm_flash": "deepseek_v3",
+            "kimi_k2": "deepseek_v3",
+            "qwen2_5_vl": "qwen2_vl",
+            "minimax_m2": "minimax",
+            "iquestcoder": "llama",
+            "xverse": "llama",
+            "gemma4_unified": "gemma4",
+            "deepseek_v41_text": "deepseek_v41",
+        ]
+        return remapping[modelType] ?? modelType
+    }
+
+    private static func modelModuleExists(in modelsDir: URL, candidates: [String], fm: FileManager) -> Bool {
+        for raw in candidates where !raw.isEmpty {
+            let variants = [raw, raw.replacingOccurrences(of: "-", with: "_")]
+            for name in variants {
+                if fm.fileExists(atPath: modelsDir.appendingPathComponent("\(name).py").path) {
+                    return true
+                }
+                if fm.fileExists(atPath: modelsDir.appendingPathComponent(name, isDirectory: true).path) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private func ensureIdleTimerRunning() {
@@ -712,6 +1039,13 @@ final class LocalModelRuntimeManager: @unchecked Sendable {
     }
 
     private static func readFirstLine(executable: String, args: [String]) -> String? {
+        guard let text = readCommandOutput(executable: executable, args: args, maxBytes: 2048) else {
+            return nil
+        }
+        return text.split(whereSeparator: \.isNewline).first.map { String($0).trimmingCharacters(in: .whitespaces) }
+    }
+
+    private static func readCommandOutput(executable: String, args: [String], maxBytes: Int) -> String? {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = args
@@ -720,13 +1054,41 @@ final class LocalModelRuntimeManager: @unchecked Sendable {
         proc.standardError = pipe
         do {
             try proc.run()
-            let data = pipe.fileHandleForReading.readData(ofLength: 2048)
+            var collected = Data()
+            while true {
+                let chunk = pipe.fileHandleForReading.readData(ofLength: 4096)
+                if chunk.isEmpty { break }
+                if collected.count < maxBytes {
+                    let remaining = maxBytes - collected.count
+                    collected.append(chunk.prefix(remaining))
+                }
+            }
             proc.waitUntilExit()
-            let text = String(data: data, encoding: .utf8) ?? ""
-            return text.split(whereSeparator: \.isNewline).first.map { String($0).trimmingCharacters(in: .whitespaces) }
+            return String(data: collected, encoding: .utf8)
         } catch {
             return nil
         }
+    }
+
+    private static func parseShebangPython(at scriptPath: String) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: scriptPath)) else { return nil }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: 256),
+              let text = String(data: data, encoding: .utf8),
+              let firstLine = text.split(whereSeparator: \.isNewline).first,
+              firstLine.hasPrefix("#!") else {
+            return nil
+        }
+        let parts = firstLine.dropFirst(2)
+            .trimmingCharacters(in: .whitespaces)
+            .split(whereSeparator: \.isWhitespace)
+            .map(String.init)
+        guard let first = parts.first else { return nil }
+        let fm = FileManager.default
+        if URL(fileURLWithPath: first).lastPathComponent == "env", parts.count >= 2 {
+            return resolveExecutable(custom: "", candidates: [], commandName: parts[1])
+        }
+        return fm.isExecutableFile(atPath: first) ? first : nil
     }
 
     private static func pythonHasModule(pythonPath: String, moduleName: String) -> Bool {

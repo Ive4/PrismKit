@@ -424,6 +424,10 @@ struct PerformanceConfig: Codable, Equatable {
     var cpuAlertThreshold = 85
     /// 蓝牙外设电量低于或等于该阈值时提醒（5–40）
     var bluetoothLowBatteryThreshold = 15
+    /// 监控浮窗九宫格「常用工具」页自定义排序（存储 PopoverLauncherTool rawValue；空数组表示默认顺序）
+    var launcherPrimaryOrder: [String] = []
+    /// 监控浮窗九宫格「屏幕扩展」页自定义排序（存储 PopoverLauncherTool rawValue；空数组表示默认顺序）
+    var launcherScreenOrder: [String] = []
 
     static func normalizedOrder(_ raw: [PerformanceMetric]) -> [PerformanceMetric] {
         var result: [PerformanceMetric] = []
@@ -515,6 +519,8 @@ struct PerformanceConfig: Codable, Equatable {
         alertsEnabled = c.value(.alertsEnabled, default: d.alertsEnabled)
         cpuAlertThreshold = min(max(c.value(.cpuAlertThreshold, default: d.cpuAlertThreshold), 50), 99)
         bluetoothLowBatteryThreshold = min(max(c.value(.bluetoothLowBatteryThreshold, default: d.bluetoothLowBatteryThreshold), 5), 40)
+        launcherPrimaryOrder = c.value(.launcherPrimaryOrder, default: d.launcherPrimaryOrder)
+        launcherScreenOrder = c.value(.launcherScreenOrder, default: d.launcherScreenOrder)
     }
 }
 

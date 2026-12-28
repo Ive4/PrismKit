@@ -89,6 +89,21 @@ enum ArchiveMoveValidationResult: Equatable, Sendable {
     case invalidReadOnly
 }
 
+struct ArchiveFolderTreeItem: Identifiable, Equatable, Sendable {
+    var id: String { path }
+    let name: String
+    let path: String
+    let depth: Int
+}
+
+struct ArchiveSummaryStats: Equatable, Sendable {
+    let uncompressed: Int64
+    let compressed: Int64
+    let fileCount: Int
+    let folderCount: Int
+    let hasEncrypted: Bool
+}
+
 @MainActor
 final class ArchiveTabSession: ObservableObject, Identifiable {
     let id: UUID
@@ -233,6 +248,87 @@ final class ArchiveTabSession: ObservableObject, Identifiable {
             expandedAppBundles: expandedAppBundlePaths,
             dmgMountPoint: dmgMountHandle?.primaryMountPoint,
             hideApplicationsSymlinkAtRoot: hasApplicationsSymlink
+        )
+    }
+
+    var folderTreeItems: [ArchiveFolderTreeItem] {
+        var folderPaths = Set<String>()
+        for entry in effectiveEntries {
+            let parts = entry.path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+            guard !parts.isEmpty else { continue }
+            let limit = entry.isDirectory ? parts.count : max(0, parts.count - 1)
+            for idx in 0..<limit {
+                let seg = parts[idx]
+                let candidatePath = parts[...idx].joined(separator: "/")
+                if (ArchiveAppBundleInspector.isAppBundlePath(seg) || ArchiveAppBundleInspector.isInstallerPackagePath(seg))
+                    && !expandedAppBundlePaths.contains(candidatePath) {
+                    break
+                }
+                if idx == 0 && hasApplicationsSymlink && entry.isSymlinkToApplications {
+                    break
+                }
+                folderPaths.insert(candidatePath)
+            }
+        }
+
+        let sortedPaths = folderPaths.sorted { lhs, rhs in
+            let lParts = lhs.split(separator: "/", omittingEmptySubsequences: true)
+            let rParts = rhs.split(separator: "/", omittingEmptySubsequences: true)
+            for (l, r) in zip(lParts, rParts) {
+                let cmp = l.localizedStandardCompare(r)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+            }
+            return lParts.count < rParts.count
+        }
+        return sortedPaths.map { path in
+            let parts = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+            return ArchiveFolderTreeItem(
+                name: parts.last ?? path,
+                path: path,
+                depth: max(0, parts.count - 1)
+            )
+        }
+    }
+
+    var summaryStats: ArchiveSummaryStats {
+        var uncompressed: Int64 = 0
+        var compressed: Int64 = 0
+        var fileCount = 0
+        var folderCount = 0
+        var hasEncrypted = false
+        var seenFolders = Set<String>()
+
+        for entry in effectiveEntries {
+            let parts = entry.path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+            var insideCollapsedBundle = false
+            if parts.count > 1 {
+                for idx in 0..<(parts.count - 1) {
+                    let seg = parts[idx]
+                    if ArchiveAppBundleInspector.isAppBundlePath(seg) || ArchiveAppBundleInspector.isInstallerPackagePath(seg) {
+                        let bundlePath = parts[...idx].joined(separator: "/")
+                        if !expandedAppBundlePaths.contains(bundlePath) {
+                            insideCollapsedBundle = true
+                            break
+                        }
+                    }
+                }
+            }
+            if insideCollapsedBundle { continue }
+            if entry.isEncrypted { hasEncrypted = true }
+            if entry.isDirectory {
+                if seenFolders.insert(entry.path).inserted { folderCount += 1 }
+            } else {
+                fileCount += 1
+                uncompressed += max(0, entry.uncompressedSize)
+                compressed += max(0, entry.compressedSize)
+            }
+        }
+        return ArchiveSummaryStats(
+            uncompressed: uncompressed,
+            compressed: compressed,
+            fileCount: fileCount,
+            folderCount: folderCount,
+            hasEncrypted: hasEncrypted
         )
     }
 }

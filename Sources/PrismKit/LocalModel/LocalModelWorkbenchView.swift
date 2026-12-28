@@ -264,7 +264,7 @@ private struct LocalModelSidebarStatusPod: View {
 
             HStack(spacing: 5) {
                 Circle()
-                    .fill(controller.almaStatus.reachable ? (controller.almaStatus.isBoundToPrismToolAlias ? Color.green : Color.orange) : Color.secondary.opacity(0.45))
+                    .fill(controller.almaStatus.reachable ? (controller.almaStatus.isBoundToPrismProvider ? Color.green : Color.orange) : Color.secondary.opacity(0.45))
                     .frame(width: 6, height: 6)
                 Text(almaCaption)
                     .font(PrismTypography.metadata)
@@ -286,7 +286,7 @@ private struct LocalModelSidebarStatusPod: View {
         if !controller.almaStatus.reachable {
             return L("Alma 未运行")
         }
-        if controller.almaStatus.isBoundToPrismToolAlias {
+        if controller.almaStatus.isBoundToPrismProvider {
             return L("Alma 工具模型已接入")
         }
         return L("Alma 已在线 · 未绑定")

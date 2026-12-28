@@ -136,11 +136,20 @@ final class ArchiveWindowController: NSObject, NSWindowDelegate {
             window.backgroundColor = NSColor(PrismColors.surfaceBase)
             window.isReleasedWhenClosed = false
             window.delegate = self
-            window.minSize = NSSize(width: 880, height: 560)
-            window.setFrameAutosaveName("ArchiveWorkbenchWindow")
-            center = !window.setFrameUsingName("ArchiveWorkbenchWindow")
+            window.minSize = NSSize(width: 920, height: 580)
+            window.setFrameAutosaveName("ArchiveWorkbenchWindowV2")
+            center = !window.setFrameUsingName("ArchiveWorkbenchWindowV2")
             if center {
-                window.setContentSize(NSSize(width: 1060, height: 680))
+                let defaultSize: NSSize
+                if let visibleFrame = WindowPlacement.pointerScreen(at: pointer)?.visibleFrame ?? NSScreen.main?.visibleFrame {
+                    defaultSize = NSSize(
+                        width: min(1200, max(920, visibleFrame.width - 80)),
+                        height: min(740, max(580, visibleFrame.height - 80))
+                    )
+                } else {
+                    defaultSize = NSSize(width: 1200, height: 740)
+                }
+                window.setContentSize(defaultSize)
             }
             self.window = window
             installKeyboardShortcuts(for: window)

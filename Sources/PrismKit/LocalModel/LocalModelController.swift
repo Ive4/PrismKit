@@ -59,6 +59,7 @@ final class LocalModelController: ObservableObject, @unchecked Sendable {
     // Explore & Downloads
     @Published var exploreSource: LocalModelRegistrySource = .huggingface
     @Published var exploreFormat: LocalModelFormatFilter = .all
+    @Published var exploreCapability: LocalModelCapabilityFilter = .all
     @Published var exploreSort: LocalModelSortOrder = .downloads
     @Published var exploreQuery = ""
     @Published var searchResults: [LocalRemoteModelCandidate] = []
@@ -242,15 +243,23 @@ final class LocalModelController: ObservableObject, @unchecked Sendable {
         syncCountdownTimer()
         isScanning = false
 
+        normalizeAndEnsureDefaultBindings()
+        let latestCfg = configStore.config.localModels
+
         // Keep benchmark selection valid without pre-selecting arbitrary recommended models
         if !benchmarkSelectedModelID.isEmpty && !installedModels.contains(where: { $0.id == benchmarkSelectedModelID }) {
             benchmarkSelectedModelID = ""
         }
-        if benchmarkSelectedModelID.isEmpty, let first = installedModels.first(where: { $0.id == cfg.activeToolModelID }) ?? installedModels.first {
+        if benchmarkSelectedModelID.isEmpty, let first = installedModels.first(where: { $0.id == latestCfg.activeToolModelID }) ?? installedModels.first {
             benchmarkSelectedModelID = first.id
         }
 
         await refreshAlmaStatus()
+        if latestCfg.enabled && almaStatus.reachable && (!installedModels.filter(\.enabled).isEmpty || almaStatus.providerID != nil) {
+            if (try? await almaIntegrator.syncProvider(config: latestCfg, installedModels: installedModels)) != nil {
+                await refreshAlmaStatus()
+            }
+        }
     }
 
     func refreshRuntimesOnly() async {
@@ -420,12 +429,44 @@ final class LocalModelController: ObservableObject, @unchecked Sendable {
     func refreshAlmaStatus() async {
         let cfg = configStore.config.localModels
         almaStatus = await almaIntegrator.probeStatus(config: cfg)
+        if let providerID = almaStatus.providerID,
+           let current = almaStatus.currentToolModel,
+           current.hasPrefix("\(providerID):") {
+            let suffix = String(current.dropFirst(providerID.count + 1))
+            if suffix != LocalModelConfig.toolAlias {
+                let normalized = LocalModelConfig.normalizeModelID(suffix)
+                if let matched = installedModels.first(where: { $0.enabled && LocalModelConfig.normalizeModelID($0.id) == normalized }),
+                   configStore.config.localModels.activeToolModelID != matched.id {
+                    configStore.config.localModels.activeToolModelID = matched.id
+                }
+            }
+        }
+    }
+
+    private func normalizeAndEnsureDefaultBindings() {
+        let normalizedTool = LocalModelConfig.normalizeModelID(configStore.config.localModels.activeToolModelID)
+        if configStore.config.localModels.activeToolModelID != normalizedTool {
+            configStore.config.localModels.activeToolModelID = normalizedTool
+        }
+        let normalizedVision = LocalModelConfig.normalizeModelID(configStore.config.localModels.activeVisionModelID)
+        if configStore.config.localModels.activeVisionModelID != normalizedVision {
+            configStore.config.localModels.activeVisionModelID = normalizedVision
+        }
+        let enabled = installedModels.filter(\.enabled)
+        if !enabled.isEmpty {
+            let currentTool = configStore.config.localModels.activeToolModelID
+            if currentTool.isEmpty || !enabled.contains(where: { $0.id == currentTool }) {
+                let preferred = enabled.first(where: \.supportsTools) ?? enabled[0]
+                configStore.config.localModels.activeToolModelID = preferred.id
+            }
+        }
     }
 
     func syncAlmaProvider() async {
         guard !isSyncingAlma else { return }
         isSyncingAlma = true
         defer { isSyncingAlma = false }
+        normalizeAndEnsureDefaultBindings()
         startGatewayIfNeeded()
         do {
             _ = try await almaIntegrator.syncProvider(config: configStore.config.localModels, installedModels: installedModels)
@@ -449,6 +490,11 @@ final class LocalModelController: ObservableObject, @unchecked Sendable {
             )
             await refreshAlmaStatus()
             showToast(L("已将 %@ 设为 Alma 工具模型", model.displayName), symbol: "checkmark.circle.fill", tint: .green)
+            if model.enabled {
+                Task.detached { [runtimeManager] in
+                    _ = try? await runtimeManager.preload(model: model)
+                }
+            }
         } catch {
             showToast(L("本地已切换；同步 Alma 失败：%@", error.localizedDescription), symbol: "exclamationmark.triangle.fill", tint: .orange, isError: true)
         }
@@ -482,8 +528,12 @@ final class LocalModelController: ObservableObject, @unchecked Sendable {
     }
 
     private func syncAlmaProviderQuietly() async {
-        guard almaStatus.reachable, almaStatus.providerID != nil else { return }
-        _ = try? await almaIntegrator.syncProvider(config: configStore.config.localModels, installedModels: installedModels)
+        let cfg = configStore.config.localModels
+        guard cfg.enabled else { return }
+        normalizeAndEnsureDefaultBindings()
+        let models = installedModels
+        guard !models.filter(\.enabled).isEmpty || almaStatus.providerID != nil else { return }
+        _ = try? await almaIntegrator.syncProvider(config: configStore.config.localModels, installedModels: models)
         await refreshAlmaStatus()
     }
 
@@ -509,6 +559,7 @@ final class LocalModelController: ObservableObject, @unchecked Sendable {
                 query: exploreQuery,
                 source: exploreSource,
                 format: exploreFormat,
+                capability: exploreCapability,
                 sort: exploreSort,
                 hfBaseURL: cfg.resolvedHFMirrorBaseURL,
                 offset: searchOffset,
@@ -528,20 +579,30 @@ final class LocalModelController: ObservableObject, @unchecked Sendable {
         }
     }
 
-    func fetchVariants(for repoID: String, source: LocalModelRegistrySource) async -> [LocalRemoteVariant]? {
+    func fetchRepoInspection(for repoID: String, source: LocalModelRegistrySource) async -> LocalRemoteRepoInspection? {
         loadingVariantIDs.insert(repoID)
         defer { loadingVariantIDs.remove(repoID) }
         let baseURL = configStore.config.localModels.resolvedHFMirrorBaseURL
         do {
-            let variants = try await registryClient.fetchVariants(repoID: repoID, source: source, hfBaseURL: baseURL)
+            let inspection = try await registryClient.fetchRepoInspection(repoID: repoID, source: source, hfBaseURL: baseURL)
             if let idx = searchResults.firstIndex(where: { $0.repoID == repoID && $0.source == source }) {
-                searchResults[idx].variants = variants
+                searchResults[idx].variants = inspection.variants
+                if searchResults[idx].architecture == nil {
+                    searchResults[idx].architecture = inspection.architecture
+                }
+                if searchResults[idx].architectures.isEmpty {
+                    searchResults[idx].architectures = inspection.architectures
+                }
             }
-            return variants
+            return inspection
         } catch {
             showToast(error.localizedDescription, symbol: "exclamationmark.triangle.fill", tint: .red, isError: true)
             return nil
         }
+    }
+
+    func fetchVariants(for repoID: String, source: LocalModelRegistrySource) async -> [LocalRemoteVariant]? {
+        await fetchRepoInspection(for: repoID, source: source)?.variants
     }
 
     func startDownload(variant: LocalRemoteVariant, source: LocalModelRegistrySource) {
@@ -702,7 +763,10 @@ final class LocalModelController: ObservableObject, @unchecked Sendable {
             let overallStart = CFAbsoluteTimeGetCurrent()
             let lease: LocalWorkerLease
             do {
-                lease = try await self.runtimeManager.acquireWorker(for: model)
+                lease = try await self.runtimeManager.acquireWorker(
+                    for: model,
+                    contextLengthOverride: self.benchmarkContextLength
+                )
             } catch {
                 self.benchmarkError = error.localizedDescription
                 return
@@ -770,11 +834,30 @@ final class LocalModelController: ObservableObject, @unchecked Sendable {
             var firstTokenTime: CFAbsoluteTime?
             var approxOutputTokens = 0
             var toolCallBuffer = ""
+            var inThinkingBlock = false
 
             do {
                 let (bytes, resp) = try await session.bytes(for: req)
                 if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                    self.benchmarkError = L("推理接口返回 HTTP %ld", http.statusCode)
+                    var bodyLines: [String] = []
+                    for try await line in bytes.lines {
+                        bodyLines.append(line)
+                        if bodyLines.count >= 8 || bodyLines.joined().count > 600 { break }
+                    }
+                    let rawErr = bodyLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                    var detail = rawErr
+                    if let errData = rawErr.data(using: .utf8),
+                       let obj = try? JSONSerialization.jsonObject(with: errData) as? [String: Any] {
+                        if let errObj = obj["error"] as? [String: Any], let msg = errObj["message"] as? String, !msg.isEmpty {
+                            detail = msg
+                        } else if let detObj = obj["detail"] as? [String: Any], let msg = detObj["message"] as? String, !msg.isEmpty {
+                            detail = msg
+                        } else if let detStr = obj["detail"] as? String, !detStr.isEmpty {
+                            detail = detStr
+                        }
+                    }
+                    let suffix = detail.isEmpty ? "" : ": \(String(detail.prefix(240)))"
+                    self.benchmarkError = L("推理接口返回 HTTP %ld", http.statusCode) + suffix
                     return
                 }
                 for try await line in bytes.lines {
@@ -787,8 +870,21 @@ final class LocalModelController: ObservableObject, @unchecked Sendable {
                           let choices = obj["choices"] as? [[String: Any]],
                           let delta = choices.first?["delta"] as? [String: Any] else { continue }
 
+                    if let reasoning = (delta["reasoning_content"] as? String) ?? (delta["reasoning"] as? String), !reasoning.isEmpty {
+                        if firstTokenTime == nil { firstTokenTime = CFAbsoluteTimeGetCurrent() }
+                        if !inThinkingBlock {
+                            self.benchmarkOutput.append("<think>\n")
+                            inThinkingBlock = true
+                        }
+                        self.benchmarkOutput.append(reasoning)
+                        approxOutputTokens += max(1, reasoning.count / 2)
+                    }
                     if let text = delta["content"] as? String, !text.isEmpty {
                         if firstTokenTime == nil { firstTokenTime = CFAbsoluteTimeGetCurrent() }
+                        if inThinkingBlock {
+                            self.benchmarkOutput.append("\n</think>\n\n")
+                            inThinkingBlock = false
+                        }
                         self.benchmarkOutput.append(text)
                         approxOutputTokens += max(1, text.count / 2)
                     }
@@ -799,6 +895,10 @@ final class LocalModelController: ObservableObject, @unchecked Sendable {
                             toolCallBuffer += tcStr
                         }
                     }
+                }
+                if inThinkingBlock {
+                    self.benchmarkOutput.append("\n</think>\n\n")
+                    inThinkingBlock = false
                 }
                 if !toolCallBuffer.isEmpty {
                     if !self.benchmarkOutput.isEmpty { self.benchmarkOutput += "\n\n" }
@@ -905,17 +1005,39 @@ extension LocalModelController: LocalGatewayDelegate {
     }
 
     nonisolated func gatewayUpdateBinding(role: String, modelID: String) async throws {
+        let normalizedID = LocalModelConfig.normalizeModelID(modelID)
         let models = await MainActor.run { self.installedModels }
-        if !modelID.isEmpty && !models.contains(where: { $0.id == modelID }) {
+        if !normalizedID.isEmpty && !models.contains(where: { LocalModelConfig.normalizeModelID($0.id) == normalizedID }) {
             throw NSError(domain: "LocalModelGateway", code: 404, userInfo: [NSLocalizedDescriptionKey: L("未找到对应模型：%@", modelID)])
         }
-        await MainActor.run {
+        let updatedConfig = await MainActor.run { () -> LocalModelConfig in
             if role == "tool" {
-                self.configStore.config.localModels.activeToolModelID = modelID
+                self.configStore.config.localModels.activeToolModelID = normalizedID
             } else if role == "vision" {
-                self.configStore.config.localModels.activeVisionModelID = modelID
+                self.configStore.config.localModels.activeVisionModelID = normalizedID
             }
+            return self.configStore.config.localModels
         }
-        await syncAlmaProviderQuietly()
+        if !normalizedID.isEmpty {
+            _ = try? await almaIntegrator.bindRole(role: role, config: updatedConfig, installedModels: models)
+            await refreshAlmaStatus()
+            if role == "tool",
+               let targetModel = models.first(where: { $0.enabled && LocalModelConfig.normalizeModelID($0.id) == normalizedID }) {
+                Task.detached { [runtimeManager] in
+                    _ = try? await runtimeManager.preload(model: targetModel)
+                }
+            }
+        } else {
+            await syncAlmaProviderQuietly()
+        }
+    }
+
+    nonisolated func gatewaySyncAlma() async throws {
+        let (cfg, models) = await MainActor.run { () -> (LocalModelConfig, [LocalInstalledModel]) in
+            self.normalizeAndEnsureDefaultBindings()
+            return (self.configStore.config.localModels, self.installedModels)
+        }
+        _ = try await almaIntegrator.syncProvider(config: cfg, installedModels: models)
+        await refreshAlmaStatus()
     }
 }

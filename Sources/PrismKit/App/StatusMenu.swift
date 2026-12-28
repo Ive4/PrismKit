@@ -1131,10 +1131,38 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
 
     @MainActor private func ensurePopover() -> PerformancePopoverController {
         if let popover { return popover }
+        let callbacks = PopoverLauncherCallbacks(
+            openClipboard: { [weak self] in self?.openClipboard() },
+            openFileSearch: { [weak self] in self?.openFileSearch() },
+            openTranslation: { [weak self] in self?.openTranslation() },
+            openDownloads: { [weak self] in
+                guard self?.configStore.config.downloads.enabled == true else { return }
+                DownloadWorkbenchWindowController.shared.show()
+            },
+            openArchive: { [weak self] in
+                guard self?.configStore.config.archive.enabled == true else { return }
+                ArchiveWindowController.shared.show()
+            },
+            openLocalModels: { [weak self] in
+                guard self?.configStore.config.localModels.enabled == true else { return }
+                LocalModelWindowController.shared.show(section: .installed)
+            },
+            openPhoneShare: { [weak self] in
+                guard self?.configStore.config.clipboard.phoneShareEnabled == true else { return }
+                PhoneSharePresenter.showReceiveFromPhone()
+            },
+            capture: { [weak self] mode in self?.capture(mode) },
+            captureDelayed: { [weak self] mode, seconds in self?.captureDelayed(mode, seconds) },
+            startRecording: { [weak self] fullscreen in self?.startRecording(fullscreen) },
+            stopRecording: { AreaRecorder.shared.stopRecording() },
+            toggleAllPins: { ScreenPins.shared.toggleAllVisibility() }
+        )
         let created = PerformancePopoverController(
             monitor: performance,
             state: state,
-            onOpenSettings: openSettings
+            configStore: configStore,
+            onOpenSettings: openSettings,
+            launcherCallbacks: callbacks
         )
         created.model.downloadsEnabled = configStore.config.downloads.enabled
         self.popover = created

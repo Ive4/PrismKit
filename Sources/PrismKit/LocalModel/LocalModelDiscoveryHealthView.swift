@@ -90,14 +90,27 @@ struct LocalModelDiscoveryHealthView: View {
                             .labelsHidden()
                             .toggleStyle(.checkbox)
 
-                            VStack(alignment: .leading, spacing: 3) {
+                            VStack(alignment: .leading, spacing: 4) {
                                 HStack(spacing: 6) {
                                     Text(item.displayName)
                                         .font(.system(size: 12.5, weight: .medium, design: .monospaced))
                                         .lineLimit(1)
                                         .truncationMode(.middle)
                                     PrismBadgePill(text: item.backend.shortBadge, textColor: PrismContrastColor.purple(.light), bgTint: .purple)
+                                    LocalModelDensityBadge(
+                                        density: item.architectureDensity,
+                                        activeParameterSize: item.activeParameterSize,
+                                        expertCount: item.expertCount,
+                                        activeExpertCount: item.activeExpertCount
+                                    )
                                     PrismBadgePill(text: item.originDisplayName, textColor: PrismColors.statusInfoText, bgTint: .blue)
+                                }
+                                if !item.capabilities.isEmpty || !item.traits.isEmpty {
+                                    LocalModelCapabilityStrip(
+                                        capabilities: item.capabilities,
+                                        traits: item.traits,
+                                        style: .compactRow
+                                    )
                                 }
                                 HStack(spacing: 8) {
                                     Text(PrismByteFormatter.format(item.sizeBytes))

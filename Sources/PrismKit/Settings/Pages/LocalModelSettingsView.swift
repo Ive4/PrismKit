@@ -294,6 +294,58 @@ struct LocalModelSettingsView: View {
 
                 SettingsCardDivider()
 
+                SettingsPickerRow(
+                    symbol: "wrench.and.screwdriver.fill",
+                    symbolColor: .green,
+                    title: L("Alma 工具模型（local-tool）"),
+                    subtitle: L("选择由 local-tool 别名按需唤醒的本地模型，并同步至 Alma"),
+                    selection: Binding<String>(
+                        get: { config.activeToolModelID },
+                        set: { newID in
+                            if newID.isEmpty {
+                                config.activeToolModelID = ""
+                                Task { await controller.syncAlmaProvider() }
+                            } else if let m = controller.installedModels.first(where: { $0.id == newID }) {
+                                Task { await controller.bindAsAlmaToolModel(m) }
+                            }
+                        }
+                    )
+                ) {
+                    Text(L("未选择")).tag("")
+                    ForEach(controller.installedModels.filter(\.enabled)) { m in
+                        Text(m.pickerSummaryLabel).tag(m.id)
+                    }
+                }
+
+                if controller.installedModels.contains(where: { $0.enabled && $0.supportsVision }) {
+                    SettingsCardDivider()
+
+                    SettingsPickerRow(
+                        symbol: "eye.fill",
+                        symbolColor: .blue,
+                        title: L("Alma 视觉模型（local-vision）"),
+                        subtitle: L("选择支持图像理解的多模态本地模型"),
+                        selection: Binding<String>(
+                            get: { config.activeVisionModelID },
+                            set: { newID in
+                                if newID.isEmpty {
+                                    config.activeVisionModelID = ""
+                                    Task { await controller.syncAlmaProvider() }
+                                } else if let m = controller.installedModels.first(where: { $0.id == newID }) {
+                                    Task { await controller.bindAsAlmaVisionModel(m) }
+                                }
+                            }
+                        )
+                    ) {
+                        Text(L("未选择")).tag("")
+                        ForEach(controller.installedModels.filter { $0.enabled && $0.supportsVision }) { m in
+                            Text(m.pickerSummaryLabel).tag(m.id)
+                        }
+                    }
+                }
+
+                SettingsCardDivider()
+
                 SettingsRow(
                     symbol: "folder.fill",
                     symbolColor: .cyan,

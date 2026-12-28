@@ -120,7 +120,7 @@ struct ArchiveSoftwareStageCard: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
-        if !tab.isDiskImage && stageState.isStageCollapsed {
+        if stageState.isStageCollapsed {
             collapsedBanner(shape: shape)
         } else {
             VStack(spacing: 0) {
@@ -155,14 +155,24 @@ struct ArchiveSoftwareStageCard: View {
                 .fill(PrismColors.fillSecondary)
                 .frame(width: 22, height: 22)
                 .overlay {
-                    Image(systemName: "app.badge.checkmark")
-                        .font(.system(size: 12, weight: .medium))
+                    Image(systemName: tab.isDiskImage ? "opticaldiscdrive.fill" : "app.badge.checkmark")
+                        .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(PrismColors.textPrimary)
                 }
-            Text(L("已检测到一个或多个 macOS 软件"))
+            Text(tab.activeHeroApp.map { String(format: L("检测到 macOS 应用 · %@"), $0.displayName) } ?? L("已检测到一个或多个 macOS 软件"))
                 .font(PrismTypography.rowTitle)
                 .foregroundStyle(PrismColors.textPrimary)
+                .lineLimit(1)
+            if let app = tab.activeHeroApp {
+                installComparisonPill(app.installComparison)
+            }
             Spacer()
+            if let app = tab.activeHeroApp {
+                Button(L("试运行")) {
+                    Task { await controller.trialRunApp(tabID: tab.id, appRelativePath: app.relativePath) }
+                }
+                .buttonStyle(.prism(.quiet, size: .small))
+            }
             Button(L("展开安装")) {
                 withAnimation(.easeInOut(duration: 0.18)) {
                     stageState.isStageCollapsed = false
@@ -170,8 +180,8 @@ struct ArchiveSoftwareStageCard: View {
             }
             .buttonStyle(.prism(.secondary, size: .small))
         }
-        .padding(.horizontal, 16)
-        .frame(height: 40)
+        .padding(.horizontal, 14)
+        .frame(height: 38)
         .background(shape.fill(PrismColors.surfaceCard))
         .overlay(
             shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
@@ -221,6 +231,19 @@ struct ArchiveSoftwareStageCard: View {
                     Label(L("卸载"), systemImage: "eject.fill")
                 }
                 .buttonStyle(.prism(.secondary, size: .small))
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        stageState.isStageCollapsed = true
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(L("收起"))
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                }
+                .buttonStyle(.prism(.quiet, size: .small))
             } else {
                 RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous)
                     .fill(PrismColors.fillSecondary)
@@ -352,13 +375,13 @@ struct ArchiveSoftwareStageCard: View {
     // MARK: - .app Three-Column Drag Stage
 
     private func appStageBody(app: ArchiveAppBundleInfo) -> some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 12) {
             draggableAppTile(app: app)
             dragGuideArrows
             applicationsDropZone(app: app)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
     }
 
     private func draggableAppTile(app: ArchiveAppBundleInfo) -> some View {
@@ -412,9 +435,9 @@ struct ArchiveSoftwareStageCard: View {
                 }
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .frame(minWidth: 220, maxWidth: .infinity, minHeight: 88, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .frame(minWidth: 200, maxWidth: .infinity, minHeight: 74, alignment: .leading)
         .background(shape.fill(PrismColors.fillSecondary))
         .overlay(
             shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
@@ -608,9 +631,9 @@ struct ArchiveSoftwareStageCard: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .frame(minWidth: 220, maxWidth: .infinity, minHeight: 88, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .frame(minWidth: 200, maxWidth: .infinity, minHeight: 74, alignment: .leading)
         .background(shape.fill(bg))
         .overlay(
             shape.strokeBorder(

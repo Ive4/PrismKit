@@ -800,6 +800,141 @@ struct PrismLinkageTests {
         }
     }
 
+    @Test func phoneShareLayoutMetricsAndFilter() {
+        #expect(PhoneShareLayoutMetrics.defaultSize == NSSize(width: 760, height: 580))
+        #expect(PhoneShareLayoutMetrics.minSize == NSSize(width: 640, height: 480))
+        #expect(PhoneShareLayoutMetrics.defaultQRCollapsed)
+        #expect(PhoneShareHTTPServer.pinRotationInterval == 30)
+
+        #expect(PhoneTransferFilter.all.matches(isIncoming: true))
+        #expect(PhoneTransferFilter.all.matches(isIncoming: false))
+        #expect(PhoneTransferFilter.incoming.matches(isIncoming: true))
+        #expect(!PhoneTransferFilter.incoming.matches(isIncoming: false))
+        #expect(!PhoneTransferFilter.outgoing.matches(isIncoming: true))
+        #expect(PhoneTransferFilter.outgoing.matches(isIncoming: false))
+    }
+
+    @Test func phoneSharePCShortURLAndRotatingPINGraceWindow() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PrismLinkagePCPin-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let server = PhoneShareHTTPServer(
+            payload: .text("Hello PC"),
+            token: "pctok01",
+            qrKey: PhoneShareCrypto.makeQRKey(),
+            pin: "112233",
+            requireMacApproval: true,
+            autoRotatePIN: true,
+            lanIPs: ["127.0.0.1"],
+            downloadsDirectory: tempDir
+        )
+
+        let port: UInt16 = try await withCheckedThrowingContinuation { cont in
+            server.start { result in cont.resume(with: result) }
+        }
+        defer { server.stop() }
+
+        let session = makePinnedSession(certificateDER: server.tlsCertificateDER)
+        defer { session.finishTasksAndInvalidate() }
+
+        // 1. PC 短地址根路径 GET / 返回响应式网页且不泄露安全码
+        let (rootData, rootResp) = try await session.data(from: URL(string: "https://127.0.0.1:\(port)/")!)
+        #expect((rootResp as? HTTPURLResponse)?.statusCode == 200)
+        let rootHTML = try #require(String(data: rootData, encoding: .utf8))
+        #expect(rootHTML.contains("TLS"))
+        #expect(!rootHTML.contains("112233"))
+        #expect(!rootHTML.contains(server.qrKeyFragment))
+
+        // 2. 通过 mode: "pin" + zeroKey 使用初始安全码鉴权并批准
+        let zeroKey = Data(repeating: 0, count: 32)
+        let cn1 = PhoneShareCrypto.makeClientNonce()
+        let (_, chObj1) = try await performChallenge(session: session, port: port, token: "pctok01", clientNonce: cn1)
+        let ch1 = try #require(chObj1["challenge"] as? String)
+        let fp = try #require(chObj1["certFingerprint"] as? String)
+        let pinKey1 = PhoneShareCrypto.deriveSessionKey(qrKey: zeroKey, pin: "112233", token: "pctok01", certFingerprint: fp)
+        var authReq1 = URLRequest(url: URL(string: "https://127.0.0.1:\(port)/pctok01/auth")!)
+        authReq1.httpMethod = "POST"
+        authReq1.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        authReq1.httpBody = try JSONSerialization.data(withJSONObject: [
+            "mode": "pin",
+            "challenge": ch1,
+            "clientNonce": cn1,
+            "proof": PhoneShareCrypto.clientAuthProof(sessionKey: pinKey1, challenge: ch1, clientNonce: cn1, token: "pctok01", certFingerprint: fp),
+            "device": "Windows PC",
+        ])
+        let (authData1, authResp1) = try await session.data(for: authReq1)
+        #expect((authResp1 as? HTTPURLResponse)?.statusCode == 202)
+        let sid1 = try #require((try JSONSerialization.jsonObject(with: authData1) as? [String: Any])?["sessionId"] as? String)
+        server.approveSession(sid1)
+
+        // 3. 轮换安全码（保留短宽限窗）：已批准会话不受影响，宽限窗内旧码仍可用
+        server.rotatePINNow(graceWindow: 5.0)
+        let newPIN = server.activeAccessPIN
+        #expect(newPIN != "112233")
+        #expect(newPIN.count == 6)
+
+        var itemsReq = URLRequest(url: URL(string: "https://127.0.0.1:\(port)/pctok01/items")!)
+        itemsReq.setValue(sid1, forHTTPHeaderField: "X-Session")
+        let (_, itemsResp) = try await session.data(for: itemsReq)
+        #expect((itemsResp as? HTTPURLResponse)?.statusCode == 200)
+
+        let cnGrace = PhoneShareCrypto.makeClientNonce()
+        let (_, chObjGrace) = try await performChallenge(session: session, port: port, token: "pctok01", clientNonce: cnGrace)
+        let chGrace = try #require(chObjGrace["challenge"] as? String)
+        var graceReq = URLRequest(url: URL(string: "https://127.0.0.1:\(port)/pctok01/auth")!)
+        graceReq.httpMethod = "POST"
+        graceReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        graceReq.httpBody = try JSONSerialization.data(withJSONObject: [
+            "mode": "pin",
+            "challenge": chGrace,
+            "clientNonce": cnGrace,
+            "proof": PhoneShareCrypto.clientAuthProof(sessionKey: pinKey1, challenge: chGrace, clientNonce: cnGrace, token: "pctok01", certFingerprint: fp),
+            "device": "Windows PC",
+        ])
+        let (_, graceResp) = try await session.data(for: graceReq)
+        #expect((graceResp as? HTTPURLResponse)?.statusCode == 202)
+
+        // 4. 宽限窗失效后再用旧码必须被拒绝，而当前新码通过
+        server.rotatePINNow(graceWindow: -1)
+        let expiredPIN = newPIN
+        let activePIN = server.activeAccessPIN
+        let cnExp = PhoneShareCrypto.makeClientNonce()
+        let (_, chObjExp) = try await performChallenge(session: session, port: port, token: "pctok01", clientNonce: cnExp)
+        let chExp = try #require(chObjExp["challenge"] as? String)
+        let expiredKey = PhoneShareCrypto.deriveSessionKey(qrKey: zeroKey, pin: expiredPIN, token: "pctok01", certFingerprint: fp)
+        var expReq = URLRequest(url: URL(string: "https://127.0.0.1:\(port)/pctok01/auth")!)
+        expReq.httpMethod = "POST"
+        expReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        expReq.httpBody = try JSONSerialization.data(withJSONObject: [
+            "mode": "pin",
+            "challenge": chExp,
+            "clientNonce": cnExp,
+            "proof": PhoneShareCrypto.clientAuthProof(sessionKey: expiredKey, challenge: chExp, clientNonce: cnExp, token: "pctok01", certFingerprint: fp),
+            "device": "Windows PC",
+        ])
+        let (_, expResp) = try await session.data(for: expReq)
+        #expect((expResp as? HTTPURLResponse)?.statusCode == 403)
+
+        let cnNew = PhoneShareCrypto.makeClientNonce()
+        let (_, chObjNew) = try await performChallenge(session: session, port: port, token: "pctok01", clientNonce: cnNew)
+        let chNew = try #require(chObjNew["challenge"] as? String)
+        let activeKey = PhoneShareCrypto.deriveSessionKey(qrKey: zeroKey, pin: activePIN, token: "pctok01", certFingerprint: fp)
+        var newReq = URLRequest(url: URL(string: "https://127.0.0.1:\(port)/pctok01/auth")!)
+        newReq.httpMethod = "POST"
+        newReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        newReq.httpBody = try JSONSerialization.data(withJSONObject: [
+            "mode": "pin",
+            "challenge": chNew,
+            "clientNonce": cnNew,
+            "proof": PhoneShareCrypto.clientAuthProof(sessionKey: activeKey, challenge: chNew, clientNonce: cnNew, token: "pctok01", certFingerprint: fp),
+            "device": "Windows PC",
+        ])
+        let (_, newResp) = try await session.data(for: newReq)
+        #expect((newResp as? HTTPURLResponse)?.statusCode == 202)
+    }
+
     @Test func phoneShareDirectScanAndMultiItemBidirectionalSync() async throws {
         let qrKey = PhoneShareCrypto.makeQRKey()
         let token = "direct_tok_01"

@@ -18,6 +18,7 @@ protocol LocalGatewayDelegate: AnyObject, Sendable {
     func gatewayReleaseLease(modelID: String, tokensPerSec: Double?)
     func gatewayUnloadAll() -> (count: Int, freedBytes: Int64)
     func gatewayUpdateBinding(role: String, modelID: String) async throws
+    func gatewaySyncAlma() async throws
 }
 
 // MARK: - Loopback OpenAI-Compatible Gateway Server
@@ -242,6 +243,14 @@ final class LocalModelGatewayServer: @unchecked Sendable {
                 "freedBytes": result.freedBytes,
             ])
 
+        case ("POST", "/v1/alma/sync"):
+            do {
+                try await delegate.gatewaySyncAlma()
+                sendJSONObject(conn: conn, status: 200, object: ["ok": true])
+            } catch {
+                sendJSONError(conn: conn, status: 502, message: error.localizedDescription, type: "server_error")
+            }
+
         case ("POST", "/v1/bindings"):
             guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
                   let role = json["role"] as? String,
@@ -310,7 +319,14 @@ final class LocalModelGatewayServer: @unchecked Sendable {
         }
 
         let isStream = (payload["stream"] as? Bool) == true
-        let applyNoThink = isToolAlias && snap.config.disableThinkingForToolAlias
+        let isActiveToolModel = !snap.config.activeToolModelID.isEmpty
+            && LocalModelConfig.normalizeModelID(targetModel.id) == LocalModelConfig.normalizeModelID(snap.config.activeToolModelID)
+        let applyNoThink = Self.shouldDisableThinking(
+            payload: payload,
+            isToolAlias: isToolAlias,
+            isActiveToolModel: isActiveToolModel,
+            config: snap.config
+        )
         if applyNoThink {
             payload = Self.injectDisableThinking(into: payload)
         }
@@ -405,7 +421,7 @@ final class LocalModelGatewayServer: @unchecked Sendable {
     // MARK: - Pure Static Helpers (Unit-Testable)
 
     static func isMutatingAdminRoute(method: String, path: String) -> Bool {
-        method == "POST" && (path == "/v1/workers/unload" || path == "/v1/bindings")
+        method == "POST" && (path == "/v1/workers/unload" || path == "/v1/bindings" || path == "/v1/alma/sync")
     }
 
     static func isBrowserOrigin(_ origin: String?) -> Bool {
@@ -417,25 +433,70 @@ final class LocalModelGatewayServer: @unchecked Sendable {
     static func resolveTargetModel(requestedModel: String, snapshot: LocalGatewaySnapshot) -> LocalInstalledModel? {
         let enabledModels = snapshot.installedModels.filter(\.enabled)
         if requestedModel == LocalModelConfig.toolAlias {
-            let targetID = snapshot.config.activeToolModelID
+            let targetID = LocalModelConfig.normalizeModelID(snapshot.config.activeToolModelID)
             guard !targetID.isEmpty else { return nil }
-            return enabledModels.first { $0.id == targetID }
+            return enabledModels.first { LocalModelConfig.normalizeModelID($0.id) == targetID }
         }
         if requestedModel == LocalModelConfig.visionAlias {
-            let targetID = snapshot.config.activeVisionModelID
+            let targetID = LocalModelConfig.normalizeModelID(snapshot.config.activeVisionModelID)
             guard !targetID.isEmpty else { return nil }
-            return enabledModels.first { $0.id == targetID }
+            return enabledModels.first { LocalModelConfig.normalizeModelID($0.id) == targetID }
         }
-        return enabledModels.first { $0.id == requestedModel || $0.displayName == requestedModel }
+        let normalizedRequested = LocalModelConfig.normalizeModelID(requestedModel)
+        return enabledModels.first {
+            LocalModelConfig.normalizeModelID($0.id) == normalizedRequested || $0.displayName == requestedModel
+        }
+    }
+
+    static func shouldDisableThinking(
+        payload: [String: Any],
+        isToolAlias: Bool,
+        isActiveToolModel: Bool = false,
+        config: LocalModelConfig
+    ) -> Bool {
+        guard config.disableThinkingForToolAlias else { return false }
+        if isToolAlias { return true }
+        if let explicit = payload["enable_thinking"] as? Bool {
+            return !explicit
+        }
+        let disableTokens: Set<String> = ["none", "minimal", "low", "least", "off", "disabled", "false", "0"]
+        let effort = (payload["reasoning_effort"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let effort, disableTokens.contains(effort) {
+            return true
+        }
+        if let thinking = payload["thinking"] as? [String: Any],
+           let type = (thinking["type"] as? String)?.lowercased(),
+           type == "disabled" {
+            return true
+        }
+        if let reasoningBool = payload["reasoning"] as? Bool, !reasoningBool {
+            return true
+        }
+        if let reasoningDict = payload["reasoning"] as? [String: Any],
+           let reasoningEffort = (reasoningDict["effort"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           disableTokens.contains(reasoningEffort) {
+            return true
+        }
+        if isActiveToolModel {
+            if let effort, effort == "high" || effort == "max" {
+                return false
+            }
+            return true
+        }
+        return false
     }
 
     static func injectDisableThinking(into payload: [String: Any]) -> [String: Any] {
         var next = payload
+        next["enable_thinking"] = false
         var kwargs = (next["chat_template_kwargs"] as? [String: Any]) ?? [:]
         if kwargs["enable_thinking"] == nil {
             kwargs["enable_thinking"] = false
         }
         next["chat_template_kwargs"] = kwargs
+        next.removeValue(forKey: "reasoning_effort")
+        next.removeValue(forKey: "reasoning")
+        next.removeValue(forKey: "thinking")
         return next
     }
 
@@ -516,10 +577,13 @@ final class LocalModelGatewayServer: @unchecked Sendable {
             [
                 "id": m.id,
                 "displayName": m.displayName,
+                "shortName": m.shortBadgeName,
                 "backend": m.backend.rawValue,
                 "sizeBytes": m.sizeBytes,
                 "supportsVision": m.supportsVision,
                 "supportsTools": m.supportsTools,
+                "capabilities": m.effectiveCapabilities.map(\.rawValue),
+                "density": m.architectureDensity.rawValue,
                 "enabled": m.enabled,
             ]
         }
@@ -529,6 +593,7 @@ final class LocalModelGatewayServer: @unchecked Sendable {
             "gatewayPort": boundPort,
             "activeToolModelId": snapshot.config.activeToolModelID,
             "activeToolModelName": toolModel?.displayName ?? "",
+            "activeToolModelShortName": toolModel?.shortBadgeName ?? "",
             "activeVisionModelId": snapshot.config.activeVisionModelID,
             "activeVisionModelName": visionModel?.displayName ?? "",
             "idleUnloadEnabled": snapshot.config.idleUnloadEnabled,

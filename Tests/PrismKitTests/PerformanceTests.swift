@@ -1290,8 +1290,8 @@ struct PerformanceTests {
 
     @Test @MainActor func popoverTabSelectionDirectionAndHeaderActions() {
         _ = NSApplication.shared
-        #expect(PerformancePopoverView.headerActions(downloadsEnabled: true) == [.downloads, .activityMonitor, .settings])
-        #expect(PerformancePopoverView.headerActions(downloadsEnabled: false) == [.activityMonitor, .settings])
+        #expect(PerformancePopoverView.headerActions(downloadsEnabled: true) == [.launcher, .activityMonitor, .settings])
+        #expect(PerformancePopoverView.headerActions(downloadsEnabled: false) == [.launcher, .activityMonitor, .settings])
 
         let controller = PerformancePopoverController(
             monitor: PerformanceMonitor(),
@@ -1318,6 +1318,84 @@ struct PerformanceTests {
             controller.close(animated: false)
             #expect(!controller.isVisible)
             #expect(!controller.model.isPresented)
+        }
+    }
+
+    @Test func popoverLauncherOrderNormalizationAndConfigPersistence() throws {
+        let primaryDefaults = PopoverLauncherTool.defaultPrimaryTools
+        let screenDefaults = PopoverLauncherTool.defaultScreenTools
+        #expect(primaryDefaults.count == 9)
+        #expect(screenDefaults.count == 9)
+        #expect(Set(primaryDefaults).intersection(Set(screenDefaults)).isEmpty)
+        #expect(Set(primaryDefaults).union(Set(screenDefaults)) == Set(PopoverLauncherTool.allCases))
+
+        let normalized = PopoverLauncherTool.normalizedOrder(
+            raw: ["downloads", "invalid_id", "downloads", "captureText", "capture"],
+            defaults: primaryDefaults
+        )
+        #expect(normalized.count == 9)
+        #expect(normalized.first == .downloads)
+        #expect(normalized[1] == .capture)
+        #expect(Set(normalized) == Set(primaryDefaults))
+
+        var cfg = PerformanceConfig()
+        cfg.launcherPrimaryOrder = primaryDefaults.reversed().map(\.rawValue)
+        cfg.launcherScreenOrder = [PopoverLauncherTool.openSettings.rawValue]
+        let encoded = try JSONEncoder().encode(cfg)
+        let decoded = try JSONDecoder().decode(PerformanceConfig.self, from: encoded)
+        #expect(decoded.launcherPrimaryOrder == cfg.launcherPrimaryOrder)
+        #expect(decoded.launcherScreenOrder == cfg.launcherScreenOrder)
+
+        let legacy = try JSONDecoder().decode(PerformanceConfig.self, from: Data("{}".utf8))
+        #expect(legacy.launcherPrimaryOrder.isEmpty)
+        #expect(legacy.launcherScreenOrder.isEmpty)
+        #expect(PopoverLauncherTool.resolvedTools(for: .primary, in: legacy) == primaryDefaults)
+        #expect(PopoverLauncherTool.resolvedTools(for: .screen, in: legacy) == screenDefaults)
+    }
+
+    @Test @MainActor func popoverLauncherEscapeSteppingAndWidth() {
+        _ = NSApplication.shared
+        let controller = PerformancePopoverController(
+            monitor: PerformanceMonitor(),
+            state: AppState(),
+            onOpenSettings: { _ in }
+        )
+        let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        defer {
+            controller.close(animated: false)
+            NSStatusBar.system.removeStatusItem(statusItem)
+        }
+        guard let button = statusItem.button else {
+            Issue.record("statusItem.button unavailable")
+            return
+        }
+
+        controller.show(relativeTo: button, initialTab: .overview)
+        controller.model.setLauncherVisible(true, animated: false)
+        controller.model.isEditingLauncher = true
+        controller.model.selectedSwapIndex = 2
+
+        // 1st Esc exits editing
+        controller.handleEscape()
+        #expect(!controller.model.isEditingLauncher)
+        #expect(controller.model.selectedSwapIndex == nil)
+        #expect(controller.model.isLauncherVisible)
+        #expect(controller.isVisible)
+
+        // 2nd Esc returns to monitor
+        controller.handleEscape()
+        #expect(!controller.model.isLauncherVisible)
+        #expect(controller.isVisible)
+
+        // 3rd Esc closes popover
+        controller.handleEscape()
+        #expect(!controller.isVisible)
+
+        controller.show(relativeTo: button, initialTab: .overview)
+        controller.model.setLauncherVisible(true, animated: false)
+        if let panel = NSApp.windows.first(where: { $0 is PerformancePopoverPanel && $0.isVisible }) {
+            #expect(panel.frame.width == PerformancePopoverView.panelWidth)
+            #expect(panel.frame.height > 360)
         }
     }
 

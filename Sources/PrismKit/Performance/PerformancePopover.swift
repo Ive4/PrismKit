@@ -134,8 +134,10 @@ final class PerformancePopoverController {
 
     private let monitor: PerformanceMonitor
     private let state: AppState
+    private let configStore: ConfigStore?
     private let onOpenSettings: (SettingsTab?) -> Void
     private let onOpenDownloads: () -> Void
+    private let launcherCallbacks: PopoverLauncherCallbacks
     let model = PerformancePopoverModel()
 
     private var panel: PerformancePopoverPanel?
@@ -165,19 +167,31 @@ final class PerformancePopoverController {
     init(
         monitor: PerformanceMonitor = .shared,
         state: AppState,
+        configStore: ConfigStore? = nil,
         onOpenSettings: @escaping (SettingsTab?) -> Void,
-        onOpenDownloads: (() -> Void)? = nil
+        onOpenDownloads: (() -> Void)? = nil,
+        launcherCallbacks: PopoverLauncherCallbacks? = nil
     ) {
         self.monitor = monitor
         self.state = state
+        self.configStore = configStore
         self.onOpenSettings = onOpenSettings
-        self.onOpenDownloads = onOpenDownloads ?? { DownloadWorkbenchWindowController.shared.show() }
+        let resolvedOpenDownloads = onOpenDownloads ?? { DownloadWorkbenchWindowController.shared.show() }
+        self.onOpenDownloads = resolvedOpenDownloads
+        var resolvedCallbacks = launcherCallbacks ?? PopoverLauncherCallbacks()
+        if launcherCallbacks == nil || onOpenDownloads != nil {
+            resolvedCallbacks.openDownloads = resolvedOpenDownloads
+        }
+        self.launcherCallbacks = resolvedCallbacks
 
         Publishers.MergeMany(
             model.$measuredHeaderHeight.map { _ in () }.eraseToAnyPublisher(),
             model.$measuredContentHeight.map { _ in () }.eraseToAnyPublisher(),
             model.$expandedSensors.map { _ in () }.eraseToAnyPublisher(),
             model.$expandedListeningPorts.map { _ in () }.eraseToAnyPublisher(),
+            model.$isLauncherVisible.map { _ in () }.eraseToAnyPublisher(),
+            model.$launcherPage.map { _ in () }.eraseToAnyPublisher(),
+            model.$isEditingLauncher.map { _ in () }.eraseToAnyPublisher(),
             state.$accessibilityGranted.map { _ in () }.eraseToAnyPublisher(),
             state.$inputMonitoringGranted.map { _ in () }.eraseToAnyPublisher(),
             state.$eventTapRunning.map { _ in () }.eraseToAnyPublisher()
@@ -186,6 +200,32 @@ final class PerformancePopoverController {
             self?.scheduleResize()
         }
         .store(in: &subscriptions)
+
+        model.$isLauncherVisible
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] visible in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.isVisible else { return }
+                    if visible {
+                        self.model.refreshLauncherLiveStatus()
+                        if let cached = self.model.lastMeasuredLauncherHeight,
+                           abs(self.model.measuredContentHeight - cached) > 0.5 {
+                            self.model.measuredContentHeight = cached
+                        }
+                    } else {
+                        let tab = self.model.selectedTab
+                        let cached = self.model.lastMeasuredBodyHeights[tab]
+                            ?? (!self.model.isCurrentTabExpanded ? self.model.collapsedBodyHeights[tab] : nil)
+                        if let cached,
+                           abs(self.model.measuredContentHeight - cached) > 0.5 {
+                            self.model.measuredContentHeight = cached
+                        }
+                    }
+                    self.scheduleResize()
+                }
+            }
+            .store(in: &subscriptions)
 
         model.$selectedTab
             .removeDuplicates()
@@ -228,6 +268,7 @@ final class PerformancePopoverController {
 
         anchorButton = button
         suppressNextAnimatedResize = true
+        model.refreshLauncherLiveStatus()
         model.selectTab(initialTab, animated: false)
         if let cached = model.collapsedBodyHeights[initialTab] {
             model.measuredContentHeight = cached
@@ -409,6 +450,8 @@ final class PerformancePopoverController {
             monitor: monitor,
             state: state,
             model: model,
+            configStore: configStore,
+            launcherCallbacks: launcherCallbacks,
             onOpenSettings: { [weak self] tab in
                 self?.close(animated: false)
                 self?.onOpenSettings(tab)
@@ -419,6 +462,9 @@ final class PerformancePopoverController {
             },
             onDismiss: { [weak self] in
                 self?.close(animated: true)
+            },
+            onDismissImmediate: { [weak self] in
+                self?.close(animated: false)
             }
         )
 
@@ -444,9 +490,19 @@ final class PerformancePopoverController {
         return panel
     }
 
+    func handleEscape() {
+        if model.isEditingLauncher {
+            model.exitLauncherEditing()
+        } else if model.isLauncherVisible {
+            model.setLauncherVisible(false, effectLevel: effectiveEffectLevel)
+        } else {
+            close(animated: true)
+        }
+    }
+
     private func bindPanelHandlers(_ panel: PerformancePopoverPanel) {
         panel.onEscape = { [weak self] in
-            self?.close(animated: true)
+            self?.handleEscape()
         }
         panel.onResignKeyWindow = { [weak self] in
             guard let self, self.isVisible else { return }
@@ -537,7 +593,7 @@ final class PerformancePopoverController {
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, self.isVisible else { return event }
             if event.keyCode == 53 { // Esc
-                self.close(animated: true)
+                self.handleEscape()
                 return nil
             }
             return event

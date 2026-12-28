@@ -47,16 +47,19 @@ final class DownloadWorkbenchWindowController: NSObject, NSWindowDelegate {
             host.sizingOptions = []
             let created = NSWindow(contentViewController: host)
             created.identifier = Self.windowID
-            created.setFrameAutosaveName("DownloadWorkbenchWindow")
+            created.setFrameAutosaveName("DownloadWorkbenchWindowV2")
             created.title = L("下载中心")
             created.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
             created.titlebarAppearsTransparent = true
             created.titleVisibility = .hidden
             created.backgroundColor = NSColor(PrismColors.surfaceBase)
-            created.minSize = NSSize(width: 880, height: 560)
-            center = !created.setFrameUsingName("DownloadWorkbenchWindow")
+            created.minSize = NSSize(width: 920, height: 580)
+            center = !created.setFrameUsingName("DownloadWorkbenchWindowV2")
             if center {
-                created.setContentSize(NSSize(width: 1040, height: 660))
+                let visibleFrame = WindowPlacement.pointerScreen(at: pointer)?.visibleFrame ?? NSScreen.main?.visibleFrame
+                let defaultW: CGFloat = visibleFrame.map { min(1200, max(920, $0.width - 80)) } ?? 1200
+                let defaultH: CGFloat = visibleFrame.map { min(740, max(580, $0.height - 80)) } ?? 740
+                created.setContentSize(NSSize(width: defaultW, height: defaultH))
             }
             created.isReleasedWhenClosed = false
             created.delegate = self

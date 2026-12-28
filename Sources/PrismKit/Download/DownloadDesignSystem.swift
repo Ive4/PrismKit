@@ -148,9 +148,9 @@ struct SharedDownloadEngineCaption: View {
         let label: String = {
             switch snapshot.engineKind {
             case .aria2:
-                return L("aria2 加速中 · %ld 连接%@", max(1, snapshot.connections), speedText)
+                return L("多线程加速中 · %ld 连接%@", max(1, snapshot.connections), speedText)
             case .nativeURLSession:
-                return L("系统原生通道下载中…%@", speedText)
+                return L("正在下载…%@", speedText)
             }
         }()
 

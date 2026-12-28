@@ -742,6 +742,216 @@ struct DownloadEngineTests {
         #expect(decoded.title == "legacy.bin")
         #expect(decoded.prefersRemoteFilename == false)
     }
+
+    @MainActor @Test func speedHistorySamplingWindowAndIdleDecay() async {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("PrismKitSpark-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        let storeURL = tmpDir.appendingPathComponent("tasks.json")
+        var cfg = DownloadConfig()
+        cfg.enabled = false
+        let configSnapshot = cfg
+        let controller = DownloadWorkbenchController(
+            engine: DownloadEngineService(configProvider: { configSnapshot }),
+            persistenceURL: storeURL
+        )
+
+        #expect(controller.speedHistory.count == 20)
+        #expect(controller.speedHistory.allSatisfy { $0 == 0 })
+
+        controller.globalSpeedBytesPerSec = 5 * 1_048_576
+        controller.recordSpeedSample()
+        #expect(controller.speedHistory.count == 20)
+        #expect(controller.speedHistory.last == 5.0)
+
+        for step in 1...25 {
+            controller.globalSpeedBytesPerSec = Int64(step) * 1_048_576
+            controller.recordSpeedSample()
+        }
+        #expect(controller.speedHistory.count == 20)
+        #expect(controller.speedHistory.first == 6.0)
+        #expect(controller.speedHistory.last == 25.0)
+
+        // Active task speed contributes when higher than globalSpeedBytesPerSec
+        let extID = UUID()
+        controller.beginExternalTask(
+            taskID: extID,
+            originKind: .archive7zz,
+            title: "7zz.tar.xz",
+            sourceLabel: "7zz",
+            url: URL(string: "https://example.com/7zz.tar.xz")!,
+            destinationPath: tmpDir.appendingPathComponent("7zz.tar.xz").path,
+            expectedSize: 1000,
+            expectedSHA256: nil
+        )
+        controller.globalSpeedBytesPerSec = 1 * 1_048_576
+        controller.updateExternalTaskProgress(
+            taskID: extID,
+            badge: SharedDownloadBadgeSnapshot(
+                taskID: extID,
+                engineKind: .nativeURLSession,
+                connections: 1,
+                bytesPerSec: 12 * 1_048_576,
+                progress: 0.5,
+                resumable: false
+            ),
+            completed: 500,
+            total: 1000,
+            bitfield: nil,
+            numPieces: 0
+        )
+        controller.recordSpeedSample()
+        #expect(controller.speedHistory.last == 12.0)
+
+        // Completing the last active task resets stale speed and records a 0 sample
+        controller.finishExternalTask(
+            taskID: extID,
+            result: EngineDownloadResult(
+                fileURL: tmpDir.appendingPathComponent("7zz.tar.xz"),
+                engineKind: .nativeURLSession,
+                bytesWritten: 1000,
+                httpStatus: 200
+            )
+        )
+        #expect(controller.globalSpeedBytesPerSec == 0)
+        #expect(controller.activeConnections == 0)
+        #expect(controller.speedHistory.last == 0.0)
+        #expect(controller.speedHistory.count == 20)
+
+        // pauseAll also resets and appends a 0 sample
+        controller.globalSpeedBytesPerSec = 8 * 1_048_576
+        controller.recordSpeedSample()
+        #expect(controller.speedHistory.last == 8.0)
+        await controller.pauseAll()
+        #expect(controller.globalSpeedBytesPerSec == 0)
+        #expect(controller.activeConnections == 0)
+        #expect(controller.speedHistory.last == 0.0)
+    }
+
+    @Test func sourceLensMatchingCoversAllOriginsAndBitTorrent() {
+        func makeTask(
+            origin: DownloadOriginKind,
+            sourceLabel: String,
+            url: String = "https://example.com/file.bin"
+        ) -> DownloadTaskRecord {
+            DownloadTaskRecord(
+                taskID: UUID(),
+                aria2GID: nil,
+                originKind: origin,
+                taskKind: .genericFile,
+                title: "file.bin",
+                sourceLabel: sourceLabel,
+                sanitizedURL: url,
+                destinationPath: "/tmp/file.bin",
+                engineKind: .nativeURLSession,
+                status: .completed,
+                statusText: nil,
+                completedBytes: 10,
+                totalBytes: 10,
+                bytesPerSec: 0,
+                etaSeconds: nil,
+                connections: 0,
+                bitfield: nil,
+                numPieces: 0,
+                expectedSHA256: nil,
+                verifiedSHA256: nil,
+                resumable: true,
+                errorCode: nil,
+                errorMessage: nil,
+                createdAt: Date(),
+                updatedAt: Date(),
+                childFileCount: 1,
+                completedFileCount: 1
+            )
+        }
+
+        let manual = makeTask(origin: .userManual, sourceLabel: "直链")
+        let magnet = makeTask(origin: .userManual, sourceLabel: "Magnet", url: "magnet:?xt=urn:btih:1234567890abcdef1234567890abcdef12345678")
+        let torrent = makeTask(origin: .userManual, sourceLabel: "Torrent", url: "ubuntu.torrent")
+        let model = makeTask(origin: .localModel, sourceLabel: "HuggingFace")
+        let appUpdate = makeTask(origin: .appUpdate, sourceLabel: "应用更新")
+        let archiveTool = makeTask(origin: .archive7zz, sourceLabel: "7zz")
+
+        #expect(DownloadSourceLens.manual.matches(manual))
+        #expect(!DownloadSourceLens.manual.matches(magnet))
+        #expect(!DownloadSourceLens.manual.matches(torrent))
+        #expect(!DownloadSourceLens.manual.matches(model))
+        #expect(!DownloadSourceLens.manual.matches(appUpdate))
+        #expect(!DownloadSourceLens.manual.matches(archiveTool))
+
+        #expect(DownloadSourceLens.localModel.matches(model))
+        #expect(!DownloadSourceLens.localModel.matches(manual))
+        #expect(!DownloadSourceLens.localModel.matches(appUpdate))
+
+        #expect(DownloadSourceLens.system.matches(appUpdate))
+        #expect(DownloadSourceLens.system.matches(archiveTool))
+        #expect(!DownloadSourceLens.system.matches(manual))
+        #expect(!DownloadSourceLens.system.matches(model))
+
+        #expect(DownloadSourceLens.magnet.matches(magnet))
+        #expect(DownloadSourceLens.magnet.matches(torrent))
+        #expect(!DownloadSourceLens.magnet.matches(manual))
+        #expect(!DownloadSourceLens.magnet.matches(model))
+    }
+
+    @MainActor @Test func quickAddStateURLAndSHA256Validation() {
+        let state = DownloadQuickAddState()
+        #expect(state.totalItemCount == 0)
+        #expect(!state.hasNonEmptyInvalidLines)
+        #expect(!state.isExpectedSHAInvalid)
+        #expect(!state.hasCustomOptions)
+
+        // Multi-line HTTP(S) + Magnet parsing
+        state.urlsText = """
+        https://example.com/a.dmg
+        http://example.com/b.zip
+        magnet:?xt=urn:btih:1234567890abcdef1234567890abcdef12345678&dn=Ubuntu
+        """
+        #expect(state.parsedHTTPURLs.count == 2)
+        #expect(state.parsedMagnetURLs.count == 1)
+        #expect(state.totalItemCount == 3)
+        #expect(state.hasMagnetOrTorrent)
+        #expect(!state.hasNonEmptyInvalidLines)
+
+        // Invalid line detection
+        state.urlsText = "https://example.com/ok.zip\nftp://example.com/bad.zip"
+        #expect(state.parsedHTTPURLs.count == 1)
+        #expect(state.hasNonEmptyInvalidLines)
+
+        // Single HTTP URL SHA-256 validation (raw hex, sha256: prefix, invalid)
+        state.urlsText = "https://example.com/ok.zip"
+        #expect(!state.hasNonEmptyInvalidLines)
+        let validHex = String(repeating: "a1b2c3d4", count: 8)
+        state.expectedSHA256 = validHex
+        #expect(!state.isExpectedSHAInvalid)
+        #expect(state.hasCustomOptions)
+
+        state.expectedSHA256 = "sha256:\(validHex.uppercased())"
+        #expect(!state.isExpectedSHAInvalid)
+
+        state.expectedSHA256 = "not-a-valid-sha"
+        #expect(state.isExpectedSHAInvalid)
+
+        // SHA-256 validation is ignored when multiple HTTP URLs are present
+        state.urlsText = "https://example.com/1.zip\nhttps://example.com/2.zip"
+        #expect(!state.isExpectedSHAInvalid)
+
+        // prefillURLs expands options for multiple URLs; resetAfterSubmit clears transient state
+        state.prefillURLs(["https://example.com/x.zip", "https://example.com/y.zip"])
+        #expect(state.showOptionsDrawer)
+        #expect(state.parsedHTTPURLs.count == 2)
+
+        state.customFilename = "override.zip"
+        state.customHeadersText = "Authorization: Bearer token"
+        state.selectedTorrentFiles = [URL(fileURLWithPath: "/tmp/demo.torrent")]
+        state.resetAfterSubmit()
+        #expect(state.urlsText.isEmpty)
+        #expect(state.selectedTorrentFiles.isEmpty)
+        #expect(state.customFilename.isEmpty)
+        #expect(state.expectedSHA256.isEmpty)
+        #expect(state.customHeadersText.isEmpty)
+        #expect(!state.showOptionsDrawer)
+    }
 }
 
 private final class UpdaterRedirectBlockDelegate: NSObject, URLSessionTaskDelegate {

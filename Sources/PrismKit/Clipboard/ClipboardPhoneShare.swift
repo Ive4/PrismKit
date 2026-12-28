@@ -493,6 +493,9 @@ final class PhoneShareHTTPServer {
         let payload: PhoneSharePayload
     }
 
+    static let pinRotationInterval: TimeInterval = 30
+    static let pinGraceWindow: TimeInterval = 6
+
     private let initialPayload: PhoneSharePayload
     private var outgoingEntries: [OutgoingEntry] = []
     private var itemsRevision: Int = 1
@@ -500,6 +503,7 @@ final class PhoneShareHTTPServer {
     let qrKey: Data
     let pin: String
     let requireMacApproval: Bool
+    let autoRotatePIN: Bool
     private let tlsIdentity: PhoneShareTLSIdentity?
     private let tlsInitError: Error?
     private let sessionKey: SymmetricKey
@@ -515,9 +519,15 @@ final class PhoneShareHTTPServer {
     private var activeUploads: [String: PendingUpload] = [:]
     private var qrCollapsed = false
     private var stopped = false
+    private var currentAccessPIN: String
+    private var previousAccessPIN: String?
+    private var previousPINExpiresAt: Date?
+    private var nextPINRotationDate: Date
+    private var pinRotationTimer: DispatchSourceTimer?
 
     var qrKeyFragment: String { PhoneShareCrypto.base64URLEncode(qrKey) }
     var requiresPIN: Bool { !pin.isEmpty }
+    var activeAccessPIN: String { queue.sync { currentAccessPIN } }
     var tlsCertificateDER: Data { tlsIdentity?.certificateDER ?? Data() }
     var certFingerprintSHA256: String { tlsIdentity?.fingerprintSHA256 ?? "" }
     var certShortFingerprint: String { tlsIdentity?.shortFingerprint ?? "" }
@@ -531,6 +541,7 @@ final class PhoneShareHTTPServer {
     var onClientsChanged: (([PhoneShareApprovalRequest], [PhoneShareApprovedClient]) -> Void)?
     var onOutgoingItemsChanged: (([PhoneShareOutgoingItem]) -> Void)?
     var onPinLocked: (() -> Void)?
+    var onPINRotated: ((String, Date) -> Void)?
 
     init(
         payload: PhoneSharePayload,
@@ -538,6 +549,7 @@ final class PhoneShareHTTPServer {
         qrKey: Data = PhoneShareCrypto.makeQRKey(),
         pin: String = PhoneShareCrypto.makePIN(),
         requireMacApproval: Bool = true,
+        autoRotatePIN: Bool = false,
         lanIPs: [String] = [],
         tlsIdentity: PhoneShareTLSIdentity? = nil,
         downloadsDirectory: URL? = nil
@@ -545,8 +557,14 @@ final class PhoneShareHTTPServer {
         self.initialPayload = payload
         self.token = token
         self.qrKey = qrKey
-        self.pin = PhoneShareCrypto.normalizePIN(pin)
+        let normalizedPIN = PhoneShareCrypto.normalizePIN(pin)
+        self.pin = normalizedPIN
         self.requireMacApproval = requireMacApproval
+        self.autoRotatePIN = autoRotatePIN
+        self.currentAccessPIN = !normalizedPIN.isEmpty
+            ? normalizedPIN
+            : (autoRotatePIN ? PhoneShareCrypto.makePIN() : "")
+        self.nextPINRotationDate = Date().addingTimeInterval(Self.pinRotationInterval)
         if let tlsIdentity {
             self.tlsIdentity = tlsIdentity
             self.tlsInitError = nil
@@ -573,6 +591,56 @@ final class PhoneShareHTTPServer {
         } else {
             self.outgoingEntries = [Self.makeOutgoingEntry(payload: payload, isTemporaryArchive: false)]
         }
+        if autoRotatePIN {
+            startPINRotationTimer()
+        }
+    }
+
+    private func startPINRotationTimer() {
+        pinRotationTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + Self.pinRotationInterval, repeating: Self.pinRotationInterval)
+        timer.setEventHandler { [weak self] in
+            self?.rotatePINInternal(graceWindow: Self.pinGraceWindow)
+        }
+        pinRotationTimer = timer
+        timer.resume()
+    }
+
+    func rotatePINNow(graceWindow: TimeInterval = PhoneShareHTTPServer.pinGraceWindow) {
+        queue.sync {
+            rotatePINInternal(graceWindow: graceWindow)
+        }
+    }
+
+    private func rotatePINInternal(graceWindow: TimeInterval) {
+        guard !stopped, !currentAccessPIN.isEmpty else { return }
+        previousAccessPIN = currentAccessPIN
+        previousPINExpiresAt = Date().addingTimeInterval(graceWindow)
+        var next = PhoneShareCrypto.makePIN()
+        if next == currentAccessPIN {
+            next = PhoneShareCrypto.makePIN()
+        }
+        currentAccessPIN = next
+        let nextDate = Date().addingTimeInterval(Self.pinRotationInterval)
+        nextPINRotationDate = nextDate
+        let cb = onPINRotated
+        DispatchQueue.main.async { cb?(next, nextDate) }
+    }
+
+    private func candidateAccessPINs(now: Date = Date()) -> [String] {
+        var candidates: [String] = []
+        if !currentAccessPIN.isEmpty {
+            candidates.append(currentAccessPIN)
+        }
+        if let prev = previousAccessPIN,
+           !prev.isEmpty,
+           let expires = previousPINExpiresAt,
+           now <= expires,
+           !candidates.contains(prev) {
+            candidates.append(prev)
+        }
+        return candidates
     }
 
     private static func makeOutgoingEntry(payload: PhoneSharePayload, isTemporaryArchive: Bool) -> OutgoingEntry {
@@ -759,6 +827,8 @@ final class PhoneShareHTTPServer {
     private func stopInternal() {
         guard !stopped else { return }
         stopped = true
+        pinRotationTimer?.cancel()
+        pinRotationTimer = nil
         listener?.stateUpdateHandler = nil
         listener?.newConnectionHandler = nil
         listener?.cancel()
@@ -899,6 +969,20 @@ final class PhoneShareHTTPServer {
 
         if method == "GET" || method == "HEAD" {
             let isHead = method == "HEAD"
+            if path == "/" {
+                notifyActivity()
+                let html = Data(renderHTMLPage().utf8)
+                sendBytes(
+                    html,
+                    contentType: "text/html; charset=utf-8",
+                    contentDisposition: nil,
+                    headOnly: isHead,
+                    keepAlive: keepAlive,
+                    leftover: leftover,
+                    on: connection
+                )
+                return
+            }
             if path == basePath || path == "\(basePath)/" {
                 notifyActivity()
                 if !isHead, let scanCB = onQRScanned {
@@ -1232,14 +1316,59 @@ final class PhoneShareHTTPServer {
             return
         }
 
-        let expectedClient = PhoneShareCrypto.clientAuthProof(
-            sessionKey: sessionKey,
-            challenge: challenge,
-            clientNonce: clientNonce,
-            token: token,
-            certFingerprint: certFingerprintSHA256
-        )
-        guard PhoneShareCrypto.constantTimeEquals(proof.lowercased(), expectedClient) else {
+        let mode = (obj["mode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let matchedKey: SymmetricKey?
+        let errorCodeOnFail: String
+        if mode == "pin" {
+            errorCodeOnFail = "invalid_pin"
+            let zeroKey = Data(repeating: 0, count: 32)
+            matchedKey = candidateAccessPINs().lazy.compactMap { [self] candidate -> SymmetricKey? in
+                let key = PhoneShareCrypto.deriveSessionKey(
+                    qrKey: zeroKey,
+                    pin: candidate,
+                    token: self.token,
+                    certFingerprint: self.certFingerprintSHA256
+                )
+                let expected = PhoneShareCrypto.clientAuthProof(
+                    sessionKey: key,
+                    challenge: challenge,
+                    clientNonce: clientNonce,
+                    token: self.token,
+                    certFingerprint: self.certFingerprintSHA256
+                )
+                return PhoneShareCrypto.constantTimeEquals(proof.lowercased(), expected) ? key : nil
+            }.first
+        } else if !requiresPIN {
+            errorCodeOnFail = "invalid_key"
+            let expected = PhoneShareCrypto.clientAuthProof(
+                sessionKey: sessionKey,
+                challenge: challenge,
+                clientNonce: clientNonce,
+                token: token,
+                certFingerprint: certFingerprintSHA256
+            )
+            matchedKey = PhoneShareCrypto.constantTimeEquals(proof.lowercased(), expected) ? sessionKey : nil
+        } else {
+            errorCodeOnFail = "invalid_pin"
+            matchedKey = candidateAccessPINs().lazy.compactMap { [self] candidate -> SymmetricKey? in
+                let key = PhoneShareCrypto.deriveSessionKey(
+                    qrKey: self.qrKey,
+                    pin: candidate,
+                    token: self.token,
+                    certFingerprint: self.certFingerprintSHA256
+                )
+                let expected = PhoneShareCrypto.clientAuthProof(
+                    sessionKey: key,
+                    challenge: challenge,
+                    clientNonce: clientNonce,
+                    token: self.token,
+                    certFingerprint: self.certFingerprintSHA256
+                )
+                return PhoneShareCrypto.constantTimeEquals(proof.lowercased(), expected) ? key : nil
+            }.first
+        }
+
+        guard let verifiedKey = matchedKey else {
             failedAuthAttempts += 1
             let remaining = max(0, PhoneShareCrypto.maxFailedAuthAttempts - failedAuthAttempts)
             if remaining == 0 {
@@ -1247,8 +1376,7 @@ final class PhoneShareHTTPServer {
                 DispatchQueue.main.async { lockCB?() }
                 sendJSON(["error": "locked", "remaining": 0], statusCode: 429, reason: "Too Many Requests", on: connection)
             } else {
-                let errCode = requiresPIN ? "invalid_pin" : "invalid_key"
-                sendJSON(["error": errCode, "remaining": remaining], statusCode: 403, reason: "Forbidden", on: connection)
+                sendJSON(["error": errorCodeOnFail, "remaining": remaining], statusCode: 403, reason: "Forbidden", on: connection)
             }
             return
         }
@@ -1266,14 +1394,14 @@ final class PhoneShareHTTPServer {
         failedAuthAttempts = 0
         notifyActivity()
         let serverProof = PhoneShareCrypto.serverAuthProof(
-            sessionKey: sessionKey,
+            sessionKey: verifiedKey,
             challenge: challenge,
             clientNonce: clientNonce,
             token: token,
             certFingerprint: certFingerprintSHA256
         )
         let pairingCode = PhoneShareCrypto.pairingCode(
-            sessionKey: sessionKey,
+            sessionKey: verifiedKey,
             challenge: challenge,
             clientNonce: clientNonce,
             certFingerprint: certFingerprintSHA256
@@ -1338,7 +1466,10 @@ final class PhoneShareHTTPServer {
         if ua.contains("iphone") { return "iPhone" }
         if ua.contains("ipad") { return "iPad" }
         if ua.contains("android") { return "Android" }
-        return L("移动浏览器")
+        if ua.contains("windows") { return "Windows PC" }
+        if ua.contains("macintosh") || ua.contains("mac os") { return "Mac" }
+        if ua.contains("linux") { return "Linux PC" }
+        return L("浏览器设备")
     }
 
     private func notifyClientsChanged() {
@@ -2108,238 +2239,491 @@ final class PhoneShareHTTPServer {
         connection.cancel()
     }
 
-    // MARK: - 手机端 TLS 双向认证与原生流式传输网页
+    // MARK: - 手机 / PC 响应式聊天网页（TLS 双向认证与原生流式传输）
 
     private func renderHTMLPage() -> String {
-        let titleText = escapeHTML(L("手机互传"))
-        let subtitleText = escapeHTML(L("PrismKit 局域网 TLS 双向认证极速互传"))
-        let missingKeyText = escapeHTML(L("缺少连接密钥，请重新用手机扫描 Mac 屏幕上的完整二维码。"))
+        let titleText = escapeHTML(L("跨端互传"))
+        let subtitleText = escapeHTML(L("TLS 加密 · 局域网双向直连"))
+        let missingKeyText = escapeHTML(L("缺少连接密钥，请重新扫码或输入 6 位动态安全码连接。"))
         let fingerprintMismatchText = escapeHTML(L("证书指纹不匹配，可能存在中间人拦截，已中止连接。"))
         let serverAuthFailedText = escapeHTML(L("Mac 身份校验失败，已中止连接。"))
-        let qrCollapsedErrorText = escapeHTML(L("二维码已在 Mac 上收起锁定，如需连接新设备请在 Mac 点击「显示二维码」。"))
+        let qrCollapsedErrorText = escapeHTML(L("连接通道已在 Mac 上收起锁定，如需连接新设备请在 Mac 点击「连接设备」。"))
         let autoConnectingText = escapeHTML(L("正在建立 TLS 双向认证连接…"))
-        let pinHeadingText = escapeHTML(L("输入 6 位安全码解锁"))
-        let pinHintText = escapeHTML(L("连接已通过 TLS 证书指纹绑定与双向认证，文本与文件将走原生高速通道传输。"))
-        let pinPlaceholderText = escapeHTML(L("6 位数字安全码"))
+        let pinHeadingText = escapeHTML(L("连接 Mac"))
+        let pinHintQRText = escapeHTML(L("请输入 Mac「连接设备」弹窗中当前的 6 位动态安全码。"))
+        let pinHintDirectText = escapeHTML(L("请输入 Mac 当前显示的 6 位动态安全码（每 30 秒自动轮换）。"))
+        let pinPlaceholderText = escapeHTML("000000")
         let verifyBtnText = escapeHTML(L("验证并连接"))
         let verifyingText = escapeHTML(L("正在校验安全码…"))
-        let pendingText = escapeHTML(L("请核对下方 6 位核验码与 Mac 窗口一致后，在 Mac 上点击「允许」…"))
+        let pinRotateNoteText = escapeHTML(L("每 30 秒自动轮换"))
+        let pendingText = escapeHTML(L("请核对下方 6 位核验码与 Mac 窗口一致后，在 Mac 上点击「允许连接」…"))
         let pairingCodeLabel = escapeHTML(L("核验码"))
         let rejectedText = escapeHTML(L("Mac 已拒绝或断开此次连接"))
         let lockedText = escapeHTML(L("安全码错误次数过多，本次链接已锁定，请在 Mac 上重新生成。"))
-        let invalidPinPrefix = escapeHTML(L("安全码错误，还可尝试"))
+        let invalidPinPrefix = escapeHTML(L("安全码不匹配或已过期，还可尝试"))
         let remainingUnit = escapeHTML(L("次"))
-        let enterPinPrompt = escapeHTML(L("请输入 6 位数字安全码"))
-        let e2eeBadgeText = escapeHTML(L("已连接 Mac · TLS 安全通道"))
-        let fromMacHeading = escapeHTML(L("来自 Mac"))
-        let fromMacEmptyText = escapeHTML(L("在 Mac 窗口拖入文件、发送剪贴板或输入文字，这里会实时显示。"))
-        let sendToMacHeading = escapeHTML(L("发送到 Mac"))
-        let sendPhotosBtn = escapeHTML(L("发照片 / 视频"))
-        let sendFilesBtn = escapeHTML(L("发任意文件"))
+        let enterPinPrompt = escapeHTML(L("请输入完整的 6 位数字安全码"))
+        let connectedShortText = escapeHTML(L("TLS 已加密"))
+        let filterAllText = escapeHTML(L("全部"))
+        let filterMacText = escapeHTML(L("来自 Mac"))
+        let filterSelfText = escapeHTML(L("本机"))
+        let emptyHeadingText = escapeHTML(L("像聊天一样互传文字与文件"))
+        let emptyTipText = escapeHTML(L("在 Mac 窗口拖入文件或发送文字会实时出现在这里；也可以在下方直接输入、粘贴或拖入文件发给 Mac。"))
+        let sendPhotosTitle = escapeHTML(L("发照片 / 视频"))
+        let sendFilesBtn = escapeHTML(L("添加文件"))
         let copyText = escapeHTML(L("复制文字"))
         let openLinkText = escapeHTML(L("打开链接"))
-        let copiedText = escapeHTML(L("已复制到手机剪贴板"))
-        let copyFailedText = escapeHTML(L("请长按上方文字手动全选复制"))
+        let copiedText = escapeHTML(L("已复制到剪贴板"))
+        let copyFailedText = escapeHTML(L("请手动全选复制上方文字"))
         let downloadText = escapeHTML(L("下载文件"))
         let downloadTxtText = escapeHTML(L("下载 TXT"))
-        let saveImageText = escapeHTML(L("保存图片"))
+        let saveImageText = escapeHTML(L("保存原图"))
         let shareSaveText = escapeHTML(L("分享 / 存相册"))
-        let textPlaceholder = escapeHTML(L("输入或粘贴文字、链接或图片，直接发往 Mac…"))
-        let sendTextBtn = escapeHTML(L("发送文字到 Mac"))
+        let textPlaceholderMobile = escapeHTML(L("输入或粘贴文字发给 Mac…"))
+        let textPlaceholderPC = escapeHTML(L("输入或粘贴文字、截图…（Enter 发送，Shift+Enter 换行）"))
+        let composerHintPC = escapeHTML(L("支持拖入文件或 Ctrl+V 粘贴截图 · Enter 发送"))
+        let sendBtnText = escapeHTML(L("发送"))
         let sendingText = escapeHTML(L("正在发送…"))
-        let sentTextDone = escapeHTML(L("已发送到 Mac 剪贴板"))
+        let sentTextDone = escapeHTML(L("已发送至 Mac 剪贴板"))
         let sentFileDone = escapeHTML(L("已保存到 Mac 下载目录"))
-        let sentReceiptPrefix = escapeHTML(L("已发送"))
+        let sentLabel = escapeHTML(L("已发送"))
         let sendFailedText = escapeHTML(L("发送失败，请重试"))
-        let emptyInputText = escapeHTML(L("请先输入文字"))
-        let sessionLostText = escapeHTML(L("连接已失效或被 Mac 断开，请重新扫码"))
-        let downloadingText = escapeHTML(L("正在启动下载…"))
+        let sessionLostText = escapeHTML(L("连接已失效或被 Mac 断开，请重新连接"))
         let loadingPreviewText = escapeHTML(L("正在加载预览…"))
-        let sentHistoryHeading = escapeHTML(L("本次已发送"))
         let pastedImageNamePrefix = escapeHTML(L("粘贴图片"))
+        let dropTitleText = escapeHTML(L("松开即可发送到 Mac"))
+        let dropSubText = escapeHTML(L("支持多个文件并行上传，自动保存至 Mac「下载」目录"))
+        let retryBtnText = escapeHTML(L("重新连接"))
 
         return """
         <!DOCTYPE html>
-        <html lang="en">
+        <html lang="zh-CN">
         <head>
         <meta charset="utf-8"/>
         <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
         <title>\(titleText)</title>
         <style>
-          :root { color-scheme: light dark; }
-          * { box-sizing: border-box; }
-          body {
-            margin: 0; padding: 16px 14px 36px;
-            font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
-            background: #f4f6f9; color: #111827;
+          :root {
+            color-scheme: light dark;
+            --bg: #F6F5F3;
+            --card: #FFFFFF;
+            --raised: #FFFFFF;
+            --hover: #F4F2EF;
+            --fill: #EFEDEA;
+            --fill-hover: #E8E6E2;
+            --border: #E6E3DF;
+            --border-strong: #D5D2CD;
+            --ink: #2E2D2B;
+            --ink-2: #64625E;
+            --ink-3: #85827C;
+            --primary: #353431;
+            --on-primary: #FFFFFF;
+            --safe-bg: #E6F4EA;
+            --safe-fg: #1F7A35;
+            --warn-bg: #FAEEDA;
+            --warn-fg: #8A5300;
+            --danger-bg: #FBE8E5;
+            --danger-fg: #B4302A;
+            --scrim: rgba(23, 22, 21, 0.34);
           }
           @media (prefers-color-scheme: dark) {
-            body { background: #101216; color: #f3f4f6; }
-            .card { background: #1b1e25 !important; border-color: rgba(255,255,255,0.08) !important; }
-            .item-card { background: #14171d !important; border-color: rgba(255,255,255,0.09) !important; }
-            .text-box, .input-box, .pin-input, .sas-box { background: #101319 !important; border-color: rgba(255,255,255,0.14) !important; color: #e5e7eb !important; }
-            .btn.secondary { background: #272c36 !important; color: #e5e7eb !important; }
-            .progress-wrap { background: #272c36 !important; }
-            .pick-tile { background: #232833 !important; border-color: rgba(255,255,255,0.1) !important; color: #e5e7eb !important; }
+            :root {
+              --bg: #171615;
+              --card: #1E1D1C;
+              --raised: #2B2A28;
+              --hover: #2A2927;
+              --fill: #282725;
+              --fill-hover: #2F2E2C;
+              --border: #302F2D;
+              --border-strong: #3D3B38;
+              --ink: #ECEAE6;
+              --ink-2: #A6A39D;
+              --ink-3: #807D78;
+              --primary: #ECEAE6;
+              --on-primary: #171615;
+              --safe-bg: #1B2E22;
+              --safe-fg: #5FD36B;
+              --warn-bg: #332910;
+              --warn-fg: #F2B84B;
+              --danger-bg: #321B19;
+              --danger-fg: #F47468;
+              --scrim: rgba(0, 0, 0, 0.56);
+            }
           }
-          .wrap { max-width: 680px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
-          .header { display: flex; align-items: center; justify-content: space-between; padding: 0 4px; gap: 8px; }
-          .card {
-            background: #fff; border: 1px solid rgba(0,0,0,0.07); border-radius: 16px;
-            padding: 15px; box-shadow: 0 4px 20px rgba(0,0,0,0.05);
+          * { box-sizing: border-box; }
+          html, body { height: 100%; margin: 0; padding: 0; }
+          body {
+            font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+            background: var(--bg); color: var(--ink);
+            display: flex; flex-direction: column;
+            -webkit-font-smoothing: antialiased;
           }
-          .item-card {
-            background: #f8fafc; border: 1px solid rgba(0,0,0,0.07); border-radius: 12px;
-            padding: 12px; display: flex; flex-direction: column; gap: 8px;
+          .hidden { display: none !important; }
+          .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+          .tabular { font-variant-numeric: tabular-nums; }
+
+          .auth-shell {
+            flex: 1; display: flex; align-items: center; justify-content: center;
+            padding: 20px 16px;
           }
-          h1 { margin: 0; font-size: 19px; font-weight: 700; }
-          .sub { font-size: 12.5px; color: #6b7280; margin-top: 2px; }
-          .badge {
-            display: inline-flex; align-items: center; gap: 5px;
-            padding: 5px 10px; border-radius: 99px;
-            background: rgba(16, 185, 129, 0.12); color: #059669;
-            font-size: 12px; font-weight: 600; white-space: nowrap;
+          .auth-card {
+            width: 100%; max-width: 372px;
+            background: var(--card); border: 0.5px solid var(--border);
+            border-radius: 18px; padding: 26px 22px; text-align: center;
+            display: flex; flex-direction: column; gap: 14px;
           }
-          .section-title { font-size: 14px; font-weight: 650; margin-bottom: 10px; color: #2563eb; display: flex; align-items: center; justify-content: space-between; }
-          .count-pill { font-size: 11.5px; font-weight: 600; color: #6b7280; }
-          .empty-tip { font-size: 13px; color: #6b7280; line-height: 1.5; padding: 8px 2px; }
-          .file-name { font-size: 15px; font-weight: 600; word-break: break-all; }
-          .meta { font-size: 12px; color: #6b7280; }
+          .icon-tile {
+            width: 44px; height: 44px; border-radius: 14px; margin: 0 auto;
+            background: var(--fill); color: var(--primary);
+            display: flex; align-items: center; justify-content: center;
+          }
+          .icon-tile.warn { background: var(--warn-bg); color: var(--warn-fg); }
+          .icon-tile.danger { background: var(--danger-bg); color: var(--danger-fg); }
+          h1, h2 { margin: 0; }
+          .auth-title { font-size: 16.5px; font-weight: 650; }
+          .auth-sub { font-size: 12.5px; color: var(--ink-2); line-height: 1.5; }
+          .device-pill {
+            display: inline-flex; align-items: center; gap: 6px; margin: 0 auto;
+            padding: 4px 10px; border-radius: 999px; font-size: 11.5px;
+            background: var(--fill); color: var(--ink-2);
+          }
           .pin-input {
-            width: 100%; margin: 12px 0; padding: 12px 14px; border-radius: 12px;
-            border: 1px solid rgba(0,0,0,0.14); background: #f8fafc;
+            width: 100%; padding: 11px 12px; border-radius: 12px;
+            border: 1px solid var(--border-strong); background: var(--bg); color: var(--ink);
             font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-            font-size: 24px; font-weight: 700; letter-spacing: 8px; text-align: center;
+            font-size: 26px; font-weight: 700; letter-spacing: 0.28em; text-align: center;
+            outline: none;
           }
+          .pin-input:focus { border-color: var(--primary); }
+          .pin-note { font-size: 11.5px; color: var(--ink-3); }
           .sas-box {
-            margin-top: 12px; padding: 14px 16px; border-radius: 12px;
-            border: 1px solid rgba(37, 99, 235, 0.25); background: #eff6ff;
-            text-align: center;
+            background: var(--bg); border: 0.5px solid var(--border);
+            border-radius: 14px; padding: 14px 16px;
           }
-          .sas-label { font-size: 12px; color: #6b7280; margin-bottom: 4px; }
+          .sas-label { font-size: 11.5px; color: var(--ink-3); margin-bottom: 4px; }
           .sas-code {
             font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-            font-size: 32px; font-weight: 800; letter-spacing: 4px; color: #2563eb;
+            font-size: 30px; font-weight: 750; letter-spacing: 0.14em; color: var(--ink);
           }
-          .text-box {
-            margin: 0; padding: 10px 12px; border-radius: 10px;
-            background: #fff; border: 1px solid rgba(0,0,0,0.08);
-            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-            font-size: 13.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word;
-            max-height: 36vh; overflow: auto; user-select: all; -webkit-user-select: all;
-          }
-          .input-box {
-            width: 100%; margin: 0 0 10px; padding: 11px 12px; border-radius: 10px;
-            background: #f8fafc; border: 1px solid rgba(0,0,0,0.1);
-            font-size: 15px; line-height: 1.45; resize: vertical; font-family: inherit;
-          }
-          .image-wrap { text-align: center; }
-          .image-wrap img { max-width: 100%; max-height: 46vh; border-radius: 10px; object-fit: contain; display: block; margin: 0 auto; }
-          .pick-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 12px; }
-          .pick-tile {
-            display: flex; align-items: center; justify-content: center; gap: 6px;
-            height: 50px; border-radius: 12px; border: 1px solid rgba(0,0,0,0.09);
-            background: #f3f6fb; color: #1f2937; font-size: 14.5px; font-weight: 600;
-            cursor: pointer; text-align: center; padding: 0 8px;
-          }
-          .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+
           .btn {
-            flex: 1 1 120px; display: inline-flex; align-items: center; justify-content: center;
-            height: 42px; padding: 0 14px; border-radius: 10px; border: none;
-            font-size: 14px; font-weight: 600; text-decoration: none; cursor: pointer;
+            display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+            height: 36px; padding: 0 14px; border-radius: 999px; border: 0.5px solid transparent;
+            font-size: 13px; font-weight: 550; cursor: pointer; text-decoration: none;
+            white-space: nowrap; transition: opacity 0.12s ease, background 0.12s ease;
           }
-          .btn.primary { background: #2563eb; color: #fff; }
-          .btn.secondary { background: #e5e7eb; color: #111827; }
-          .btn:disabled { opacity: 0.5; cursor: not-allowed; }
-          .progress-wrap { margin-top: 10px; width: 100%; height: 6px; border-radius: 99px; background: #e5e7eb; overflow: hidden; }
-          .progress-bar { width: 0%; height: 100%; background: #2563eb; transition: width 0.12s ease; }
-          .status { margin-top: 8px; font-size: 12.5px; color: #6b7280; min-height: 16px; line-height: 1.4; }
-          .items-list { display: flex; flex-direction: column; gap: 10px; }
-          .receipt-list { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
-          .receipt-row {
-            display: flex; align-items: center; justify-content: space-between; gap: 8px;
-            font-size: 12.5px; color: #059669; padding: 6px 10px; border-radius: 8px;
-            background: rgba(16, 185, 129, 0.08);
+          .btn:disabled { opacity: 0.42; cursor: not-allowed; }
+          .btn.primary { background: var(--primary); color: var(--on-primary); }
+          .btn.secondary { background: var(--fill); border-color: var(--border-strong); color: var(--ink); }
+          .btn.sm { height: 26px; padding: 0 10px; font-size: 11.5px; }
+          .btn.icon { width: 32px; height: 32px; padding: 0; }
+          .status-msg { font-size: 12px; color: var(--ink-2); min-height: 16px; line-height: 1.45; }
+
+          /* Main Chat Shell */
+          .chat-shell { flex: 1; display: flex; flex-direction: column; min-height: 0; position: relative; }
+          .topbar {
+            height: 52px; padding: 0 16px; flex-shrink: 0;
+            background: var(--card); border-bottom: 0.5px solid var(--border);
+            display: flex; align-items: center; justify-content: space-between; gap: 10px;
           }
-          .receipt-row span.label { color: inherit; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-          .hidden { display: none !important; }
+          .topbar-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+          .mac-avatar {
+            width: 30px; height: 30px; border-radius: 9px; flex-shrink: 0;
+            background: var(--fill); color: var(--ink);
+            display: flex; align-items: center; justify-content: center;
+          }
+          .topbar-title { font-size: 13.5px; font-weight: 650; line-height: 1.2; }
+          .topbar-sub { font-size: 11px; color: var(--safe-fg); line-height: 1.2; margin-top: 1px; }
+          .topbar-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+          .badge-safe {
+            display: inline-flex; align-items: center; gap: 4px;
+            height: 22px; padding: 0 8px; border-radius: 999px;
+            background: var(--safe-bg); color: var(--safe-fg);
+            font-size: 11px; font-weight: 600; white-space: nowrap;
+          }
+          .seg {
+            display: none; padding: 2px; border-radius: 999px;
+            background: var(--fill); border: 0.5px solid var(--border); gap: 1px;
+          }
+          .seg button {
+            height: 22px; padding: 0 9px; border-radius: 999px; border: 0.5px solid transparent;
+            background: transparent; color: var(--ink-2); font-size: 11.5px; font-weight: 500;
+            cursor: pointer; white-space: nowrap;
+          }
+          .seg button.active {
+            background: var(--raised); color: var(--ink); font-weight: 600; border-color: var(--border);
+          }
+
+          .messages-scroll {
+            flex: 1; overflow-y: auto; padding: 16px; min-height: 0;
+          }
+          .messages-inner {
+            max-width: 820px; margin: 0 auto;
+            display: flex; flex-direction: column; gap: 12px;
+          }
+          .empty-state {
+            flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+            text-align: center; padding: 48px 20px; gap: 10px;
+          }
+          .empty-title { font-size: 14px; font-weight: 600; }
+          .empty-sub { font-size: 12.5px; color: var(--ink-2); max-width: 340px; line-height: 1.55; }
+
+          .msg-row { display: flex; align-items: flex-end; gap: 8px; }
+          .msg-row.out { flex-direction: row-reverse; }
+          .msg-col { display: flex; flex-direction: column; max-width: 80%; min-width: 0; }
+          .msg-row.in .msg-col { align-items: flex-start; }
+          .msg-row.out .msg-col { align-items: flex-end; }
+          .msg-meta { font-size: 10.5px; color: var(--ink-3); margin-bottom: 4px; }
+          .bubble-text {
+            padding: 10px 13px; font-size: 13.5px; line-height: 1.5;
+            white-space: pre-wrap; word-break: break-word;
+            user-select: text; -webkit-user-select: text;
+          }
+          .msg-row.in .bubble-text {
+            background: var(--card); border: 0.5px solid var(--border);
+            border-radius: 14px 14px 14px 4px;
+          }
+          .msg-row.out .bubble-text {
+            background: var(--primary); color: var(--on-primary);
+            border-radius: 14px 14px 4px 14px;
+          }
+          .bubble-card {
+            background: var(--card); border: 0.5px solid var(--border);
+            border-radius: 14px 14px 14px 4px; padding: 11px 12px;
+            display: flex; flex-direction: column; gap: 8px;
+            width: 280px; max-width: 100%;
+          }
+          .msg-row.out .bubble-card {
+            border-color: var(--border-strong); border-radius: 14px 14px 4px 14px;
+          }
+          .card-head { display: flex; align-items: flex-start; gap: 10px; }
+          .file-badge {
+            width: 34px; height: 34px; border-radius: 9px; flex-shrink: 0;
+            background: var(--safe-bg); color: var(--safe-fg);
+            display: flex; align-items: center; justify-content: center;
+          }
+          .msg-row.out .file-badge { background: var(--fill); color: var(--ink); }
+          .card-title { font-size: 12.5px; font-weight: 550; word-break: break-all; line-height: 1.35; }
+          .card-meta { font-size: 11px; color: var(--ink-2); margin-top: 2px; }
+          .card-actions {
+            display: flex; flex-wrap: wrap; gap: 6px; padding-top: 8px;
+            border-top: 0.5px solid var(--border);
+          }
+          .img-preview {
+            width: 100%; max-height: 220px; border-radius: 9px;
+            object-fit: cover; display: block; background: var(--fill);
+          }
+          .progress-track {
+            width: 100%; height: 5px; border-radius: 99px; background: var(--fill); overflow: hidden;
+          }
+          .progress-fill {
+            height: 100%; width: 0%; background: var(--primary); transition: width 0.14s ease;
+          }
+          .inline-copy-btn {
+            margin-top: 4px; background: transparent; border: none; padding: 0;
+            font-size: 11px; color: var(--ink-3); cursor: pointer;
+          }
+          .inline-copy-btn:hover { color: var(--ink); text-decoration: underline; }
+
+          /* Composer: Mobile single-line vs PC structured 2-row */
+          .composer-wrap {
+            flex-shrink: 0; background: var(--bg);
+            border-top: 0.5px solid var(--border);
+            padding: 10px 14px calc(12px + env(safe-area-inset-bottom));
+          }
+          .composer-card {
+            max-width: 820px; margin: 0 auto;
+            background: var(--card); border: 1px solid var(--border);
+            border-radius: 16px; padding: 8px;
+            display: flex; align-items: center; gap: 8px;
+          }
+          .composer-card:focus-within { border-color: var(--primary); }
+          .composer-mobile-tools { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+          .composer-input {
+            flex: 1; min-width: 0; width: 100%; border: none; outline: none; resize: none;
+            background: transparent; color: var(--ink); font-family: inherit;
+            font-size: 14px; line-height: 1.45; max-height: 96px; padding: 4px 2px;
+          }
+          .composer-pc-bar { display: none; }
+          .composer-hint { font-size: 11.5px; color: var(--ink-3); }
+
+          /* Desktop >= 640px */
+          @media (min-width: 640px) {
+            .seg { display: inline-flex; }
+            .msg-col { max-width: 68%; }
+            .bubble-card { width: 312px; }
+            .composer-wrap { padding: 12px 20px 16px; }
+            .composer-card {
+              flex-direction: column; align-items: stretch; gap: 8px;
+              padding: 12px 14px 10px;
+            }
+            .composer-mobile-tools, .composer-send-mobile { display: none !important; }
+            .composer-pc-bar {
+              display: flex; align-items: center; justify-content: space-between; gap: 10px;
+              padding-top: 6px; border-top: 0.5px solid var(--border);
+            }
+            .composer-pc-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+          }
+
+          /* Drag overlay for PC */
+          .drop-overlay {
+            position: fixed; inset: 0; z-index: 50; padding: 20px;
+            background: var(--scrim); display: flex; align-items: center; justify-content: center;
+          }
+          .drop-inner {
+            width: 100%; height: 100%; max-width: 860px; max-height: 560px;
+            border-radius: 20px; border: 2px dashed var(--primary);
+            background: var(--card); display: flex; flex-direction: column;
+            align-items: center; justify-content: center; gap: 10px; text-align: center;
+          }
+
+          /* Toast */
+          .toast {
+            position: fixed; left: 50%; bottom: 86px; transform: translateX(-50%);
+            background: var(--raised); border: 1px solid var(--border-strong); color: var(--ink);
+            border-radius: 999px; padding: 7px 14px; font-size: 12px; font-weight: 500;
+            box-shadow: 0 8px 24px rgba(0,0,0,0.16); z-index: 60; pointer-events: none;
+            white-space: nowrap; max-width: calc(100% - 28px); overflow: hidden; text-overflow: ellipsis;
+          }
         </style>
         </head>
         <body>
-          <div class="wrap">
-            <div class="header">
-              <div>
-                <h1>\(titleText)</h1>
-                <div class="sub">\(subtitleText)</div>
+          <!-- Error Step -->
+          <div id="step-error" class="auth-shell hidden">
+            <div class="auth-card">
+              <div class="icon-tile danger">
+                <svg width="20" height="20" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="9" cy="9" r="6.5"/><path d="M9 6v3.5M9 12.2h.01"/></svg>
               </div>
-              <span id="conn-badge" class="badge hidden">&#128274; \(e2eeBadgeText)</span>
+              <div class="auth-title">\(titleText)</div>
+              <div id="fatal-error-text" class="auth-sub" style="color:var(--danger-fg);">\(missingKeyText)</div>
+              <button class="btn primary" onclick="window.location.reload()">\(retryBtnText)</button>
             </div>
+          </div>
 
-            <div id="step-error" class="card hidden">
-              <div class="section-title" style="color:#ef4444;">\(titleText)</div>
-              <div id="fatal-error-text" class="status" style="color:#ef4444;margin-top:0;">\(missingKeyText)</div>
+          <!-- Connecting Step -->
+          <div id="step-connecting" class="auth-shell hidden">
+            <div class="auth-card">
+              <div class="icon-tile">
+                <svg width="20" height="20" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 2.2 3.5 4.4v4.3c0 3.4 2.3 6.2 5.5 7.1 3.2-.9 5.5-3.7 5.5-7.1V4.4L9 2.2z"/><path d="m6.6 9 1.6 1.6 3.2-3.2"/></svg>
+              </div>
+              <div class="auth-title">\(titleText) · TLS</div>
+              <div class="auth-sub">\(autoConnectingText)</div>
             </div>
+          </div>
 
-            <div id="step-connecting" class="card hidden">
-              <div class="badge">&#128274; TLS</div>
-              <div class="status" style="font-size:14px;color:inherit;margin-top:10px;">\(autoConnectingText)</div>
-            </div>
-
-            <div id="step-pin" class="card hidden">
-              <div class="badge">&#128274; TLS</div>
-              <h2 style="font-size:17px;margin:12px 0 4px;">\(pinHeadingText)</h2>
-              <div class="sub">\(pinHintText)</div>
+          <!-- PIN Step (QR strict mode OR PC short URL direct mode) -->
+          <div id="step-pin" class="auth-shell hidden">
+            <div class="auth-card">
+              <div class="icon-tile">
+                <svg width="20" height="20" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 2.2 3.5 4.4v4.3c0 3.4 2.3 6.2 5.5 7.1 3.2-.9 5.5-3.7 5.5-7.1V4.4L9 2.2z"/><path d="m6.6 9 1.6 1.6 3.2-3.2"/></svg>
+              </div>
+              <div>
+                <h2 class="auth-title">\(pinHeadingText)</h2>
+                <div id="pin-hint" class="auth-sub" style="margin-top:4px;">\(pinHintDirectText)</div>
+              </div>
+              <div id="device-pill" class="device-pill"></div>
               <input id="pin-input" class="pin-input" type="tel" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="\(pinPlaceholderText)" onkeydown="if(event.key==='Enter'){submitPin();}"/>
+              <div class="pin-note">\(pinRotateNoteText)</div>
               <button id="pin-submit" class="btn primary" style="width:100%;" onclick="submitPin()">\(verifyBtnText)</button>
-              <div id="pin-status" class="status"></div>
+              <div id="pin-status" class="status-msg"></div>
             </div>
+          </div>
 
-            <div id="step-pending" class="card hidden">
-              <div class="badge">&#128274; TLS</div>
-              <div id="pending-text" class="status" style="font-size:14px;color:inherit;margin-top:12px;">\(pendingText)</div>
+          <!-- Pending Approval Step -->
+          <div id="step-pending" class="auth-shell hidden">
+            <div class="auth-card">
+              <div class="icon-tile warn">
+                <svg width="20" height="20" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 2.2 3.5 4.4v4.3c0 3.4 2.3 6.2 5.5 7.1 3.2-.9 5.5-3.7 5.5-7.1V4.4L9 2.2z"/><path d="m6.6 9 1.6 1.6 3.2-3.2"/></svg>
+              </div>
+              <div class="auth-title">\(pairingCodeLabel)</div>
+              <div class="auth-sub">\(pendingText)</div>
               <div class="sas-box">
                 <div class="sas-label">\(pairingCodeLabel)</div>
                 <div id="sas-code" class="sas-code">--- ---</div>
               </div>
             </div>
+          </div>
 
-            <div id="step-main" class="hidden" style="display:flex;flex-direction:column;gap:12px;">
-              <div class="card">
-                <div class="section-title">\(sendToMacHeading)</div>
-                <div class="pick-row">
-                  <label class="pick-tile">
-                    <span>\(sendPhotosBtn)</span>
-                    <input id="media-input" type="file" accept="image/*,video/*" multiple style="display:none" onchange="sendFiles(this.files, this)"/>
-                  </label>
-                  <label class="pick-tile">
-                    <span>\(sendFilesBtn)</span>
-                    <input id="file-input" type="file" multiple style="display:none" onchange="sendFiles(this.files, this)"/>
-                  </label>
+          <!-- Main Chat Step -->
+          <div id="step-main" class="chat-shell hidden">
+            <header class="topbar">
+              <div class="topbar-left">
+                <div class="mac-avatar">
+                  <svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><rect x="2.2" y="3" width="13.6" height="9.5" rx="1.6"/><path d="M6.2 15h5.6M9 12.5V15"/></svg>
                 </div>
-                <textarea id="send-text" class="input-box" rows="2" placeholder="\(textPlaceholder)" onpaste="handleTextPaste(event)"></textarea>
-                <div class="actions">
-                  <button class="btn primary" onclick="sendText()">\(sendTextBtn)</button>
-                </div>
-                <div id="progress-wrap" class="progress-wrap hidden">
-                  <div id="progress-bar" class="progress-bar"></div>
-                </div>
-                <div id="upload-status" class="status"></div>
-                <div id="receipt-wrap" class="hidden">
-                  <div class="sub" style="margin-top:6px;">\(sentHistoryHeading)</div>
-                  <div id="receipt-list" class="receipt-list"></div>
+                <div>
+                  <div class="topbar-title">\(titleText)</div>
+                  <div class="topbar-sub">&#9679; \(subtitleText)</div>
                 </div>
               </div>
-
-              <div class="card">
-                <div class="section-title">
-                  <span>\(fromMacHeading)</span>
-                  <span id="mac-count" class="count-pill"></span>
+              <div class="topbar-right">
+                <div class="seg">
+                  <button type="button" id="flt-all" class="active" onclick="setFilter('all')">\(filterAllText)</button>
+                  <button type="button" id="flt-mac" onclick="setFilter('mac')">\(filterMacText)</button>
+                  <button type="button" id="flt-self" onclick="setFilter('self')">\(filterSelfText)</button>
                 </div>
-                <div id="mac-empty" class="empty-tip">\(fromMacEmptyText)</div>
-                <div id="mac-items" class="items-list"></div>
+                <span class="badge-safe">&#128274; \(connectedShortText)</span>
               </div>
+            </header>
+
+            <main id="messages-scroll" class="messages-scroll">
+              <div id="empty-state" class="empty-state">
+                <div class="icon-tile">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 14.5a3.5 3.5 0 0 1-3.5 3.5H8l-4.5 3V6.5A3.5 3.5 0 0 1 7 3h10.5A3.5 3.5 0 0 1 21 6.5z"/></svg>
+                </div>
+                <div class="empty-title">\(emptyHeadingText)</div>
+                <div class="empty-sub">\(emptyTipText)</div>
+              </div>
+              <div id="messages-list" class="messages-inner"></div>
+            </main>
+
+            <footer class="composer-wrap">
+              <input id="media-input" type="file" accept="image/*,video/*" multiple style="display:none" onchange="sendFiles(this.files, this)"/>
+              <input id="file-input" type="file" multiple style="display:none" onchange="sendFiles(this.files, this)"/>
+              <div class="composer-card">
+                <div class="composer-mobile-tools">
+                  <button type="button" class="btn secondary icon" title="\(sendPhotosTitle)" onclick="document.getElementById('media-input').click()">
+                    <svg width="15" height="15" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="13" height="11" rx="1.8"/><circle cx="6.6" cy="7.3" r="1.2"/><path d="m3 12.6 3.6-3.2 2.7 2.3 2.3-2 3.4 2.9"/></svg>
+                  </button>
+                  <button type="button" class="btn secondary icon" title="\(sendFilesBtn)" onclick="document.getElementById('file-input').click()">
+                    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>
+                  </button>
+                </div>
+
+                <textarea id="send-text" class="composer-input" rows="2" placeholder="\(textPlaceholderPC)" onpaste="handleTextPaste(event)" onkeydown="handleComposerKey(event)" oninput="syncSendButton()"></textarea>
+
+                <button id="send-btn-mobile" type="button" class="btn primary icon composer-send-mobile" disabled onclick="sendText()" title="\(sendBtnText)">
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12.8V3.4M4.3 7 8 3.2 11.7 7"/></svg>
+                </button>
+
+                <div class="composer-pc-bar">
+                  <div class="composer-pc-left">
+                    <button type="button" class="btn secondary sm" onclick="document.getElementById('file-input').click()">
+                      <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>
+                      <span>\(sendFilesBtn)</span>
+                    </button>
+                    <span class="composer-hint">\(composerHintPC)</span>
+                  </div>
+                  <button id="send-btn-pc" type="button" class="btn primary sm" disabled onclick="sendText()">
+                    <span>\(sendBtnText)</span>
+                    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12.8V3.4M4.3 7 8 3.2 11.7 7"/></svg>
+                  </button>
+                </div>
+              </div>
+            </footer>
+          </div>
+
+          <div id="drop-overlay" class="drop-overlay hidden">
+            <div class="drop-inner">
+              <div class="icon-tile">
+                <svg width="20" height="20" viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 19V6M8.5 11.5 14 6l5.5 5.5M5 22h18"/></svg>
+              </div>
+              <div class="auth-title">\(dropTitleText)</div>
+              <div class="auth-sub">\(dropSubText)</div>
             </div>
           </div>
+
+          <div id="toast" class="toast hidden"></div>
 
           <script>
           \(PhoneShareCrypto.inlineJS)
@@ -2347,6 +2731,7 @@ final class PhoneShareHTTPServer {
           var TOKEN = '\(token)';
           var REQUIRE_PIN = \(requiresPIN ? "true" : "false");
           var CHUNK_SIZE = \(PhoneShareCrypto.uploadChunkSize);
+          var AUTH_MODE = 'qr';
           var QR_KEY = null;
           var QR_FP = '';
           var SESSION_ID = null;
@@ -2354,8 +2739,12 @@ final class PhoneShareHTTPServer {
           var itemsTimer = null;
           var lastRevision = -1;
           var itemURLCache = {};
-          var sentReceipts = [];
+          var macItems = [];
+          var localMessages = [];
+          var activeFilter = 'all';
           var pasteCounter = 0;
+          var toastTimer = null;
+          var dragDepth = 0;
 
           function showEl(id, visible) {
             var el = document.getElementById(id);
@@ -2364,17 +2753,74 @@ final class PhoneShareHTTPServer {
             else el.classList.add('hidden');
           }
 
+          function showToast(msg) {
+            var el = document.getElementById('toast');
+            if (!el) return;
+            el.textContent = msg;
+            el.classList.remove('hidden');
+            if (toastTimer) clearTimeout(toastTimer);
+            toastTimer = setTimeout(function() { el.classList.add('hidden'); }, 2200);
+          }
+
           function showFatal(msg) {
             showEl('step-connecting', false);
             showEl('step-pin', false);
             showEl('step-pending', false);
             showEl('step-main', false);
-            showEl('conn-badge', false);
             showEl('step-error', true);
             document.getElementById('fatal-error-text').textContent = msg;
           }
 
+          function guessDeviceName() {
+            var ua = navigator.userAgent || '';
+            if (/iPhone/i.test(ua)) return 'iPhone';
+            if (/iPad/i.test(ua)) return 'iPad';
+            if (/Android/i.test(ua)) return 'Android';
+            if (/Windows/i.test(ua)) return 'Windows PC';
+            if (/Macintosh|Mac OS/i.test(ua)) return 'Mac';
+            if (/Linux/i.test(ua)) return 'Linux PC';
+            return 'Browser';
+          }
+
+          function formatNow() {
+            var d = new Date();
+            return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+          }
+
+          function syncPlaceholder() {
+            var ta = document.getElementById('send-text');
+            if (!ta) return;
+            if (window.innerWidth < 640) {
+              ta.rows = 1;
+              ta.placeholder = '\(escapeJS(textPlaceholderMobile))';
+            } else {
+              ta.rows = 2;
+              ta.placeholder = '\(escapeJS(textPlaceholderPC))';
+            }
+          }
+
+          function syncSendButton() {
+            var ta = document.getElementById('send-text');
+            var hasText = !!((ta && ta.value || '').trim());
+            var b1 = document.getElementById('send-btn-mobile');
+            var b2 = document.getElementById('send-btn-pc');
+            if (b1) b1.disabled = !hasText;
+            if (b2) b2.disabled = !hasText;
+          }
+
+          function handleComposerKey(evt) {
+            if (evt.key === 'Enter' && !evt.shiftKey && window.innerWidth >= 640) {
+              evt.preventDefault();
+              sendText();
+            }
+          }
+
           function initKey() {
+            syncPlaceholder();
+            window.addEventListener('resize', syncPlaceholder);
+            var dp = document.getElementById('device-pill');
+            if (dp) dp.textContent = guessDeviceName();
+
             var hash = window.location.hash || '';
             var match = hash.match(/(?:^|[#&])k=([A-Za-z0-9_-]+)/);
             var fpMatch = hash.match(/(?:^|[#&])fp=([A-Fa-f0-9]+)/);
@@ -2392,26 +2838,24 @@ final class PhoneShareHTTPServer {
                 window.history.replaceState(null, '', window.location.pathname + window.location.search);
               } catch (e) {}
             }
-            if (!QR_KEY) {
-              showEl('step-error', true);
-              return;
-            }
-            if (!REQUIRE_PIN) {
-              showEl('step-connecting', true);
-              authenticateWithPin('');
-            } else {
-              showEl('step-pin', true);
-              var inp = document.getElementById('pin-input');
-              if (inp) setTimeout(function() { inp.focus(); }, 60);
-            }
-          }
 
-          function guessDeviceName() {
-            var ua = navigator.userAgent || '';
-            if (/iPhone/i.test(ua)) return 'iPhone';
-            if (/iPad/i.test(ua)) return 'iPad';
-            if (/Android/i.test(ua)) return 'Android';
-            return 'Mobile Browser';
+            if (QR_KEY) {
+              AUTH_MODE = 'qr';
+              if (!REQUIRE_PIN) {
+                showEl('step-connecting', true);
+                authenticateWithPin('');
+              } else {
+                document.getElementById('pin-hint').textContent = '\(escapeJS(pinHintQRText))';
+                showEl('step-pin', true);
+                setTimeout(function() { var inp = document.getElementById('pin-input'); if (inp) inp.focus(); }, 60);
+              }
+            } else {
+              AUTH_MODE = 'pin';
+              QR_KEY = new Uint8Array(32);
+              document.getElementById('pin-hint').textContent = '\(escapeJS(pinHintDirectText))';
+              showEl('step-pin', true);
+              setTimeout(function() { var inp = document.getElementById('pin-input'); if (inp) inp.focus(); }, 60);
+            }
           }
 
           function submitPin() {
@@ -2419,7 +2863,7 @@ final class PhoneShareHTTPServer {
             var status = document.getElementById('pin-status');
             var digits = String((inp && inp.value) || '').replace(/\\D+/g, '');
             if (digits.length !== 6) {
-              status.style.color = '#f59e0b';
+              status.style.color = 'var(--warn-fg)';
               status.textContent = '\(escapeJS(enterPinPrompt))';
               return;
             }
@@ -2431,8 +2875,8 @@ final class PhoneShareHTTPServer {
             var btn = document.getElementById('pin-submit');
             var status = document.getElementById('pin-status');
             if (btn) btn.disabled = true;
-            if (status && REQUIRE_PIN) {
-              status.style.color = '#6b7280';
+            if (status && (REQUIRE_PIN || AUTH_MODE === 'pin')) {
+              status.style.color = 'var(--ink-2)';
               status.textContent = '\(escapeJS(verifyingText))';
             }
             try {
@@ -2463,6 +2907,7 @@ final class PhoneShareHTTPServer {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
+                  mode: AUTH_MODE,
                   challenge: chJson.challenge,
                   clientNonce: clientNonce,
                   proof: clientProof,
@@ -2479,12 +2924,12 @@ final class PhoneShareHTTPServer {
                   showFatal('\(escapeJS(qrCollapsedErrorText))');
                   return;
                 }
-                if (!REQUIRE_PIN) {
+                if (AUTH_MODE === 'qr' && !REQUIRE_PIN) {
                   showFatal('\(escapeJS(missingKeyText))');
                   return;
                 }
                 if (btn) btn.disabled = false;
-                status.style.color = '#ef4444';
+                status.style.color = 'var(--danger-fg)';
                 if (typeof authJson.remaining === 'number') {
                   status.textContent = '\(escapeJS(invalidPinPrefix)) ' + authJson.remaining + ' \(escapeJS(remainingUnit))';
                 } else {
@@ -2510,13 +2955,13 @@ final class PhoneShareHTTPServer {
                 pollApproval();
               }
             } catch (e) {
-              if (!REQUIRE_PIN) {
+              if (AUTH_MODE === 'qr' && !REQUIRE_PIN) {
                 showFatal('\(escapeJS(sessionLostText))');
                 return;
               }
               if (btn) btn.disabled = false;
               if (status) {
-                status.style.color = '#ef4444';
+                status.style.color = 'var(--danger-fg)';
                 status.textContent = '\(escapeJS(sendFailedText))';
               }
             }
@@ -2545,10 +2990,36 @@ final class PhoneShareHTTPServer {
           }
 
           async function enterMain() {
-            showEl('conn-badge', true);
             showEl('step-main', true);
+            bindDragAndDrop();
             await refreshMacItems();
             startItemsPolling();
+          }
+
+          function bindDragAndDrop() {
+            window.addEventListener('dragenter', function(e) {
+              if (!SESSION_ID) return;
+              e.preventDefault();
+              dragDepth++;
+              showEl('drop-overlay', true);
+            });
+            window.addEventListener('dragover', function(e) {
+              if (!SESSION_ID) return;
+              e.preventDefault();
+            });
+            window.addEventListener('dragleave', function(e) {
+              e.preventDefault();
+              dragDepth = Math.max(0, dragDepth - 1);
+              if (dragDepth === 0) showEl('drop-overlay', false);
+            });
+            window.addEventListener('drop', function(e) {
+              e.preventDefault();
+              dragDepth = 0;
+              showEl('drop-overlay', false);
+              if (!SESSION_ID) return;
+              var files = e.dataTransfer && e.dataTransfer.files;
+              if (files && files.length) sendFiles(files, null);
+            });
           }
 
           function startItemsPolling() {
@@ -2564,6 +3035,14 @@ final class PhoneShareHTTPServer {
               refreshMacItems();
             }
           });
+
+          function setFilter(f) {
+            activeFilter = f;
+            document.getElementById('flt-all').classList.toggle('active', f === 'all');
+            document.getElementById('flt-mac').classList.toggle('active', f === 'mac');
+            document.getElementById('flt-self').classList.toggle('active', f === 'self');
+            renderConversation(true);
+          }
 
           async function requestItemTicket(itemId) {
             var resp = await fetch('/' + TOKEN + '/item/' + encodeURIComponent(itemId) + '/ticket', {
@@ -2584,12 +3063,6 @@ final class PhoneShareHTTPServer {
             document.body.removeChild(a);
           }
 
-          function escText(s) {
-            var div = document.createElement('div');
-            div.textContent = s == null ? '' : String(s);
-            return div.innerHTML;
-          }
-
           function formatBytes(n) {
             if (n < 1024) return n + ' B';
             if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
@@ -2597,8 +3070,7 @@ final class PhoneShareHTTPServer {
           }
 
           function isSingleHTTPURL(text) {
-            var t = String(text || '').trim();
-            return /^https?:\\/\\/\\S+$/i.test(t);
+            return /^https?:\\/\\/\\S+$/i.test(String(text || '').trim());
           }
 
           function handleSessionLost() {
@@ -2607,265 +3079,277 @@ final class PhoneShareHTTPServer {
           }
 
           function canShareFiles() {
-            try {
-              return !!(navigator.canShare && navigator.share);
-            } catch (e) {
-              return false;
-            }
+            try { return !!(navigator.canShare && navigator.share); } catch (e) { return false; }
           }
 
           async function refreshMacItems() {
             try {
               var resp = await fetch('/' + TOKEN + '/items', { headers: { 'X-Session': SESSION_ID } });
-              if (resp.status === 403) {
-                handleSessionLost();
-                return;
-              }
+              if (resp.status === 403) { handleSessionLost(); return; }
               if (!resp.ok) return;
               var data = await resp.json();
               if (data.revision === lastRevision) return;
               lastRevision = data.revision;
-              renderMacItems(data.items || []);
+              macItems = (data.items || []).map(function(item) {
+                return { dir: 'in', ts: new Date(item.createdAt || Date.now()).getTime() || Date.now(), item: item };
+              });
+              renderConversation(true);
             } catch (e) {}
           }
 
-          function renderMacItems(items) {
-            var empty = document.getElementById('mac-empty');
-            var container = document.getElementById('mac-items');
-            var countEl = document.getElementById('mac-count');
-            countEl.textContent = items.length ? String(items.length) : '';
-            if (!items.length) {
+          function renderConversation(scrollBottom) {
+            var list = document.getElementById('messages-list');
+            var empty = document.getElementById('empty-state');
+            var merged = [];
+            macItems.forEach(function(x) {
+              if (activeFilter === 'all' || activeFilter === 'mac') merged.push(x);
+            });
+            localMessages.forEach(function(x) {
+              if (activeFilter === 'all' || activeFilter === 'self') merged.push(x);
+            });
+            merged.sort(function(a, b) { return a.ts - b.ts; });
+
+            if (!merged.length) {
               empty.classList.remove('hidden');
-              container.innerHTML = '';
+              list.innerHTML = '';
               return;
             }
             empty.classList.add('hidden');
-            container.innerHTML = '';
-
-            items.forEach(function(item) {
-              var card = document.createElement('div');
-              card.className = 'item-card';
-
-              if (item.kind === 'text') {
-                var meta = document.createElement('div');
-                meta.className = 'meta';
-                meta.textContent = formatBytes(item.byteCount || 0);
-                card.appendChild(meta);
-
-                var pre = document.createElement('pre');
-                pre.className = 'text-box';
-                pre.textContent = item.inlineText != null ? item.inlineText : '\(escapeJS(loadingPreviewText))';
-                card.appendChild(pre);
-
-                var actions = document.createElement('div');
-                actions.className = 'actions';
-                var status = document.createElement('div');
-                status.className = 'status';
-                status.style.marginTop = '0';
-
-                var copyBtn = document.createElement('button');
-                copyBtn.className = 'btn primary';
-                copyBtn.textContent = '\(escapeJS(copyText))';
-                copyBtn.onclick = function() {
-                  copyRawText(pre.textContent || '', status);
-                };
-                actions.appendChild(copyBtn);
-
-                var bindTextActions = function(fullText) {
-                  pre.textContent = fullText;
-                  if (isSingleHTTPURL(fullText)) {
-                    var openA = document.createElement('a');
-                    openA.className = 'btn secondary';
-                    openA.href = fullText.trim();
-                    openA.target = '_blank';
-                    openA.rel = 'noopener noreferrer';
-                    openA.textContent = '\(escapeJS(openLinkText))';
-                    actions.appendChild(openA);
-                  }
-                  var dlTxt = document.createElement('button');
-                  dlTxt.className = 'btn secondary';
-                  dlTxt.textContent = '\(escapeJS(downloadTxtText))';
-                  dlTxt.onclick = async function() {
-                    try {
-                      var t = await requestItemTicket(item.id);
-                      triggerNativeDownload(t.downloadUrl, item.filename || 'clipboard.txt');
-                    } catch (e) {
-                      if (e.message === 'session_lost') handleSessionLost();
-                      else { status.style.color = '#ef4444'; status.textContent = '\(escapeJS(sendFailedText))'; }
-                    }
-                  };
-                  actions.appendChild(dlTxt);
-                };
-
-                card.appendChild(actions);
-                card.appendChild(status);
-
-                if (item.inlineText != null) {
-                  bindTextActions(item.inlineText);
-                } else {
-                  requestItemTicket(item.id).then(function(t) {
-                    return fetch(t.previewUrl).then(function(r) {
-                      if (r.status === 403) throw new Error('session_lost');
-                      if (!r.ok) throw new Error('preview_' + r.status);
-                      return r.text();
-                    });
-                  }).then(bindTextActions).catch(function(e) {
-                    if (e.message === 'session_lost') handleSessionLost();
-                  });
-                }
-              } else if (item.kind === 'image') {
-                var titleDiv = document.createElement('div');
-                titleDiv.className = 'file-name';
-                titleDiv.textContent = item.filename || item.title;
-                card.appendChild(titleDiv);
-
-                var imgMeta = document.createElement('div');
-                imgMeta.className = 'meta';
-                imgMeta.textContent = formatBytes(item.byteCount || 0);
-                card.appendChild(imgMeta);
-
-                var imgWrap = document.createElement('div');
-                imgWrap.className = 'image-wrap';
-                var imgEl = document.createElement('img');
-                imgEl.alt = '';
-                imgWrap.appendChild(imgEl);
-                card.appendChild(imgWrap);
-
-                var imgStatus = document.createElement('div');
-                imgStatus.className = 'status';
-                imgStatus.style.marginTop = '0';
-                imgStatus.textContent = '\(escapeJS(loadingPreviewText))';
-
-                var imgActions = document.createElement('div');
-                imgActions.className = 'actions';
-                card.appendChild(imgActions);
-                card.appendChild(imgStatus);
-
-                var bindImageTicket = function(ticket) {
-                  itemURLCache[item.id] = ticket;
-                  imgEl.onload = function() { imgStatus.textContent = ''; };
-                  imgEl.src = ticket.previewUrl;
-                  imgActions.innerHTML = '';
-
-                  var fname = item.filename || 'image.png';
-                  if (canShareFiles()) {
-                    var shareBtn = document.createElement('button');
-                    shareBtn.className = 'btn primary';
-                    shareBtn.textContent = '\(escapeJS(shareSaveText))';
-                    shareBtn.onclick = async function() {
-                      try {
-                        var t = await requestItemTicket(item.id);
-                        var r = await fetch(t.previewUrl);
-                        if (!r.ok) throw new Error('fetch_' + r.status);
-                        var blob = await r.blob();
-                        var fileObj = new File([blob], fname, { type: blob.type || item.mimeType || 'image/png' });
-                        if (navigator.canShare({ files: [fileObj] })) {
-                          await navigator.share({ files: [fileObj], title: fname });
-                          return;
-                        }
-                        triggerNativeDownload(t.downloadUrl, fname);
-                      } catch (e) {
-                        if (e && e.name === 'AbortError') return;
-                        if (e && e.message === 'session_lost') { handleSessionLost(); return; }
-                        triggerNativeDownload(ticket.downloadUrl, fname);
-                      }
-                    };
-                    imgActions.appendChild(shareBtn);
-                  }
-                  var saveBtn = document.createElement('button');
-                  saveBtn.className = canShareFiles() ? 'btn secondary' : 'btn primary';
-                  saveBtn.textContent = '\(escapeJS(saveImageText))';
-                  saveBtn.onclick = async function() {
-                    try {
-                      var t = await requestItemTicket(item.id);
-                      triggerNativeDownload(t.downloadUrl, fname);
-                    } catch (e) {
-                      if (e.message === 'session_lost') handleSessionLost();
-                      else { imgStatus.style.color = '#ef4444'; imgStatus.textContent = '\(escapeJS(sendFailedText))'; }
-                    }
-                  };
-                  imgActions.appendChild(saveBtn);
-                };
-
-                if (itemURLCache[item.id]) {
-                  bindImageTicket(itemURLCache[item.id]);
-                } else {
-                  requestItemTicket(item.id).then(bindImageTicket).catch(function(e) {
-                    if (e.message === 'session_lost') handleSessionLost();
-                    else imgStatus.textContent = '\(escapeJS(sendFailedText))';
-                  });
-                }
-              } else {
-                var fTitle = document.createElement('div');
-                fTitle.className = 'file-name';
-                fTitle.textContent = item.filename || item.title;
-                card.appendChild(fTitle);
-
-                var fMeta = document.createElement('div');
-                fMeta.className = 'meta';
-                fMeta.textContent = formatBytes(item.byteCount || 0);
-                card.appendChild(fMeta);
-
-                var fActions = document.createElement('div');
-                fActions.className = 'actions';
-                var fStatus = document.createElement('div');
-                fStatus.className = 'status';
-                fStatus.style.marginTop = '0';
-
-                var dlBtn = document.createElement('button');
-                dlBtn.className = 'btn primary';
-                dlBtn.textContent = '\(escapeJS(downloadText))';
-                dlBtn.onclick = async function() {
-                  dlBtn.disabled = true;
-                  fStatus.style.color = '#6b7280';
-                  fStatus.textContent = '\(escapeJS(downloadingText))';
-                  try {
-                    var ticket = await requestItemTicket(item.id);
-                    triggerNativeDownload(ticket.downloadUrl, item.filename || 'download.bin');
-                    fStatus.textContent = '';
-                  } catch (e) {
-                    if (e.message === 'session_lost') { handleSessionLost(); return; }
-                    fStatus.style.color = '#ef4444';
-                    fStatus.textContent = '\(escapeJS(sendFailedText))';
-                  }
-                  dlBtn.disabled = false;
-                };
-                fActions.appendChild(dlBtn);
-                card.appendChild(fActions);
-                card.appendChild(fStatus);
-              }
-
-              container.appendChild(card);
-            });
-          }
-
-          function addReceipt(label) {
-            sentReceipts.unshift(label);
-            if (sentReceipts.length > 8) sentReceipts = sentReceipts.slice(0, 8);
-            var wrap = document.getElementById('receipt-wrap');
-            var list = document.getElementById('receipt-list');
-            wrap.classList.remove('hidden');
             list.innerHTML = '';
-            sentReceipts.forEach(function(item) {
-              var row = document.createElement('div');
-              row.className = 'receipt-row';
-              row.innerHTML = '<span class="label">' + escText(item) + '</span><span>&#10003; \(escapeJS(sentReceiptPrefix))</span>';
-              list.appendChild(row);
-            });
-          }
 
-          function copyRawText(text, status) {
-            if (navigator.clipboard && window.isSecureContext) {
-              navigator.clipboard.writeText(text).then(function() {
-                status.style.color = '#10b981';
-                status.textContent = '\(escapeJS(copiedText))';
-              }).catch(function() { fallbackCopy(text, status); });
-            } else {
-              fallbackCopy(text, status);
+            merged.forEach(function(entry) {
+              if (entry.dir === 'in') list.appendChild(buildMacBubble(entry.item));
+              else list.appendChild(buildSelfBubble(entry));
+            });
+
+            if (scrollBottom) {
+              var scroller = document.getElementById('messages-scroll');
+              if (scroller) scroller.scrollTop = scroller.scrollHeight;
             }
           }
 
-          function fallbackCopy(text, status) {
+          function buildMacBubble(item) {
+            var row = document.createElement('div');
+            row.className = 'msg-row in';
+            var col = document.createElement('div');
+            col.className = 'msg-col';
+
+            var meta = document.createElement('div');
+            meta.className = 'msg-meta';
+            meta.textContent = 'Mac · ' + formatBytes(item.byteCount || 0);
+            col.appendChild(meta);
+
+            if (item.kind === 'text') {
+              var bubble = document.createElement('div');
+              bubble.className = 'bubble-text';
+              bubble.textContent = item.inlineText != null ? item.inlineText : '\(escapeJS(loadingPreviewText))';
+              col.appendChild(bubble);
+
+              var copyBtn = document.createElement('button');
+              copyBtn.className = 'inline-copy-btn';
+              copyBtn.textContent = '\(escapeJS(copyText))';
+              copyBtn.onclick = function() { copyRawText(bubble.textContent || ''); };
+              col.appendChild(copyBtn);
+
+              var bindText = function(fullText) {
+                bubble.textContent = fullText;
+                if (isSingleHTTPURL(fullText)) {
+                  var openA = document.createElement('a');
+                  openA.className = 'btn secondary sm';
+                  openA.style.marginTop = '6px';
+                  openA.href = fullText.trim();
+                  openA.target = '_blank';
+                  openA.rel = 'noopener noreferrer';
+                  openA.textContent = '\(escapeJS(openLinkText))';
+                  col.appendChild(openA);
+                }
+              };
+              if (item.inlineText != null) bindText(item.inlineText);
+              else {
+                requestItemTicket(item.id).then(function(t) {
+                  return fetch(t.previewUrl).then(function(r) {
+                    if (r.status === 403) throw new Error('session_lost');
+                    return r.text();
+                  });
+                }).then(bindText).catch(function(e) {
+                  if (e.message === 'session_lost') handleSessionLost();
+                });
+              }
+            } else if (item.kind === 'image') {
+              var card = document.createElement('div');
+              card.className = 'bubble-card';
+              var img = document.createElement('img');
+              img.className = 'img-preview';
+              img.alt = '';
+              card.appendChild(img);
+              var title = document.createElement('div');
+              title.className = 'card-title';
+              title.textContent = item.filename || item.title;
+              card.appendChild(title);
+              var act = document.createElement('div');
+              act.className = 'card-actions';
+              card.appendChild(act);
+              col.appendChild(card);
+
+              var bindImg = function(ticket) {
+                itemURLCache[item.id] = ticket;
+                img.src = ticket.previewUrl;
+                act.innerHTML = '';
+                var fname = item.filename || 'image.png';
+                if (canShareFiles()) {
+                  var shBtn = document.createElement('button');
+                  shBtn.className = 'btn secondary sm';
+                  shBtn.textContent = '\(escapeJS(shareSaveText))';
+                  shBtn.onclick = async function() {
+                    try {
+                      var t = await requestItemTicket(item.id);
+                      var r = await fetch(t.previewUrl);
+                      var blob = await r.blob();
+                      var fileObj = new File([blob], fname, { type: blob.type || item.mimeType || 'image/png' });
+                      if (navigator.canShare({ files: [fileObj] })) {
+                        await navigator.share({ files: [fileObj], title: fname });
+                        return;
+                      }
+                      triggerNativeDownload(t.downloadUrl, fname);
+                    } catch (e) {
+                      if (e && e.name === 'AbortError') return;
+                      if (e && e.message === 'session_lost') handleSessionLost();
+                      else triggerNativeDownload(ticket.downloadUrl, fname);
+                    }
+                  };
+                  act.appendChild(shBtn);
+                }
+                var svBtn = document.createElement('button');
+                svBtn.className = 'btn primary sm';
+                svBtn.textContent = '\(escapeJS(saveImageText))';
+                svBtn.onclick = async function() {
+                  try {
+                    var t = await requestItemTicket(item.id);
+                    triggerNativeDownload(t.downloadUrl, fname);
+                  } catch (e) {
+                    if (e.message === 'session_lost') handleSessionLost();
+                    else showToast('\(escapeJS(sendFailedText))');
+                  }
+                };
+                act.appendChild(svBtn);
+              };
+              if (itemURLCache[item.id]) bindImg(itemURLCache[item.id]);
+              else {
+                requestItemTicket(item.id).then(bindImg).catch(function(e) {
+                  if (e.message === 'session_lost') handleSessionLost();
+                });
+              }
+            } else {
+              var fcard = document.createElement('div');
+              fcard.className = 'bubble-card';
+              var fhead = document.createElement('div');
+              fhead.className = 'card-head';
+              fhead.innerHTML = '<div class="file-badge"><svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4.5 2.5h5.8L14 6.2v9.3a1 1 0 0 1-1 1H4.5a1 1 0 0 1-1-1v-12a1 1 0 0 1 1-1z"/><path d="M10 2.5V6.5h4"/></svg></div>';
+              var finfo = document.createElement('div');
+              finfo.style.minWidth = '0';
+              var ftitle = document.createElement('div');
+              ftitle.className = 'card-title';
+              ftitle.textContent = item.filename || item.title;
+              var fmeta = document.createElement('div');
+              fmeta.className = 'card-meta tabular';
+              fmeta.textContent = formatBytes(item.byteCount || 0);
+              finfo.appendChild(ftitle);
+              finfo.appendChild(fmeta);
+              fhead.appendChild(finfo);
+              fcard.appendChild(fhead);
+
+              var fact = document.createElement('div');
+              fact.className = 'card-actions';
+              var dlBtn = document.createElement('button');
+              dlBtn.className = 'btn primary sm';
+              dlBtn.textContent = '\(escapeJS(downloadText))';
+              dlBtn.onclick = async function() {
+                dlBtn.disabled = true;
+                try {
+                  var ticket = await requestItemTicket(item.id);
+                  triggerNativeDownload(ticket.downloadUrl, item.filename || 'download.bin');
+                } catch (e) {
+                  if (e.message === 'session_lost') { handleSessionLost(); return; }
+                  showToast('\(escapeJS(sendFailedText))');
+                }
+                dlBtn.disabled = false;
+              };
+              fact.appendChild(dlBtn);
+              if (item.kind === 'text') {
+                var txtBtn = document.createElement('button');
+                txtBtn.className = 'btn secondary sm';
+                txtBtn.textContent = '\(escapeJS(downloadTxtText))';
+                fact.appendChild(txtBtn);
+              }
+              fcard.appendChild(fact);
+              col.appendChild(fcard);
+            }
+
+            row.appendChild(col);
+            return row;
+          }
+
+          function buildSelfBubble(entry) {
+            var row = document.createElement('div');
+            row.className = 'msg-row out';
+            var col = document.createElement('div');
+            col.className = 'msg-col';
+
+            var meta = document.createElement('div');
+            meta.className = 'msg-meta tabular';
+            meta.textContent = (entry.statusText || '\(escapeJS(sentLabel))') + ' · ' + entry.timeStr;
+            col.appendChild(meta);
+
+            if (entry.kind === 'text') {
+              var bubble = document.createElement('div');
+              bubble.className = 'bubble-text';
+              bubble.textContent = entry.text;
+              col.appendChild(bubble);
+            } else {
+              var card = document.createElement('div');
+              card.className = 'bubble-card';
+              var head = document.createElement('div');
+              head.className = 'card-head';
+              head.innerHTML = '<div class="file-badge"><svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4.5 2.5h5.8L14 6.2v9.3a1 1 0 0 1-1 1H4.5a1 1 0 0 1-1-1v-12a1 1 0 0 1 1-1z"/><path d="M10 2.5V6.5h4"/></svg></div>';
+              var info = document.createElement('div');
+              info.style.minWidth = '0';
+              var t = document.createElement('div');
+              t.className = 'card-title';
+              t.textContent = entry.filename;
+              var m = document.createElement('div');
+              m.className = 'card-meta tabular';
+              m.textContent = formatBytes(entry.size || 0) + (entry.uploading ? (' · ' + entry.progress + '%') : '');
+              info.appendChild(t);
+              info.appendChild(m);
+              head.appendChild(info);
+              card.appendChild(head);
+              if (entry.uploading) {
+                var track = document.createElement('div');
+                track.className = 'progress-track';
+                var fill = document.createElement('div');
+                fill.className = 'progress-fill';
+                fill.style.width = entry.progress + '%';
+                track.appendChild(fill);
+                card.appendChild(track);
+              }
+              col.appendChild(card);
+            }
+
+            row.appendChild(col);
+            return row;
+          }
+
+          function copyRawText(text) {
+            if (navigator.clipboard && window.isSecureContext) {
+              navigator.clipboard.writeText(text).then(function() {
+                showToast('\(escapeJS(copiedText))');
+              }).catch(function() { fallbackCopy(text); });
+            } else {
+              fallbackCopy(text);
+            }
+          }
+
+          function fallbackCopy(text) {
             var ta = document.createElement('textarea');
             ta.value = text;
             ta.setAttribute('readonly', '');
@@ -2876,11 +3360,9 @@ final class PhoneShareHTTPServer {
             ta.select();
             try {
               var ok = document.execCommand('copy');
-              status.style.color = ok ? '#10b981' : '#f59e0b';
-              status.textContent = ok ? '\(escapeJS(copiedText))' : '\(escapeJS(copyFailedText))';
+              showToast(ok ? '\(escapeJS(copiedText))' : '\(escapeJS(copyFailedText))');
             } catch (e) {
-              status.style.color = '#f59e0b';
-              status.textContent = '\(escapeJS(copyFailedText))';
+              showToast('\(escapeJS(copyFailedText))');
             }
             document.body.removeChild(ta);
           }
@@ -2908,15 +3390,13 @@ final class PhoneShareHTTPServer {
 
           async function sendText() {
             var box = document.getElementById('send-text');
-            var status = document.getElementById('upload-status');
             var text = (box.value || '').trim();
-            if (!text) {
-              status.style.color = '#f59e0b';
-              status.textContent = '\(escapeJS(emptyInputText))';
-              return;
-            }
-            status.style.color = '#6b7280';
-            status.textContent = '\(escapeJS(sendingText))';
+            if (!text) return;
+            box.value = '';
+            syncSendButton();
+            var msg = { dir: 'out', kind: 'text', text: text, ts: Date.now(), timeStr: formatNow(), statusText: '\(escapeJS(sendingText))' };
+            localMessages.push(msg);
+            renderConversation(true);
             try {
               var resp = await fetch('/' + TOKEN + '/upload-text', {
                 method: 'POST',
@@ -2925,46 +3405,48 @@ final class PhoneShareHTTPServer {
               });
               if (resp.status === 403) { handleSessionLost(); return; }
               if (!resp.ok) throw new Error('HTTP ' + resp.status);
-              status.style.color = '#10b981';
-              status.textContent = '\(escapeJS(sentTextDone))';
-              addReceipt(text.slice(0, 36));
-              box.value = '';
+              msg.statusText = '\(escapeJS(sentLabel))';
+              showToast('\(escapeJS(sentTextDone))');
+              renderConversation(false);
             } catch (e) {
-              status.style.color = '#ef4444';
-              status.textContent = '\(escapeJS(sendFailedText))';
+              msg.statusText = '\(escapeJS(sendFailedText))';
+              showToast('\(escapeJS(sendFailedText))');
+              renderConversation(false);
             }
           }
 
           async function sendFiles(fileList, inputEl) {
             var files = Array.prototype.slice.call(fileList || []);
             if (!files.length) return;
-            var status = document.getElementById('upload-status');
-            var wrap = document.getElementById('progress-wrap');
-            var bar = document.getElementById('progress-bar');
-            wrap.classList.remove('hidden');
-            bar.style.width = '0%';
-            var okCount = 0;
             for (var i = 0; i < files.length; i++) {
               var f = files[i];
-              status.style.color = '#6b7280';
-              status.textContent = '\(escapeJS(sendingText)) (' + (i + 1) + '/' + files.length + ') ' + f.name;
+              var entry = {
+                dir: 'out', kind: 'file', filename: f.name || 'upload.bin', size: f.size || 0,
+                ts: Date.now() + i, timeStr: formatNow(), uploading: true, progress: 0,
+                statusText: '\(escapeJS(sendingText))'
+              };
+              localMessages.push(entry);
+              renderConversation(true);
               try {
                 await uploadFile(f, function(pct) {
-                  bar.style.width = Math.round(((i + pct) / files.length) * 100) + '%';
+                  entry.progress = Math.round(pct * 100);
+                  renderConversation(false);
                 });
-                addReceipt(f.name);
-                okCount++;
+                entry.uploading = false;
+                entry.progress = 100;
+                entry.statusText = '\(escapeJS(sentLabel))';
+                renderConversation(false);
               } catch (e) {
+                entry.uploading = false;
+                entry.statusText = '\(escapeJS(sendFailedText))';
                 if (e.message === 'session_lost') { handleSessionLost(); return; }
-                status.style.color = '#ef4444';
-                status.textContent = '\(escapeJS(sendFailedText)): ' + f.name;
+                showToast('\(escapeJS(sendFailedText)): ' + f.name);
+                renderConversation(false);
                 if (inputEl) inputEl.value = '';
                 return;
               }
             }
-            bar.style.width = '100%';
-            status.style.color = '#10b981';
-            status.textContent = '\(escapeJS(sentFileDone)) (' + okCount + ')';
+            showToast('\(escapeJS(sentFileDone))');
             if (inputEl) inputEl.value = '';
           }
 
@@ -3027,6 +3509,48 @@ final class PhoneShareHTTPServer {
 
 // MARK: - 独立双向互传窗口与界面
 
+enum PhoneShareLayoutMetrics {
+    static let defaultSize = NSSize(width: 760, height: 580)
+    static let minSize = NSSize(width: 640, height: 480)
+    static let defaultQRCollapsed = true
+    static let frameAutosaveName = "PhoneShareWindow.v2"
+}
+
+enum PhoneTransferFilter: String, CaseIterable, Identifiable, Sendable {
+    case all
+    case incoming
+    case outgoing
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .all: L("全部")
+        case .incoming: L("手机")
+        case .outgoing: L("本机")
+        }
+    }
+
+    func matches(isIncoming: Bool) -> Bool {
+        switch self {
+        case .all: true
+        case .incoming: isIncoming
+        case .outgoing: !isIncoming
+        }
+    }
+}
+
+private final class PhoneShareWindow: NSWindow {
+    var onEscape: (() -> Bool)?
+
+    override func cancelOperation(_ sender: Any?) {
+        if onEscape?() == true {
+            return
+        }
+        super.cancelOperation(sender)
+    }
+}
+
 private struct PhoneTransferEntry: Identifiable, Equatable {
     enum Direction: Equatable {
         case incoming
@@ -3041,6 +3565,7 @@ private struct PhoneTransferEntry: Identifiable, Equatable {
     let subtitle: String
     let text: String?
     let fileURL: URL?
+    let sizeLabel: String
     let timestamp: Date
 }
 
@@ -3063,16 +3588,24 @@ private final class PhoneShareViewModel: ObservableObject {
 
     static let strictSecurityKey = "prismkit.phoneshare.strictSecurity"
 
-    @Published var title = L("手机互传")
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    @Published var title = L("跨端互传")
     @Published var detail = ""
     @Published var mode: Mode = .startingLAN
     @Published var addresses: [ClipboardPhoneShare.LocalAddress] = []
     @Published var selectedAddressID: String = ""
     @Published var qrImage: NSImage?
-    @Published var isQRCollapsed = false
+    @Published var isQRCollapsed = PhoneShareLayoutMetrics.defaultQRCollapsed
     @Published var canSwitchToLAN = false
     @Published var copiedToast = false
     @Published var strictSecurity: Bool = UserDefaults.standard.bool(forKey: PhoneShareViewModel.strictSecurityKey)
+    @Published var accessPIN: String = ""
+    @Published var pinSecondsRemaining: Int = Int(PhoneShareHTTPServer.pinRotationInterval)
     @Published var composeText = ""
     @Published var isDropTargeted = false
     @Published var isZipping = false
@@ -3081,9 +3614,35 @@ private final class PhoneShareViewModel: ObservableObject {
     @Published var pendingApprovals: [PhoneShareApprovalRequest] = []
     @Published var approvedClients: [PhoneShareApprovedClient] = []
     @Published var pinLocked = false
+    @Published var filter: PhoneTransferFilter = .all
+    @Published var showSecurityPopover = false
+    @Published var showDevicesPopover = false
+    @Published var showPairingDetails = false
+    @Published var actionNotice: String?
+
+    private var thumbnailCache: [String: NSImage] = [:]
+    private var noticeTask: Task<Void, Never>?
 
     var combinedEntries: [PhoneTransferEntry] {
         (incomingEntries + outgoingEntries).sorted { $0.timestamp > $1.timestamp }
+    }
+
+    var chronologicalEntries: [PhoneTransferEntry] {
+        (incomingEntries + outgoingEntries)
+            .filter { filter.matches(isIncoming: $0.direction == .incoming) }
+            .sorted {
+                if $0.timestamp != $1.timestamp {
+                    return $0.timestamp < $1.timestamp
+                }
+                return $0.id < $1.id
+            }
+    }
+
+    var isQRCollapsibleMode: Bool {
+        switch mode {
+        case .offlineQR, .lanReady: true
+        case .startingLAN, .expired, .error: false
+        }
     }
 
     var currentShareURL: String? {
@@ -3100,6 +3659,58 @@ private final class PhoneShareViewModel: ObservableObject {
             return nil
         }
         return "https://\(addr.ip):\(port)/\(token)"
+    }
+
+    var shortShareURL: String? {
+        guard case .lanReady(let port, _, _, _, _, _) = mode,
+              let addr = addresses.first(where: { $0.id == selectedAddressID }) ?? addresses.first else {
+            return nil
+        }
+        return "https://\(addr.ip):\(port)"
+    }
+
+    func showNotice(_ text: String) {
+        actionNotice = text
+        noticeTask?.cancel()
+        noticeTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2.2))
+            guard let self, !Task.isCancelled else { return }
+            self.actionNotice = nil
+        }
+    }
+
+    func formattedTime(_ date: Date) -> String {
+        Self.timeFormatter.string(from: date)
+    }
+
+    func thumbnail(for entry: PhoneTransferEntry) -> NSImage? {
+        guard entry.isImage, let url = entry.fileURL else { return nil }
+        if let cached = thumbnailCache[entry.id] { return cached }
+        guard let source = NSImage(contentsOf: url) else { return nil }
+        let maxWidth: CGFloat = 260
+        let size = source.size
+        guard size.width > 0, size.height > 0 else { return nil }
+        let targetSize: NSSize
+        if size.width > maxWidth {
+            let scale = maxWidth / size.width
+            targetSize = NSSize(width: maxWidth, height: max(1, (size.height * scale).rounded()))
+        } else {
+            targetSize = size
+        }
+        let thumb = NSImage(size: targetSize)
+        thumb.lockFocus()
+        source.draw(in: NSRect(origin: .zero, size: targetSize), from: .zero, operation: .copy, fraction: 1.0)
+        thumb.unlockFocus()
+        thumbnailCache[entry.id] = thumb
+        return thumb
+    }
+
+    func clearThumbnailCache(for entryID: String? = nil) {
+        if let entryID {
+            thumbnailCache.removeValue(forKey: entryID)
+        } else {
+            thumbnailCache.removeAll()
+        }
     }
 
     func refreshQR(offlinePayload: String?) {
@@ -3126,17 +3737,18 @@ private final class PhoneShareWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private var server: PhoneShareHTTPServer?
     private var autoStopTask: Task<Void, Never>?
+    private var pinCountdownTask: Task<Void, Never>?
     private var lastOfflineText: String?
     private var pendingOutgoingPayloads: [(payload: PhoneSharePayload, isTempZip: Bool)] = []
     private var outgoingTimestamps: [String: Date] = [:]
 
     func showReceiveFromPhone() {
-        viewModel.title = L("手机互传")
+        viewModel.title = L("跨端互传")
         if isLANReady {
             presentWindow()
             return
         }
-        viewModel.detail = L("扫码即连，Mac 与手机通过 TLS 双向认证极速互传")
+        viewModel.detail = L("手机扫码或电脑浏览器输入地址，TLS 双向认证极速互传")
         startLANServer(initialPayload: .receiveOnly)
     }
 
@@ -3164,7 +3776,7 @@ private final class PhoneShareWindowController: NSObject, NSWindowDelegate {
             viewModel.selectedAddressID = ""
             viewModel.canSwitchToLAN = false
             viewModel.mode = .offlineQR
-            viewModel.isQRCollapsed = false
+            viewModel.isQRCollapsed = PhoneShareLayoutMetrics.defaultQRCollapsed
             viewModel.refreshQR(offlinePayload: text)
             presentWindow()
             return
@@ -3294,29 +3906,7 @@ private final class PhoneShareWindowController: NSObject, NSWindowDelegate {
         guard !trimmed.isEmpty else { return }
         viewModel.composeText = ""
         enqueuePayload(.text(trimmed))
-    }
-
-    private func sendCurrentClipboard() {
-        let pb = NSPasteboard.general
-        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
-            enqueueURLs(urls)
-            return
-        }
-        if let text = pb.string(forType: .string), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            enqueuePayload(.text(text))
-            return
-        }
-        if let png = pb.data(forType: .png), !png.isEmpty {
-            enqueuePayload(.data(png, filename: "clipboard.png", mimeType: "image/png"))
-            return
-        }
-        if let tiff = pb.data(forType: .tiff),
-           let rep = NSBitmapImageRep(data: tiff),
-           let png = rep.representation(using: .png, properties: [:]) {
-            enqueuePayload(.data(png, filename: "clipboard.png", mimeType: "image/png"))
-            return
-        }
-        EnhancementHUD.shared.show(symbol: "doc.on.clipboard", text: L("当前剪贴板没有可发送的内容"), duration: 1.4)
+        viewModel.showNotice(L("已发送至手机"))
     }
 
     private func chooseFilesToSend() {
@@ -3387,19 +3977,24 @@ private final class PhoneShareWindowController: NSObject, NSWindowDelegate {
     }
 
     private func toggleStrictSecurity(_ enabled: Bool) {
+        let keepExpanded = !viewModel.isQRCollapsed
         viewModel.strictSecurity = enabled
         UserDefaults.standard.set(enabled, forKey: PhoneShareViewModel.strictSecurityKey)
-        restartServerPreservingItems()
+        restartServerPreservingItems(expandQR: keepExpanded)
+        viewModel.showNotice(enabled ? L("已开启 6 位安全码校验") : L("已切换为仅核验码确认"))
     }
 
     private func setQRCollapsed(_ collapsed: Bool) {
         withAnimation(.easeInOut(duration: 0.18)) {
             viewModel.isQRCollapsed = collapsed
+            if collapsed {
+                viewModel.showPairingDetails = false
+            }
         }
         server?.setQRCollapsed(collapsed)
     }
 
-    private func restartServerPreservingItems() {
+    private func restartServerPreservingItems(expandQR: Bool = false) {
         let addresses = ClipboardPhoneShare.localLANIPv4Addresses()
         viewModel.addresses = addresses
         viewModel.selectedAddressID = addresses.first?.id ?? ""
@@ -3407,7 +4002,7 @@ private final class PhoneShareWindowController: NSObject, NSWindowDelegate {
             if let offline = lastOfflineText {
                 stopServerOnly()
                 viewModel.mode = .offlineQR
-                viewModel.isQRCollapsed = false
+                viewModel.isQRCollapsed = !expandQR
                 viewModel.refreshQR(offlinePayload: offline)
             } else {
                 stopServerOnly()
@@ -3427,19 +4022,23 @@ private final class PhoneShareWindowController: NSObject, NSWindowDelegate {
             }
             return nil
         }
-        startLANServer(initialPayload: .receiveOnly, extraPayloads: carryPayloads)
+        startLANServer(initialPayload: .receiveOnly, extraPayloads: carryPayloads, expandQR: expandQR)
     }
 
     private func startLANServer(
         initialPayload: PhoneSharePayload,
         initialIsTempZip: Bool = false,
-        extraPayloads: [(PhoneSharePayload, Bool)] = []
+        extraPayloads: [(PhoneSharePayload, Bool)] = [],
+        expandQR: Bool = false
     ) {
         stopServerOnly()
         viewModel.pendingApprovals = []
         viewModel.approvedClients = []
         viewModel.pinLocked = false
-        viewModel.isQRCollapsed = false
+        viewModel.isQRCollapsed = !expandQR
+        if !expandQR {
+            viewModel.showPairingDetails = false
+        }
 
         let addresses = ClipboardPhoneShare.localLANIPv4Addresses()
         viewModel.addresses = addresses
@@ -3465,8 +4064,17 @@ private final class PhoneShareWindowController: NSObject, NSWindowDelegate {
             payload: .receiveOnly,
             pin: useStrict ? PhoneShareCrypto.makePIN() : "",
             requireMacApproval: true,
+            autoRotatePIN: true,
             lanIPs: addresses.map(\.ip)
         )
+        server.setQRCollapsed(!expandQR)
+        viewModel.accessPIN = server.activeAccessPIN
+        startPINCountdown(nextRotation: Date().addingTimeInterval(PhoneShareHTTPServer.pinRotationInterval))
+        server.onPINRotated = { [weak self, weak server] newPIN, nextDate in
+            guard let self, let server, self.server === server else { return }
+            self.viewModel.accessPIN = newPIN
+            self.startPINCountdown(nextRotation: nextDate)
+        }
         server.onActivity = { [weak self, weak server] in
             guard let self, let server, self.server === server else { return }
             self.scheduleAutoStop()
@@ -3563,6 +4171,7 @@ private final class PhoneShareWindowController: NSObject, NSWindowDelegate {
                 subtitle: subtitle,
                 text: item.inlineText,
                 fileURL: nil,
+                sizeLabel: sizeLabel,
                 timestamp: timestamp
             )
         }
@@ -3583,6 +4192,7 @@ private final class PhoneShareWindowController: NSObject, NSWindowDelegate {
             subtitle: L("来自手机 · 文字 · %@ · 已复制", sizeLabel),
             text: text,
             fileURL: nil,
+            sizeLabel: sizeLabel,
             timestamp: Date()
         )
         viewModel.incomingEntries.insert(entry, at: 0)
@@ -3621,6 +4231,7 @@ private final class PhoneShareWindowController: NSObject, NSWindowDelegate {
             subtitle: L("来自手机 · 已存至下载 · %@%@", sizeLabel, copiedNote),
             text: nil,
             fileURL: url,
+            sizeLabel: sizeLabel,
             timestamp: Date()
         )
         viewModel.incomingEntries.insert(entry, at: 0)
@@ -3636,7 +4247,7 @@ private final class PhoneShareWindowController: NSObject, NSWindowDelegate {
         if let text = entry.text {
             pb.clearContents()
             pb.setString(text, forType: .string)
-            EnhancementHUD.shared.show(symbol: "doc.on.doc", text: L("已复制文字"), duration: 1.0)
+            viewModel.showNotice(L("已复制到剪贴板"))
         } else if let url = entry.fileURL {
             pb.clearContents()
             if entry.isImage, let img = NSImage(contentsOf: url) {
@@ -3644,7 +4255,7 @@ private final class PhoneShareWindowController: NSObject, NSWindowDelegate {
             } else {
                 pb.writeObjects([url as NSURL])
             }
-            EnhancementHUD.shared.show(symbol: "doc.on.doc", text: L("已复制 %@", entry.title), duration: 1.0)
+            viewModel.showNotice(L("已复制 %@", entry.title))
         }
     }
 
@@ -3665,6 +4276,7 @@ private final class PhoneShareWindowController: NSObject, NSWindowDelegate {
     }
 
     private func removeEntry(_ entry: PhoneTransferEntry) {
+        viewModel.clearThumbnailCache(for: entry.id)
         if entry.direction == .incoming {
             viewModel.incomingEntries.removeAll { $0.id == entry.id }
         } else {
@@ -3672,12 +4284,16 @@ private final class PhoneShareWindowController: NSObject, NSWindowDelegate {
             outgoingTimestamps.removeValue(forKey: rawID)
             server?.removeOutgoingItem(rawID)
         }
+        viewModel.showNotice(L("已移除该消息"))
     }
 
     private func clearAllEntries() {
         viewModel.incomingEntries.removeAll()
+        viewModel.clearThumbnailCache()
         outgoingTimestamps.removeAll()
         server?.clearOutgoingItems()
+        viewModel.showSecurityPopover = false
+        viewModel.showNotice(L("已清空对话记录"))
     }
 
     private func openDownloadsFolder() {
@@ -3697,14 +4313,39 @@ private final class PhoneShareWindowController: NSObject, NSWindowDelegate {
         }
     }
 
+    private func startPINCountdown(nextRotation: Date) {
+        pinCountdownTask?.cancel()
+        viewModel.pinSecondsRemaining = max(1, Int(ceil(nextRotation.timeIntervalSinceNow)))
+        pinCountdownTask = Task { [weak self] in
+            while let self, !Task.isCancelled {
+                let remaining = max(0, Int(ceil(nextRotation.timeIntervalSinceNow)))
+                self.viewModel.pinSecondsRemaining = remaining
+                if remaining <= 0 { break }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+        }
+    }
+
     private func stopServerOnly() {
         autoStopTask?.cancel()
         autoStopTask = nil
+        pinCountdownTask?.cancel()
+        pinCountdownTask = nil
         server?.stop()
         server = nil
         viewModel.pendingApprovals = []
         viewModel.approvedClients = []
         viewModel.pinLocked = false
+        viewModel.accessPIN = ""
+        viewModel.pinSecondsRemaining = Int(PhoneShareHTTPServer.pinRotationInterval)
+    }
+
+    private func copyShortURL() {
+        guard let url = viewModel.shortShareURL else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(url, forType: .string)
+        viewModel.showNotice(L("已复制短地址：%@", url))
     }
 
     private func copyURL() {
@@ -3713,11 +4354,28 @@ private final class PhoneShareWindowController: NSObject, NSWindowDelegate {
         pb.clearContents()
         pb.setString(url, forType: .string)
         viewModel.copiedToast = true
+        viewModel.showNotice(L("已复制局域网互传链接"))
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(2))
             guard let self, !Task.isCancelled else { return }
             self.viewModel.copiedToast = false
         }
+    }
+
+    private func handleEscape() -> Bool {
+        if viewModel.showSecurityPopover {
+            viewModel.showSecurityPopover = false
+            return true
+        }
+        if viewModel.showDevicesPopover {
+            viewModel.showDevicesPopover = false
+            return true
+        }
+        if !viewModel.isQRCollapsed && viewModel.isQRCollapsibleMode {
+            setQRCollapsed(true)
+            return true
+        }
+        return false
     }
 
     private func presentWindow() {
@@ -3731,11 +4389,14 @@ private final class PhoneShareWindowController: NSObject, NSWindowDelegate {
                 onToggleStrictSecurity: { [weak self] enabled in self?.toggleStrictSecurity(enabled) },
                 onToggleQRCollapsed: { [weak self] collapsed in self?.setQRCollapsed(collapsed) },
                 onCopyURL: { [weak self] in self?.copyURL() },
+                onCopyShortURL: { [weak self] in self?.copyShortURL() },
                 onApproveClient: { [weak self] id in self?.server?.approveSession(id) },
                 onRejectClient: { [weak self] id in self?.server?.rejectSession(id) },
-                onRevokeClient: { [weak self] id in self?.server?.revokeSession(id) },
+                onRevokeClient: { [weak self] id in
+                    self?.server?.revokeSession(id)
+                    self?.viewModel.showDevicesPopover = false
+                },
                 onChooseFiles: { [weak self] in self?.chooseFilesToSend() },
-                onSendClipboard: { [weak self] in self?.sendCurrentClipboard() },
                 onSendText: { [weak self] in self?.sendComposeText() },
                 onDropProviders: { [weak self] providers in self?.handleDrop(providers: providers) ?? false },
                 onCopyEntry: { [weak self] entry in self?.copyEntry(entry) },
@@ -3744,22 +4405,27 @@ private final class PhoneShareWindowController: NSObject, NSWindowDelegate {
                 onRemoveEntry: { [weak self] entry in self?.removeEntry(entry) },
                 onClearAll: { [weak self] in self?.clearAllEntries() },
                 onOpenDownloads: { [weak self] in self?.openDownloadsFolder() },
-                onRetry: { [weak self] in self?.restartServerPreservingItems() }
+                onRetry: { [weak self] in self?.restartServerPreservingItems(expandQR: false) }
             )
             let host = NSHostingController(rootView: view)
             host.sizingOptions = []
-            let created = NSWindow(contentViewController: host)
+            let created = PhoneShareWindow(contentViewController: host)
+            created.onEscape = { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.handleEscape() ?? false
+                }
+            }
             created.identifier = Self.windowID
-            created.setFrameAutosaveName("PhoneShareWindow")
+            created.setFrameAutosaveName(PhoneShareLayoutMetrics.frameAutosaveName)
             created.title = L("手机互传")
             created.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
             created.titlebarAppearsTransparent = true
             created.titleVisibility = .hidden
             created.backgroundColor = NSColor(PrismColors.surfaceBase)
-            created.minSize = NSSize(width: 600, height: 440)
-            center = !created.setFrameUsingName("PhoneShareWindow")
+            created.minSize = PhoneShareLayoutMetrics.minSize
+            center = !created.setFrameUsingName(PhoneShareLayoutMetrics.frameAutosaveName)
             if center {
-                created.setContentSize(NSSize(width: 720, height: 520))
+                created.setContentSize(PhoneShareLayoutMetrics.defaultSize)
             }
             created.delegate = self
             window = created
@@ -3777,6 +4443,10 @@ private final class PhoneShareWindowController: NSObject, NSWindowDelegate {
         stopServerOnly()
         pendingOutgoingPayloads.removeAll()
         viewModel.outgoingEntries.removeAll()
+        viewModel.clearThumbnailCache()
+        viewModel.showSecurityPopover = false
+        viewModel.showDevicesPopover = false
+        viewModel.showPairingDetails = false
         outgoingTimestamps.removeAll()
         window?.delegate = nil
         window?.contentViewController = nil
@@ -3792,11 +4462,11 @@ private struct PhoneShareWindowView: View {
     let onToggleStrictSecurity: (Bool) -> Void
     let onToggleQRCollapsed: (Bool) -> Void
     let onCopyURL: () -> Void
+    let onCopyShortURL: () -> Void
     let onApproveClient: (String) -> Void
     let onRejectClient: (String) -> Void
     let onRevokeClient: (String) -> Void
     let onChooseFiles: () -> Void
-    let onSendClipboard: () -> Void
     let onSendText: () -> Void
     let onDropProviders: ([NSItemProvider]) -> Bool
     let onCopyEntry: (PhoneTransferEntry) -> Void
@@ -3807,32 +4477,71 @@ private struct PhoneShareWindowView: View {
     let onOpenDownloads: () -> Void
     let onRetry: () -> Void
 
+    @Namespace private var filterNamespace
+
     var body: some View {
-        let entries = model.combinedEntries
-        HStack(spacing: 0) {
-            leftSidebar
-                .frame(width: 244)
-                .background(PrismColors.surfaceCard)
-
-            Rectangle()
-                .fill(PrismColors.borderSubtle)
-                .frame(width: 0.5)
-
+        ZStack {
             VStack(spacing: 0) {
-                composerArea
+                topBar
+
                 Rectangle()
                     .fill(PrismColors.borderSubtle)
                     .frame(height: 0.5)
-                timelineArea(entries: entries)
+
+                bannersArea
+
+                chatArea
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(PrismColors.surfaceBase)
+
+                Rectangle()
+                    .fill(PrismColors.borderSubtle)
+                    .frame(height: 0.5)
+
+                composerBar
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(PrismColors.surfaceBase)
+
+            if !model.isQRCollapsed && model.isQRCollapsibleMode {
+                pairingModalOverlay
+                    .transition(.opacity)
+            }
+
+            if let notice = model.actionNotice {
+                VStack {
+                    Spacer()
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(PrismColors.statusSafeText)
+                            .frame(width: 6, height: 6)
+                        Text(notice)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(PrismColors.textPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Capsule(style: .continuous).fill(PrismColors.surfaceRaised))
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(PrismColors.borderStrong, lineWidth: 1)
+                            .allowsHitTesting(false)
+                    )
+                    .shadow(color: Color.black.opacity(0.10), radius: 10, y: 4)
+                    .padding(.bottom, 96)
+                }
+                .allowsHitTesting(false)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
+        .animation(.easeOut(duration: 0.16), value: model.isQRCollapsed)
+        .animation(.easeOut(duration: 0.16), value: model.actionNotice)
         .overlay {
             if model.isDropTargeted {
                 RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
                     .strokeBorder(PrismColors.actionPrimary, style: StrokeStyle(lineWidth: 2, dash: [7, 5]))
-                    .padding(8)
+                    .padding(10)
                     .background(PrismColors.actionPrimary.opacity(0.06))
                     .allowsHitTesting(false)
             }
@@ -3842,195 +4551,226 @@ private struct PhoneShareWindowView: View {
         }
     }
 
-    private var leftSidebar: some View {
-        VStack(spacing: 12) {
+    // MARK: - Top Session Bar
+
+    private var topBar: some View {
+        HStack(spacing: 10) {
+            // 避让透明标题栏红绿灯区域
+            Color.clear.frame(width: 66, height: 1)
+
             HStack(spacing: 8) {
-                Image(systemName: "iphone.and.arrow.forward")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(PrismColors.actionPrimary)
-                Text(L("手机互传"))
-                    .font(PrismTypography.sectionTitle)
+                Text(L("跨端互传"))
+                    .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(PrismColors.textPrimary)
-                Spacer(minLength: 0)
+                    .lineLimit(1)
+
+                statusPill
+                    .popover(isPresented: $model.showDevicesPopover, arrowEdge: .bottom) {
+                        connectedDevicesPopover
+                    }
             }
-            .padding(.top, 20)
 
-            qrBox
+            Spacer(minLength: 8)
 
-            if !model.isQRCollapsed || !isQRCollapsibleMode {
-                Text(modeSubtitle)
+            filterSegmented
+
+            Button {
+                model.showSecurityPopover = false
+                model.showDevicesPopover = false
+                if model.isQRCollapsibleMode {
+                    onToggleQRCollapsed(!model.isQRCollapsed)
+                } else {
+                    onRetry()
+                }
+            } label: {
+                Label(
+                    model.isQRCollapsed ? L("连接设备") : L("收起连接"),
+                    systemImage: "qrcode"
+                )
+            }
+            .buttonStyle(.prism(model.isQRCollapsed ? .primary : .secondary, size: .small))
+
+            Button(action: onOpenDownloads) {
+                Image(systemName: "folder")
+                    .font(.system(size: 12, weight: .semibold))
+            }
+            .buttonStyle(.prism(.quiet, size: .small, width: .square))
+            .help(L("打开下载目录"))
+            .accessibilityLabel(L("打开下载目录"))
+
+            Button {
+                model.showDevicesPopover = false
+                model.showSecurityPopover.toggle()
+            } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 12, weight: .semibold))
+            }
+            .buttonStyle(.prism(.quiet, size: .small, width: .square))
+            .help(L("连接与安全设置"))
+            .accessibilityLabel(L("连接与安全设置"))
+            .popover(isPresented: $model.showSecurityPopover, arrowEdge: .bottom) {
+                securityPopover
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 48)
+        .background(PrismColors.surfaceCard)
+    }
+
+    @ViewBuilder
+    private var statusPill: some View {
+        if !model.approvedClients.isEmpty {
+            let label = model.approvedClients.count == 1
+                ? model.approvedClients[0].deviceName
+                : L("%ld 台设备已连", model.approvedClients.count)
+            Button {
+                model.showSecurityPopover = false
+                model.showDevicesPopover.toggle()
+            } label: {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(PrismColors.statusSafeText)
+                        .frame(width: 6, height: 6)
+                    Text(label)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(PrismColors.statusSafeText)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 8)
+                .frame(height: 22)
+                .background(Capsule(style: .continuous).fill(PrismColors.statusSafeFill))
+            }
+            .buttonStyle(.plain)
+            .help(L("查看已连接设备"))
+        } else if !model.pendingApprovals.isEmpty {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(PrismColors.statusCheckText)
+                    .frame(width: 6, height: 6)
+                Text(L("待确认"))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(PrismColors.statusCheckText)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 22)
+            .background(Capsule(style: .continuous).fill(PrismColors.statusCheckFill))
+        } else if case .expired = model.mode {
+            Text(L("已超时"))
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(PrismColors.statusDangerText)
+                .padding(.horizontal, 8)
+                .frame(height: 22)
+                .background(Capsule(style: .continuous).fill(PrismColors.statusDangerFill))
+        } else if case .error = model.mode {
+            Text(L("服务异常"))
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(PrismColors.statusDangerText)
+                .padding(.horizontal, 8)
+                .frame(height: 22)
+                .background(Capsule(style: .continuous).fill(PrismColors.statusDangerFill))
+        } else {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(PrismColors.textTertiary)
+                    .frame(width: 6, height: 6)
+                Text(L("二维码已收起"))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(PrismColors.textSecondary)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 22)
+            .background(Capsule(style: .continuous).fill(PrismColors.fillSecondary))
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            )
+        }
+    }
+
+    private var filterSegmented: some View {
+        HStack(spacing: 2) {
+            ForEach(PhoneTransferFilter.allCases) { option in
+                let selected = model.filter == option
+                Button {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        model.filter = option
+                    }
+                } label: {
+                    Text(option.title)
+                        .font(.system(size: 11, weight: selected ? .semibold : .medium))
+                        .foregroundStyle(selected ? PrismColors.textPrimary : PrismColors.textSecondary)
+                        .padding(.horizontal, 8)
+                        .frame(height: 21)
+                        .background(
+                            Group {
+                                if selected {
+                                    Capsule(style: .continuous)
+                                        .fill(PrismColors.surfaceRaised)
+                                        .overlay(
+                                            Capsule(style: .continuous)
+                                                .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                                        )
+                                        .matchedGeometryEffect(id: "phoneFilterPill", in: filterNamespace)
+                                }
+                            }
+                        )
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(2)
+        .background(Capsule(style: .continuous).fill(PrismColors.fillSecondary))
+        .overlay(Capsule(style: .continuous).strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5))
+    }
+
+    private var connectedDevicesPopover: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(L("已连接设备"))
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(PrismColors.textPrimary)
+
+            if model.approvedClients.isEmpty {
+                Text(L("暂无已连接设备"))
                     .font(.system(size: 11.5))
                     .foregroundStyle(PrismColors.textSecondary)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if model.mode == .offlineQR && !model.isQRCollapsed {
-                Button {
-                    onToggleQRCollapsed(true)
-                } label: {
-                    Label(L("收起二维码"), systemImage: "eye.slash")
-                }
-                .buttonStyle(.prism(.quiet, size: .small))
-            }
-
-            if case .lanReady(_, _, _, let pin, _, let certFormattedFingerprint) = model.mode {
-                HStack(spacing: 5) {
-                    Image(systemName: "lock.shield.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(PrismColors.statusSafeText)
-                    Text(pin.isEmpty ? L("TLS 加密 · 扫码确认连接") : L("TLS 加密 · 安全码 + 核验码"))
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(PrismColors.textSecondary)
-                }
-
-                if !certFormattedFingerprint.isEmpty {
-                    Text(L("证书指纹 %@", certFormattedFingerprint))
-                        .font(PrismTypography.monospaced(10, weight: .regular))
-                        .foregroundStyle(PrismColors.textTertiary)
-                        .lineLimit(1)
-                        .textSelection(.enabled)
-                }
-
-                if !model.isQRCollapsed {
-                    Text(L("首次扫码如提示证书警告，点击「继续访问」即可"))
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(PrismColors.textTertiary)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                if !pin.isEmpty && (!model.isQRCollapsed || model.approvedClients.isEmpty) {
+            } else {
+                ForEach(model.approvedClients) { client in
                     HStack(spacing: 8) {
-                        Text(L("安全码"))
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(PrismColors.textSecondary)
-                        Spacer(minLength: 0)
-                        Text(formattedPIN(pin))
-                            .font(PrismTypography.monospaced(16, weight: .bold))
-                            .foregroundStyle(PrismColors.textPrimary)
-                            .textSelection(.enabled)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(PrismColors.surfaceBase, in: RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
-                            .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
-                            .allowsHitTesting(false)
-                    )
-                }
-
-                if model.pinLocked {
-                    VStack(spacing: 6) {
-                        Text(L("安全码输错过多，已锁定"))
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(PrismColors.statusDangerText)
-                        Button(L("重新生成"), action: onRetry)
-                            .buttonStyle(.prism(.secondary, size: .small))
-                    }
-                }
-
-                if !model.isQRCollapsed {
-                    if model.addresses.count > 1 {
-                        Picker("", selection: $model.selectedAddressID) {
-                            ForEach(model.addresses) { addr in
-                                Text("\(addr.interface) (\(addr.ip))").tag(addr.id)
-                            }
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.menu)
-                        .controlSize(.small)
-                        .onChange(of: model.selectedAddressID) {
-                            onAddressChanged()
-                        }
-                    }
-
-                    HStack(spacing: 6) {
-                        Button(model.copiedToast ? L("已复制链接") : L("复制链接"), action: onCopyURL)
-                            .buttonStyle(.prism(.secondary, size: .small))
-                            .frame(maxWidth: .infinity)
-                        Button {
-                            onToggleQRCollapsed(true)
-                        } label: {
-                            Label(L("收起二维码"), systemImage: "eye.slash")
-                        }
-                        .buttonStyle(.prism(.quiet, size: .small))
-                    }
-                }
-            } else if case .expired = model.mode {
-                Button(L("重新开启"), action: onRetry)
-                    .buttonStyle(.prism(.primary, size: .small))
-                    .frame(maxWidth: .infinity)
-            }
-
-            if !model.pendingApprovals.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(L("待确认设备"))
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(PrismColors.statusCheckText)
-                    ForEach(model.pendingApprovals) { req in
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("\(req.deviceName) · \(req.peerIP)")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(PrismColors.textPrimary)
-                                .lineLimit(1)
-                            HStack(spacing: 6) {
-                                Text(L("核验码"))
-                                    .font(.system(size: 10.5, weight: .medium))
-                                    .foregroundStyle(PrismColors.textSecondary)
-                                Spacer(minLength: 0)
-                                Text(PhoneShareCrypto.formatPairingCode(req.pairingCode))
-                                    .font(PrismTypography.monospaced(15, weight: .bold))
-                                    .foregroundStyle(PrismColors.actionPrimary)
-                                    .textSelection(.enabled)
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(PrismColors.surfaceBase, in: RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous))
-                            HStack(spacing: 6) {
-                                Button(L("拒绝")) { onRejectClient(req.id) }
-                                    .buttonStyle(.prism(.secondary, size: .small))
-                                Button(L("允许")) { onApproveClient(req.id) }
-                                    .buttonStyle(.prism(.primary, size: .small))
-                            }
-                        }
-                        .padding(8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(PrismColors.statusCheckFill, in: RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous))
-                    }
-                }
-            }
-
-            if !model.approvedClients.isEmpty {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(L("已连接设备"))
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(PrismColors.textSecondary)
-                    ForEach(model.approvedClients) { client in
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(PrismColors.statusSafeText)
-                                .frame(width: 6, height: 6)
+                        Circle()
+                            .fill(PrismColors.statusSafeText)
+                            .frame(width: 6, height: 6)
+                        VStack(alignment: .leading, spacing: 1) {
                             Text(client.deviceName)
-                                .font(.system(size: 11.5))
+                                .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(PrismColors.textPrimary)
                                 .lineLimit(1)
-                            Spacer(minLength: 0)
-                            Button(L("断开")) { onRevokeClient(client.id) }
-                                .buttonStyle(.prism(.quiet, size: .small))
+                            Text(client.peerIP)
+                                .font(PrismTypography.monospaced(10.5, weight: .regular))
+                                .foregroundStyle(PrismColors.textTertiary)
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(PrismColors.surfaceBase, in: RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous))
+                        Spacer(minLength: 8)
+                        Button(L("断开")) { onRevokeClient(client.id) }
+                            .buttonStyle(.prism(.secondary, size: .small))
                     }
+                    .padding(8)
+                    .background(PrismColors.fillSecondary, in: RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous))
                 }
             }
+        }
+        .padding(14)
+        .frame(width: 248)
+    }
 
-            Spacer(minLength: 4)
+    private var securityPopover: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(L("连接与安全"))
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(PrismColors.textPrimary)
 
             Toggle(
-                L("同时需要 6 位安全码"),
+                L("扫码时也需输入 6 位安全码"),
                 isOn: Binding(
                     get: { model.strictSecurity },
                     set: { onToggleStrictSecurity($0) }
@@ -4038,292 +4778,743 @@ private struct PhoneShareWindowView: View {
             )
             .toggleStyle(.checkbox)
             .font(.system(size: 11.5))
-            .foregroundStyle(PrismColors.textSecondary)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .foregroundStyle(PrismColors.textPrimary)
+
+            if model.addresses.count > 1 {
+                HStack {
+                    Text(L("网卡接口"))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(PrismColors.textSecondary)
+                    Spacer()
+                    Picker("", selection: $model.selectedAddressID) {
+                        ForEach(model.addresses) { addr in
+                            Text("\(addr.interface) (\(addr.ip))").tag(addr.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .controlSize(.small)
+                    .onChange(of: model.selectedAddressID) {
+                        onAddressChanged()
+                    }
+                }
+            }
+
+            if case .lanReady(_, _, _, _, _, let certFormattedFingerprint) = model.mode {
+                Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+                VStack(alignment: .leading, spacing: 4) {
+                    if let shortURL = model.shortShareURL {
+                        HStack {
+                            Text(L("浏览器地址"))
+                                .font(.system(size: 11))
+                                .foregroundStyle(PrismColors.textSecondary)
+                            Spacer()
+                            Text(shortURL)
+                                .font(PrismTypography.monospaced(10.5, weight: .regular))
+                                .foregroundStyle(PrismColors.textPrimary)
+                                .lineLimit(1)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    if !certFormattedFingerprint.isEmpty {
+                        HStack {
+                            Text(L("TLS 证书指纹"))
+                                .font(.system(size: 11))
+                                .foregroundStyle(PrismColors.textSecondary)
+                            Spacer()
+                            Text(certFormattedFingerprint)
+                                .font(PrismTypography.monospaced(10.5, weight: .regular))
+                                .foregroundStyle(PrismColors.textPrimary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    Button(model.copiedToast ? L("已复制链接") : L("复制链接"), action: onCopyURL)
+                        .buttonStyle(.prism(.secondary, size: .small, width: .fill))
+                    if !model.combinedEntries.isEmpty {
+                        Button(L("清空"), action: onClearAll)
+                            .buttonStyle(.prism(.quiet, size: .small))
+                    }
+                }
+            } else if !model.combinedEntries.isEmpty {
+                Button(L("清空"), action: onClearAll)
+                    .buttonStyle(.prism(.quiet, size: .small))
+            }
         }
-        .padding(.horizontal, 16)
-        .padding(.bottom, 16)
+        .padding(14)
+        .frame(width: 280)
     }
 
-    private var composerArea: some View {
-        VStack(alignment: .leading, spacing: 10) {
+    // MARK: - Conditional Banners
+
+    @ViewBuilder
+    private var bannersArea: some View {
+        VStack(spacing: 8) {
+            ForEach(model.pendingApprovals) { req in
+                HStack(spacing: 10) {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(PrismColors.statusCheckText)
+                        .frame(width: 28, height: 28)
+                        .background(PrismColors.surfaceCard, in: RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L("%@ 请求连接 · %@", req.deviceName, req.peerIP))
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(PrismColors.textPrimary)
+                            .lineLimit(1)
+                        HStack(spacing: 6) {
+                            Text(L("请核对核验码："))
+                                .font(.system(size: 11))
+                                .foregroundStyle(PrismColors.textSecondary)
+                            Text(PhoneShareCrypto.formatPairingCode(req.pairingCode))
+                                .font(PrismTypography.monospaced(12.5, weight: .bold))
+                                .foregroundStyle(PrismColors.textPrimary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(PrismColors.surfaceCard, in: RoundedRectangle(cornerRadius: PrismRadius.xs, style: .continuous))
+                                .textSelection(.enabled)
+                        }
+                    }
+
+                    Spacer(minLength: 8)
+
+                    Button(L("拒绝")) { onRejectClient(req.id) }
+                        .buttonStyle(.prism(.secondary, size: .small))
+                    Button(L("允许连接")) { onApproveClient(req.id) }
+                        .buttonStyle(.prism(.primary, size: .small))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(PrismColors.statusCheckFill, in: RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
+                        .strokeBorder(PrismColors.statusCheckText.opacity(0.28), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                )
+            }
+
+            if model.pinLocked {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(PrismColors.statusDangerText)
+                    Text(L("安全码输错过多，已锁定"))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(PrismColors.statusDangerText)
+                    Spacer()
+                    Button(L("重新生成"), action: onRetry)
+                        .buttonStyle(.prism(.primary, size: .small))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(PrismColors.statusDangerFill, in: RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous))
+            }
+
+            if case .expired = model.mode {
+                HStack(spacing: 8) {
+                    Image(systemName: "clock.badge.exclamationmark")
+                        .font(.system(size: 13))
+                        .foregroundStyle(PrismColors.statusDangerText)
+                    Text(L("长时间未操作，局域网配对通道已停用"))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(PrismColors.statusDangerText)
+                    Spacer()
+                    Button(L("重新开启"), action: onRetry)
+                        .buttonStyle(.prism(.primary, size: .small))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(PrismColors.statusDangerFill, in: RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous))
+            } else if case .error(let msg) = model.mode {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.system(size: 13))
+                        .foregroundStyle(PrismColors.statusDangerText)
+                    Text(msg)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(PrismColors.statusDangerText)
+                        .lineLimit(2)
+                    Spacer()
+                    Button(L("重试"), action: onRetry)
+                        .buttonStyle(.prism(.primary, size: .small))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(PrismColors.statusDangerFill, in: RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous))
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, hasAnyBanner ? 10 : 0)
+    }
+
+    private var hasAnyBanner: Bool {
+        if !model.pendingApprovals.isEmpty || model.pinLocked { return true }
+        switch model.mode {
+        case .expired, .error: return true
+        default: return false
+        }
+    }
+
+    // MARK: - Chat Conversation Flow
+
+    @ViewBuilder
+    private var chatArea: some View {
+        let entries = model.chronologicalEntries
+        if entries.isEmpty {
+            VStack(spacing: 12) {
+                Image(systemName: "laptopcomputer.and.iphone")
+                    .font(.system(size: 26, weight: .light))
+                    .foregroundStyle(PrismColors.textTertiary)
+                    .frame(width: 52, height: 52)
+                    .background(PrismColors.fillSecondary, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+                Text(L("支持手机扫码，或电脑浏览器输入地址互传"))
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(PrismColors.textPrimary)
+
+                Text(L("直接拖入文件/文件夹，或在下方输入、粘贴文字发送。连接面板默认收起以防屏幕信息泄露。"))
+                    .font(.system(size: 12))
+                    .foregroundStyle(PrismColors.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 380)
+
+                if model.isQRCollapsibleMode && model.approvedClients.isEmpty {
+                    Button {
+                        onToggleQRCollapsed(false)
+                    } label: {
+                        Label(L("连接设备（手机 / 电脑）"), systemImage: "qrcode")
+                    }
+                    .buttonStyle(.prism(.secondary, size: .small))
+                    .padding(.top, 2)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(24)
+        } else {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 12) {
+                        ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                            let prev = index > 0 ? entries[index - 1] : nil
+                            if prev == nil || entry.timestamp.timeIntervalSince(prev!.timestamp) >= 300 {
+                                Text(model.formattedTime(entry.timestamp))
+                                    .font(.system(size: 10.5))
+                                    .monospacedDigit()
+                                    .foregroundStyle(PrismColors.textTertiary)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule(style: .continuous).fill(PrismColors.fillSecondary))
+                                    .padding(.top, index == 0 ? 2 : 6)
+                            }
+                            chatBubbleRow(entry)
+                        }
+                        Color.clear
+                            .frame(height: 1)
+                            .id("chatBottomAnchor")
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 14)
+                }
+                .onAppear {
+                    proxy.scrollTo("chatBottomAnchor", anchor: .bottom)
+                }
+                .onChange(of: entries.count) { _, _ in
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        proxy.scrollTo("chatBottomAnchor", anchor: .bottom)
+                    }
+                }
+            }
+        }
+    }
+
+    private func chatBubbleRow(_ entry: PhoneTransferEntry) -> some View {
+        let isIncoming = entry.direction == .incoming
+        return HoverReader { hovering in
+            HStack(alignment: .bottom, spacing: 8) {
+                if !isIncoming {
+                    Spacer(minLength: 40)
+                    bubbleHoverActions(entry, visible: hovering)
+                } else {
+                    Image(systemName: "iphone")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(PrismColors.textSecondary)
+                        .frame(width: 26, height: 26)
+                        .background(Circle().fill(PrismColors.surfaceCard))
+                        .overlay(Circle().strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5))
+                        .padding(.bottom, 2)
+                }
+
+                VStack(alignment: isIncoming ? .leading : .trailing, spacing: 4) {
+                    Text(isIncoming
+                        ? L("对端 · %@", model.formattedTime(entry.timestamp))
+                        : L("已发送 · %@", model.formattedTime(entry.timestamp)))
+                        .font(.system(size: 10.5))
+                        .monospacedDigit()
+                        .foregroundStyle(PrismColors.textTertiary)
+
+                    bubbleContent(entry, isIncoming: isIncoming)
+                }
+                .frame(maxWidth: 420, alignment: isIncoming ? .leading : .trailing)
+
+                if isIncoming {
+                    bubbleHoverActions(entry, visible: hovering)
+                    Spacer(minLength: 40)
+                }
+            }
+        }
+    }
+
+    private func bubbleHoverActions(_ entry: PhoneTransferEntry, visible: Bool) -> some View {
+        HStack(spacing: 2) {
+            if entry.text != nil {
+                Button { onCopyEntry(entry) } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 11))
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.prism(.quiet, size: .small, width: .square))
+                .help(L("复制"))
+            }
+            Button { onRemoveEntry(entry) } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 11))
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.prism(.quiet, size: .small, width: .square))
+            .help(L("移除"))
+        }
+        .opacity(visible ? 1 : 0)
+        .allowsHitTesting(visible)
+        .padding(.bottom, 2)
+    }
+
+    @ViewBuilder
+    private func bubbleContent(_ entry: PhoneTransferEntry, isIncoming: Bool) -> some View {
+        let shape = UnevenRoundedRectangle(
+            topLeadingRadius: 14,
+            bottomLeadingRadius: isIncoming ? 4 : 14,
+            bottomTrailingRadius: isIncoming ? 14 : 4,
+            topTrailingRadius: 14,
+            style: .continuous
+        )
+
+        if entry.isText {
+            Text(entry.text ?? entry.title)
+                .font(.system(size: 13))
+                .lineSpacing(3)
+                .foregroundStyle(isIncoming ? PrismColors.textPrimary : PrismColors.onActionPrimary)
+                .textSelection(.enabled)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 9)
+                .background(shape.fill(isIncoming ? PrismColors.surfaceCard : PrismColors.actionPrimary))
+                .overlay(
+                    shape.strokeBorder(
+                        isIncoming ? PrismColors.borderSubtle : Color.clear,
+                        lineWidth: 0.5
+                    )
+                    .allowsHitTesting(false)
+                )
+        } else if entry.isImage, let thumb = model.thumbnail(for: entry) {
+            VStack(alignment: .leading, spacing: 8) {
+                Image(nsImage: thumb)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: 240, maxHeight: 160)
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(entry.title)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(PrismColors.textPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text(entry.sizeLabel)
+                            .font(.system(size: 10.5))
+                            .monospacedDigit()
+                            .foregroundStyle(PrismColors.textSecondary)
+                    }
+                    Spacer(minLength: 4)
+                    if isIncoming && entry.fileURL != nil {
+                        Button(L("打开")) { onOpenEntry(entry) }
+                            .buttonStyle(.prism(.soft, size: .small))
+                        Button { onRevealEntry(entry) } label: {
+                            Image(systemName: "folder")
+                                .font(.system(size: 11))
+                        }
+                        .buttonStyle(.prism(.quiet, size: .small, width: .square))
+                        .help(L("在访达中显示"))
+                    }
+                }
+            }
+            .padding(8)
+            .background(shape.fill(PrismColors.surfaceCard))
+            .overlay(
+                shape.strokeBorder(isIncoming ? PrismColors.borderSubtle : PrismColors.borderStrong, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            )
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    Image(systemName: entry.isImage ? "photo" : "doc.fill")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(isIncoming ? PrismColors.statusSafeText : PrismColors.textPrimary)
+                        .frame(width: 34, height: 34)
+                        .background(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(isIncoming ? PrismColors.statusSafeFill : PrismColors.fillSecondary)
+                        )
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(entry.title)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(PrismColors.textPrimary)
+                            .lineLimit(2)
+                            .truncationMode(.middle)
+                        Text(entry.sizeLabel)
+                            .font(.system(size: 11))
+                            .monospacedDigit()
+                            .foregroundStyle(PrismColors.textSecondary)
+                    }
+                }
+
+                if isIncoming && entry.fileURL != nil {
+                    Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+                    HStack(spacing: 6) {
+                        Button(L("打开")) { onOpenEntry(entry) }
+                            .buttonStyle(.prism(.soft, size: .small))
+                        Button(L("访达")) { onRevealEntry(entry) }
+                            .buttonStyle(.prism(.soft, size: .small))
+                        Button(L("复制")) { onCopyEntry(entry) }
+                            .buttonStyle(.prism(.quiet, size: .small))
+                    }
+                }
+            }
+            .padding(11)
+            .frame(minWidth: 230, maxWidth: 300, alignment: .leading)
+            .background(shape.fill(PrismColors.surfaceCard))
+            .overlay(
+                shape.strokeBorder(isIncoming ? PrismColors.borderSubtle : PrismColors.borderStrong, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            )
+        }
+    }
+
+    // MARK: - Structured Two-Row Chat Composer (No Clipboard Button)
+
+    private var composerBar: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            TextField(
+                L("输入或粘贴文字、链接，回车发送…"),
+                text: $model.composeText,
+                axis: .vertical
+            )
+            .textFieldStyle(.plain)
+            .font(.system(size: 13))
+            .lineLimit(1...4)
+            .onSubmit { onSendText() }
+
+            Rectangle()
+                .fill(PrismColors.borderSubtle)
+                .frame(height: 0.5)
+
             HStack(spacing: 8) {
                 Button(action: onChooseFiles) {
-                    Label(L("发送文件/文件夹"), systemImage: "plus.circle.fill")
-                }
-                .buttonStyle(.prism(.primary, size: .small))
-
-                Button(action: onSendClipboard) {
-                    Label(L("发剪贴板"), systemImage: "doc.on.clipboard")
+                    Label(L("添加文件"), systemImage: "plus")
                 }
                 .buttonStyle(.prism(.secondary, size: .small))
 
                 if model.isZipping {
                     HStack(spacing: 5) {
-                        ProgressView()
-                            .controlSize(.small)
+                        ProgressView().controlSize(.small)
                         Text(L("正在打包文件夹…"))
                             .font(.system(size: 11.5))
                             .foregroundStyle(PrismColors.textSecondary)
                     }
-                }
-
-                Spacer(minLength: 0)
-
-                Button(action: onOpenDownloads) {
-                    Label(L("下载目录"), systemImage: "folder")
-                }
-                .buttonStyle(.prism(.quiet, size: .small))
-            }
-
-            HStack(spacing: 8) {
-                TextField(L("输入文字或链接，回车发送到手机…"), text: $model.composeText)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 12.5))
-                    .onSubmit { onSendText() }
-
-                Button(L("发送"), action: onSendText)
-                    .buttonStyle(.prism(.secondary, size: .small))
-                    .disabled(model.composeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 26)
-        .padding(.bottom, 12)
-    }
-
-    private func timelineArea(entries: [PhoneTransferEntry]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(entries.isEmpty ? L("传输记录") : L("传输记录（%ld）", entries.count))
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(PrismColors.textSecondary)
-                Spacer(minLength: 0)
-                if !entries.isEmpty {
-                    Button(L("清空"), action: onClearAll)
-                        .buttonStyle(.prism(.quiet, size: .small))
-                }
-            }
-
-            if entries.isEmpty {
-                VStack(spacing: 10) {
-                    Image(systemName: "arrow.left.arrow.right.circle")
-                        .font(.system(size: 32, weight: .light))
+                } else {
+                    Text(L("支持拖入文件 · 回车发送"))
+                        .font(.system(size: 11))
                         .foregroundStyle(PrismColors.textTertiary)
-                    Text(L("拖入文件、文件夹或发送剪贴板即可传给手机"))
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(PrismColors.textSecondary)
-                    Text(L("手机扫码后发来的文字、照片和文件也会实时出现在这里"))
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(PrismColors.textTertiary)
-                        .multilineTextAlignment(.center)
+                        .lineLimit(1)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 8) {
-                        ForEach(entries) { entry in
-                            entryRow(entry)
-                        }
-                    }
-                    .padding(.vertical, 2)
+
+                Spacer(minLength: 8)
+
+                Button(action: onSendText) {
+                    Label(L("发送"), systemImage: "arrow.up")
                 }
+                .buttonStyle(.prism(.primary, size: .small))
+                .disabled(model.composeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }
-
-    private func entryRow(_ entry: PhoneTransferEntry) -> some View {
-        let iconName: String = {
-            if entry.isText { return "text.alignleft" }
-            if entry.isImage { return "photo" }
-            return "doc.fill"
-        }()
-        let tint: Color = entry.direction == .incoming ? PrismColors.statusSafeText : PrismColors.actionPrimary
-
-        return HStack(spacing: 10) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(tint.opacity(0.12))
-                    .frame(width: 30, height: 30)
-                Image(systemName: iconName)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(tint)
-            }
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(entry.title)
-                    .font(PrismTypography.callout.weight(.medium))
-                    .foregroundStyle(PrismColors.textPrimary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Text(entry.subtitle)
-                    .font(.system(size: 11))
-                    .foregroundStyle(PrismColors.textSecondary)
-                    .lineLimit(1)
-            }
-
-            Spacer(minLength: 8)
-
-            HStack(spacing: 4) {
-                if entry.direction == .incoming {
-                    Button(L("复制")) { onCopyEntry(entry) }
-                        .buttonStyle(.prism(.secondary, size: .small))
-                    if entry.fileURL != nil {
-                        Button(L("打开")) { onOpenEntry(entry) }
-                            .buttonStyle(.prism(.secondary, size: .small))
-                        Button(L("访达")) { onRevealEntry(entry) }
-                            .buttonStyle(.prism(.secondary, size: .small))
-                    }
-                } else if entry.text != nil {
-                    Button(L("复制")) { onCopyEntry(entry) }
-                        .buttonStyle(.prism(.quiet, size: .small))
-                }
-                Button {
-                    onRemoveEntry(entry)
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .semibold))
-                        .frame(width: 22, height: 22)
-                }
-                .buttonStyle(.prism(.quiet, size: .small))
-                .accessibilityLabel(L("移除"))
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 12)
+        .padding(.top, 10)
+        .padding(.bottom, 9)
         .background(
-            PrismColors.surfaceCard,
-            in: RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+            RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
+                .fill(PrismColors.surfaceCard)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
-                .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+            RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
+                .strokeBorder(PrismColors.borderSubtle, lineWidth: 1)
                 .allowsHitTesting(false)
         )
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(PrismColors.surfaceBase)
     }
 
-    private func formattedPIN(_ pin: String) -> String {
-        guard pin.count == 6 else { return pin }
-        return "\(pin.prefix(3)) \(pin.suffix(3))"
-    }
+    // MARK: - Dual-Channel Pairing Modal (QR + Short URL + 30s Rotating PIN)
 
-    private var modeSubtitle: String {
-        switch model.mode {
-        case .offlineQR:
-            return L("离线文字二维码（无局域网）")
-        case .startingLAN:
-            return L("正在启动局域网互传服务…")
-        case .lanReady(_, _, _, let pin, _, _):
-            return pin.isEmpty
-                ? L("手机扫码后比对核验码并在本机确认")
-                : L("扫码后输入安全码，比对核验码并在本机确认")
-        case .expired:
-            return L("长时间未操作已自动关闭")
-        case .error:
-            return L("无法启动互传服务")
-        }
-    }
-
-    private var isQRCollapsibleMode: Bool {
-        switch model.mode {
-        case .offlineQR, .lanReady: return true
-        case .startingLAN, .expired, .error: return false
-        }
-    }
-
-    @ViewBuilder
-    private var qrBox: some View {
-        switch model.mode {
-        case .offlineQR, .lanReady:
-            if model.isQRCollapsed {
-                VStack(spacing: 10) {
-                    ZStack {
-                        Circle()
-                            .fill(PrismColors.statusSafeText.opacity(0.14))
-                            .frame(width: 44, height: 44)
-                        Image(systemName: "lock.shield.fill")
-                            .font(.system(size: 20, weight: .semibold))
-                            .foregroundStyle(PrismColors.statusSafeText)
-                    }
-                    VStack(spacing: 3) {
-                        Text(!model.approvedClients.isEmpty ? L("设备已连接，二维码已收起") : L("已扫码，二维码已收起"))
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(PrismColors.textPrimary)
-                            .multilineTextAlignment(.center)
-                        Text(L("避免屏幕二维码被他人误扫泄露"))
-                            .font(.system(size: 11))
-                            .foregroundStyle(PrismColors.textSecondary)
-                            .multilineTextAlignment(.center)
-                    }
-                    Button {
-                        onToggleQRCollapsed(false)
-                    } label: {
-                        Label(L("显示二维码"), systemImage: "qrcode")
-                    }
-                    .buttonStyle(.prism(.secondary, size: .small))
+    private var pairingModalOverlay: some View {
+        ZStack {
+            PrismColors.scrim
+                .ignoresSafeArea()
+                .onTapGesture {
+                    onToggleQRCollapsed(true)
                 }
-                .padding(14)
-                .frame(width: 196)
-                .frame(minHeight: 164)
-                .background(PrismColors.surfaceBase, in: RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
-                        .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
-                        .allowsHitTesting(false)
-                )
-            } else if let qr = model.qrImage {
-                Image(nsImage: qr)
-                    .interpolation(.none)
-                    .resizable()
-                    .frame(width: 176, height: 176)
-                    .padding(10)
-                    .background(Color.white, in: RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Label(L("连接手机或电脑"), systemImage: "laptopcomputer.and.iphone")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(PrismColors.textPrimary)
+                    Spacer()
+                    Button {
+                        onToggleQRCollapsed(true)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .buttonStyle(.prism(.quiet, size: .small, width: .square))
+                    .accessibilityLabel(L("收起连接"))
+                }
+
+                if case .offlineQR = model.mode {
+                    VStack(spacing: 10) {
+                        if let qr = model.qrImage {
+                            Image(nsImage: qr)
+                                .interpolation(.none)
+                                .resizable()
+                                .frame(width: 176, height: 176)
+                                .padding(10)
+                                .background(Color.white, in: RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
+                                        .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                                )
+                        }
+                        Text(L("离线文字二维码（无局域网）"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(PrismColors.textSecondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                } else {
+                    // Section 1: Mobile / Tablet QR
+                    HStack(spacing: 14) {
+                        if let qr = model.qrImage {
+                            Image(nsImage: qr)
+                                .interpolation(.none)
+                                .resizable()
+                                .frame(width: 96, height: 96)
+                                .padding(6)
+                                .background(Color.white, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                                )
+                        } else {
+                            ProgressView()
+                                .frame(width: 108, height: 108)
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(L("手机 / 平板扫码"))
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(PrismColors.textPrimary)
+                            Text(L("使用相机扫码即可直连，无需手动输入网址。扫码成功后自动收起。"))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(PrismColors.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(12)
+                    .background(PrismColors.surfaceBase, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
                             .allowsHitTesting(false)
                     )
-            } else {
-                ProgressView()
-                    .frame(width: 196, height: 196)
+
+                    // Divider
+                    HStack(spacing: 8) {
+                        Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+                        Text(L("或 电脑浏览器访问（无摄像头适用）"))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(PrismColors.textTertiary)
+                            .fixedSize()
+                        Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+                    }
+
+                    // Section 2: Short URL + 30s Rotating 6-Digit PIN
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(L("浏览器输入局域网地址"))
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(PrismColors.textTertiary)
+                                Text(model.shortShareURL ?? "—")
+                                    .font(PrismTypography.monospaced(13.5, weight: .semibold))
+                                    .foregroundStyle(PrismColors.textPrimary)
+                                    .lineLimit(1)
+                                    .textSelection(.enabled)
+                            }
+                            Spacer(minLength: 4)
+                            Button(action: onCopyShortURL) {
+                                Label(L("复制地址"), systemImage: "doc.on.doc")
+                            }
+                            .buttonStyle(.prism(.secondary, size: .small))
+                        }
+
+                        Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(L("6 位动态安全码（30 秒自动轮换）"))
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(PrismColors.textTertiary)
+                                Text(formattedPIN(model.accessPIN))
+                                    .font(PrismTypography.monospaced(21, weight: .bold))
+                                    .foregroundStyle(PrismColors.textPrimary)
+                                    .textSelection(.enabled)
+                            }
+
+                            Spacer()
+
+                            let urgent = model.pinSecondsRemaining <= 5
+                            let progress = max(0, min(1, CGFloat(model.pinSecondsRemaining) / CGFloat(PhoneShareHTTPServer.pinRotationInterval)))
+                            HStack(spacing: 6) {
+                                ZStack {
+                                    Circle()
+                                        .stroke(PrismColors.borderStrong.opacity(0.6), lineWidth: 2.2)
+                                    Circle()
+                                        .trim(from: 0, to: progress)
+                                        .stroke(
+                                            urgent ? PrismColors.statusCheckText : PrismColors.actionPrimary,
+                                            style: StrokeStyle(lineWidth: 2.2, lineCap: .round)
+                                        )
+                                        .rotationEffect(.degrees(-90))
+                                        .animation(.linear(duration: 0.45), value: model.pinSecondsRemaining)
+                                }
+                                .frame(width: 22, height: 22)
+
+                                Text("\(model.pinSecondsRemaining)s")
+                                    .font(PrismTypography.monospaced(11.5, weight: .semibold))
+                                    .foregroundStyle(urgent ? PrismColors.statusCheckText : PrismColors.textSecondary)
+                                    .frame(width: 28, alignment: .trailing)
+                            }
+                        }
+
+                        Text(L("已连接的设备不受安全码轮换影响；仅新设备接入时需要当前安全码。"))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(PrismColors.textTertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(12)
+                    .background(PrismColors.surfaceBase, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                    )
+
+                    HStack(spacing: 8) {
+                        Button(model.copiedToast ? L("已复制链接") : L("复制免输完整链接"), action: onCopyURL)
+                            .buttonStyle(.prism(.secondary, size: .small, width: .fill))
+                        Button(L("收起")) {
+                            onToggleQRCollapsed(true)
+                        }
+                        .buttonStyle(.prism(.primary, size: .small))
+                    }
+
+                    // Collapsible Details
+                    if case .lanReady(_, _, _, _, _, let certFormattedFingerprint) = model.mode {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+                            Button {
+                                withAnimation(.easeOut(duration: 0.14)) {
+                                    model.showPairingDetails.toggle()
+                                }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "lock.fill")
+                                        .font(.system(size: 10))
+                                    Text(L("TLS 加密 · 指纹 %@", certFormattedFingerprint))
+                                        .font(PrismTypography.monospaced(10.5, weight: .regular))
+                                    Spacer()
+                                    Text(model.showPairingDetails ? L("收起") : L("网卡与说明"))
+                                        .font(.system(size: 11))
+                                }
+                                .foregroundStyle(PrismColors.textTertiary)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            if model.showPairingDetails {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    if model.addresses.count > 1 {
+                                        HStack {
+                                            Text(L("网卡接口"))
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(PrismColors.textSecondary)
+                                            Spacer()
+                                            Picker("", selection: $model.selectedAddressID) {
+                                                ForEach(model.addresses) { addr in
+                                                    Text("\(addr.interface) (\(addr.ip))").tag(addr.id)
+                                                }
+                                            }
+                                            .labelsHidden()
+                                            .pickerStyle(.menu)
+                                            .controlSize(.small)
+                                            .onChange(of: model.selectedAddressID) {
+                                                onAddressChanged()
+                                            }
+                                        }
+                                    }
+                                    Text(L("首次在手机或电脑浏览器打开如提示证书风险，点击「高级 → 继续访问」即可建立 TLS 双向认证通道。"))
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(PrismColors.textSecondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .padding(10)
+                                .background(PrismColors.fillSecondary, in: RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous))
+                            }
+                        }
+                    }
+                }
             }
-        case .startingLAN:
-            VStack(spacing: 10) {
-                ProgressView()
-                Text(L("正在准备二维码…"))
-                    .font(PrismTypography.callout)
-                    .foregroundStyle(PrismColors.textSecondary)
-            }
-            .frame(width: 196, height: 196)
-            .background(PrismColors.surfaceBase, in: RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous))
-        case .expired:
-            VStack(spacing: 8) {
-                Image(systemName: "clock.badge.exclamationmark")
-                    .font(.system(size: 28, weight: .light))
-                    .foregroundStyle(PrismColors.textTertiary)
-                Text(L("连接已超时停用"))
-                    .font(PrismTypography.callout)
-                    .foregroundStyle(PrismColors.textSecondary)
-                    .multilineTextAlignment(.center)
-            }
-            .padding(12)
-            .frame(width: 196, height: 196)
-            .background(PrismColors.surfaceBase, in: RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous))
-        case .error(let msg):
-            VStack(spacing: 8) {
-                Image(systemName: "exclamationmark.triangle")
-                    .font(.system(size: 26, weight: .light))
-                    .foregroundStyle(PrismColors.statusCheckText)
-                Text(msg)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(PrismColors.textSecondary)
-                    .multilineTextAlignment(.center)
-            }
-            .padding(12)
-            .frame(width: 196, height: 196)
-            .background(PrismColors.surfaceBase, in: RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous))
+            .padding(18)
+            .frame(width: 392)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(PrismColors.surfaceRaised)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(PrismColors.borderStrong, lineWidth: 1)
+                    .allowsHitTesting(false)
+            )
+            .shadow(color: Color.black.opacity(0.24), radius: 28, y: 12)
         }
+    }
+
+    private func formattedPIN(_ pin: String) -> String {
+        guard pin.count == 6 else { return pin.isEmpty ? "--- ---" : pin }
+        return "\(pin.prefix(3)) \(pin.suffix(3))"
     }
 }

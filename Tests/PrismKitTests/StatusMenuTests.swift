@@ -72,6 +72,7 @@ struct StatusMenuTests {
             L("下载中心"),
             L("手机互传"),
             L("压缩与解压"),
+            L("本地模型"),
             L("快捷控制"),
             L("防休眠"),
             L("演示模式"),
@@ -165,6 +166,7 @@ struct StatusMenuTests {
         config.translation.enabled = false
         config.downloads.enabled = false
         config.archive.enabled = false
+        config.localModels.enabled = false
         config.enhancements.presentationModeEnabled = false
         config.performance.enabled = false
 

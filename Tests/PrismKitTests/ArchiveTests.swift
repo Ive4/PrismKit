@@ -624,4 +624,72 @@ struct ArchiveTests {
         #expect(!fm.fileExists(atPath: handle.primaryMountPoint.path))
         #expect(!fm.fileExists(atPath: expectedBase))
     }
+
+    @MainActor
+    @Test func folderTreeItemsComputesDepthSortsHierarchicallyAndFiltersCollapsedBundles() {
+        let tab = ArchiveTabSession(archiveURL: URL(fileURLWithPath: "/tmp/demo.7z"), format: .sevenZip)
+        tab.hasApplicationsSymlink = true
+        tab.baseEntries = [
+            ArchiveEntry(path: "a-extra/readme.md", uncompressedSize: 10, compressedSize: 5, modifiedAt: nil, isDirectory: false, isEncrypted: false, crc: nil, method: nil),
+            ArchiveEntry(path: "a/sub/file.txt", uncompressedSize: 20, compressedSize: 10, modifiedAt: nil, isDirectory: false, isEncrypted: false, crc: nil, method: nil),
+            ArchiveEntry(path: "a", uncompressedSize: 0, compressedSize: 0, modifiedAt: nil, isDirectory: true, isEncrypted: false, crc: nil, method: nil),
+            ArchiveEntry(path: "MyApp.app", uncompressedSize: 0, compressedSize: 0, modifiedAt: nil, isDirectory: true, isEncrypted: false, crc: nil, method: nil),
+            ArchiveEntry(path: "MyApp.app/Contents/MacOS/MyApp", uncompressedSize: 1000, compressedSize: 400, modifiedAt: nil, isDirectory: false, isEncrypted: false, crc: nil, method: nil),
+            ArchiveEntry(path: "Setup.pkg/Payload/bin", uncompressedSize: 500, compressedSize: 250, modifiedAt: nil, isDirectory: false, isEncrypted: false, crc: nil, method: nil),
+            ArchiveEntry(path: "Applications", uncompressedSize: 0, compressedSize: 0, modifiedAt: nil, isDirectory: true, isEncrypted: false, crc: nil, method: nil, isSymlinkToApplications: true),
+            ArchiveEntry(path: "z-dir/file2.txt", uncompressedSize: 5, compressedSize: 5, modifiedAt: nil, isDirectory: false, isEncrypted: false, crc: nil, method: nil),
+            ArchiveEntry(path: "root.txt", uncompressedSize: 12, compressedSize: 6, modifiedAt: nil, isDirectory: false, isEncrypted: false, crc: nil, method: nil),
+        ]
+
+        // Collapsed bundles and Applications symlink are excluded; component-wise sort keeps a/sub directly after a (before a-extra).
+        let collapsed = tab.folderTreeItems
+        #expect(collapsed.map(\.path) == ["a", "a/sub", "a-extra", "z-dir"])
+        #expect(collapsed.map(\.name) == ["a", "sub", "a-extra", "z-dir"])
+        #expect(collapsed.map(\.depth) == [0, 1, 0, 0])
+
+        // Expanding MyApp.app reveals its directory hierarchy while Setup.pkg remains collapsed.
+        tab.expandedAppBundlePaths.insert("MyApp.app")
+        let expanded = tab.folderTreeItems
+        #expect(expanded.map(\.path) == [
+            "a",
+            "a/sub",
+            "a-extra",
+            "MyApp.app",
+            "MyApp.app/Contents",
+            "MyApp.app/Contents/MacOS",
+            "z-dir",
+        ])
+        #expect(expanded.first { $0.path == "MyApp.app/Contents/MacOS" }?.depth == 2)
+    }
+
+    @MainActor
+    @Test func summaryStatsComputesCompressionMathCountsAndEncryptionExcludingCollapsedBundles() {
+        let tab = ArchiveTabSession(archiveURL: URL(fileURLWithPath: "/tmp/bundle.zip"), format: .zip)
+        tab.baseEntries = [
+            ArchiveEntry(path: "docs", uncompressedSize: 0, compressedSize: 0, modifiedAt: nil, isDirectory: true, isEncrypted: false, crc: nil, method: nil),
+            ArchiveEntry(path: "docs", uncompressedSize: 999, compressedSize: 999, modifiedAt: nil, isDirectory: true, isEncrypted: false, crc: nil, method: nil),
+            ArchiveEntry(path: "docs/a.txt", uncompressedSize: 1000, compressedSize: 400, modifiedAt: nil, isDirectory: false, isEncrypted: false, crc: nil, method: nil),
+            ArchiveEntry(path: "docs/b.txt", uncompressedSize: 500, compressedSize: 200, modifiedAt: nil, isDirectory: false, isEncrypted: false, crc: nil, method: nil),
+            ArchiveEntry(path: "unknown.bin", uncompressedSize: -10, compressedSize: -5, modifiedAt: nil, isDirectory: false, isEncrypted: false, crc: nil, method: nil),
+            ArchiveEntry(path: "MyApp.app", uncompressedSize: 0, compressedSize: 0, modifiedAt: nil, isDirectory: true, isEncrypted: false, crc: nil, method: nil),
+            ArchiveEntry(path: "MyApp.app/Contents/secret.plist", uncompressedSize: 2000, compressedSize: 800, modifiedAt: nil, isDirectory: false, isEncrypted: true, crc: nil, method: nil),
+        ]
+
+        // While MyApp.app is collapsed, its internal file size and encryption flag are excluded.
+        let collapsedStats = tab.summaryStats
+        #expect(collapsedStats.fileCount == 3)
+        #expect(collapsedStats.folderCount == 2)
+        #expect(collapsedStats.uncompressed == 1500)
+        #expect(collapsedStats.compressed == 600)
+        #expect(collapsedStats.hasEncrypted == false)
+
+        // Expanding MyApp.app includes its internal file and surfaces hasEncrypted = true.
+        tab.expandedAppBundlePaths.insert("MyApp.app")
+        let expandedStats = tab.summaryStats
+        #expect(expandedStats.fileCount == 4)
+        #expect(expandedStats.folderCount == 2)
+        #expect(expandedStats.uncompressed == 3500)
+        #expect(expandedStats.compressed == 1400)
+        #expect(expandedStats.hasEncrypted == true)
+    }
 }

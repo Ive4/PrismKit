@@ -7,6 +7,7 @@ import SwiftUI
 private final class LocalModelInstalledUIState: ObservableObject {
     @Published var filterText = ""
     @Published var formatFilter: LocalModelFormatFilter = .all
+    @Published var capabilityFilter: LocalModelCapabilityFilter = .all
     @Published var isInspectorPresented = false
 }
 
@@ -23,11 +24,23 @@ struct LocalModelInstalledView: View {
         return controller.installedModels.filter { model in
             if ui.formatFilter == .mlx && model.backend != .mlx { return false }
             if ui.formatFilter == .gguf && model.backend != .llamaCpp { return false }
+            if !ui.capabilityFilter.matches(model.effectiveCapabilities) { return false }
             if !q.isEmpty {
-                let hay = "\(model.displayName) \(model.architecture ?? "") \(model.quantization ?? "") \(model.sourceRepo ?? "")".lowercased()
+                let capTerms = model.effectiveCapabilities.flatMap { [$0.title] + $0.searchKeywords }.joined(separator: " ")
+                let densityTerms = ([model.architectureDensity.title] + model.architectureDensity.searchKeywords).joined(separator: " ")
+                let traitTerms = model.traits.flatMap { [$0.title] + $0.searchKeywords }.joined(separator: " ")
+                let hay = "\(model.displayName) \(model.architecture ?? "") \(model.quantization ?? "") \(model.sourceRepo ?? "") \(capTerms) \(densityTerms) \(traitTerms)".lowercased()
                 if !hay.contains(q) { return false }
             }
             return true
+        }
+    }
+
+    private var availableCapabilityFilters: [LocalModelCapabilityFilter] {
+        let present = Set(controller.installedModels.flatMap(\.effectiveCapabilities))
+        return LocalModelCapabilityFilter.allCases.filter { filter in
+            guard let cap = filter.capability else { return true }
+            return present.contains(cap) || ui.capabilityFilter == filter
         }
     }
 
@@ -105,27 +118,49 @@ struct LocalModelInstalledView: View {
             }
 
             // Filter & import toolbar
-            HStack(spacing: 8) {
-                PrismSearchField(
-                    text: $ui.filterText,
-                    placeholder: L("筛选已安装模型…"),
-                    focus: $searchFocused
-                )
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    PrismSearchField(
+                        text: $ui.filterText,
+                        placeholder: L("筛选名称、能力、稠密/MoE…"),
+                        focus: $searchFocused
+                    )
 
-                PrismSegmentedControl(
-                    items: LocalModelFormatFilter.allCases,
-                    selection: $ui.formatFilter,
-                    title: { $0.title },
-                    equalWidth: false
-                )
+                    PrismSegmentedControl(
+                        items: LocalModelFormatFilter.allCases,
+                        selection: $ui.formatFilter,
+                        title: { $0.title },
+                        equalWidth: false
+                    )
 
-                Button(L("导入本地模型")) {
-                    importLocalModelPanel()
+                    LocalModelGuidePopoverButton()
+
+                    Button(L("导入本地模型")) {
+                        importLocalModelPanel()
+                    }
+                    .buttonStyle(.prism(.secondary, size: .regular))
                 }
-                .buttonStyle(.prism(.secondary, size: .regular))
+
+                if availableCapabilityFilters.count > 2 {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 5) {
+                            ForEach(availableCapabilityFilters) { filter in
+                                PrismChipButton(
+                                    title: filter.title,
+                                    symbol: filter.symbol,
+                                    size: .compact,
+                                    tint: .blue,
+                                    isSelected: ui.capabilityFilter == filter
+                                ) {
+                                    ui.capabilityFilter = filter
+                                }
+                            }
+                        }
+                    }
+                }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 11)
+            .padding(.vertical, 10)
 
             Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
 
@@ -300,7 +335,7 @@ struct LocalModelInstalledView: View {
                     .fill(isHot ? Color.green : PrismColors.textTertiary.opacity(0.45))
                     .frame(width: 7, height: 7)
 
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
                         Text(model.displayName)
                             .font(.system(size: 13, weight: .medium, design: .monospaced))
@@ -315,14 +350,16 @@ struct LocalModelInstalledView: View {
                         )
 
                         if let quant = model.quantization, !quant.isEmpty {
+                            let quantInfo = LocalQuantizationGuide.info(for: quant)
                             PrismBadgePill(text: quant, textColor: PrismColors.statusNeutralText, bgTint: .secondary)
+                                .help(quantInfo?.summary ?? "")
                         }
-                        if model.supportsVision {
-                            PrismBadgePill(text: L("视觉"), textColor: PrismColors.statusInfoText, bgTint: .blue)
-                        }
-                        if model.supportsTools {
-                            PrismBadgePill(text: L("工具"), textColor: PrismColors.statusSafeText, bgTint: .green)
-                        }
+                        LocalModelDensityBadge(
+                            density: model.architectureDensity,
+                            activeParameterSize: model.activeParameterSize,
+                            expertCount: model.expertCount,
+                            activeExpertCount: model.activeExpertCount
+                        )
                         if isToolBinding {
                             PrismBadgePill(text: L("Alma 工具模型"), textColor: PrismColors.statusSafeText, bgTint: .green)
                         }
@@ -333,6 +370,12 @@ struct LocalModelInstalledView: View {
                             PrismBadgePill(text: L("翻译模型"), textColor: PrismColors.statusCheckText, bgTint: .orange)
                         }
                     }
+
+                    LocalModelCapabilityStrip(
+                        capabilities: model.effectiveCapabilities,
+                        traits: model.traits,
+                        style: .compactRow
+                    )
 
                     HStack(spacing: 8) {
                         if let param = model.parameterSize, !param.isEmpty {
@@ -474,14 +517,67 @@ struct LocalModelInstalledView: View {
 
                         Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
 
+                        // Capabilities & Traits
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text(L("能力与特性"))
+                                    .font(PrismTypography.metadataEmphasis)
+                                    .foregroundStyle(PrismColors.textSecondary)
+                                Spacer()
+                                LocalModelGuidePopoverButton()
+                            }
+
+                            LocalModelCapabilityStrip(
+                                capabilities: model.effectiveCapabilities,
+                                density: model.architectureDensity,
+                                activeParameterSize: model.activeParameterSize,
+                                expertCount: model.expertCount,
+                                activeExpertCount: model.activeExpertCount,
+                                traits: model.traits,
+                                style: .detailFlow
+                            )
+
+                            if model.traits.contains(.base) {
+                                Text(L("这是未经对话微调的基座模型（Base），直接聊天效果不佳。"))
+                                    .font(PrismTypography.metadata)
+                                    .foregroundStyle(PrismColors.statusCheckText)
+                            } else if model.effectiveCapabilities.contains(.embedding) && !model.effectiveCapabilities.contains(.text) {
+                                Text(L("这是向量/重排模型，适合检索与 RAG，不能用于对话。"))
+                                    .font(PrismTypography.metadata)
+                                    .foregroundStyle(PrismColors.statusCheckText)
+                            } else if model.effectiveCapabilities.contains(.imageGeneration) && !model.effectiveCapabilities.contains(.text) {
+                                Text(L("这是生图模型，不能用于文本对话或 Alma 工具模型。"))
+                                    .font(PrismTypography.metadata)
+                                    .foregroundStyle(PrismColors.statusCheckText)
+                            }
+                        }
+
+                        Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+
                         // Metadata
                         VStack(alignment: .leading, spacing: 8) {
                             kvRow(L("后端"), model.backend.title)
                             kvRow(L("体积"), PrismByteFormatter.format(model.sizeBytes))
                             if let arch = model.architecture { kvRow(L("架构"), arch) }
+                            kvRow(
+                                L("架构形态"),
+                                model.architectureDensity.detailSummary(
+                                    activeParameterSize: model.activeParameterSize,
+                                    expertCount: model.expertCount,
+                                    activeExpertCount: model.activeExpertCount
+                                )
+                            )
                             if let param = model.parameterSize { kvRow(L("参数规模"), param) }
-                            if let quant = model.quantization { kvRow(L("量化"), quant) }
-                            if let ctx = model.contextLength { kvRow(L("上下文"), "\(ctx)") }
+                            if let quant = model.quantization {
+                                if let info = LocalQuantizationGuide.info(for: quant) {
+                                    kvRow(L("量化"), "\(quant) · \(info.tierTitle)")
+                                } else {
+                                    kvRow(L("量化"), quant)
+                                }
+                            }
+                            if let ctx = model.contextLength {
+                                kvRow(L("上下文"), "\(LocalQuantizationGuide.formatContextLength(ctx)) (\(ctx))")
+                            }
                             if model.shardCount > 1 { kvRow(L("分片数"), "\(model.shardCount)") }
                             if let mm = model.mmprojPath {
                                 kvRow(L("视觉投影"), URL(fileURLWithPath: mm).lastPathComponent)
