@@ -1132,7 +1132,6 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
     @MainActor private func ensurePopover() -> PerformancePopoverController {
         if let popover { return popover }
         let callbacks = PopoverLauncherCallbacks(
-            openClipboard: { [weak self] in self?.openClipboard() },
             openFileSearch: { [weak self] in self?.openFileSearch() },
             openTranslation: { [weak self] in self?.openTranslation() },
             openDownloads: { [weak self] in
@@ -1146,6 +1145,10 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
             openLocalModels: { [weak self] in
                 guard self?.configStore.config.localModels.enabled == true else { return }
                 LocalModelWindowController.shared.show(section: .installed)
+            },
+            openAISessions: { [weak self] in
+                guard self?.configStore.config.aiSessions.enabled == true else { return }
+                AISessionWindowController.shared.show()
             },
             openPhoneShare: { [weak self] in
                 guard self?.configStore.config.clipboard.phoneShareEnabled == true else { return }
@@ -1469,6 +1472,12 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
             lmItem.image = NSImage(systemSymbolName: "cpu", accessibilityDescription: nil)
             lmItem.submenu = buildLocalModelsSubmenu(snapshot: snapshot, target: target)
             productivityItems.append(lmItem)
+        }
+        if config.aiSessions.enabled {
+            let aiItem = NSMenuItem(title: L("AI 会话汇聚"), action: nil, keyEquivalent: "")
+            aiItem.image = NSImage(systemSymbolName: "bubble.left.and.text.bubble.right", accessibilityDescription: nil)
+            aiItem.submenu = buildAISessionsSubmenu(snapshot: snapshot, target: target)
+            productivityItems.append(aiItem)
         }
         appendSection(title: L("效率工具"), items: productivityItems, to: menu)
 
@@ -2086,6 +2095,69 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         }
     }
     @objc private func menuOpenLocalModelSettings() { openSettings(.localModels) }
+    private static func buildAISessionsSubmenu(snapshot: ContextMenuSnapshot, target: AnyObject?) -> NSMenu {
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+        let state = MainActor.assumeIsolated { () -> (gw: Bool, port: Int, total: Int, syncing: Bool) in
+            guard AISessionController.isInstantiated else {
+                return (false, snapshot.config.aiSessions.gatewayPort, 0, false)
+            }
+            let c = AISessionController.shared
+            let port = c.gatewayBoundPort > 0 ? c.gatewayBoundPort : snapshot.config.aiSessions.gatewayPort
+            return (c.gatewayRunning, port, c.totalSessionCount, c.isSyncing)
+        }
+        let statusTitle = state.syncing
+            ? L("正在同步节点…")
+            : (state.gw
+                ? L("网关 127.0.0.1:%ld · %ld 条会话", state.port, state.total)
+                : L("网关未启动"))
+        let statusRow = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
+        statusRow.isEnabled = false
+        submenu.addItem(statusRow)
+        submenu.addItem(.separator())
+        submenu.addItem(makeMenuAction(
+            L("打开会话工作台…"),
+            action: #selector(menuOpenAISessionsWorkbench),
+            target: target,
+            symbol: "bubble.left.and.text.bubble.right"
+        ))
+        submenu.addItem(makeMenuAction(
+            L("立即同步所有节点"),
+            action: #selector(menuSyncAISessions),
+            target: target,
+            symbol: "arrow.triangle.2.circlepath"
+        ))
+        submenu.addItem(makeMenuAction(
+            L("复制今日复盘命令"),
+            action: #selector(menuCopyAISessionsDigestCommand),
+            target: target,
+            symbol: "doc.on.doc"
+        ))
+        submenu.addItem(makeMenuAction(
+            L("AI 会话设置…"),
+            action: #selector(menuOpenAISessionsSettings),
+            target: target,
+            symbol: "gearshape"
+        ))
+        return submenu
+    }
+    @objc private func menuOpenAISessionsWorkbench() {
+        guard configStore.config.aiSessions.enabled else { return }
+        MainActor.assumeIsolated { AISessionWindowController.shared.show() }
+    }
+    @objc private func menuSyncAISessions() {
+        guard configStore.config.aiSessions.enabled else { return }
+        MainActor.assumeIsolated {
+            AISessionController.shared.startIfNeeded()
+            Task { await AISessionController.shared.syncAllNodes() }
+        }
+    }
+    @objc private func menuCopyAISessionsDigestCommand() {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString("prism-sessions digest --days 1", forType: .string)
+    }
+    @objc private func menuOpenAISessionsSettings() { openSettings(.aiSessions) }
     @objc private func menuOpenActivityMonitor() {
         NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))
     }

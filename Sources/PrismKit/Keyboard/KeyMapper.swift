@@ -29,6 +29,8 @@ enum SystemCommand: Equatable {
     case openDownloadWorkbench
     /// 全局打开本地模型工作台
     case openLocalModels
+    /// 全局打开 AI 会话工作台
+    case openAISessions
     /// 全局切换默认麦克风静音
     case toggleMicrophoneMute
     /// 全局切换演示/会议模式
@@ -80,6 +82,8 @@ struct KeyContext {
     var openDownloadWorkbenchShortcut: WinShortcut? = nil
     var localModelsEnabled: Bool = true
     var openLocalModelsShortcut: WinShortcut? = nil
+    var aiSessionsEnabled: Bool = true
+    var openAISessionsShortcut: WinShortcut? = nil
     var searchPanelActive = false
     var recordingEnabled: Bool = true
     var recordingShortcut: WinShortcut? = nil
@@ -158,6 +162,10 @@ struct KeyMapper {
         if context.localModelsEnabled, let openLM = context.openLocalModelsShortcut,
            openLM == shortcut, openLM.canBeGlobalHotkey(layout: config.layout) {
             return .command(.openLocalModels)
+        }
+        if context.aiSessionsEnabled, let openAI = context.openAISessionsShortcut,
+           openAI == shortcut, openAI.canBeGlobalHotkey(layout: config.layout) {
+            return .command(.openAISessions)
         }
         if let micMute = context.toggleMicMuteShortcut,
            micMute == shortcut, micMute.canBeGlobalHotkey(layout: config.layout) {

@@ -3,6 +3,7 @@
 import AppKit
 import Combine
 import Darwin
+import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let configStore = ConfigStore.shared
@@ -107,6 +108,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             openLocalModelsWorkbench: { [weak self] in
                 guard self?.configStore.config.localModels.enabled == true else { return }
                 LocalModelWindowController.shared.show()
+            },
+            openAISessionsWorkbench: { [weak self] in
+                guard self?.configStore.config.aiSessions.enabled == true else { return }
+                AISessionWindowController.shared.show()
             },
             startScrollCapture: { [weak self] in
                 guard let self,
@@ -473,6 +478,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 Task { await LocalModelController.shared.refreshAll() }
             }
         }
+        AISessionWindowController.shared.onOpenSettings = { [weak self] item in
+            MainActor.assumeIsolated {
+                self?.refreshPermissionsNow()
+                if let item {
+                    self?.settingsWindow.show(tab: .aiSessions, reveal: item)
+                } else {
+                    self?.settingsWindow.show(tab: .aiSessions)
+                }
+            }
+        }
+        AISessionWindowController.shared.configBindingProvider = { [weak self] in
+            Binding(
+                get: { self?.configStore.config.aiSessions ?? AISessionConfig() },
+                set: { newValue in
+                    guard let self else { return }
+                    self.configStore.config.aiSessions = newValue
+                }
+            )
+        }
+        AISessionController.shared.onConfigMutated = { [weak self] updated in
+            MainActor.assumeIsolated {
+                guard let self, self.configStore.config.aiSessions != updated else { return }
+                self.configStore.config.aiSessions = updated
+            }
+        }
+        if configStore.config.aiSessions.enabled {
+            MainActor.assumeIsolated {
+                AISessionController.shared.applyConfig(configStore.config.aiSessions)
+                AISessionController.shared.startIfNeeded()
+            }
+        }
         startEventTapsIfPossible()
 
         if GuideTest.isRequested {
@@ -578,6 +614,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         MainActor.assumeIsolated {
             if LocalModelController.isInstantiated {
                 LocalModelController.shared.shutdownSync()
+            }
+            if AISessionController.isInstantiated {
+                AISessionController.shared.shutdownSync()
             }
             if DownloadWorkbenchController.isInstantiated {
                 DownloadWorkbenchController.shared.shutdownSync()
@@ -713,6 +752,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .openLocalModels:
             guard configStore.config.localModels.enabled else { return }
             LocalModelWindowController.shared.show()
+        case .openAISessions:
+            guard configStore.config.aiSessions.enabled else { return }
+            AISessionWindowController.shared.show()
         case .finishScrollingCapture:
             _screenCapture?.finishScrolling()
         case .cancelScrollingCapture:
@@ -787,6 +829,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             LocalModelController.shared.applyConfig(config.localModels)
         } else if config.localModels.enabled && config.localModels.gatewayAutoStart {
             LocalModelController.shared.startGatewayIfNeeded()
+        }
+        if !config.aiSessions.enabled {
+            AISessionWindowController.shared.closeIfVisible()
+        }
+        if AISessionController.isInstantiated {
+            AISessionController.shared.applyConfig(config.aiSessions)
+        } else if config.aiSessions.enabled {
+            AISessionController.shared.applyConfig(config.aiSessions)
+            AISessionController.shared.startIfNeeded()
         }
         let needsLocalFileSearch = config.fileSearch.enabled
             && config.fileSearch.activated

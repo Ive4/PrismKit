@@ -1330,7 +1330,7 @@ struct PerformanceTests {
         #expect(Set(primaryDefaults).union(Set(screenDefaults)) == Set(PopoverLauncherTool.allCases))
 
         let normalized = PopoverLauncherTool.normalizedOrder(
-            raw: ["downloads", "invalid_id", "downloads", "captureText", "capture"],
+            raw: ["downloads", "clipboard", "invalid_id", "downloads", "captureText", "capture"],
             defaults: primaryDefaults
         )
         #expect(normalized.count == 9)

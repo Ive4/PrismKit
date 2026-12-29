@@ -92,7 +92,7 @@ struct SettingsSearchTests {
     @Test func groupsCoverAllSettingsTabs() {
         let grouped = SettingsGroup.allCases.flatMap(\.tabs)
         #expect(SettingsGroup.allCases.count == 3)
-        #expect(SettingsTab.settings.count == 18)
+        #expect(SettingsTab.settings.count == 19)
         #expect(grouped == SettingsTab.settings)
         #expect(Set(grouped) == Set(SettingsTab.settings))
     }

@@ -234,6 +234,13 @@ struct SettingsView: View {
                 configStore: configStore,
                 otherShortcuts: configStore.config.otherGlobalShortcuts(excluding: .openLocalModels)
             )
+        case .aiSessions:
+            AISessionSettingsView(
+                config: $configStore.config.aiSessions,
+                controller: AISessionController.shared,
+                configStore: configStore,
+                otherShortcuts: configStore.config.otherGlobalShortcuts(excluding: .openAISessions)
+            )
         case .display:
             DisplaySettingsView(model: DisplayScalingModel.shared, config: $configStore.config.display)
         case .microphone:
@@ -311,6 +318,12 @@ struct SettingsView: View {
             return .init(color: PrismColors.statusSafeText, help: L("模型常驻内存中"))
         case .localModels where LocalModelController.isInstantiated && LocalModelController.shared.hasActiveDownloads:
             return .init(color: PrismColors.statusInfoText, help: L("模型下载中"))
+        case .aiSessions where AISessionController.isInstantiated && AISessionController.shared.isSyncing:
+            return .init(color: PrismColors.statusInfoText, help: L("正在同步节点…"))
+        case .aiSessions where AISessionController.isInstantiated && AISessionController.shared.gatewayRunning:
+            return .init(color: PrismColors.statusSafeText, help: L("本地检索网关运行中"))
+        case .aiSessions where AISessionController.isInstantiated && AISessionController.shared.nodeStates.values.contains(where: \.online):
+            return .init(color: PrismColors.statusSafeText, help: L("有在线节点"))
         default:
             return nil
         }

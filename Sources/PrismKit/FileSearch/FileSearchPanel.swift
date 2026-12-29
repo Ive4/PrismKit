@@ -605,6 +605,8 @@ final class FileSearchController {
                 appConfig.archive.enabled
             case .openLocalModelsWorkbench:
                 appConfig.localModels.enabled
+            case .openAISessionsWorkbench:
+                appConfig.aiSessions.enabled
             case .lockScreen, .toggleDarkMode, .toggleDesktopIcons, .emptyTrash,
                  .restartFinder, .ejectExternalDrives, .toggleKeepAwake, .toggleMicMute:
                 true

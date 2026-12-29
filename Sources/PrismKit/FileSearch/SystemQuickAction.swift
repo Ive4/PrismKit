@@ -80,6 +80,7 @@ enum SystemQuickAction: String, CaseIterable, Hashable, Sendable {
     case openPhoneShare
     case openArchiveWorkbench
     case openLocalModelsWorkbench
+    case openAISessionsWorkbench
 }
 
 @MainActor
@@ -93,6 +94,7 @@ struct SystemActionDependencies {
     var openPhoneShare: () -> Void
     var openArchiveWorkbench: () -> Void = {}
     var openLocalModelsWorkbench: () -> Void = {}
+    var openAISessionsWorkbench: () -> Void = {}
     var startScrollCapture: () -> Void = {}
     var startColorPicker: () -> Void = {}
     var startRecording: () -> Void = {}
@@ -166,6 +168,9 @@ enum SystemActionExecutor {
         case .openLocalModelsWorkbench:
             beforeModal?()
             dependencies?.openLocalModelsWorkbench()
+        case .openAISessionsWorkbench:
+            beforeModal?()
+            dependencies?.openAISessionsWorkbench()
         }
     }
 

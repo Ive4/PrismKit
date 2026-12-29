@@ -1,0 +1,655 @@
+// SPDX-License-Identifier: MIT
+package adapters
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/lingcore/prismkit/clients/prism-node/internal/protocol"
+)
+
+func parseJSONLFile(path, tool string, id *protocol.NodeIdentity, info os.FileInfo) (*protocol.CanonicalSession, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	rawID := deriveRawSessionID(path, tool)
+	sess := &protocol.CanonicalSession{
+		GlobalID:     id.NodeID + ":" + tool + ":" + rawID,
+		RawSessionID: rawID,
+		NodeID:       id.NodeID,
+		NodeName:     id.NodeName,
+		Platform:     id.Platform,
+		Tool:         tool,
+		Models:       []string{},
+		TouchedFiles: []string{},
+		Turns:        []protocol.CanonicalTurn{},
+	}
+
+	modelSet := make(map[string]bool)
+	fileSet := make(map[string]bool)
+	var currentTurn *protocol.CanonicalTurn
+
+	flushTurn := func() {
+		if currentTurn == nil {
+			return
+		}
+		if currentTurn.UserText != "" || currentTurn.AssistantText != "" || len(currentTurn.ToolSummary) > 0 {
+			currentTurn.UserText = SanitizeText(currentTurn.UserText, true)
+			currentTurn.AssistantText = SanitizeText(currentTurn.AssistantText, true)
+			currentTurn.TurnIndex = len(sess.Turns) + 1
+			sess.Turns = append(sess.Turns, *currentTurn)
+		}
+		currentTurn = nil
+	}
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(line), &obj); err != nil {
+			continue
+		}
+
+		ts := extractTimestampMs(obj)
+		updateSessionBounds(sess, ts)
+
+		// Extract metadata fields commonly emitted across CLI agents.
+		if sid := firstString(obj, "session_id", "sessionId", "conversation_id", "conversationId"); sid != "" && rawID == deriveRawSessionID(path, tool) {
+			sess.RawSessionID = sid
+			sess.GlobalID = id.NodeID + ":" + tool + ":" + sid
+		}
+		if cwd := extractProjectPath(obj); cwd != "" && sess.ProjectPath == "" {
+			sess.ProjectPath = cwd
+			sess.ProjectName = projectNameFromPath(cwd)
+		}
+		if branch := firstString(obj, "gitBranch", "git_branch", "branch"); branch != "" && sess.GitBranch == "" {
+			sess.GitBranch = branch
+		}
+		if title := firstString(obj, "title", "summary", "name"); title != "" && sess.Title == "" && len(title) < 200 {
+			sess.Title = strings.TrimSpace(title)
+		}
+		if m := extractModel(obj); m != "" && !modelSet[m] {
+			modelSet[m] = true
+			sess.Models = append(sess.Models, m)
+		}
+
+		// Tool-specific payload envelope handling.
+		if payload, ok := obj["payload"].(map[string]any); ok {
+			if pType := firstString(obj, "type"); pType == "session_meta" {
+				if sid := firstString(payload, "id", "session_id"); sid != "" {
+					sess.RawSessionID = sid
+					sess.GlobalID = id.NodeID + ":" + tool + ":" + sid
+				}
+				if cwd := firstString(payload, "cwd", "project_path"); cwd != "" {
+					sess.ProjectPath = cwd
+					sess.ProjectName = projectNameFromPath(cwd)
+				}
+				if gitObj, ok := payload["git"].(map[string]any); ok {
+					if br := firstString(gitObj, "branch"); br != "" {
+						sess.GitBranch = br
+					}
+				}
+				if m := firstString(payload, "model"); m != "" && !modelSet[m] {
+					modelSet[m] = true
+					sess.Models = append(sess.Models, m)
+				}
+				continue
+			}
+			if pType := firstString(payload, "type"); pType == "message" || firstString(payload, "role") != "" {
+				obj = payload
+			} else if pType == "function_call" || pType == "custom_tool_call" {
+				name := firstString(payload, "name", "tool")
+				if name != "" {
+					if currentTurn == nil {
+						currentTurn = &protocol.CanonicalTurn{TimestampMs: ts}
+					}
+					summary := summarizeToolCall(name, payload["arguments"], fileSet)
+					if summary != "" {
+						currentTurn.ToolSummary = append(currentTurn.ToolSummary, summary)
+					}
+				}
+				continue
+			}
+		}
+
+		role := extractRole(obj)
+		text := extractMessageText(obj)
+		tools := extractToolSummaries(obj, fileSet)
+
+		// Antigravity transcript records: {"type":"USER_INPUT",...} / {"type":"PLANNER_RESPONSE",...}
+		if role == "" {
+			switch strings.ToUpper(firstString(obj, "type")) {
+			case "USER_INPUT", "USER", "HUMAN":
+				role = "user"
+			case "PLANNER_RESPONSE", "ASSISTANT", "MODEL":
+				role = "assistant"
+			case "TOOL_CALL", "TOOL_USE":
+				if currentTurn == nil {
+					currentTurn = &protocol.CanonicalTurn{TimestampMs: ts}
+				}
+				if name := firstString(obj, "name", "tool_name", "tool"); name != "" {
+					currentTurn.ToolSummary = append(currentTurn.ToolSummary, summarizeToolCall(name, obj["input"], fileSet))
+				}
+				continue
+			}
+		}
+
+		if role == "user" {
+			if currentTurn != nil && (currentTurn.UserText != "" || currentTurn.AssistantText != "") {
+				flushTurn()
+			}
+			if currentTurn == nil {
+				currentTurn = &protocol.CanonicalTurn{TimestampMs: ts}
+			}
+			if text != "" {
+				if currentTurn.UserText != "" {
+					currentTurn.UserText += "\n"
+				}
+				currentTurn.UserText += text
+			}
+			if currentTurn.TimestampMs == 0 {
+				currentTurn.TimestampMs = ts
+			}
+		} else if role == "assistant" {
+			if currentTurn == nil {
+				currentTurn = &protocol.CanonicalTurn{TimestampMs: ts}
+			}
+			if text != "" {
+				if currentTurn.AssistantText != "" {
+					currentTurn.AssistantText += "\n"
+				}
+				currentTurn.AssistantText += text
+			}
+			if len(tools) > 0 {
+				currentTurn.ToolSummary = append(currentTurn.ToolSummary, tools...)
+			}
+		} else if len(tools) > 0 {
+			if currentTurn == nil {
+				currentTurn = &protocol.CanonicalTurn{TimestampMs: ts}
+			}
+			currentTurn.ToolSummary = append(currentTurn.ToolSummary, tools...)
+		}
+	}
+	flushTurn()
+
+	for fpath := range fileSet {
+		sess.TouchedFiles = append(sess.TouchedFiles, fpath)
+	}
+	if len(sess.Turns) == 0 && sess.Title == "" {
+		return nil, nil
+	}
+	if sess.Title == "" {
+		sess.Title = deriveTitleFromTurns(sess.Turns, sess.RawSessionID)
+	}
+	mtimeMs := info.ModTime().UnixMilli()
+	if sess.StartedAtMs == 0 {
+		sess.StartedAtMs = mtimeMs
+	}
+	if sess.UpdatedAtMs == 0 {
+		sess.UpdatedAtMs = mtimeMs
+	}
+	sess.TurnCount = len(sess.Turns)
+	sess.NormalizeSlices()
+	return sess, nil
+}
+
+func parseJSONSessionFile(path, tool string, id *protocol.NodeIdentity, info os.FileInfo) (*protocol.CanonicalSession, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return nil, err
+	}
+
+	rawID := firstString(obj, "sessionId", "session_id", "id")
+	if rawID == "" {
+		rawID = deriveRawSessionID(path, tool)
+	}
+	sess := &protocol.CanonicalSession{
+		GlobalID:     id.NodeID + ":" + tool + ":" + rawID,
+		RawSessionID: rawID,
+		NodeID:       id.NodeID,
+		NodeName:     id.NodeName,
+		Platform:     id.Platform,
+		Tool:         tool,
+		ProjectPath:  extractProjectPath(obj),
+		GitBranch:    firstString(obj, "gitBranch", "git_branch", "branch"),
+		Title:        firstString(obj, "title", "summary", "name"),
+		Models:       []string{},
+		TouchedFiles: []string{},
+		Turns:        []protocol.CanonicalTurn{},
+	}
+	sess.ProjectName = projectNameFromPath(sess.ProjectPath)
+	updateSessionBounds(sess, extractTimestampMs(obj))
+
+	modelSet := make(map[string]bool)
+	fileSet := make(map[string]bool)
+	if m := extractModel(obj); m != "" {
+		modelSet[m] = true
+		sess.Models = append(sess.Models, m)
+	}
+
+	msgs, _ := obj["messages"].([]any)
+	if msgs == nil {
+		msgs, _ = obj["history"].([]any)
+	}
+	var cur *protocol.CanonicalTurn
+	flush := func() {
+		if cur == nil {
+			return
+		}
+		if cur.UserText != "" || cur.AssistantText != "" || len(cur.ToolSummary) > 0 {
+			cur.UserText = SanitizeText(cur.UserText, true)
+			cur.AssistantText = SanitizeText(cur.AssistantText, true)
+			cur.TurnIndex = len(sess.Turns) + 1
+			sess.Turns = append(sess.Turns, *cur)
+		}
+		cur = nil
+	}
+
+	for _, rawMsg := range msgs {
+		m, ok := rawMsg.(map[string]any)
+		if !ok {
+			continue
+		}
+		ts := extractTimestampMs(m)
+		updateSessionBounds(sess, ts)
+		if mdl := extractModel(m); mdl != "" && !modelSet[mdl] {
+			modelSet[mdl] = true
+			sess.Models = append(sess.Models, mdl)
+		}
+		role := extractRole(m)
+		txt := extractMessageText(m)
+		tools := extractToolSummaries(m, fileSet)
+
+		if role == "user" {
+			if cur != nil && (cur.UserText != "" || cur.AssistantText != "") {
+				flush()
+			}
+			if cur == nil {
+				cur = &protocol.CanonicalTurn{TimestampMs: ts}
+			}
+			cur.UserText = appendLine(cur.UserText, txt)
+		} else if role == "assistant" {
+			if cur == nil {
+				cur = &protocol.CanonicalTurn{TimestampMs: ts}
+			}
+			cur.AssistantText = appendLine(cur.AssistantText, txt)
+			cur.ToolSummary = append(cur.ToolSummary, tools...)
+		}
+	}
+	flush()
+
+	for f := range fileSet {
+		sess.TouchedFiles = append(sess.TouchedFiles, f)
+	}
+	if len(sess.Turns) == 0 && sess.Title == "" {
+		return nil, nil
+	}
+	if sess.Title == "" {
+		sess.Title = deriveTitleFromTurns(sess.Turns, rawID)
+	}
+	mtimeMs := info.ModTime().UnixMilli()
+	if sess.StartedAtMs == 0 {
+		sess.StartedAtMs = mtimeMs
+	}
+	if sess.UpdatedAtMs == 0 {
+		sess.UpdatedAtMs = mtimeMs
+	}
+	sess.TurnCount = len(sess.Turns)
+	sess.NormalizeSlices()
+	return sess, nil
+}
+
+func parseAiderMarkdown(path string, id *protocol.NodeIdentity, info os.FileInfo) (*protocol.CanonicalSession, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	rawID := deriveRawSessionID(path, protocol.ToolAider)
+	projectPath := filepath.Dir(path)
+	turns := make([]protocol.CanonicalTurn, 0)
+	var cur *protocol.CanonicalTurn
+	flush := func() {
+		if cur != nil && (cur.UserText != "" || cur.AssistantText != "") {
+			cur.UserText = SanitizeText(cur.UserText, true)
+			cur.AssistantText = SanitizeText(cur.AssistantText, true)
+			cur.TurnIndex = len(turns) + 1
+			turns = append(turns, *cur)
+		}
+		cur = nil
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "#### ") {
+			if cur != nil && (cur.UserText != "" || cur.AssistantText != "") {
+				flush()
+			}
+			cur = &protocol.CanonicalTurn{
+				TimestampMs: info.ModTime().UnixMilli(),
+				UserText:    strings.TrimPrefix(line, "#### "),
+			}
+		} else if cur != nil && !strings.HasPrefix(line, "# aider chat started") {
+			cur.AssistantText = appendLine(cur.AssistantText, line)
+		}
+	}
+	flush()
+	if len(turns) == 0 {
+		return nil, nil
+	}
+	mtimeMs := info.ModTime().UnixMilli()
+	sess := &protocol.CanonicalSession{
+		GlobalID:     id.NodeID + ":" + protocol.ToolAider + ":" + rawID,
+		RawSessionID: rawID,
+		NodeID:       id.NodeID,
+		NodeName:     id.NodeName,
+		Platform:     id.Platform,
+		Tool:         protocol.ToolAider,
+		ProjectPath:  projectPath,
+		ProjectName:  projectNameFromPath(projectPath),
+		Title:        deriveTitleFromTurns(turns, rawID),
+		Models:       []string{},
+		TouchedFiles: []string{},
+		StartedAtMs:  mtimeMs,
+		UpdatedAtMs:  mtimeMs,
+		TurnCount:    len(turns),
+		Turns:        turns,
+	}
+	sess.NormalizeSlices()
+	return sess, nil
+}
+
+func deriveRawSessionID(path, tool string) string {
+	base := filepath.Base(path)
+	if tool == protocol.ToolAntigravity {
+		// ~/.gemini/antigravity/brain/<conv-id>/.system_generated/logs/transcript.jsonl
+		parts := strings.Split(filepath.ToSlash(path), "/")
+		for i := 0; i < len(parts)-1; i++ {
+			if parts[i] == "brain" && parts[i+1] != "" {
+				return parts[i+1]
+			}
+		}
+	}
+	if tool == protocol.ToolAider {
+		return filepath.Base(filepath.Dir(path)) + "-" + strings.TrimSuffix(base, filepath.Ext(base))
+	}
+	ext := filepath.Ext(base)
+	if ext != "" {
+		return strings.TrimSuffix(base, ext)
+	}
+	return base
+}
+
+func extractRole(obj map[string]any) string {
+	for _, key := range []string{"role", "sender", "author"} {
+		if s, ok := obj[key].(string); ok {
+			switch strings.ToLower(strings.TrimSpace(s)) {
+			case "user", "human":
+				return "user"
+			case "assistant", "model", "ai", "gemini", "claude":
+				return "assistant"
+			}
+		}
+	}
+	if msg, ok := obj["message"].(map[string]any); ok {
+		return extractRole(msg)
+	}
+	if typ, ok := obj["type"].(string); ok {
+		switch strings.ToLower(typ) {
+		case "user", "human":
+			return "user"
+		case "assistant", "model":
+			return "assistant"
+		}
+	}
+	return ""
+}
+
+func extractMessageText(obj map[string]any) string {
+	if msg, ok := obj["message"].(map[string]any); ok {
+		if t := extractContentValue(msg["content"]); t != "" {
+			return t
+		}
+	}
+	for _, key := range []string{"content", "text", "prompt", "response"} {
+		if t := extractContentValue(obj[key]); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func extractContentValue(v any) string {
+	switch t := v.(type) {
+	case string:
+		return strings.TrimSpace(t)
+	case []any:
+		parts := make([]string, 0, len(t))
+		for _, item := range t {
+			switch it := item.(type) {
+			case string:
+				if strings.TrimSpace(it) != "" {
+					parts = append(parts, strings.TrimSpace(it))
+				}
+			case map[string]any:
+				typ := strings.ToLower(firstString(it, "type"))
+				if typ == "text" || typ == "input_text" || typ == "output_text" || typ == "" {
+					if txt := firstString(it, "text", "content"); txt != "" {
+						parts = append(parts, txt)
+					}
+				}
+			}
+		}
+		return strings.Join(parts, "\n")
+	case map[string]any:
+		if txt := firstString(t, "text", "content"); txt != "" {
+			return txt
+		}
+		if parts, ok := t["parts"]; ok {
+			return extractContentValue(parts)
+		}
+		if content, ok := t["content"]; ok {
+			return extractContentValue(content)
+		}
+	}
+	return ""
+}
+
+func extractToolSummaries(obj map[string]any, fileSet map[string]bool) []string {
+	var out []string
+	var scan func(v any)
+	scan = func(v any) {
+		arr, ok := v.([]any)
+		if !ok {
+			return
+		}
+		for _, item := range arr {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			typ := strings.ToLower(firstString(m, "type"))
+			if typ == "tool_use" || typ == "tool_call" || typ == "function_call" {
+				name := firstString(m, "name", "tool_name", "tool")
+				if name != "" {
+					out = append(out, summarizeToolCall(name, m["input"], fileSet))
+				}
+			}
+		}
+	}
+	if msg, ok := obj["message"].(map[string]any); ok {
+		scan(msg["content"])
+		scan(msg["tool_calls"])
+	}
+	scan(obj["content"])
+	scan(obj["tool_calls"])
+	return out
+}
+
+func summarizeToolCall(name string, input any, fileSet map[string]bool) string {
+	var args map[string]any
+	switch t := input.(type) {
+	case map[string]any:
+		args = t
+	case string:
+		_ = json.Unmarshal([]byte(t), &args)
+	}
+	if args != nil {
+		for _, k := range []string{"file_path", "path", "target_file", "Path", "AbsolutePath"} {
+			if fp, ok := args[k].(string); ok && strings.TrimSpace(fp) != "" {
+				fp = strings.TrimSpace(fp)
+				fileSet[fp] = true
+				return fmt.Sprintf("%s %s", strings.ToLower(name), fp)
+			}
+		}
+		for _, k := range []string{"command", "CommandLine", "cmd"} {
+			if cmd, ok := args[k].(string); ok && strings.TrimSpace(cmd) != "" {
+				cmd = strings.TrimSpace(cmd)
+				if len(cmd) > 80 {
+					cmd = cmd[:80] + "..."
+				}
+				return fmt.Sprintf("run %s", cmd)
+			}
+		}
+	}
+	return strings.ToLower(name)
+}
+
+func extractProjectPath(obj map[string]any) string {
+	if p := firstString(obj, "cwd", "project_path", "projectPath", "workspace", "workspacePath", "repo_path"); p != "" {
+		return p
+	}
+	if meta, ok := obj["metadata"].(map[string]any); ok {
+		return firstString(meta, "cwd", "project_path", "workspace")
+	}
+	return ""
+}
+
+func extractModel(obj map[string]any) string {
+	if m := firstString(obj, "model", "model_name", "modelName"); m != "" {
+		return m
+	}
+	if msg, ok := obj["message"].(map[string]any); ok {
+		return firstString(msg, "model")
+	}
+	return ""
+}
+
+func extractTimestampMs(obj map[string]any) int64 {
+	for _, k := range []string{"timestamp_ms", "timestampMs", "updated_at_ms", "created_at_ms", "ts", "timestamp", "createdAt", "updatedAt"} {
+		v, ok := obj[k]
+		if !ok || v == nil {
+			continue
+		}
+		if ms := parseAnyTimestampMs(v); ms > 0 {
+			return ms
+		}
+	}
+	return 0
+}
+
+func parseAnyTimestampMs(v any) int64 {
+	switch t := v.(type) {
+	case float64:
+		if t <= 0 {
+			return 0
+		}
+		if t < 1e11 { // seconds
+			return int64(t * 1000)
+		}
+		return int64(t)
+	case int64:
+		if t <= 0 {
+			return 0
+		}
+		if t < 1e11 {
+			return t * 1000
+		}
+		return t
+	case string:
+		s := strings.TrimSpace(t)
+		if s == "" {
+			return 0
+		}
+		for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02 15:04:05"} {
+			if parsed, err := time.Parse(layout, s); err == nil {
+				return parsed.UnixMilli()
+			}
+		}
+	}
+	return 0
+}
+
+func firstString(obj map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if s, ok := obj[k].(string); ok {
+			if tr := strings.TrimSpace(s); tr != "" {
+				return tr
+			}
+		}
+	}
+	return ""
+}
+
+func projectNameFromPath(p string) string {
+	p = strings.TrimSpace(strings.ReplaceAll(p, "\\", "/"))
+	p = strings.TrimSuffix(p, "/")
+	if p == "" {
+		return ""
+	}
+	return filepath.Base(p)
+}
+
+func updateSessionBounds(s *protocol.CanonicalSession, ts int64) {
+	if ts <= 0 {
+		return
+	}
+	if s.StartedAtMs == 0 || ts < s.StartedAtMs {
+		s.StartedAtMs = ts
+	}
+	if ts > s.UpdatedAtMs {
+		s.UpdatedAtMs = ts
+	}
+}
+
+func deriveTitleFromTurns(turns []protocol.CanonicalTurn, fallback string) string {
+	for _, t := range turns {
+		txt := strings.TrimSpace(t.UserText)
+		if txt == "" {
+			continue
+		}
+		if idx := strings.IndexByte(txt, '\n'); idx >= 0 {
+			txt = txt[:idx]
+		}
+		runes := []rune(txt)
+		if len(runes) > 80 {
+			return string(runes[:80]) + "..."
+		}
+		return txt
+	}
+	return fallback
+}
+
+func appendLine(existing, add string) string {
+	if add == "" {
+		return existing
+	}
+	if existing == "" {
+		return add
+	}
+	return existing + "\n" + add
+}

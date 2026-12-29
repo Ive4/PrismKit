@@ -23,12 +23,12 @@ enum PopoverLauncherTool: String, Codable, CaseIterable, Identifiable, Sendable 
     // 常用工具（9 项）
     case capture
     case recording
-    case clipboard
     case fileSearch
     case translation
     case downloads
     case archive
     case localModels
+    case aiSessions
     case phoneShare
 
     // 屏幕扩展（9 项）
@@ -47,12 +47,12 @@ enum PopoverLauncherTool: String, Codable, CaseIterable, Identifiable, Sendable 
     static let defaultPrimaryTools: [PopoverLauncherTool] = [
         .capture,
         .recording,
-        .clipboard,
         .fileSearch,
         .translation,
         .downloads,
         .archive,
         .localModels,
+        .aiSessions,
         .phoneShare,
     ]
 
@@ -103,12 +103,12 @@ enum PopoverLauncherTool: String, Codable, CaseIterable, Identifiable, Sendable 
         switch self {
         case .capture: L("截图")
         case .recording: L("录屏 / GIF")
-        case .clipboard: L("剪贴板")
         case .fileSearch: L("文件搜索")
         case .translation: L("翻译")
         case .downloads: L("下载中心")
         case .archive: L("压缩与解压")
         case .localModels: L("本地模型")
+        case .aiSessions: L("AI 会话")
         case .phoneShare: L("手机互传")
         case .captureText: L("屏幕取字")
         case .captureScroll: L("长截图")
@@ -126,12 +126,12 @@ enum PopoverLauncherTool: String, Codable, CaseIterable, Identifiable, Sendable 
         switch self {
         case .capture: "viewfinder"
         case .recording: "record.circle"
-        case .clipboard: "doc.on.clipboard"
         case .fileSearch: "magnifyingglass"
         case .translation: "character.book.closed"
         case .downloads: "arrow.down.circle"
         case .archive: "doc.zipper"
         case .localModels: "cpu"
+        case .aiSessions: "bubble.left.and.text.bubble.right"
         case .phoneShare: "iphone.and.arrow.forward"
         case .captureText: "text.viewfinder"
         case .captureScroll: "arrow.up.and.down.text.horizontal"
@@ -149,12 +149,12 @@ enum PopoverLauncherTool: String, Codable, CaseIterable, Identifiable, Sendable 
         switch self {
         case .capture: L("区域截图")
         case .recording: L("选区录制")
-        case .clipboard: L("剪贴板历史")
         case .fileSearch: L("双击 ⌃")
         case .translation: L("独立面板")
         case .downloads: L("下载管理")
         case .archive: L("工作台")
         case .localModels: L("本地推理")
+        case .aiSessions: L("会话汇聚")
         case .phoneShare: L("扫码收发")
         case .captureText: L("OCR 识别")
         case .captureScroll: L("滚动拼接")
@@ -164,7 +164,7 @@ enum PopoverLauncherTool: String, Codable, CaseIterable, Identifiable, Sendable 
         case .togglePins: L("桌面贴图")
         case .captureDelayed3s: L("延迟截图")
         case .fullscreenRecording: L("当前屏幕")
-        case .openSettings: L("18 个模块")
+        case .openSettings: L("19 个模块")
         }
     }
 
@@ -174,7 +174,7 @@ enum PopoverLauncherTool: String, Codable, CaseIterable, Identifiable, Sendable 
             .capture
         case .recording, .fullscreenRecording:
             .recording
-        case .clipboard, .phoneShare:
+        case .phoneShare:
             .clipboard
         case .fileSearch:
             .fileSearch
@@ -186,6 +186,8 @@ enum PopoverLauncherTool: String, Codable, CaseIterable, Identifiable, Sendable 
             .archive
         case .localModels:
             .localModels
+        case .aiSessions:
+            .aiSessions
         case .openSettings:
             .general
         }
@@ -203,8 +205,6 @@ enum PopoverLauncherTool: String, Codable, CaseIterable, Identifiable, Sendable 
             config.capture.enabled && config.capture.enableScreenPins
         case .recording, .fullscreenRecording:
             config.recording.enabled
-        case .clipboard:
-            config.clipboard.enabled
         case .phoneShare:
             config.clipboard.phoneShareEnabled
         case .fileSearch:
@@ -217,6 +217,8 @@ enum PopoverLauncherTool: String, Codable, CaseIterable, Identifiable, Sendable 
             config.archive.enabled
         case .localModels:
             config.localModels.enabled
+        case .aiSessions:
+            config.aiSessions.enabled
         case .openSettings:
             true
         }
@@ -233,11 +235,11 @@ enum PopoverLauncherTool: String, Codable, CaseIterable, Identifiable, Sendable 
         let shortcut: WinShortcut? = switch self {
         case .capture: config.keyboard.captureShortcut
         case .recording: config.recording.shortcut
-        case .clipboard: config.clipboard.openShortcut
         case .translation: config.translation.openShortcut
         case .downloads: config.downloads.openShortcut
         case .archive: config.archive.openShortcut
         case .localModels: config.localModels.openShortcut
+        case .aiSessions: config.aiSessions.openShortcut
         case .captureText: config.keyboard.captureTextShortcut
         case .captureScroll: config.capture.scrollCaptureShortcut
         case .captureColorPicker: config.capture.colorPickerShortcut
@@ -246,12 +248,7 @@ enum PopoverLauncherTool: String, Codable, CaseIterable, Identifiable, Sendable 
         case .fileSearch, .phoneShare, .captureRuler, .captureBarcode, .captureDelayed3s, .fullscreenRecording:
             nil
         }
-        guard let shortcut else {
-            if self == .clipboard && config.clipboard.enabled {
-                return "⌥V"
-            }
-            return nil
-        }
+        guard let shortcut else { return nil }
         let resolvedLayout = layout ?? FrontAppTracker.shared.keyboardLayout.get()
         return Self.formatCompact(shortcut, layout: resolvedLayout)
     }
@@ -271,12 +268,12 @@ enum PopoverLauncherTool: String, Codable, CaseIterable, Identifiable, Sendable 
 /// 监控浮窗九宫格动作回调集合（全字段带安全默认实现，便于单独预览和单元测试）。
 @MainActor
 struct PopoverLauncherCallbacks {
-    var openClipboard: () -> Void = {}
     var openFileSearch: () -> Void = {}
     var openTranslation: () -> Void = {}
     var openDownloads: () -> Void = { DownloadWorkbenchWindowController.shared.show() }
     var openArchive: () -> Void = { ArchiveWindowController.shared.show() }
     var openLocalModels: () -> Void = { LocalModelWindowController.shared.show(section: .installed) }
+    var openAISessions: () -> Void = { AISessionWindowController.shared.show() }
     var openPhoneShare: () -> Void = { PhoneSharePresenter.showReceiveFromPhone() }
     var capture: (CaptureMode) -> Void = { _ in }
     var captureDelayed: (CaptureMode, Int) -> Void = { _, _ in }
@@ -910,12 +907,12 @@ struct PopoverLauncherView: View {
         let action: () -> Void = switch tool {
         case .capture: { callbacks.capture(.image) }
         case .recording: { callbacks.startRecording(false) }
-        case .clipboard: { callbacks.openClipboard() }
         case .fileSearch: { callbacks.openFileSearch() }
         case .translation: { callbacks.openTranslation() }
         case .downloads: { callbacks.openDownloads() }
         case .archive: { callbacks.openArchive() }
         case .localModels: { callbacks.openLocalModels() }
+        case .aiSessions: { callbacks.openAISessions() }
         case .phoneShare: { callbacks.openPhoneShare() }
         case .captureText: { callbacks.capture(.text) }
         case .captureScroll: { callbacks.capture(.scroll) }

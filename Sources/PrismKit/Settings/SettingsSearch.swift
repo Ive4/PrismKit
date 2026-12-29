@@ -23,6 +23,7 @@ struct SettingsItem: Identifiable {
         case archiveEnabled, archiveShortcut, archiveEngine, archivePresets, archiveDMGPolicy
         case downloadsEnabled, downloadsShortcut, downloadsEngine, downloadsDirectory, downloadsProxy, downloadsClipboard
         case localModelsEnabled, localModelsShortcut, localModelsGateway, localModelsRuntimes, localModelsMemory, localModelsAlma, localModelsDirectory
+        case aiSessionsEnabled, aiSessionsShortcut, aiSessionsSkillGateway, aiSessionsNodes, aiSessionsToolsPrivacy
         case lockMicrophone, toggleMicMute, autoSwitchInputSource, inputSourceIndicator, keepAwake, presentationMode, presentationModeShortcut, quitGuard
         case clipboardEnabled, clipboardPhoneShare, clipboardShortcuts, maxItems, clipboardMaxDays, recordImages, clipboardKeepDuplicates, clipboardStripTracking, clipboardSnippetVariables, clipboardSnippetExpansion
         case clipboardHoverPreview, clipboardDefaultFilter, clipboardBatchSeparator
@@ -294,6 +295,16 @@ extension SettingsItem {
               keywords: "alma tool model vision model 同步 绑定 工具模型 视觉模型"),
         .init(id: .localModelsDirectory, tab: .localModels, title: "模型托管目录",
               keywords: "模型目录 扫描 镜像 hf-mirror hugging face modelscope 魔搭"),
+        .init(id: .aiSessionsEnabled, tab: .aiSessions, title: "AI 会话汇聚",
+              keywords: "ai session 会话 跨设备 记忆 tailscale codex claude t3code alma antigravity skill"),
+        .init(id: .aiSessionsShortcut, tab: .aiSessions, title: "打开 AI 会话工作台快捷键",
+              keywords: "ai 会话 工作台 快捷键 热键 session workbench shortcut hotkey"),
+        .init(id: .aiSessionsSkillGateway, tab: .aiSessions, title: "LLM Skill 接口与本地网关",
+              keywords: "skill cli gateway 11436 prism-sessions 网关 接口 agent"),
+        .init(id: .aiSessionsNodes, tab: .aiSessions, title: "Tailscale 多机节点管理",
+              keywords: "tailscale 节点 多机 多设备 配对 prism-node 同步 sync node pair"),
+        .init(id: .aiSessionsToolsPrivacy, tab: .aiSessions, title: "采集数据源与隐私脱敏",
+              keywords: "codex claude t3code alma antigravity gemini opencode cursor windsurf pi amp hermes aider 去重 脱敏 redact secret api key"),
         .init(id: .lockMicrophone, tab: .microphone, title: "锁定默认麦克风",
               keywords: "麦克风 蓝牙 耳机 airpods 音质 变糊 hfp 音频 输入 lock microphone audio input"),
         .init(id: .toggleMicMute, tab: .microphone, title: "全局静音快捷键",

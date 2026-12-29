@@ -1343,6 +1343,7 @@ struct AppConfig: Codable, Equatable {
     var general = GeneralConfig()
     var downloads = DownloadConfig()
     var localModels = LocalModelConfig()
+    var aiSessions = AISessionConfig()
 
     init() {}
 
@@ -1367,6 +1368,7 @@ struct AppConfig: Codable, Equatable {
         general = c.value(.general, default: GeneralConfig())
         downloads = c.value(.downloads, default: DownloadConfig())
         localModels = c.value(.localModels, default: LocalModelConfig())
+        aiSessions = c.value(.aiSessions, default: AISessionConfig())
     }
 }
 
@@ -1411,6 +1413,8 @@ final class KeyboardHotSnapshot: @unchecked Sendable {
     let openDownloadWorkbenchShortcut: WinShortcut?
     let localModelsEnabled: Bool
     let openLocalModelsShortcut: WinShortcut?
+    let aiSessionsEnabled: Bool
+    let openAISessionsShortcut: WinShortcut?
     let recordingEnabled: Bool
     let recordingShortcut: WinShortcut?
 
@@ -1447,6 +1451,8 @@ final class KeyboardHotSnapshot: @unchecked Sendable {
         self.openDownloadWorkbenchShortcut = config.downloads.openShortcut
         self.localModelsEnabled = config.localModels.enabled
         self.openLocalModelsShortcut = config.localModels.openShortcut
+        self.aiSessionsEnabled = config.aiSessions.enabled
+        self.openAISessionsShortcut = config.aiSessions.openShortcut
         self.recordingEnabled = config.recording.enabled
         self.recordingShortcut = config.recording.shortcut
     }

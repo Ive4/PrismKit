@@ -1,0 +1,4 @@
+dist/
+*.exe
+*.tmp
+.DS_Store

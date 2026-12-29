@@ -217,6 +217,8 @@ final class KeyboardEngine {
                 openDownloadWorkbenchShortcut: hot.openDownloadWorkbenchShortcut,
                 localModelsEnabled: hot.localModelsEnabled,
                 openLocalModelsShortcut: hot.openLocalModelsShortcut,
+                aiSessionsEnabled: hot.aiSessionsEnabled,
+                openAISessionsShortcut: hot.openAISessionsShortcut,
                 searchPanelActive: searchPanelActive,
                 recordingEnabled: hot.recordingEnabled,
                 recordingShortcut: hot.recordingShortcut,

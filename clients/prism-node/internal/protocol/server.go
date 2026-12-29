@@ -1,0 +1,571 @@
+// SPDX-License-Identifier: MIT
+package protocol
+
+import (
+	"compress/gzip"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// SessionProvider supplies canonical sessions to the HTTP server.
+type SessionProvider interface {
+	ListSessions(identity *NodeIdentity) ([]CanonicalSession, error)
+}
+
+// ServerConfig configures the PrismSessionSync v1 HTTP server.
+type ServerConfig struct {
+	DataDir  string
+	Identity *NodeIdentity
+	Provider SessionProvider
+	AllowLAN bool
+	NowFunc  func() time.Time
+}
+
+// Server implements the PrismSessionSync v1 worker HTTP API.
+type Server struct {
+	dataDir  string
+	identity *NodeIdentity
+	provider SessionProvider
+	allowLAN bool
+	nowFunc  func() time.Time
+
+	pairMu     sync.Mutex
+	nonceMu    sync.Mutex
+	nonceCache map[string]int64 // nonce -> seenAtMs
+
+	mux *http.ServeMux
+}
+
+// NewServer constructs a configured HTTP handler for prism-node.
+func NewServer(cfg ServerConfig) *Server {
+	nowFn := cfg.NowFunc
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	s := &Server{
+		dataDir:    cfg.DataDir,
+		identity:   cfg.Identity,
+		provider:   cfg.Provider,
+		allowLAN:   cfg.AllowLAN,
+		nowFunc:    nowFn,
+		nonceCache: make(map[string]int64),
+		mux:        http.NewServeMux(),
+	}
+	s.mux.HandleFunc("/v1/health", s.handleHealth)
+	s.mux.HandleFunc("/v1/pair/exchange", s.handlePairExchange)
+	s.mux.HandleFunc("/v1/sessions/changes", s.requireMasterAuth(s.handleChanges))
+	s.mux.HandleFunc("/v1/sessions/search", s.requireMasterAuth(s.handleSearch))
+	s.mux.HandleFunc("/v1/sessions/detail", s.requireMasterAuth(s.handleDetail))
+	return s
+}
+
+// ServeHTTP enforces the source IP allowlist before routing requests.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !IsAllowedSourceIP(r.RemoteAddr, s.allowLAN) {
+		writeJSON(w, http.StatusForbidden, ErrorResponse{OK: false, Error: "source ip not allowed"})
+		return
+	}
+	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) nowMs() int64 {
+	return s.nowFunc().UnixMilli()
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, ErrorResponse{OK: false, Error: "method not allowed"})
+		return
+	}
+	pub, err := s.identity.PublicKey()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, ErrorResponse{OK: false, Error: "invalid node identity"})
+		return
+	}
+	s.pairMu.Lock()
+	ticket, _ := LoadPairTicket(s.dataDir)
+	pairingOpen := ticket.IsActive(s.nowMs())
+	s.pairMu.Unlock()
+
+	writeJSON(w, http.StatusOK, HealthResponse{
+		OK:          true,
+		Proto:       ProtocolVersion,
+		NodeID:      s.identity.NodeID,
+		NodeName:    s.identity.NodeName,
+		Platform:    s.identity.Platform,
+		PubKey:      s.identity.PublicKeyB64,
+		FP:          Fingerprint(pub),
+		PairingOpen: pairingOpen,
+	})
+}
+
+func (s *Server) handlePairExchange(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, ErrorResponse{OK: false, Error: "method not allowed"})
+		return
+	}
+	var req PairExchangeRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{OK: false, Error: "invalid json body"})
+		return
+	}
+
+	now := s.nowMs()
+
+	s.pairMu.Lock()
+	defer s.pairMu.Unlock()
+
+	ticket, err := LoadPairTicket(s.dataDir)
+	if err != nil || !ticket.IsActive(now) {
+		if ticket != nil && !ticket.IsActive(now) {
+			_ = DeletePairTicket(s.dataDir)
+		}
+		writeJSON(w, http.StatusForbidden, ErrorResponse{OK: false, Error: "pairing is not open"})
+		return
+	}
+
+	recordFail := func() {
+		ticket.FailedAttempts++
+		if ticket.FailedAttempts >= MaxPairAttempts {
+			_ = DeletePairTicket(s.dataDir)
+		} else {
+			_ = SavePairTicket(s.dataDir, ticket)
+		}
+	}
+
+	if !ConstantTimeCodeEqual(strings.TrimSpace(req.Code), ticket.Code) {
+		recordFail()
+		writeJSON(w, http.StatusUnauthorized, ErrorResponse{OK: false, Error: "invalid pairing code"})
+		return
+	}
+
+	diff := now - req.TimestampMs
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > PairTimestampWindowMs {
+		writeJSON(w, http.StatusUnauthorized, ErrorResponse{OK: false, Error: "timestamp out of window"})
+		return
+	}
+
+	masterPubBytes, err := base64.StdEncoding.DecodeString(req.MasterPubKey)
+	if err != nil || len(masterPubBytes) != ed25519.PublicKeySize {
+		recordFail()
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{OK: false, Error: "invalid master_pub_key"})
+		return
+	}
+	masterPub := ed25519.PublicKey(masterPubBytes)
+	masterFP := Fingerprint(masterPub)
+	if strings.TrimSpace(req.MasterID) == "" || req.MasterID != masterFP {
+		recordFail()
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{OK: false, Error: "master_id does not match public key fingerprint"})
+		return
+	}
+
+	masterSigBytes, err := base64.StdEncoding.DecodeString(req.MasterSig)
+	if err != nil || len(masterSigBytes) != ed25519.SignatureSize {
+		recordFail()
+		writeJSON(w, http.StatusUnauthorized, ErrorResponse{OK: false, Error: "invalid master_sig encoding"})
+		return
+	}
+	pairMsg := BuildPairRequestMessage(s.identity.NodeID, ticket.Code, req.TimestampMs)
+	if !ed25519.Verify(masterPub, pairMsg, masterSigBytes) {
+		recordFail()
+		writeJSON(w, http.StatusUnauthorized, ErrorResponse{OK: false, Error: "master_sig verification failed"})
+		return
+	}
+
+	nodePriv, err := s.identity.PrivateKey()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, ErrorResponse{OK: false, Error: "node key unavailable"})
+		return
+	}
+	nodePub, err := s.identity.PublicKey()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, ErrorResponse{OK: false, Error: "node key unavailable"})
+		return
+	}
+
+	masterName := strings.TrimSpace(req.MasterName)
+	if masterName == "" {
+		masterName = masterFP[:8]
+	}
+	err = UpsertAuthorizedMaster(s.dataDir, AuthorizedMaster{
+		MasterID:     req.MasterID,
+		MasterName:   masterName,
+		MasterPubKey: req.MasterPubKey,
+		Fingerprint:  masterFP,
+		PairedAtMs:   now,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, ErrorResponse{OK: false, Error: "failed to save authorized master"})
+		return
+	}
+	_ = DeletePairTicket(s.dataDir)
+
+	nodeMsg := BuildPairResponseMessage(req.MasterID, ticket.Code, req.TimestampMs)
+	nodeSig := ed25519.Sign(nodePriv, nodeMsg)
+
+	writeJSON(w, http.StatusOK, PairExchangeResponse{
+		OK:         true,
+		NodeID:     s.identity.NodeID,
+		NodeName:   s.identity.NodeName,
+		Platform:   s.identity.Platform,
+		NodePubKey: s.identity.PublicKeyB64,
+		FP:         Fingerprint(nodePub),
+		NodeSig:    base64.StdEncoding.EncodeToString(nodeSig),
+	})
+}
+
+func (s *Server) requireMasterAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		masterID := strings.TrimSpace(r.Header.Get(HeaderMasterID))
+		tsStr := strings.TrimSpace(r.Header.Get(HeaderTimestamp))
+		nonce := strings.TrimSpace(r.Header.Get(HeaderNonce))
+		sigB64 := strings.TrimSpace(r.Header.Get(HeaderSignature))
+
+		if masterID == "" || tsStr == "" || nonce == "" || sigB64 == "" {
+			writeJSON(w, http.StatusUnauthorized, ErrorResponse{OK: false, Error: "missing auth headers"})
+			return
+		}
+		if len(nonce) < 16 || len(nonce) > 128 {
+			writeJSON(w, http.StatusUnauthorized, ErrorResponse{OK: false, Error: "invalid nonce"})
+			return
+		}
+
+		tsMs, err := strconv.ParseInt(tsStr, 10, 64)
+		if err != nil {
+			writeJSON(w, http.StatusUnauthorized, ErrorResponse{OK: false, Error: "invalid timestamp"})
+			return
+		}
+		now := s.nowMs()
+		diff := now - tsMs
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff > AuthTimestampWindowMs {
+			writeJSON(w, http.StatusUnauthorized, ErrorResponse{OK: false, Error: "timestamp expired"})
+			return
+		}
+
+		masters, err := LoadAuthorizedMasters(s.dataDir)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, ErrorResponse{OK: false, Error: "failed to load masters"})
+			return
+		}
+		var matched *AuthorizedMaster
+		for i := range masters {
+			if masters[i].MasterID == masterID {
+				matched = &masters[i]
+				break
+			}
+		}
+		if matched == nil {
+			writeJSON(w, http.StatusUnauthorized, ErrorResponse{OK: false, Error: "unauthorized master"})
+			return
+		}
+
+		masterPub, err := matched.PublicKey()
+		if err != nil {
+			writeJSON(w, http.StatusUnauthorized, ErrorResponse{OK: false, Error: "invalid stored master key"})
+			return
+		}
+		sigBytes, err := base64.StdEncoding.DecodeString(sigB64)
+		if err != nil || len(sigBytes) != ed25519.SignatureSize {
+			writeJSON(w, http.StatusUnauthorized, ErrorResponse{OK: false, Error: "invalid signature encoding"})
+			return
+		}
+
+		requestTarget := r.URL.RequestURI()
+		if requestTarget == "" {
+			requestTarget = r.URL.Path
+		}
+		canonical := BuildAuthCanonicalString(r.Method, requestTarget, tsStr, nonce)
+		if !ed25519.Verify(masterPub, []byte(canonical), sigBytes) {
+			writeJSON(w, http.StatusUnauthorized, ErrorResponse{OK: false, Error: "signature verification failed"})
+			return
+		}
+
+		// Replay check & record only after signature verification succeeds.
+		if !s.checkAndRecordNonce(masterID+":"+nonce, now) {
+			writeJSON(w, http.StatusUnauthorized, ErrorResponse{OK: false, Error: "replayed nonce"})
+			return
+		}
+
+		next(w, r)
+	}
+}
+
+func (s *Server) checkAndRecordNonce(key string, nowMs int64) bool {
+	s.nonceMu.Lock()
+	defer s.nonceMu.Unlock()
+	cutoff := nowMs - NonceReplayWindowMs
+	for k, seenAt := range s.nonceCache {
+		if seenAt < cutoff {
+			delete(s.nonceCache, k)
+		}
+	}
+	if _, exists := s.nonceCache[key]; exists {
+		return false
+	}
+	s.nonceCache[key] = nowMs
+	return true
+}
+
+func (s *Server) listSessions() ([]CanonicalSession, error) {
+	if s.provider == nil {
+		return []CanonicalSession{}, nil
+	}
+	sessions, err := s.provider.ListSessions(s.identity)
+	if err != nil {
+		return nil, err
+	}
+	for i := range sessions {
+		sessions[i].NormalizeSlices()
+	}
+	return sessions, nil
+}
+
+func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, ErrorResponse{OK: false, Error: "method not allowed"})
+		return
+	}
+	q := r.URL.Query()
+	var since int64
+	if raw := strings.TrimSpace(q.Get("since")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			writeJSON(w, http.StatusBadRequest, ErrorResponse{OK: false, Error: "invalid since parameter"})
+			return
+		}
+		since = v
+	}
+	limit := 50
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			writeJSON(w, http.StatusBadRequest, ErrorResponse{OK: false, Error: "invalid limit parameter"})
+			return
+		}
+		limit = v
+	}
+	if limit > 200 {
+		limit = 200
+	}
+
+	sessions, err := s.listSessions()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, ErrorResponse{OK: false, Error: err.Error()})
+		return
+	}
+
+	// Deterministic ascending sort by (UpdatedAtMs, GlobalID) for cursor pagination.
+	sort.Slice(sessions, func(i, j int) bool {
+		if sessions[i].UpdatedAtMs != sessions[j].UpdatedAtMs {
+			return sessions[i].UpdatedAtMs < sessions[j].UpdatedAtMs
+		}
+		return sessions[i].GlobalID < sessions[j].GlobalID
+	})
+
+	filtered := make([]CanonicalSession, 0, len(sessions))
+	for _, sess := range sessions {
+		if since <= 0 || sess.UpdatedAtMs > since {
+			filtered = append(filtered, sess)
+		}
+	}
+
+	hasMore := len(filtered) > limit
+	batch := filtered
+	if hasMore {
+		batch = filtered[:limit]
+	}
+
+	nextCursor := since
+	for _, sess := range batch {
+		if sess.UpdatedAtMs > nextCursor {
+			nextCursor = sess.UpdatedAtMs
+		}
+	}
+	if batch == nil {
+		batch = []CanonicalSession{}
+	}
+
+	writeJSONNegotiated(w, r, http.StatusOK, ChangesResponse{
+		OK:           true,
+		NodeID:       s.identity.NodeID,
+		NodeName:     s.identity.NodeName,
+		NextCursorMs: nextCursor,
+		HasMore:      hasMore,
+		Sessions:     batch,
+	})
+}
+
+func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, ErrorResponse{OK: false, Error: "method not allowed"})
+		return
+	}
+	q := r.URL.Query()
+	queryText := strings.ToLower(strings.TrimSpace(q.Get("q")))
+	toolSet := parseCSVSet(q.Get("tool"))
+	days := 0
+	if raw := strings.TrimSpace(q.Get("days")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			days = v
+		}
+	}
+	limit := 50
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			limit = v
+		}
+	}
+	if limit > 200 {
+		limit = 200
+	}
+
+	sessions, err := s.listSessions()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, ErrorResponse{OK: false, Error: err.Error()})
+		return
+	}
+
+	cutoffMs := int64(0)
+	if days > 0 {
+		cutoffMs = s.nowMs() - int64(days)*86_400_000
+	}
+
+	// Most recently updated first for search results.
+	sort.Slice(sessions, func(i, j int) bool {
+		if sessions[i].UpdatedAtMs != sessions[j].UpdatedAtMs {
+			return sessions[i].UpdatedAtMs > sessions[j].UpdatedAtMs
+		}
+		return sessions[i].GlobalID < sessions[j].GlobalID
+	})
+
+	results := make([]CanonicalSession, 0)
+	for _, sess := range sessions {
+		if cutoffMs > 0 && sess.UpdatedAtMs < cutoffMs {
+			continue
+		}
+		if len(toolSet) > 0 && !toolSet[strings.ToLower(sess.Tool)] && !toolSet[strings.ToLower(sess.ViaOrchestrator)] {
+			continue
+		}
+		if queryText != "" && !sessionMatchesQuery(sess, queryText) {
+			continue
+		}
+		results = append(results, sess.Summary())
+		if len(results) >= limit {
+			break
+		}
+	}
+
+	writeJSONNegotiated(w, r, http.StatusOK, SearchResponse{
+		OK:       true,
+		NodeID:   s.identity.NodeID,
+		NodeName: s.identity.NodeName,
+		Sessions: results,
+	})
+}
+
+func (s *Server) handleDetail(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, ErrorResponse{OK: false, Error: "method not allowed"})
+		return
+	}
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{OK: false, Error: "missing id parameter"})
+		return
+	}
+	sessions, err := s.listSessions()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, ErrorResponse{OK: false, Error: err.Error()})
+		return
+	}
+	for _, sess := range sessions {
+		if sess.GlobalID == id || sess.RawSessionID == id {
+			sess.NormalizeSlices()
+			writeJSONNegotiated(w, r, http.StatusOK, DetailResponse{
+				OK:       true,
+				NodeID:   s.identity.NodeID,
+				NodeName: s.identity.NodeName,
+				Session:  sess,
+			})
+			return
+		}
+	}
+	writeJSON(w, http.StatusNotFound, ErrorResponse{OK: false, Error: "session not found"})
+}
+
+func parseCSVSet(raw string) map[string]bool {
+	out := make(map[string]bool)
+	for _, part := range strings.Split(raw, ",") {
+		p := strings.ToLower(strings.TrimSpace(part))
+		if p != "" {
+			out[p] = true
+		}
+	}
+	return out
+}
+
+func sessionMatchesQuery(s CanonicalSession, q string) bool {
+	if strings.Contains(strings.ToLower(s.Title), q) ||
+		strings.Contains(strings.ToLower(s.ProjectName), q) ||
+		strings.Contains(strings.ToLower(s.ProjectPath), q) ||
+		strings.Contains(strings.ToLower(s.GitBranch), q) ||
+		strings.Contains(strings.ToLower(s.Tool), q) {
+		return true
+	}
+	for _, f := range s.TouchedFiles {
+		if strings.Contains(strings.ToLower(f), q) {
+			return true
+		}
+	}
+	for _, t := range s.Turns {
+		if strings.Contains(strings.ToLower(t.UserText), q) || strings.Contains(strings.ToLower(t.AssistantText), q) {
+			return true
+		}
+	}
+	return false
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		http.Error(w, `{"ok":false,"error":"marshal error"}`, http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(data)
+}
+
+func writeJSONNegotiated(w http.ResponseWriter, r *http.Request, status int, v any) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		http.Error(w, `{"ok":false,"error":"marshal error"}`, http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Vary", "Accept-Encoding")
+		w.WriteHeader(status)
+		gz := gzip.NewWriter(w)
+		_, _ = gz.Write(data)
+		_ = gz.Close()
+		return
+	}
+	w.WriteHeader(status)
+	_, _ = w.Write(data)
+}

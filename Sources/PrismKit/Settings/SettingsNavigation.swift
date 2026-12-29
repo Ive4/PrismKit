@@ -3,7 +3,7 @@
 import AppKit
 import SwiftUI
 
-/// 侧栏功能分组，按使用场景归纳 18 个设置页。
+/// 侧栏功能分组，按使用场景归纳 19 个设置页。
 enum SettingsGroup: String, CaseIterable, Identifiable {
     case efficiency
     case devices
@@ -21,7 +21,7 @@ enum SettingsGroup: String, CaseIterable, Identifiable {
 
     var tabs: [SettingsTab] {
         switch self {
-        case .efficiency: [.capture, .recording, .clipboard, .fileSearch, .translation, .archive, .inputSource, .downloads, .localModels]
+        case .efficiency: [.capture, .recording, .clipboard, .fileSearch, .translation, .archive, .inputSource, .downloads, .localModels, .aiSessions]
         case .devices: [.display, .microphone, .performance, .battery, .statusTrio]
         case .system: [.keepAwake, .presentationMode, .quitGuard, .general]
         }
@@ -44,7 +44,7 @@ enum ClipboardSettingsSection: String, CaseIterable, Identifiable {
 }
 
 enum SettingsTab: Hashable, CaseIterable, Identifiable {
-    case capture, recording, clipboard, fileSearch, translation, archive, inputSource, downloads, localModels
+    case capture, recording, clipboard, fileSearch, translation, archive, inputSource, downloads, localModels, aiSessions
     case display, microphone, performance, battery, statusTrio
     case keepAwake, presentationMode, quitGuard, general
 
@@ -52,14 +52,14 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
 
     /// 侧栏中的设置页（与分组顺序一致）。
     static let settings: [SettingsTab] = [
-        .capture, .recording, .clipboard, .fileSearch, .translation, .archive, .inputSource, .downloads, .localModels,
+        .capture, .recording, .clipboard, .fileSearch, .translation, .archive, .inputSource, .downloads, .localModels, .aiSessions,
         .display, .microphone, .performance, .battery, .statusTrio,
         .keepAwake, .presentationMode, .quitGuard, .general,
     ]
 
     var group: SettingsGroup {
         switch self {
-        case .capture, .recording, .clipboard, .fileSearch, .translation, .archive, .inputSource, .downloads, .localModels: .efficiency
+        case .capture, .recording, .clipboard, .fileSearch, .translation, .archive, .inputSource, .downloads, .localModels, .aiSessions: .efficiency
         case .display, .microphone, .performance, .battery, .statusTrio: .devices
         case .keepAwake, .presentationMode, .quitGuard, .general: .system
         }
@@ -77,6 +77,7 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
         case .inputSource: L("输入法")
         case .downloads: L("下载工具")
         case .localModels: L("本地模型")
+        case .aiSessions: L("AI 会话")
         case .display: L("显示器")
         case .microphone: L("麦克风")
         case .performance: L("监控")
@@ -101,6 +102,7 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
         case .inputSource: L("输入法")
         case .downloads: L("下载工具与共享引擎")
         case .localModels: L("本地模型与 Alma 工具网关")
+        case .aiSessions: L("跨设备 AI 会话汇聚与 Skill 网关")
         case .display: L("显示器")
         case .microphone: L("麦克风")
         case .performance: L("监控")
@@ -124,6 +126,7 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
         case .inputSource: "character.cursor.ibeam"
         case .downloads: "arrow.down.circle.fill"
         case .localModels: "cpu.fill"
+        case .aiSessions: "bubble.left.and.text.bubble.right.fill"
         case .display: "display"
         case .microphone: "mic.fill"
         case .performance: "gauge.with.dots.needle.50percent"
@@ -147,6 +150,7 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
         case .inputSource: .pink
         case .downloads: .cyan
         case .localModels: .purple
+        case .aiSessions: .teal
         case .display: .teal
         case .microphone: .red
         case .performance: .cyan
@@ -179,6 +183,7 @@ enum GlobalShortcutSlot: Hashable {
     case openSettings
     case openDownloadWorkbench
     case openLocalModels
+    case openAISessions
 }
 
 extension AppConfig {
@@ -202,6 +207,7 @@ extension AppConfig {
             (.openSettings, general.openSettingsShortcut),
             (.openDownloadWorkbench, downloads.openShortcut),
             (.openLocalModels, localModels.openShortcut),
+            (.openAISessions, aiSessions.openShortcut),
         ]
         return entries.compactMap { $0.0 == slot ? nil : $0.1 }
     }
