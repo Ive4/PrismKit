@@ -7,13 +7,29 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/lingcore/prismkit/clients/prism-node/internal/protocol"
 )
 
-func parseJSONLFile(path, tool string, id *protocol.NodeIdentity, info os.FileInfo) (*protocol.CanonicalSession, error) {
+var (
+	reAGUserReq   = regexp.MustCompile(`(?is)<USER_REQUEST>(.*?)</USER_REQUEST>`)
+	reAGMeta      = regexp.MustCompile(`(?is)<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>`)
+	reAGSettings  = regexp.MustCompile(`(?is)<USER_SETTINGS_CHANGE>.*?</USER_SETTINGS_CHANGE>`)
+	codexBloatPre = []string{
+		"# agents.md instructions",
+		"<environment_context>",
+		"<instructions>",
+		"<permissions instructions>",
+		"<openbot_saved_memories>",
+		"<openbot_section_teammates>",
+		"<collaboration_mode>",
+	}
+)
+
+func parseJSONLFile(path, tool string, id *protocol.NodeIdentity, info os.FileInfo, redactSecrets bool) (*protocol.CanonicalSession, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -36,14 +52,19 @@ func parseJSONLFile(path, tool string, id *protocol.NodeIdentity, info os.FileIn
 	modelSet := make(map[string]bool)
 	fileSet := make(map[string]bool)
 	var currentTurn *protocol.CanonicalTurn
+	sawResponseItemMsg := false
 
 	flushTurn := func() {
 		if currentTurn == nil {
 			return
 		}
 		if currentTurn.UserText != "" || currentTurn.AssistantText != "" || len(currentTurn.ToolSummary) > 0 {
-			currentTurn.UserText = SanitizeText(currentTurn.UserText, true)
-			currentTurn.AssistantText = SanitizeText(currentTurn.AssistantText, true)
+			currentTurn.UserText = SanitizeText(currentTurn.UserText, redactSecrets)
+			currentTurn.AssistantText = SanitizeText(currentTurn.AssistantText, redactSecrets)
+			if len(currentTurn.ToolSummary) > 40 {
+				extra := len(currentTurn.ToolSummary) - 40
+				currentTurn.ToolSummary = append(currentTurn.ToolSummary[:40], fmt.Sprintf("... (+%d more)", extra))
+			}
 			currentTurn.TurnIndex = len(sess.Turns) + 1
 			sess.Turns = append(sess.Turns, *currentTurn)
 		}
@@ -86,9 +107,27 @@ func parseJSONLFile(path, tool string, id *protocol.NodeIdentity, info os.FileIn
 			sess.Models = append(sess.Models, m)
 		}
 
+		upperType := strings.ToUpper(firstString(obj, "type"))
+		upperSource := strings.ToUpper(firstString(obj, "source"))
+		if tool == protocol.ToolAntigravity {
+			if upperType == "SYSTEM_MESSAGE" || upperSource == "SYSTEM" || upperSource == "SYSTEM_SDK" {
+				if sess.ProjectPath == "" {
+					if ws := extractAGWorkspacePath(firstString(obj, "content")); ws != "" {
+						sess.ProjectPath = ws
+						sess.ProjectName = projectNameFromPath(ws)
+					}
+				}
+				continue
+			}
+			if upperType == "GENERIC" {
+				continue
+			}
+		}
+
+		outerType := strings.ToLower(firstString(obj, "type"))
 		// Tool-specific payload envelope handling.
 		if payload, ok := obj["payload"].(map[string]any); ok {
-			if pType := firstString(obj, "type"); pType == "session_meta" {
+			if outerType == "session_meta" {
 				if sid := firstString(payload, "id", "session_id"); sid != "" {
 					sess.RawSessionID = sid
 					sess.GlobalID = id.NodeID + ":" + tool + ":" + sid
@@ -108,7 +147,14 @@ func parseJSONLFile(path, tool string, id *protocol.NodeIdentity, info os.FileIn
 				}
 				continue
 			}
-			if pType := firstString(payload, "type"); pType == "message" || firstString(payload, "role") != "" {
+			pType := strings.ToLower(firstString(payload, "type"))
+			if outerType == "event_msg" && (pType == "user_message" || pType == "agent_message") && sawResponseItemMsg {
+				continue
+			}
+			if pType == "message" || firstString(payload, "role") != "" {
+				if outerType == "response_item" {
+					sawResponseItemMsg = true
+				}
 				obj = payload
 			} else if pType == "function_call" || pType == "custom_tool_call" {
 				name := firstString(payload, "name", "tool")
@@ -127,6 +173,9 @@ func parseJSONLFile(path, tool string, id *protocol.NodeIdentity, info os.FileIn
 
 		role := extractRole(obj)
 		text := extractMessageText(obj)
+		if tool == protocol.ToolCodex {
+			text = stripCodexBoilerplateFromObj(obj)
+		}
 		tools := extractToolSummaries(obj, fileSet)
 
 		// Antigravity transcript records: {"type":"USER_INPUT",...} / {"type":"PLANNER_RESPONSE",...}
@@ -141,25 +190,29 @@ func parseJSONLFile(path, tool string, id *protocol.NodeIdentity, info os.FileIn
 					currentTurn = &protocol.CanonicalTurn{TimestampMs: ts}
 				}
 				if name := firstString(obj, "name", "tool_name", "tool"); name != "" {
-					currentTurn.ToolSummary = append(currentTurn.ToolSummary, summarizeToolCall(name, obj["input"], fileSet))
+					currentTurn.ToolSummary = append(currentTurn.ToolSummary, summarizeToolCall(name, firstNonNil(obj["input"], obj["args"], obj["arguments"]), fileSet))
 				}
 				continue
 			}
 		}
+		if tool == protocol.ToolAntigravity && role == "user" {
+			text = cleanAntigravityUserInput(text)
+		}
 
 		if role == "user" {
+			if text == "" {
+				continue
+			}
 			if currentTurn != nil && (currentTurn.UserText != "" || currentTurn.AssistantText != "") {
 				flushTurn()
 			}
 			if currentTurn == nil {
 				currentTurn = &protocol.CanonicalTurn{TimestampMs: ts}
 			}
-			if text != "" {
-				if currentTurn.UserText != "" {
-					currentTurn.UserText += "\n"
-				}
-				currentTurn.UserText += text
+			if currentTurn.UserText != "" {
+				currentTurn.UserText += "\n"
 			}
+			currentTurn.UserText += text
 			if currentTurn.TimestampMs == 0 {
 				currentTurn.TimestampMs = ts
 			}
@@ -188,6 +241,18 @@ func parseJSONLFile(path, tool string, id *protocol.NodeIdentity, info os.FileIn
 	for fpath := range fileSet {
 		sess.TouchedFiles = append(sess.TouchedFiles, fpath)
 	}
+	if tool == protocol.ToolAntigravity {
+		hasText := false
+		for _, t := range sess.Turns {
+			if strings.TrimSpace(t.UserText) != "" || strings.TrimSpace(t.AssistantText) != "" {
+				hasText = true
+				break
+			}
+		}
+		if !hasText {
+			return nil, nil
+		}
+	}
 	if len(sess.Turns) == 0 && sess.Title == "" {
 		return nil, nil
 	}
@@ -206,7 +271,7 @@ func parseJSONLFile(path, tool string, id *protocol.NodeIdentity, info os.FileIn
 	return sess, nil
 }
 
-func parseJSONSessionFile(path, tool string, id *protocol.NodeIdentity, info os.FileInfo) (*protocol.CanonicalSession, error) {
+func parseJSONSessionFile(path, tool string, id *protocol.NodeIdentity, info os.FileInfo, redactSecrets bool) (*protocol.CanonicalSession, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -254,8 +319,8 @@ func parseJSONSessionFile(path, tool string, id *protocol.NodeIdentity, info os.
 			return
 		}
 		if cur.UserText != "" || cur.AssistantText != "" || len(cur.ToolSummary) > 0 {
-			cur.UserText = SanitizeText(cur.UserText, true)
-			cur.AssistantText = SanitizeText(cur.AssistantText, true)
+			cur.UserText = SanitizeText(cur.UserText, redactSecrets)
+			cur.AssistantText = SanitizeText(cur.AssistantText, redactSecrets)
 			cur.TurnIndex = len(sess.Turns) + 1
 			sess.Turns = append(sess.Turns, *cur)
 		}
@@ -316,7 +381,7 @@ func parseJSONSessionFile(path, tool string, id *protocol.NodeIdentity, info os.
 	return sess, nil
 }
 
-func parseAiderMarkdown(path string, id *protocol.NodeIdentity, info os.FileInfo) (*protocol.CanonicalSession, error) {
+func parseAiderMarkdown(path string, id *protocol.NodeIdentity, info os.FileInfo, redactSecrets bool) (*protocol.CanonicalSession, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -327,8 +392,8 @@ func parseAiderMarkdown(path string, id *protocol.NodeIdentity, info os.FileInfo
 	var cur *protocol.CanonicalTurn
 	flush := func() {
 		if cur != nil && (cur.UserText != "" || cur.AssistantText != "") {
-			cur.UserText = SanitizeText(cur.UserText, true)
-			cur.AssistantText = SanitizeText(cur.AssistantText, true)
+			cur.UserText = SanitizeText(cur.UserText, redactSecrets)
+			cur.AssistantText = SanitizeText(cur.AssistantText, redactSecrets)
 			cur.TurnIndex = len(turns) + 1
 			turns = append(turns, *cur)
 		}
@@ -471,8 +536,8 @@ func extractContentValue(v any) string {
 
 func extractToolSummaries(obj map[string]any, fileSet map[string]bool) []string {
 	var out []string
-	var scan func(v any)
-	scan = func(v any) {
+	var scan func(v any, allowUntyped bool)
+	scan = func(v any, allowUntyped bool) {
 		arr, ok := v.([]any)
 		if !ok {
 			return
@@ -483,20 +548,20 @@ func extractToolSummaries(obj map[string]any, fileSet map[string]bool) []string 
 				continue
 			}
 			typ := strings.ToLower(firstString(m, "type"))
-			if typ == "tool_use" || typ == "tool_call" || typ == "function_call" {
+			if typ == "tool_use" || typ == "tool_call" || typ == "function_call" || (allowUntyped && typ == "") {
 				name := firstString(m, "name", "tool_name", "tool")
 				if name != "" {
-					out = append(out, summarizeToolCall(name, m["input"], fileSet))
+					out = append(out, summarizeToolCall(name, firstNonNil(m["input"], m["args"], m["arguments"]), fileSet))
 				}
 			}
 		}
 	}
 	if msg, ok := obj["message"].(map[string]any); ok {
-		scan(msg["content"])
-		scan(msg["tool_calls"])
+		scan(msg["content"], false)
+		scan(msg["tool_calls"], true)
 	}
-	scan(obj["content"])
-	scan(obj["tool_calls"])
+	scan(obj["content"], false)
+	scan(obj["tool_calls"], true)
 	return out
 }
 
@@ -510,19 +575,24 @@ func summarizeToolCall(name string, input any, fileSet map[string]bool) string {
 	}
 	if args != nil {
 		for _, k := range []string{"file_path", "path", "target_file", "Path", "AbsolutePath"} {
-			if fp, ok := args[k].(string); ok && strings.TrimSpace(fp) != "" {
-				fp = strings.TrimSpace(fp)
-				fileSet[fp] = true
-				return fmt.Sprintf("%s %s", strings.ToLower(name), fp)
+			if rawFP, ok := args[k].(string); ok {
+				fp := unquoteJSONStr(rawFP)
+				if fp != "" {
+					fileSet[fp] = true
+					return fmt.Sprintf("%s %s", strings.ToLower(name), fp)
+				}
 			}
 		}
 		for _, k := range []string{"command", "CommandLine", "cmd"} {
-			if cmd, ok := args[k].(string); ok && strings.TrimSpace(cmd) != "" {
-				cmd = strings.TrimSpace(cmd)
-				if len(cmd) > 80 {
-					cmd = cmd[:80] + "..."
+			if rawCmd, ok := args[k].(string); ok {
+				cmd := unquoteJSONStr(rawCmd)
+				if cmd != "" {
+					runes := []rune(cmd)
+					if len(runes) > 80 {
+						cmd = string(runes[:80]) + "..."
+					}
+					return fmt.Sprintf("run %s", cmd)
 				}
-				return fmt.Sprintf("run %s", cmd)
 			}
 		}
 	}
@@ -550,7 +620,7 @@ func extractModel(obj map[string]any) string {
 }
 
 func extractTimestampMs(obj map[string]any) int64 {
-	for _, k := range []string{"timestamp_ms", "timestampMs", "updated_at_ms", "created_at_ms", "ts", "timestamp", "createdAt", "updatedAt"} {
+	for _, k := range []string{"timestamp_ms", "timestampMs", "updated_at_ms", "created_at_ms", "ts", "timestamp", "createdAt", "updatedAt", "created_at", "updated_at"} {
 		v, ok := obj[k]
 		if !ok || v == nil {
 			continue
@@ -641,6 +711,20 @@ func deriveTitleFromTurns(turns []protocol.CanonicalTurn, fallback string) strin
 		}
 		return txt
 	}
+	for _, t := range turns {
+		txt := strings.TrimSpace(t.AssistantText)
+		if txt == "" {
+			continue
+		}
+		if idx := strings.IndexByte(txt, '\n'); idx >= 0 {
+			txt = txt[:idx]
+		}
+		runes := []rune(txt)
+		if len(runes) > 80 {
+			return string(runes[:80]) + "..."
+		}
+		return txt
+	}
 	return fallback
 }
 
@@ -652,4 +736,113 @@ func appendLine(existing, add string) string {
 		return add
 	}
 	return existing + "\n" + add
+}
+
+func firstNonNil(values ...any) any {
+	for _, v := range values {
+		if v != nil {
+			return v
+		}
+	}
+	return nil
+}
+
+func unquoteJSONStr(raw string) string {
+	tr := strings.TrimSpace(raw)
+	if len(tr) >= 2 && tr[0] == '"' && tr[len(tr)-1] == '"' {
+		var out string
+		if err := json.Unmarshal([]byte(tr), &out); err == nil {
+			return out
+		}
+	}
+	return tr
+}
+
+func cleanAntigravityUserInput(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if matches := reAGUserReq.FindAllStringSubmatch(raw, -1); len(matches) > 0 {
+		parts := make([]string, 0, len(matches))
+		for _, m := range matches {
+			if len(m) >= 2 {
+				if inner := strings.TrimSpace(m[1]); inner != "" {
+					parts = append(parts, inner)
+				}
+			}
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, "\n\n")
+		}
+	}
+	s := reAGMeta.ReplaceAllString(raw, "")
+	s = reAGSettings.ReplaceAllString(s, "")
+	return strings.TrimSpace(s)
+}
+
+func extractAGWorkspacePath(content string) string {
+	idx := strings.Index(content, "Active Workspaces:")
+	if idx < 0 {
+		return ""
+	}
+	tail := content[idx+len("Active Workspaces:"):]
+	for _, rawLine := range strings.Split(tail, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "- /") {
+			if p := strings.TrimSpace(strings.TrimPrefix(line, "- ")); p != "" {
+				return p
+			}
+		} else if !strings.HasPrefix(line, "-") {
+			break
+		}
+	}
+	return ""
+}
+
+func isCodexBoilerplateText(s string) bool {
+	low := strings.ToLower(strings.TrimSpace(s))
+	if low == "" {
+		return true
+	}
+	for _, pre := range codexBloatPre {
+		if strings.HasPrefix(low, pre) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripCodexBoilerplateFromObj(obj map[string]any) string {
+	var raw any
+	if msg, ok := obj["message"].(map[string]any); ok && msg["content"] != nil {
+		raw = msg["content"]
+	} else {
+		raw = firstNonNil(obj["content"], obj["text"], obj["message"])
+	}
+	if arr, ok := raw.([]any); ok {
+		kept := make([]string, 0, len(arr))
+		for _, item := range arr {
+			if m, ok := item.(map[string]any); ok {
+				typ := strings.ToLower(firstString(m, "type"))
+				if typ == "tool_use" || typ == "tool_result" {
+					continue
+				}
+				txt := firstString(m, "text", "content")
+				if !isCodexBoilerplateText(txt) {
+					kept = append(kept, strings.TrimSpace(txt))
+				}
+			} else if s, ok := item.(string); ok && !isCodexBoilerplateText(s) {
+				kept = append(kept, strings.TrimSpace(s))
+			}
+		}
+		return strings.Join(kept, "\n")
+	}
+	txt := extractMessageText(obj)
+	if isCodexBoilerplateText(txt) {
+		return ""
+	}
+	return txt
 }

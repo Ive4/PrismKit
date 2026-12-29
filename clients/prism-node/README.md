@@ -19,6 +19,29 @@ Zero-dependency cross-platform companion worker (100% Go stdlib, `CGO_ENABLED=0`
 
 ---
 
+## 桌面端 GUI（Gio 原生界面 · 免命令行）
+
+macOS 端已直接集成在 **`PrismKit.app`** 中（自带蓝牙式「服务发现」开关与 Markdown 渲染），无需额外安装独立的 macOS 节点客户端。
+
+Windows / Linux 端提供基于 **Gio**（`gioui.org v0.10.3`）的原生桌面客户端，源码位于 `clients/prism-node/ui/`（构建 UI 需 Go 1.27+；无头 CLI 仍保持 Go 1.22+ 零依赖标准库）：
+
+- **交互原型预览**：可在浏览器直接打开 `prototypes/prism-node-desktop/index.html` 查看 Warm Graphite 浅/深色主题、Windows 11 / Linux GNOME 窗口外观切换、系统托盘弹窗、6 位按键式配对码、Markdown 渲染与 4 个功能页签交互。
+- **自动被发现（UDP `:37226`）**：启动监听后自动响应 Mac 端 `PrismKit.app`「服务发现」探测（关闭扫描时主控端不发起任何后台探测）。
+- **系统托盘常驻**：关闭窗口默认最小化到托盘，托盘菜单一键打开主窗口、生成配对码并复制 URI、启停节点服务、立即扫描与退出。
+- **概览与配对**：服务状态卡片、Tailscale IP、**QR 二维码 + 6 位键帽配对码 + 实时倒计时进度条**及工具采集活性条。
+- **本地会话预览**：关键词/工具/时间范围筛选、右侧支持 **Markdown 渲染 / 原文切换** 与代码块一键复制，可导出整理版 Markdown 或跨机接力 Prompt。
+- **已授权主机**：查看分组 Ed25519 指纹并支持复制、单个或全部吊销。
+- **常规设置**：节点显示名称、开机自启动（`--minimized`）、启动自动开服、关闭最小化到托盘、浅色/深色/跟随系统主题、端口、允许局域网（热切换）、地址覆盖、配对有效期、编排器去重、密钥脱敏、13 个工具勾选卡片、自定义日志目录与排除路径前缀。
+
+```bash
+# 默认编译 Windows amd64 + Linux amd64 GUI 产物至 clients/prism-node/dist/prism-node-ui-*
+bash scripts/build-prism-node-ui.sh
+```
+
+Windows 端产物 `prism-node-ui-windows-amd64.exe` 为纯 Go（`CGO_ENABLED=0`）无黑框 GUI 程序，双击即可使用；Linux 端产物 `prism-node-ui-linux-amd64` 支持 Wayland / X11 与 D-Bus StatusNotifierItem 系统托盘。
+
+---
+
 ## 编译 · Build
 
 ```bash
@@ -114,6 +137,7 @@ prism-node pair --ttl 300
 - **Linux**：`$XDG_DATA_HOME/prism-node`（回退 `~/.local/share/prism-node`）
 
 文件权限均为 `0600`：
+- `config.json`：桌面端常规配置、端口、主题与工具过滤规则
 - `node_identity.json`：节点 Ed25519 密钥对与元信息
 - `pair_ticket.json`：临时配对票据（配对成功、过期或失败 5 次后自动删除）
 - `authorized_masters.json`：已授权主控端公钥列表

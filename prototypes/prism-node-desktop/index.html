@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light" data-os="windows">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>PrismNode · PC 桌面端（Gio 原生）原型</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <div class="studio-shell">
+    <header class="studio-header" aria-label="原型控制栏">
+      <div class="studio-brand">
+        <span class="studio-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/>
+            <path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/>
+          </svg>
+        </span>
+        <div class="studio-brand-text">
+          <span class="studio-title">PrismNode PC 客户端原型</span>
+          <span class="studio-sub">Gio 原生 UI · Warm Graphite · Windows / Linux</span>
+        </div>
+      </div>
+
+      <div class="studio-segmented" role="group" aria-label="切换系统外壳">
+        <button type="button" class="seg-btn active" data-os-set="windows">Windows 11</button>
+        <button type="button" class="seg-btn" data-os-set="linux">Linux GNOME</button>
+      </div>
+
+      <div class="studio-actions">
+        <button type="button" class="prism-btn secondary sm" id="toggleTrayBtn" aria-expanded="false">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="14" width="18" height="6" rx="2"/>
+            <path d="M12 4v7M8.5 8L12 11.5 15.5 8"/>
+          </svg>
+          <span>系统托盘预览</span>
+        </button>
+        <div class="studio-segmented compact" role="group" aria-label="外观模式">
+          <button type="button" class="seg-btn active" data-theme-set="light">浅色</button>
+          <button type="button" class="seg-btn" data-theme-set="dark">深色</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="studio-stage">
+      <div class="desktop-window" id="desktopWindow" role="application" aria-label="PrismNode 窗口预览">
+        <div class="win-titlebar" id="winTitlebar">
+          <div class="win-title-left">
+            <span class="mini-prism" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/>
+                <path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/>
+              </svg>
+            </span>
+            <span class="win-title-text">PrismNode · AI 会话同步节点</span>
+          </div>
+          <div class="win-controls" id="winControls">
+            <button type="button" class="wc-btn" title="最小化" data-win-action="min">−</button>
+            <button type="button" class="wc-btn" title="最大化" data-win-action="max">□</button>
+            <button type="button" class="wc-btn wc-close" title="最小化到托盘" data-win-action="close">×</button>
+          </div>
+        </div>
+
+        <div class="app-body">
+          <aside class="sidebar">
+            <div class="sidebar-brand">
+              <div class="brand-badge">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/>
+                  <path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/>
+                </svg>
+              </div>
+              <div class="brand-text">
+                <div class="brand-name">PrismNode</div>
+                <div class="brand-meta" id="sidebarHostMeta">WORKSTATION-PC</div>
+              </div>
+            </div>
+            <div class="sidebar-sep"></div>
+
+            <nav class="sidebar-nav" aria-label="主导航">
+              <button type="button" class="nav-row active" data-page="overview">
+                <span class="nav-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.8"/>
+                    <rect x="3.5" y="13.5" width="7" height="7" rx="1.8"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.8"/>
+                  </svg>
+                </span>
+                <span>概览与配对</span>
+              </button>
+              <button type="button" class="nav-row" data-page="sessions">
+                <span class="nav-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="4" y="4" width="16" height="16" rx="2.5"/>
+                    <path d="M8 9h8M8 12.5h8M8 16h4.5"/>
+                  </svg>
+                </span>
+                <span>本地会话</span>
+                <span class="nav-count" id="navSessionCount">6</span>
+              </button>
+              <button type="button" class="nav-row" data-page="masters">
+                <span class="nav-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 3l7.5 3.2v5.6c0 4.4-3.1 7.8-7.5 9.2-4.4-1.4-7.5-4.8-7.5-9.2V6.2L12 3z"/>
+                    <path d="M8.8 12.1l2.2 2.2 4.4-4.5"/>
+                  </svg>
+                </span>
+                <span>已授权主机</span>
+                <span class="nav-count" id="navMasterCount">2</span>
+              </button>
+              <button type="button" class="nav-row" data-page="settings">
+                <span class="nav-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M4 7h4m5 0h7"/><circle cx="10.5" cy="7" r="2.1"/>
+                    <path d="M4 12h8.5m5 0H20"/><circle cx="15" cy="12" r="2.1"/>
+                    <path d="M4 17h3m5 0h8"/><circle cx="9.5" cy="17" r="2.1"/>
+                  </svg>
+                </span>
+                <span>常规设置</span>
+              </button>
+            </nav>
+
+            <div class="sidebar-pod">
+              <div class="pod-status">
+                <span class="status-dot safe" id="podDot"></span>
+                <span id="podStatusText">运行中</span>
+                <span class="pod-port mono" id="podPortText">:37225</span>
+              </div>
+              <div class="pod-sub-row">
+                <span class="pod-sub" id="podSubText">TS 100.64.12.8</span>
+                <span class="pill info xs mono" id="podLanBadge" style="display:none">LAN</span>
+              </div>
+              <div class="pod-actions">
+                <button type="button" class="prism-btn secondary sm fill" id="podToggleServerBtn">停止</button>
+                <button type="button" class="prism-btn soft sm fill" id="podScanBtn">扫描</button>
+              </div>
+            </div>
+          </aside>
+
+          <section class="canvas" id="pageCanvas"></section>
+        </div>
+
+        <div class="toast-layer" id="toastLayer" aria-live="polite"></div>
+      </div>
+
+      <!-- System Tray Preview Popup -->
+      <div class="tray-preview" id="trayPreview" aria-hidden="true">
+        <div class="tray-menu" role="menu">
+          <div class="tray-menu-head">
+            <span class="status-dot safe" id="trayDot"></span>
+            <span id="trayStatusLabel">PrismNode · 运行中 :37225</span>
+          </div>
+          <div class="tray-sep"></div>
+          <button type="button" class="tray-item" data-tray="show">显示主窗口</button>
+          <button type="button" class="tray-item" data-tray="pair">生成配对码并复制链接</button>
+          <button type="button" class="tray-item" data-tray="toggle" id="trayToggleItem">停止节点服务</button>
+          <button type="button" class="tray-item" data-tray="scan">立即扫描本地会话</button>
+          <div class="tray-sep"></div>
+          <button type="button" class="tray-item danger" data-tray="quit">退出 PrismNode</button>
+        </div>
+        <div class="tray-bar">
+          <span class="tray-bar-hint">系统托盘区</span>
+          <span class="tray-icon active" title="PrismNode">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/>
+            </svg>
+          </span>
+          <span class="tray-clock">09:38</span>
+        </div>
+      </div>
+    </main>
+  </div>
+</body>
+</html>

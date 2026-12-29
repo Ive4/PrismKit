@@ -18,6 +18,26 @@ enum AISessionSanitizer {
         options: []
     )
 
+    private static let pemPrivateKeyRegex = try! NSRegularExpression(
+        pattern: #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"#,
+        options: []
+    )
+
+    private static let userRequestBlockRegex = try! NSRegularExpression(
+        pattern: #"<USER_REQUEST>([\s\S]*?)</USER_REQUEST>"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let additionalMetadataRegex = try! NSRegularExpression(
+        pattern: #"<ADDITIONAL_METADATA>[\s\S]*?</ADDITIONAL_METADATA>"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let userSettingsChangeRegex = try! NSRegularExpression(
+        pattern: #"<USER_SETTINGS_CHANGE>[\s\S]*?</USER_SETTINGS_CHANGE>"#,
+        options: [.caseInsensitive]
+    )
+
     // Secret masking rules: keep prefix, replace secret value with ***REDACTED***
     private static let tokenSecretRegexes: [(regex: NSRegularExpression, prefixLength: Int)] = [
         (try! NSRegularExpression(pattern: #"sk-[A-Za-z0-9_-]{16,}"#), 3),
@@ -25,11 +45,15 @@ enum AISessionSanitizer {
         (try! NSRegularExpression(pattern: #"github_pat_[A-Za-z0-9_]{20,}"#), 11),
         (try! NSRegularExpression(pattern: #"AKIA[0-9A-Z]{16}"#), 4),
         (try! NSRegularExpression(pattern: #"xox[baprs]-[A-Za-z0-9-]{16,}"#), 5),
-        (try! NSRegularExpression(pattern: #"Bearer\s+[A-Za-z0-9._~+/=-]{20,}"#), 7),
+        (try! NSRegularExpression(pattern: #"AIza[0-9A-Za-z_-]{35}"#), 4),
+        (try! NSRegularExpression(pattern: #"glpat-[A-Za-z0-9_-]{20,}"#), 6),
+        (try! NSRegularExpression(pattern: #"hf_[A-Za-z0-9]{20,}"#), 3),
+        (try! NSRegularExpression(pattern: #"npm_[A-Za-z0-9]{20,}"#), 4),
+        (try! NSRegularExpression(pattern: #"(?i)Bearer\s+[A-Za-z0-9._~+/=-]{20,}"#), 7),
     ]
 
     private static let keyValueSecretRegex = try! NSRegularExpression(
-        pattern: #"(?i)(api[_-]?key|secret|token|password)(\s*[:=]\s*["']?)([A-Za-z0-9._-]{16,})(["']?)"#,
+        pattern: #"(?i)(api[_-]?key|secret|token|password)(\s*[:=]\s*["']?)([A-Za-z0-9._/+=-]{16,})(["']?)"#,
         options: []
     )
 
@@ -67,7 +91,9 @@ enum AISessionSanitizer {
 
     static func redactSecrets(in input: String) -> String {
         guard !input.isEmpty else { return "" }
-        var text = input
+        var text = replaceMatches(in: input, regex: pemPrivateKeyRegex) { _ in
+            "[PRIVATE KEY ***REDACTED***]"
+        }
 
         for rule in tokenSecretRegexes {
             let ns = text as NSString
@@ -162,6 +188,37 @@ enum AISessionSanitizer {
             .joined(separator: " ")
         guard singleLine.count > maxChars else { return singleLine }
         return String(singleLine.prefix(maxChars)) + "..."
+    }
+
+    static func cleanAntigravityUserInput(_ raw: String) -> String {
+        guard !raw.isEmpty else { return "" }
+        let ns = raw as NSString
+        let matches = userRequestBlockRegex.matches(in: raw, range: NSRange(location: 0, length: ns.length))
+        if !matches.isEmpty {
+            let extracted = matches.compactMap { match -> String? in
+                guard match.numberOfRanges >= 2 else { return nil }
+                let inner = ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                return inner.isEmpty ? nil : inner
+            }
+            if !extracted.isEmpty {
+                return extracted.joined(separator: "\n\n")
+            }
+        }
+        var cleaned = replaceMatches(in: raw, regex: additionalMetadataRegex) { _ in "" }
+        cleaned = replaceMatches(in: cleaned, regex: userSettingsChangeRegex) { _ in "" }
+        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func unquoteJSONString(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2, trimmed.first == "\"", trimmed.last == "\"" else {
+            return trimmed
+        }
+        if let data = trimmed.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode(String.self, from: data) {
+            return decoded
+        }
+        return trimmed
     }
 
     private static func replaceMatches(

@@ -1,0 +1,692 @@
+// SPDX-License-Identifier: MIT
+package main
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"image"
+	"image/color"
+	"net"
+	"net/http"
+	"os/exec"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	qrcode "github.com/skip2/go-qrcode"
+
+	"github.com/lingcore/prismkit/clients/prism-node/internal/adapters"
+	"github.com/lingcore/prismkit/clients/prism-node/internal/config"
+	"github.com/lingcore/prismkit/clients/prism-node/internal/protocol"
+	"github.com/lingcore/prismkit/clients/prism-node/internal/service"
+)
+
+type ToolStat struct {
+	ID      string
+	Name    string
+	Count   int
+	Enabled bool
+}
+
+var toolDisplayNames = map[string]string{
+	protocol.ToolAntigravity: "Antigravity",
+	protocol.ToolClaude:      "Claude Code",
+	protocol.ToolCodex:       "Codex",
+	protocol.ToolT3Code:      "T3 Code",
+	protocol.ToolAlma:        "Alma / Herdr",
+	protocol.ToolGemini:      "Gemini CLI",
+	protocol.ToolOpenCode:    "OpenCode",
+	protocol.ToolCursor:      "Cursor",
+	protocol.ToolWindsurf:    "Windsurf",
+	protocol.ToolPi:          "Pi",
+	protocol.ToolAmp:         "Amp",
+	protocol.ToolHermes:      "Hermes",
+	protocol.ToolAider:       "Aider",
+	protocol.ToolCustom:      "Custom",
+}
+
+// NodeApp is the thread-safe controller backing both the Gio window and system tray.
+type NodeApp struct {
+	dataDir string
+	homeDir string
+
+	mu           sync.RWMutex
+	cfg          *config.NodeConfig
+	identity     *protocol.NodeIdentity
+	scanner      *adapters.Scanner
+	server       *protocol.Server
+	httpServer   *http.Server
+	discovery    *protocol.DiscoveryResponder
+	listening    bool
+	boundPort    int
+	serverErr    string
+	tailscaleIP  string
+	autoStartOn  bool
+	scanning     bool
+	sessions     []protocol.CanonicalSession
+	toolCounts   map[string]int
+	masters      []protocol.AuthorizedMaster
+	activeCode   string
+	activeURI    string
+	activeExpiry int64
+	activeQR     image.Image
+	toastMsg     string
+	toastUntil   time.Time
+
+	onChange func()
+}
+
+func NewNodeApp(dataDir, homeDir string, onChange func()) (*NodeApp, error) {
+	if strings.TrimSpace(dataDir) == "" {
+		dataDir = protocol.DefaultDataDir()
+	}
+	cfg, err := config.Load(dataDir)
+	if err != nil {
+		cfg = config.DefaultConfig()
+	}
+	id, err := protocol.LoadOrCreateIdentity(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.NodeName != "" && cfg.NodeName != id.NodeName {
+		if updated, uerr := protocol.UpdateNodeName(dataDir, cfg.NodeName); uerr == nil {
+			id = updated
+		}
+	} else if cfg.NodeName == "" {
+		cfg.NodeName = id.NodeName
+	}
+
+	scanner := adapters.NewScanner(homeDir)
+	scanner.ApplyConfig(cfg)
+
+	srv := protocol.NewServer(protocol.ServerConfig{
+		DataDir:  dataDir,
+		Identity: id,
+		Provider: scanner,
+		AllowLAN: cfg.AllowLAN,
+	})
+
+	app := &NodeApp{
+		dataDir:     dataDir,
+		homeDir:     homeDir,
+		cfg:         cfg,
+		identity:    id,
+		scanner:     scanner,
+		server:      srv,
+		discovery:   protocol.NewDiscoveryResponder(),
+		toolCounts:  make(map[string]int),
+		tailscaleIP: protocol.DetectTailscaleIPv4(),
+		autoStartOn: service.IsInstalled(),
+		onChange:    onChange,
+	}
+	app.RefreshMasters()
+	app.loadExistingTicket()
+	return app, nil
+}
+
+func (a *NodeApp) notify() {
+	if a.onChange != nil {
+		a.onChange()
+	}
+}
+
+func (a *NodeApp) ShowToast(msg string) {
+	a.mu.Lock()
+	a.toastMsg = msg
+	a.toastUntil = time.Now().Add(3 * time.Second)
+	a.mu.Unlock()
+	a.notify()
+}
+
+func (a *NodeApp) CurrentToast() string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.toastMsg == "" || time.Now().After(a.toastUntil) {
+		return ""
+	}
+	return a.toastMsg
+}
+
+func (a *NodeApp) Config() config.NodeConfig {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	cp := *a.cfg
+	cp.EnabledTools = append([]string{}, a.cfg.EnabledTools...)
+	cp.CustomDirs = append([]string{}, a.cfg.CustomDirs...)
+	cp.ExcludedPaths = append([]string{}, a.cfg.ExcludedPaths...)
+	return cp
+}
+
+func (a *NodeApp) Identity() protocol.NodeIdentity {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return *a.identity
+}
+
+func (a *NodeApp) StatusSnapshot() (running bool, port int, errMsg string, tsIP string, autoStart bool, stats protocol.ServerStats) {
+	a.mu.RLock()
+	running = a.listening
+	port = a.boundPort
+	if port == 0 {
+		port = a.cfg.Port
+	}
+	errMsg = a.serverErr
+	tsIP = a.tailscaleIP
+	autoStart = a.autoStartOn
+	a.mu.RUnlock()
+	stats = a.server.Stats()
+	return
+}
+
+func (a *NodeApp) StartServer() error {
+	a.mu.Lock()
+	if a.listening {
+		a.mu.Unlock()
+		return nil
+	}
+	port := a.cfg.Port
+	addr := fmt.Sprintf("0.0.0.0:%d", port)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		a.serverErr = err.Error()
+		a.mu.Unlock()
+		a.notify()
+		return err
+	}
+	hs := &http.Server{
+		Handler:           a.server,
+		ReadHeaderTimeout: 10 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	a.httpServer = hs
+	a.listening = true
+	a.boundPort = ln.Addr().(*net.TCPAddr).Port
+	a.serverErr = ""
+	a.mu.Unlock()
+
+	if a.discovery != nil {
+		_ = a.discovery.Start(protocol.DiscoveryUDPPort, func() protocol.DiscoveryBeaconPacket {
+			id := a.Identity()
+			pub, _ := id.PublicKey()
+			stats := a.server.Stats()
+			a.mu.RLock()
+			p := a.boundPort
+			allowLAN := a.cfg.AllowLAN
+			a.mu.RUnlock()
+			return protocol.DiscoveryBeaconPacket{
+				NodeID:      id.NodeID,
+				NodeName:    id.NodeName,
+				Platform:    id.Platform,
+				Port:        p,
+				Fingerprint: protocol.Fingerprint(pub),
+				TailscaleIP: protocol.DetectTailscaleIPv4(),
+				AllowLAN:    allowLAN,
+				PairingOpen: stats.PairingOpen,
+			}
+		})
+	}
+
+	go func() {
+		err := hs.Serve(ln)
+		a.mu.Lock()
+		if a.httpServer == hs {
+			a.listening = false
+			a.httpServer = nil
+			if err != nil && err != http.ErrServerClosed {
+				a.serverErr = err.Error()
+			}
+		}
+		a.mu.Unlock()
+		a.notify()
+	}()
+	a.notify()
+	return nil
+}
+
+func (a *NodeApp) StopServer() {
+	if a.discovery != nil {
+		a.discovery.Stop()
+	}
+	a.mu.Lock()
+	hs := a.httpServer
+	a.httpServer = nil
+	a.listening = false
+	a.mu.Unlock()
+	if hs != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = hs.Shutdown(ctx)
+	}
+	a.notify()
+}
+
+func (a *NodeApp) RestartServer() error {
+	a.StopServer()
+	return a.StartServer()
+}
+
+func (a *NodeApp) UpdateConfig(fn func(*config.NodeConfig)) error {
+	a.mu.Lock()
+	oldPort := a.cfg.Port
+	oldName := a.cfg.NodeName
+	oldAllowLAN := a.cfg.AllowLAN
+	fn(a.cfg)
+	a.cfg.Normalize()
+	if err := config.Save(a.dataDir, a.cfg); err != nil {
+		a.mu.Unlock()
+		return err
+	}
+	newCfg := *a.cfg
+	newCfg.EnabledTools = append([]string{}, a.cfg.EnabledTools...)
+	newCfg.CustomDirs = append([]string{}, a.cfg.CustomDirs...)
+	newCfg.ExcludedPaths = append([]string{}, a.cfg.ExcludedPaths...)
+	a.mu.Unlock()
+
+	if newCfg.AllowLAN != oldAllowLAN {
+		a.server.SetAllowLAN(newCfg.AllowLAN)
+		if a.discovery != nil {
+			a.discovery.TriggerBroadcast()
+		}
+	}
+	if newCfg.NodeName != "" && newCfg.NodeName != oldName {
+		if updated, err := protocol.UpdateNodeName(a.dataDir, newCfg.NodeName); err == nil {
+			a.mu.Lock()
+			a.identity = updated
+			a.mu.Unlock()
+			a.server.SetIdentity(updated)
+			if a.discovery != nil {
+				a.discovery.TriggerBroadcast()
+			}
+		}
+	}
+	a.scanner.ApplyConfig(&newCfg)
+	if newCfg.Port != oldPort && a.isListening() {
+		if err := a.RestartServer(); err != nil {
+			a.ShowToast("端口重启失败: " + err.Error())
+			return err
+		}
+	}
+	a.notify()
+	return nil
+}
+
+func (a *NodeApp) isListening() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.listening
+}
+
+func (a *NodeApp) ToggleAutoStart(enable bool) error {
+	if enable {
+		args := []string{"--minimized", "--data-dir", a.dataDir}
+		if _, err := service.InstallWithArgs("", args); err != nil {
+			return err
+		}
+	} else {
+		if _, err := service.Uninstall(); err != nil {
+			return err
+		}
+	}
+	a.mu.Lock()
+	a.autoStartOn = enable
+	a.mu.Unlock()
+	a.notify()
+	return nil
+}
+
+func (a *NodeApp) loadExistingTicket() {
+	t, err := protocol.LoadPairTicket(a.dataDir)
+	if err != nil || t == nil || !t.IsActive(time.Now().UnixMilli()) {
+		return
+	}
+	uri, qr := a.buildURIAndQR(t.Code)
+	a.mu.Lock()
+	a.activeCode = t.Code
+	a.activeURI = uri
+	a.activeExpiry = t.ExpiresAtMs
+	a.activeQR = qr
+	a.mu.Unlock()
+}
+
+func (a *NodeApp) buildURIAndQR(code string) (string, image.Image) {
+	id := a.Identity()
+	cfg := a.Config()
+	pub, _ := id.PublicKey()
+	fp := protocol.Fingerprint(pub)
+	host := strings.TrimSpace(cfg.HostOverride)
+	if host == "" {
+		if ts := protocol.DetectTailscaleIPv4(); ts != "" {
+			host = ts
+		} else {
+			host = "127.0.0.1"
+		}
+	}
+	port := cfg.Port
+	a.mu.RLock()
+	if a.boundPort > 0 {
+		port = a.boundPort
+	}
+	a.mu.RUnlock()
+	hostPort := host
+	if _, _, err := net.SplitHostPort(host); err != nil {
+		hostPort = fmt.Sprintf("%s:%d", host, port)
+	}
+	uri := protocol.BuildPairingURI(hostPort, id.NodeID, id.NodeName, id.Platform, fp, code)
+	var qrImg image.Image
+	if q, err := qrcode.New(uri, qrcode.Medium); err == nil {
+		q.ForegroundColor = color.NRGBA{R: 0x2E, G: 0x2D, B: 0x2B, A: 0xFF}
+		q.BackgroundColor = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF}
+		q.DisableBorder = false
+		qrImg = q.Image(220)
+	}
+	return uri, qrImg
+}
+
+func (a *NodeApp) GeneratePairingTicket() (string, string, error) {
+	cfg := a.Config()
+	host := strings.TrimSpace(cfg.HostOverride)
+	if host == "" {
+		if ts := protocol.DetectTailscaleIPv4(); ts != "" {
+			host = ts
+		} else {
+			host = "127.0.0.1"
+		}
+	}
+	ticket, err := protocol.CreatePairTicket(a.dataDir, fmt.Sprintf("%s:%d", host, cfg.Port), cfg.PairTTLSeconds)
+	if err != nil {
+		return "", "", err
+	}
+	uri, qr := a.buildURIAndQR(ticket.Code)
+	a.mu.Lock()
+	a.activeCode = ticket.Code
+	a.activeURI = uri
+	a.activeExpiry = ticket.ExpiresAtMs
+	a.activeQR = qr
+	a.tailscaleIP = protocol.DetectTailscaleIPv4()
+	a.mu.Unlock()
+	if a.discovery != nil {
+		a.discovery.TriggerBroadcast()
+	}
+	a.notify()
+	return ticket.Code, uri, nil
+}
+
+func (a *NodeApp) RevokePairingTicket() {
+	_ = protocol.DeletePairTicket(a.dataDir)
+	a.mu.Lock()
+	a.activeCode = ""
+	a.activeURI = ""
+	a.activeExpiry = 0
+	a.activeQR = nil
+	a.mu.Unlock()
+	if a.discovery != nil {
+		a.discovery.TriggerBroadcast()
+	}
+	a.notify()
+}
+
+func (a *NodeApp) PairingSnapshot() (code, uri string, remainingSec int, qr image.Image) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.activeCode == "" {
+		return "", "", 0, nil
+	}
+	rem := int((a.activeExpiry - time.Now().UnixMilli()) / 1000)
+	if rem <= 0 {
+		return "", "", 0, nil
+	}
+	return a.activeCode, a.activeURI, rem, a.activeQR
+}
+
+func (a *NodeApp) ScanAsync(forceClear bool) {
+	a.mu.Lock()
+	if a.scanning {
+		a.mu.Unlock()
+		return
+	}
+	a.scanning = true
+	a.mu.Unlock()
+	a.notify()
+
+	go func() {
+		if forceClear {
+			a.scanner.ClearCache()
+		}
+		id := a.Identity()
+		list := a.scanner.Scan(&id)
+		sort.Slice(list, func(i, j int) bool {
+			return list[i].UpdatedAtMs > list[j].UpdatedAtMs
+		})
+		counts := make(map[string]int)
+		for _, s := range list {
+			counts[s.Tool]++
+		}
+		a.mu.Lock()
+		a.sessions = list
+		a.toolCounts = counts
+		a.scanning = false
+		a.mu.Unlock()
+		a.notify()
+	}()
+}
+
+func (a *NodeApp) IsScanning() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.scanning
+}
+
+func (a *NodeApp) Sessions() []protocol.CanonicalSession {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	cp := make([]protocol.CanonicalSession, len(a.sessions))
+	copy(cp, a.sessions)
+	return cp
+}
+
+func (a *NodeApp) ToolStats() []ToolStat {
+	cfg := a.Config()
+	enabled := make(map[string]bool, len(cfg.EnabledTools))
+	for _, t := range cfg.EnabledTools {
+		enabled[t] = true
+	}
+	a.mu.RLock()
+	counts := make(map[string]int, len(a.toolCounts))
+	for k, v := range a.toolCounts {
+		counts[k] = v
+	}
+	a.mu.RUnlock()
+
+	var stats []ToolStat
+	for _, id := range config.DefaultEnabledTools() {
+		stats = append(stats, ToolStat{
+			ID:      id,
+			Name:    toolDisplayNames[id],
+			Count:   counts[id],
+			Enabled: enabled[id],
+		})
+	}
+	return stats
+}
+
+func (a *NodeApp) FilterSessions(query, tool string, days int) []protocol.CanonicalSession {
+	q := strings.ToLower(strings.TrimSpace(query))
+	var cutoff int64
+	if days > 0 {
+		cutoff = time.Now().UnixMilli() - int64(days)*86_400_000
+	}
+	all := a.Sessions()
+	out := make([]protocol.CanonicalSession, 0, len(all))
+	for _, s := range all {
+		if cutoff > 0 && s.UpdatedAtMs < cutoff {
+			continue
+		}
+		if tool != "" && tool != "all" && !strings.EqualFold(s.Tool, tool) {
+			continue
+		}
+		if q != "" {
+			matched := strings.Contains(strings.ToLower(s.Title), q) ||
+				strings.Contains(strings.ToLower(s.ProjectName), q) ||
+				strings.Contains(strings.ToLower(s.Tool), q)
+			if !matched {
+				for _, t := range s.Turns {
+					if strings.Contains(strings.ToLower(t.UserText), q) || strings.Contains(strings.ToLower(t.AssistantText), q) {
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+func (a *NodeApp) RefreshMasters() {
+	list, err := protocol.LoadAuthorizedMasters(a.dataDir)
+	if err != nil {
+		return
+	}
+	a.mu.Lock()
+	a.masters = list
+	a.mu.Unlock()
+	a.notify()
+}
+
+func (a *NodeApp) Masters() []protocol.AuthorizedMaster {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	cp := make([]protocol.AuthorizedMaster, len(a.masters))
+	copy(cp, a.masters)
+	return cp
+}
+
+func (a *NodeApp) RevokeMaster(masterID string) error {
+	_, err := protocol.RevokeMaster(a.dataDir, masterID, false)
+	if err == nil {
+		a.RefreshMasters()
+	}
+	return err
+}
+
+func (a *NodeApp) RevokeAllMasters() error {
+	_, err := protocol.RevokeMaster(a.dataDir, "", true)
+	if err == nil {
+		a.RefreshMasters()
+	}
+	return err
+}
+
+func (a *NodeApp) OpenDataDir() error {
+	switch runtime.GOOS {
+	case "windows":
+		return exec.Command("explorer", a.dataDir).Start()
+	case "darwin":
+		return exec.Command("open", a.dataDir).Start()
+	default:
+		return exec.Command("xdg-open", a.dataDir).Start()
+	}
+}
+
+func copyToOSClipboard(text string) {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("pbcopy")
+	case "windows":
+		cmd = exec.Command("cmd", "/c", "clip")
+	default:
+		if _, err := exec.LookPath("wl-copy"); err == nil {
+			cmd = exec.Command("wl-copy")
+		} else if _, err := exec.LookPath("xclip"); err == nil {
+			cmd = exec.Command("xclip", "-selection", "clipboard")
+		}
+	}
+	if cmd == nil {
+		return
+	}
+	cmd.Stdin = bytes.NewBufferString(text)
+	_ = cmd.Run()
+}
+
+func formatSessionMarkdown(s protocol.CanonicalSession) string {
+	var b strings.Builder
+	b.WriteString("# " + s.Title + "\n\n")
+	b.WriteString(fmt.Sprintf("- **Global ID**: `%s`\n", s.GlobalID))
+	b.WriteString(fmt.Sprintf("- **Tool**: %s\n", s.Tool))
+	if s.ProjectPath != "" {
+		b.WriteString(fmt.Sprintf("- **Project**: `%s`\n", s.ProjectPath))
+	}
+	if s.GitBranch != "" {
+		b.WriteString(fmt.Sprintf("- **Branch**: `%s`\n", s.GitBranch))
+	}
+	b.WriteString("\n")
+	for _, t := range s.Turns {
+		b.WriteString(fmt.Sprintf("## Turn %d\n", t.TurnIndex))
+		if t.UserText != "" {
+			b.WriteString("**User:**\n" + t.UserText + "\n\n")
+		}
+		if t.AssistantText != "" {
+			b.WriteString("**Assistant:**\n" + t.AssistantText + "\n\n")
+		}
+	}
+	return b.String()
+}
+
+func formatHandoffMarkdown(s protocol.CanonicalSession, lastTurns int) string {
+	turns := s.Turns
+	if lastTurns > 0 && len(turns) > lastTurns {
+		turns = turns[len(turns)-lastTurns:]
+	}
+	var b strings.Builder
+	b.WriteString("# Session Handoff: " + s.Title + "\n\n")
+	b.WriteString(fmt.Sprintf("- **Source**: `%s` (%s @ %s)\n", s.GlobalID, s.Tool, s.NodeName))
+	if s.ProjectPath != "" {
+		b.WriteString(fmt.Sprintf("- **Project**: `%s`\n", s.ProjectPath))
+	}
+	b.WriteString("\n## Recent Context\n")
+	for _, t := range turns {
+		b.WriteString(fmt.Sprintf("### Turn %d\n", t.TurnIndex))
+		if t.UserText != "" {
+			b.WriteString("**User:** " + preview(t.UserText, 500) + "\n")
+		}
+		if t.AssistantText != "" {
+			b.WriteString("**Assistant:** " + preview(t.AssistantText, 700) + "\n")
+		}
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+func preview(s string, maxRunes int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes]) + "..."
+}
+
+func formatRelativeMs(ms int64) string {
+	if ms <= 0 {
+		return "—"
+	}
+	d := time.Since(time.UnixMilli(ms))
+	switch {
+	case d < time.Minute:
+		return "刚刚"
+	case d < time.Hour:
+		return fmt.Sprintf("%d 分钟前", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%d 小时前", int(d.Hours()))
+	default:
+		return fmt.Sprintf("%d 天前", int(d.Hours()/24))
+	}
+}

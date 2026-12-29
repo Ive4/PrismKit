@@ -12,8 +12,17 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+// ServerStats exposes live runtime counters for the GUI dashboard.
+type ServerStats struct {
+	RequestsServed int64
+	LastRequestMs  int64
+	ActiveMasters  int
+	PairingOpen    bool
+}
 
 // SessionProvider supplies canonical sessions to the HTTP server.
 type SessionProvider interface {
@@ -31,11 +40,15 @@ type ServerConfig struct {
 
 // Server implements the PrismSessionSync v1 worker HTTP API.
 type Server struct {
-	dataDir  string
-	identity *NodeIdentity
-	provider SessionProvider
-	allowLAN bool
-	nowFunc  func() time.Time
+	dataDir    string
+	identityMu sync.RWMutex
+	identity   *NodeIdentity
+	provider   SessionProvider
+	allowLAN   atomic.Bool
+	nowFunc    func() time.Time
+
+	requestsServed atomic.Int64
+	lastRequestMs  atomic.Int64
 
 	pairMu     sync.Mutex
 	nonceMu    sync.Mutex
@@ -54,11 +67,11 @@ func NewServer(cfg ServerConfig) *Server {
 		dataDir:    cfg.DataDir,
 		identity:   cfg.Identity,
 		provider:   cfg.Provider,
-		allowLAN:   cfg.AllowLAN,
 		nowFunc:    nowFn,
 		nonceCache: make(map[string]int64),
 		mux:        http.NewServeMux(),
 	}
+	s.allowLAN.Store(cfg.AllowLAN)
 	s.mux.HandleFunc("/v1/health", s.handleHealth)
 	s.mux.HandleFunc("/v1/pair/exchange", s.handlePairExchange)
 	s.mux.HandleFunc("/v1/sessions/changes", s.requireMasterAuth(s.handleChanges))
@@ -67,9 +80,52 @@ func NewServer(cfg ServerConfig) *Server {
 	return s
 }
 
+// SetAllowLAN hot-toggles whether RFC1918 LAN clients are accepted.
+func (s *Server) SetAllowLAN(allow bool) {
+	s.allowLAN.Store(allow)
+}
+
+// AllowLAN reports whether RFC1918 LAN clients are currently accepted.
+func (s *Server) AllowLAN() bool {
+	return s.allowLAN.Load()
+}
+
+// SetIdentity updates the server's active NodeIdentity (e.g. after rename).
+func (s *Server) SetIdentity(id *NodeIdentity) {
+	if id == nil {
+		return
+	}
+	cp := *id
+	s.identityMu.Lock()
+	s.identity = &cp
+	s.identityMu.Unlock()
+}
+
+func (s *Server) getIdentity() *NodeIdentity {
+	s.identityMu.RLock()
+	id := s.identity
+	s.identityMu.RUnlock()
+	return id
+}
+
+// Stats returns a snapshot of live server metrics.
+func (s *Server) Stats() ServerStats {
+	masters, _ := LoadAuthorizedMasters(s.dataDir)
+	s.pairMu.Lock()
+	ticket, _ := LoadPairTicket(s.dataDir)
+	pairingOpen := ticket.IsActive(s.nowMs())
+	s.pairMu.Unlock()
+	return ServerStats{
+		RequestsServed: s.requestsServed.Load(),
+		LastRequestMs:  s.lastRequestMs.Load(),
+		ActiveMasters:  len(masters),
+		PairingOpen:    pairingOpen,
+	}
+}
+
 // ServeHTTP enforces the source IP allowlist before routing requests.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !IsAllowedSourceIP(r.RemoteAddr, s.allowLAN) {
+	if !IsAllowedSourceIP(r.RemoteAddr, s.allowLAN.Load()) {
 		writeJSON(w, http.StatusForbidden, ErrorResponse{OK: false, Error: "source ip not allowed"})
 		return
 	}
@@ -85,7 +141,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, ErrorResponse{OK: false, Error: "method not allowed"})
 		return
 	}
-	pub, err := s.identity.PublicKey()
+	id := s.getIdentity()
+	pub, err := id.PublicKey()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{OK: false, Error: "invalid node identity"})
 		return
@@ -98,10 +155,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, HealthResponse{
 		OK:          true,
 		Proto:       ProtocolVersion,
-		NodeID:      s.identity.NodeID,
-		NodeName:    s.identity.NodeName,
-		Platform:    s.identity.Platform,
-		PubKey:      s.identity.PublicKeyB64,
+		NodeID:      id.NodeID,
+		NodeName:    id.NodeName,
+		Platform:    id.Platform,
+		PubKey:      id.PublicKeyB64,
 		FP:          Fingerprint(pub),
 		PairingOpen: pairingOpen,
 	})
@@ -176,19 +233,20 @@ func (s *Server) handlePairExchange(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, ErrorResponse{OK: false, Error: "invalid master_sig encoding"})
 		return
 	}
-	pairMsg := BuildPairRequestMessage(s.identity.NodeID, ticket.Code, req.TimestampMs)
+	id := s.getIdentity()
+	pairMsg := BuildPairRequestMessage(id.NodeID, ticket.Code, req.TimestampMs)
 	if !ed25519.Verify(masterPub, pairMsg, masterSigBytes) {
 		recordFail()
 		writeJSON(w, http.StatusUnauthorized, ErrorResponse{OK: false, Error: "master_sig verification failed"})
 		return
 	}
 
-	nodePriv, err := s.identity.PrivateKey()
+	nodePriv, err := id.PrivateKey()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{OK: false, Error: "node key unavailable"})
 		return
 	}
-	nodePub, err := s.identity.PublicKey()
+	nodePub, err := id.PublicKey()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{OK: false, Error: "node key unavailable"})
 		return
@@ -216,10 +274,10 @@ func (s *Server) handlePairExchange(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, PairExchangeResponse{
 		OK:         true,
-		NodeID:     s.identity.NodeID,
-		NodeName:   s.identity.NodeName,
-		Platform:   s.identity.Platform,
-		NodePubKey: s.identity.PublicKeyB64,
+		NodeID:     id.NodeID,
+		NodeName:   id.NodeName,
+		Platform:   id.Platform,
+		NodePubKey: id.PublicKeyB64,
 		FP:         Fingerprint(nodePub),
 		NodeSig:    base64.StdEncoding.EncodeToString(nodeSig),
 	})
@@ -299,6 +357,8 @@ func (s *Server) requireMasterAuth(next http.HandlerFunc) http.HandlerFunc {
 			writeJSON(w, http.StatusUnauthorized, ErrorResponse{OK: false, Error: "replayed nonce"})
 			return
 		}
+		s.requestsServed.Add(1)
+		s.lastRequestMs.Store(now)
 
 		next(w, r)
 	}
@@ -324,7 +384,7 @@ func (s *Server) listSessions() ([]CanonicalSession, error) {
 	if s.provider == nil {
 		return []CanonicalSession{}, nil
 	}
-	sessions, err := s.provider.ListSessions(s.identity)
+	sessions, err := s.provider.ListSessions(s.getIdentity())
 	if err != nil {
 		return nil, err
 	}
@@ -386,7 +446,13 @@ func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request) {
 	hasMore := len(filtered) > limit
 	batch := filtered
 	if hasMore {
-		batch = filtered[:limit]
+		end := limit
+		boundaryTs := filtered[limit-1].UpdatedAtMs
+		for end < len(filtered) && filtered[end].UpdatedAtMs == boundaryTs {
+			end++
+		}
+		batch = filtered[:end]
+		hasMore = len(filtered) > end
 	}
 
 	nextCursor := since
@@ -399,10 +465,11 @@ func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request) {
 		batch = []CanonicalSession{}
 	}
 
+	id := s.getIdentity()
 	writeJSONNegotiated(w, r, http.StatusOK, ChangesResponse{
 		OK:           true,
-		NodeID:       s.identity.NodeID,
-		NodeName:     s.identity.NodeName,
+		NodeID:       id.NodeID,
+		NodeName:     id.NodeName,
 		NextCursorMs: nextCursor,
 		HasMore:      hasMore,
 		Sessions:     batch,
@@ -469,10 +536,11 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	id := s.getIdentity()
 	writeJSONNegotiated(w, r, http.StatusOK, SearchResponse{
 		OK:       true,
-		NodeID:   s.identity.NodeID,
-		NodeName: s.identity.NodeName,
+		NodeID:   id.NodeID,
+		NodeName: id.NodeName,
 		Sessions: results,
 	})
 }
@@ -492,13 +560,14 @@ func (s *Server) handleDetail(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{OK: false, Error: err.Error()})
 		return
 	}
+	idObj := s.getIdentity()
 	for _, sess := range sessions {
 		if sess.GlobalID == id || sess.RawSessionID == id {
 			sess.NormalizeSlices()
 			writeJSONNegotiated(w, r, http.StatusOK, DetailResponse{
 				OK:       true,
-				NodeID:   s.identity.NodeID,
-				NodeName: s.identity.NodeName,
+				NodeID:   idObj.NodeID,
+				NodeName: idObj.NodeName,
 				Session:  sess,
 			})
 			return

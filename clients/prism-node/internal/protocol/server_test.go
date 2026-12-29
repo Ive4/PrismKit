@@ -438,3 +438,49 @@ func TestChangesPaginationGzipSearchAndDetail(t *testing.T) {
 		t.Fatalf("unexpected detail result: %+v", dr)
 	}
 }
+
+func TestChangesPaginationKeepsTimestampTies(t *testing.T) {
+	now := time.UnixMilli(1_766_900_100_000)
+	sessions := make([]CanonicalSession, 0, 5)
+	for i := 1; i <= 5; i++ {
+		sessions = append(sessions, CanonicalSession{
+			GlobalID:     fmt.Sprintf("node1:codex:tie%d", i),
+			RawSessionID: fmt.Sprintf("tie%d", i),
+			NodeID:       "node1",
+			NodeName:     "dev-box",
+			Platform:     "linux",
+			Tool:         ToolCodex,
+			Title:        fmt.Sprintf("Tie %d", i),
+			StartedAtMs:  1_766_900_000_000,
+			UpdatedAtMs:  1_766_900_050_000,
+			TurnCount:    1,
+			Turns:        []CanonicalTurn{{TurnIndex: 1, TimestampMs: 1_766_900_050_000, UserText: "u", AssistantText: "a"}},
+		})
+	}
+	srv, _, dir := newTestServer(t, &now, false, sessions)
+	master := newTestMaster(t)
+	_ = UpsertAuthorizedMaster(dir, AuthorizedMaster{
+		MasterID:     master.id,
+		MasterName:   "hub",
+		MasterPubKey: base64.StdEncoding.EncodeToString(master.pub),
+		Fingerprint:  master.id,
+		PairedAtMs:   now.UnixMilli(),
+	})
+	target := "/v1/sessions/changes?since=0&limit=2"
+	req := httptest.NewRequest(http.MethodGet, target, nil)
+	req.RemoteAddr = "100.64.2.3:8080"
+	req.RequestURI = target
+	master.signRequest(req, now.UnixMilli(), randomNonce(t))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("changes -> %d %s", rec.Code, rec.Body.String())
+	}
+	var out ChangesResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Sessions) != 5 || out.HasMore {
+		t.Fatalf("expected all 5 tied sessions with hasMore=false, got len=%d hasMore=%v", len(out.Sessions), out.HasMore)
+	}
+}

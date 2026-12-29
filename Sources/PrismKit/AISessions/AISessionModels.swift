@@ -95,6 +95,34 @@ struct TailscaleDiscoveredPeer: Codable, Equatable, Identifiable, Sendable {
     var suggestedHostPort: String
 }
 
+enum AISessionDiscoverySource: String, Codable, Equatable, Sendable {
+    case lan
+    case bonjour
+    case tailscale
+
+    var displayLabel: String {
+        switch self {
+        case .lan: L("局域网")
+        case .bonjour: "Bonjour"
+        case .tailscale: "Tailscale"
+        }
+    }
+}
+
+struct DiscoveredSessionNode: Equatable, Identifiable, Sendable {
+    var id: String
+    var nodeID: String?
+    var nodeName: String
+    var platform: String
+    var hostPort: String
+    var fingerprint: String?
+    var source: AISessionDiscoverySource
+    var pairingOpen: Bool
+    var allowLAN: Bool
+    var online: Bool
+    var lastSeen: Date
+}
+
 struct AISessionCustomSource: Codable, Equatable, Identifiable, Sendable {
     var id: String
     var name: String
@@ -135,6 +163,14 @@ struct AISessionConfig: Codable, Equatable, Sendable {
     var customSources: [AISessionCustomSource] = []
     var pairedNodes: [PairedSessionNode] = []
     var openShortcut: WinShortcut? = nil
+
+    func clampedPorts() -> AISessionConfig {
+        var copy = self
+        copy.gatewayPort = min(max(copy.gatewayPort, 1024), 65535)
+        copy.workerPort = min(max(copy.workerPort, 1024), 65535)
+        copy.autoSyncIntervalMinutes = min(max(copy.autoSyncIntervalMinutes, 0), 1440)
+        return copy
+    }
 
     init() {}
 

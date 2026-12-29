@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 import CryptoKit
+import Darwin
 import Foundation
 import Network
 import Security
@@ -176,7 +177,7 @@ enum PrismSessionCrypto {
     }
 
     static func parsePairingURI(_ raw: String) -> ParsedPairingURI? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         if trimmed.lowercased().hasPrefix("prism-node://"),
            let comps = URLComponents(string: trimmed) {
@@ -194,8 +195,35 @@ enum PrismSessionCrypto {
                 code: items["code"]
             )
         }
-        // Fallback plain host:port
-        let hostPort = trimmed.contains(":") ? trimmed : "\(trimmed):\(AISessionConfig.defaultWorkerPort)"
+        // Strip optional http(s):// scheme and trailing slash/path
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("http://") {
+            trimmed = String(trimmed.dropFirst(7))
+        } else if lower.hasPrefix("https://") {
+            trimmed = String(trimmed.dropFirst(8))
+        }
+        if let slash = trimmed.firstIndex(of: "/") {
+            trimmed = String(trimmed[..<slash])
+        }
+        guard !trimmed.isEmpty else { return nil }
+        let hostPort: String
+        if trimmed.hasPrefix("[") {
+            if let close = trimmed.firstIndex(of: "]"), trimmed[trimmed.index(after: close)...].hasPrefix(":") {
+                hostPort = trimmed
+            } else {
+                hostPort = "\(trimmed):\(AISessionConfig.defaultWorkerPort)"
+            }
+        } else {
+            let colonCount = trimmed.filter { $0 == ":" }.count
+            if colonCount == 0 {
+                hostPort = "\(trimmed):\(AISessionConfig.defaultWorkerPort)"
+            } else if colonCount == 1 {
+                hostPort = trimmed
+            } else {
+                // Bare IPv6 address without brackets
+                hostPort = "[\(trimmed)]:\(AISessionConfig.defaultWorkerPort)"
+            }
+        }
         return ParsedPairingURI(hostPort: hostPort, nodeID: nil, nodeName: nil, platform: nil, fingerprint: nil, code: nil)
     }
 
@@ -268,6 +296,9 @@ final class AISessionNodeClient: @unchecked Sendable {
         }
 
         let computedFP = PrismSessionCrypto.fingerprint(for: remotePubRaw)
+        if remoteNodeID.count == 32, remoteNodeID.allSatisfy({ $0.isHexDigit }), remoteNodeID.lowercased() != computedFP {
+            throw NSError(domain: "AISessionNodeClient", code: -4, userInfo: [NSLocalizedDescriptionKey: L("节点公钥指纹校验失败。")])
+        }
         if let expectedFP = parsed.fingerprint, !expectedFP.isEmpty, expectedFP != computedFP {
             throw NSError(domain: "AISessionNodeClient", code: -4, userInfo: [NSLocalizedDescriptionKey: L("节点公钥指纹校验失败。")])
         }
@@ -313,7 +344,7 @@ final class AISessionNodeClient: @unchecked Sendable {
             throw NSError(domain: "AISessionNodeClient", code: -5, userInfo: [NSLocalizedDescriptionKey: L("节点返回公钥无效。")])
         }
         let verifiedFP = PrismSessionCrypto.fingerprint(for: respPubRaw)
-        guard verifiedFP == respFP else {
+        guard verifiedFP == respFP, respNodeID == remoteNodeID else {
             throw NSError(domain: "AISessionNodeClient", code: -6, userInfo: [NSLocalizedDescriptionKey: L("节点指纹不匹配。")])
         }
         if let expectedFP = parsed.fingerprint, !expectedFP.isEmpty, expectedFP != verifiedFP {
@@ -442,12 +473,21 @@ final class AISessionNodeClient: @unchecked Sendable {
                     return
                 }
 
+                // Drain stdout asynchronously before waiting to prevent pipe deadlock when JSON > 64KB
+                let readDone = DispatchSemaphore(value: 0)
+                var data = Data()
+                DispatchQueue.global(qos: .utility).async {
+                    data = stdout.fileHandleForReading.readDataToEndOfFile()
+                    readDone.signal()
+                }
+
                 if finished.wait(timeout: .now() + 2.5) == .timedOut {
                     process.terminate()
+                    _ = readDone.wait(timeout: .now() + 0.5)
                     continuation.resume(returning: (true, []))
                     return
                 }
-                let data = stdout.fileHandleForReading.readDataToEndOfFile()
+                _ = readDone.wait(timeout: .now() + 1.0)
                 guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                       let peersDict = json["Peer"] as? [String: [String: Any]] else {
                     continuation.resume(returning: (true, []))
@@ -489,20 +529,29 @@ final class AISessionNodeClient: @unchecked Sendable {
 final class AISessionWorkerServer: @unchecked Sendable {
     let dataDirectory: URL
     let store: AISessionStore
+    var allowLAN: Bool
+    var onBeforeServeSessions: (() -> Void)?
     private let queue = DispatchQueue(label: "io.github.lingcore.winshun.aisessions.worker", qos: .userInitiated)
     private let lock = NSLock()
     private var listener: NWListener?
+    private let beaconResponder = AISessionUDPBeaconResponder()
     private(set) var boundPort: Int = 0
     private(set) var isRunning = false
     private var nonceCache: [String: Int64] = [:]
+    private var lastRefreshMs: Int64 = 0
 
     private var identityURL: URL { dataDirectory.appendingPathComponent("worker_identity.json") }
     private var ticketURL: URL { dataDirectory.appendingPathComponent("pair_ticket.json") }
     private var mastersURL: URL { dataDirectory.appendingPathComponent("authorized_masters.json") }
 
-    init(dataDirectory: URL = AISessionConfigStore.defaultDataDirectory, store: AISessionStore) {
+    init(
+        dataDirectory: URL = AISessionConfigStore.defaultDataDirectory,
+        store: AISessionStore,
+        allowLAN: Bool = true
+    ) {
         self.dataDirectory = dataDirectory
         self.store = store
+        self.allowLAN = allowLAN
     }
 
     deinit {
@@ -511,6 +560,66 @@ final class AISessionWorkerServer: @unchecked Sendable {
 
     func workerIdentity() throws -> PrismNodeIdentity {
         try PrismNodeIdentity.loadOrCreate(at: identityURL)
+    }
+
+    static func detectPreferredAdvertiseHost() -> String {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else { return "127.0.0.1" }
+        defer { freeifaddrs(ifaddr) }
+
+        var tailscaleIP: String?
+        var lanIP: String?
+        var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let current = ptr {
+            defer { ptr = current.pointee.ifa_next }
+            let flags = Int32(current.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0,
+                  let addr = current.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) else {
+                continue
+            }
+            var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(addr, socklen_t(addr.pointee.sa_len), &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST) == 0 else {
+                continue
+            }
+            let ip = String(cString: hostBuf)
+            let parts = ip.split(separator: ".").compactMap { Int($0) }
+            guard parts.count == 4 else { continue }
+            // Tailscale CGNAT: 100.64.0.0/10
+            if parts[0] == 100 && (parts[1] >= 64 && parts[1] <= 127) {
+                if tailscaleIP == nil { tailscaleIP = ip }
+            } else if parts[0] == 10 || (parts[0] == 172 && parts[1] >= 16 && parts[1] <= 31) || (parts[0] == 192 && parts[1] == 168) {
+                let name = String(cString: current.pointee.ifa_name)
+                if lanIP == nil || name == "en0" { lanIP = ip }
+            }
+        }
+        return tailscaleIP ?? lanIP ?? "127.0.0.1"
+    }
+
+    static func isAllowedSourceEndpoint(_ endpoint: NWEndpoint, allowLAN: Bool) -> Bool {
+        guard case .hostPort(let host, _) = endpoint else { return true }
+        var raw = "\(host)"
+        if let pct = raw.firstIndex(of: "%") {
+            raw = String(raw[..<pct])
+        }
+        let lower = raw.lowercased()
+        if lower == "localhost" || lower == "::1" || lower == "127.0.0.1" {
+            return true
+        }
+        let ipv4 = lower.hasPrefix("::ffff:") ? String(lower.dropFirst(7)) : lower
+        let parts = ipv4.split(separator: ".").compactMap { Int($0) }
+        if parts.count == 4 {
+            if parts[0] == 127 { return true }
+            if parts[0] == 100 && parts[1] >= 64 && parts[1] <= 127 { return true } // Tailscale CGNAT
+            if allowLAN {
+                if parts[0] == 10 { return true }
+                if parts[0] == 172 && parts[1] >= 16 && parts[1] <= 31 { return true }
+                if parts[0] == 192 && parts[1] == 168 { return true }
+            }
+            return false
+        }
+        if lower.hasPrefix("fd7a:115c:a1e0:") { return true } // Tailscale IPv6
+        if allowLAN && (lower.hasPrefix("fe80:") || lower.hasPrefix("fc") || lower.hasPrefix("fd")) { return true }
+        return false
     }
 
     func generatePairingTicket(port: Int) throws -> (uri: String, code: String) {
@@ -526,7 +635,8 @@ final class AISessionWorkerServer: @unchecked Sendable {
         let data = try JSONEncoder().encode(ticket)
         try PrismSessionCrypto.writeSecureFile(data, to: ticketURL)
         let effectivePort = boundPort > 0 ? boundPort : port
-        let host = "127.0.0.1:\(effectivePort)"
+        let advertiseHost = Self.detectPreferredAdvertiseHost()
+        let host = "\(advertiseHost):\(effectivePort)"
         let uri = PrismSessionCrypto.buildPairingURI(
             hostPort: host,
             nodeID: identity.nodeID,
@@ -550,6 +660,21 @@ final class AISessionWorkerServer: @unchecked Sendable {
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
         let created = try NWListener(using: params, on: nwPort)
+        if let id = try? workerIdentity() {
+            var txt = NWTXTRecord()
+            txt["v"] = "\(PrismSessionCrypto.protocolVersion)"
+            txt["id"] = id.nodeID
+            txt["name"] = String(id.nodeName.prefix(64))
+            txt["os"] = id.platform
+            txt["port"] = "\(port)"
+            txt["fp"] = id.fingerprint
+            txt["pair"] = isPairingOpen() ? "1" : "0"
+            created.service = NWListener.Service(
+                name: id.nodeName,
+                type: AISessionDiscovery.bonjourServiceType,
+                txtRecord: txt
+            )
+        }
         created.newConnectionHandler = { [weak self] conn in
             self?.handleConnection(conn)
         }
@@ -589,9 +714,38 @@ final class AISessionWorkerServer: @unchecked Sendable {
             stop()
             throw startupError
         }
+        beaconResponder.start { [weak self] in
+            guard let self, let id = try? self.workerIdentity() else { return nil }
+            let actualPort = self.lock.withLock { self.boundPort }
+            guard actualPort > 0 else { return nil }
+            let preferred = Self.detectPreferredAdvertiseHost()
+            let tsIP = AISessionDiscovery.isTailscaleIP(preferred) ? preferred : nil
+            return AISessionDiscoveryBeaconPacket(
+                proto: PrismSessionCrypto.protocolVersion,
+                type: AISessionDiscovery.beaconType,
+                nodeID: id.nodeID,
+                nodeName: id.nodeName,
+                platform: id.platform,
+                port: actualPort,
+                fp: id.fingerprint,
+                tailscaleIP: tsIP,
+                allowLAN: self.allowLAN,
+                pairingOpen: self.isPairingOpen()
+            )
+        }
+    }
+
+    func isPairingOpen() -> Bool {
+        guard let t = loadTicket(),
+              Int64(Date().timeIntervalSince1970 * 1000) <= t.expiresAtMs,
+              t.failedAttempts < PrismSessionCrypto.maxPairFailures else {
+            return false
+        }
+        return true
     }
 
     func stop() {
+        beaconResponder.stop()
         let existing = lock.withLock { () -> NWListener? in
             let l = listener
             listener = nil
@@ -637,8 +791,33 @@ final class AISessionWorkerServer: @unchecked Sendable {
               let nodePriv = try? identity.signingKey() else {
             return (500, ["ok": false, "error": "identity_error"])
         }
+        guard let masterPubRaw = Data(base64Encoded: masterPubB64), masterPubRaw.count == 32 else {
+            ticket.failedAttempts += 1
+            if ticket.failedAttempts >= PrismSessionCrypto.maxPairFailures {
+                deleteTicket()
+            } else if let encoded = try? JSONEncoder().encode(ticket) {
+                try? PrismSessionCrypto.writeSecureFile(encoded, to: ticketURL)
+            }
+            return (400, ["ok": false, "error": "invalid_master_pub_key"])
+        }
+        let expectedMasterFP = PrismSessionCrypto.fingerprint(for: masterPubRaw)
+        guard masterID.lowercased() == expectedMasterFP else {
+            ticket.failedAttempts += 1
+            if ticket.failedAttempts >= PrismSessionCrypto.maxPairFailures {
+                deleteTicket()
+            } else if let encoded = try? JSONEncoder().encode(ticket) {
+                try? PrismSessionCrypto.writeSecureFile(encoded, to: ticketURL)
+            }
+            return (400, ["ok": false, "error": "master_id_mismatch"])
+        }
         let msg = PrismSessionCrypto.pairMessage(nodeID: identity.nodeID, code: code, timestampMs: tsVal)
         guard PrismSessionCrypto.verify(publicKeyBase64: masterPubB64, signatureBase64: masterSig, message: msg) else {
+            ticket.failedAttempts += 1
+            if ticket.failedAttempts >= PrismSessionCrypto.maxPairFailures {
+                deleteTicket()
+            } else if let encoded = try? JSONEncoder().encode(ticket) {
+                try? PrismSessionCrypto.writeSecureFile(encoded, to: ticketURL)
+            }
             return (401, ["ok": false, "error": "invalid_signature"])
         }
 
@@ -680,7 +859,7 @@ final class AISessionWorkerServer: @unchecked Sendable {
         let lowerHeaders = Dictionary(uniqueKeysWithValues: headers.map { ($0.key.lowercased(), $0.value) })
         guard let masterID = lowerHeaders["x-prism-master-id"], !masterID.isEmpty,
               let tsStr = lowerHeaders["x-prism-timestamp"], let tsMs = Int64(tsStr),
-              let nonce = lowerHeaders["x-prism-nonce"], !nonce.isEmpty,
+              let nonce = lowerHeaders["x-prism-nonce"], nonce.count >= 16, nonce.count <= 128,
               let sig = lowerHeaders["x-prism-signature"], !sig.isEmpty else {
             return false
         }
@@ -716,6 +895,10 @@ final class AISessionWorkerServer: @unchecked Sendable {
 
     private func handleConnection(_ conn: NWConnection) {
         conn.start(queue: queue)
+        if !Self.isAllowedSourceEndpoint(conn.endpoint, allowLAN: allowLAN) {
+            sendJSON(conn, status: 403, obj: ["ok": false, "error": "source_ip_not_allowed"])
+            return
+        }
         receive(conn: conn, buffer: Data())
     }
 
@@ -724,6 +907,10 @@ final class AISessionWorkerServer: @unchecked Sendable {
             guard let self else { conn.cancel(); return }
             var acc = buffer
             if let data, !data.isEmpty { acc.append(data) }
+            if acc.count > 4 * 1024 * 1024 {
+                self.sendJSON(conn, status: 413, obj: ["ok": false, "error": "payload_too_large"])
+                return
+            }
             if let headerEnd = acc.range(of: Data("\r\n\r\n".utf8)) {
                 let headerText = String(data: acc[..<headerEnd.lowerBound], encoding: .utf8) ?? ""
                 let lines = headerText.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
@@ -738,7 +925,16 @@ final class AISessionWorkerServer: @unchecked Sendable {
                     guard let colon = s.firstIndex(of: ":") else { continue }
                     headers[s[..<colon].trimmingCharacters(in: .whitespaces).lowercased()] = s[s.index(after: colon)...].trimmingCharacters(in: .whitespaces)
                 }
-                let contentLength = Int(headers["content-length"] ?? "0") ?? 0
+                let rawContentLength = headers["content-length"].flatMap { Int($0) }
+                if let rawContentLength, rawContentLength < 0 {
+                    self.sendJSON(conn, status: 400, obj: ["ok": false, "error": "invalid_content_length"])
+                    return
+                }
+                let contentLength = rawContentLength ?? 0
+                if contentLength > 4 * 1024 * 1024 {
+                    self.sendJSON(conn, status: 413, obj: ["ok": false, "error": "payload_too_large"])
+                    return
+                }
                 let bodyStart = headerEnd.upperBound
                 if acc.count - bodyStart >= contentLength {
                     let body = Data(acc[bodyStart..<(bodyStart + contentLength)])
@@ -799,9 +995,10 @@ final class AISessionWorkerServer: @unchecked Sendable {
                 return
             }
             if method == "GET" && path == "/v1/sessions/changes" {
+                maybeRefreshBeforeServing()
                 let since = Int64(queryItems["since"] ?? "0") ?? 0
                 let limit = Int(queryItems["limit"] ?? "50") ?? 50
-                let res = store.changedSessions(sinceCursorMs: since, limit: limit)
+                let res = store.changedSessions(sinceCursorMs: since, limit: limit, nodeID: identity.nodeID)
                 let encoded = (try? JSONEncoder().encode(res.sessions)) ?? Data("[]".utf8)
                 let jsonArr = (try? JSONSerialization.jsonObject(with: encoded)) ?? []
                 sendJSON(conn, status: 200, obj: [
@@ -815,11 +1012,12 @@ final class AISessionWorkerServer: @unchecked Sendable {
                 return
             }
             if method == "GET" && path == "/v1/sessions/search" {
+                maybeRefreshBeforeServing()
                 let q = queryItems["q"] ?? ""
-                let tools = (queryItems["tool"] ?? "").split(separator: ",").map(String.init)
+                let tools = (queryItems["tool"] ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
                 let days = Int(queryItems["days"] ?? "0") ?? 0
                 let limit = Int(queryItems["limit"] ?? "30") ?? 30
-                let rows = store.querySessions(AISessionQueryFilter(query: q, tools: tools, days: days, limit: limit, includeTurns: false))
+                let rows = store.querySessions(AISessionQueryFilter(query: q, nodeID: identity.nodeID, tools: tools, days: days, limit: limit, includeTurns: false))
                 let encoded = (try? JSONEncoder().encode(rows.map(\.summaryOnly))) ?? Data("[]".utf8)
                 let jsonArr = (try? JSONSerialization.jsonObject(with: encoded)) ?? []
                 sendJSON(conn, status: 200, obj: ["ok": true, "sessions": jsonArr])
@@ -827,7 +1025,8 @@ final class AISessionWorkerServer: @unchecked Sendable {
             }
             if method == "GET" && path == "/v1/sessions/detail" {
                 guard let id = queryItems["id"], !id.isEmpty,
-                      let detail = store.sessionDetail(globalID: id) else {
+                      let detail = store.sessionDetail(globalID: id),
+                      detail.nodeID == identity.nodeID else {
                     sendJSON(conn, status: 404, obj: ["ok": false, "error": "not_found"])
                     return
                 }
@@ -839,6 +1038,19 @@ final class AISessionWorkerServer: @unchecked Sendable {
         }
 
         sendJSON(conn, status: 404, obj: ["ok": false, "error": "not_found"])
+    }
+
+    private func maybeRefreshBeforeServing() {
+        guard let onBeforeServeSessions else { return }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let shouldRun = lock.withLock { () -> Bool in
+            guard nowMs - lastRefreshMs >= 2000 else { return false }
+            lastRefreshMs = nowMs
+            return true
+        }
+        if shouldRun {
+            onBeforeServeSessions()
+        }
     }
 
     private func loadTicket() -> PrismPairTicket? {
@@ -866,6 +1078,7 @@ final class AISessionWorkerServer: @unchecked Sendable {
         case 401: "Unauthorized"
         case 403: "Forbidden"
         case 404: "Not Found"
+        case 413: "Payload Too Large"
         default: "Status"
         }
         let header = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"

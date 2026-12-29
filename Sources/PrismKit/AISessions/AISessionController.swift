@@ -19,10 +19,14 @@ final class AISessionController: ObservableObject {
     @Published var selectedToolFilter: String = "all"
     @Published var selectedProjectFilter: String = "all"
     @Published var selectedDaysFilter: Int = 0
+    @Published var availableProjects: [String] = []
+    @Published var localSessionCount: Int = 0
     @Published var toolStats: [AISessionToolStat] = []
     @Published var nodeStates: [String: AISessionNodeRuntimeState] = [:]
     @Published var tailscalePeers: [TailscaleDiscoveredPeer] = []
     @Published var tailscaleAvailable: Bool = false
+    @Published var isDiscoveryScanning: Bool = false
+    @Published var discoveredNodes: [DiscoveredSessionNode] = []
     @Published var gatewayRunning: Bool = false
     @Published var gatewayBoundPort: Int = 0
     @Published var gatewayError: String? = nil
@@ -32,6 +36,7 @@ final class AISessionController: ObservableObject {
     @Published var cliInstalled: Bool = false
     @Published var skillInstalled: Bool = false
     @Published var isSyncing: Bool = false
+    @Published var lastSyncAt: Date? = nil
     @Published var totalSessionCount: Int = 0
     @Published var toast: AISessionToast? = nil
 
@@ -41,24 +46,46 @@ final class AISessionController: ObservableObject {
     private let nodeClient: AISessionNodeClient
     private let gatewayServer = AISessionGatewayServer()
     private var workerServer: AISessionWorkerServer?
+    private lazy var discovery = AISessionDiscovery { [weak self] nodes in
+        Task { @MainActor [weak self] in
+            guard let self, self.isDiscoveryScanning else { return }
+            self.discoveredNodes = nodes
+        }
+    }
     private var started = false
     private var periodicSyncTask: Task<Void, Never>?
     private var toastClearTask: Task<Void, Never>?
+    private var inFlightScanTask: Task<Void, Never>?
+    private var pendingForceRescan = false
     var onConfigMutated: ((AISessionConfig) -> Void)?
 
     var currentConfig: AISessionConfig { configBox.get() }
+    var localNodeID: String { adapters.nodeID }
 
     init(
         config: AISessionConfig = AISessionConfigStore.load(),
         dataDirectory: URL = AISessionConfigStore.defaultDataDirectory,
-        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        nodeIDOverride: String? = nil
     ) {
-        self.configBox = Locked(config)
-        self.adapters = AISessionAdapters(homeDirectory: homeDirectory)
+        let clamped = config.clampedPorts()
+        self.configBox = Locked(clamped)
+        let resolvedNodeID = nodeIDOverride ?? AISessionAdapters.resolveLocalNodeID(dataDirectory: dataDirectory)
+        self.adapters = AISessionAdapters(homeDirectory: homeDirectory, nodeID: resolvedNodeID)
         self.nodeClient = AISessionNodeClient(dataDirectory: dataDirectory)
         self.store = try? AISessionStore(databaseURL: dataDirectory.appendingPathComponent("hub.sqlite"))
         if let store {
-            self.workerServer = AISessionWorkerServer(dataDirectory: dataDirectory, store: store)
+            let worker = AISessionWorkerServer(dataDirectory: dataDirectory, store: store)
+            worker.onBeforeServeSessions = { [weak self] in
+                guard let self else { return }
+                let sem = DispatchSemaphore(value: 0)
+                Task { @MainActor [weak self] in
+                    await self?.performLocalScanOnly(forceFullRescan: false)
+                    sem.signal()
+                }
+                _ = sem.wait(timeout: .now() + 3.0)
+            }
+            self.workerServer = worker
         }
         self.gatewayServer.delegate = self
         self.gatewayServer.onStateChanged = { [weak self] running, port, error in
@@ -82,29 +109,39 @@ final class AISessionController: ObservableObject {
         schedulePeriodicSync(minutes: cfg.autoSyncIntervalMinutes, enabled: cfg.enabled)
         Task { [weak self] in
             await self?.refreshLocalAndQuery()
-            await self?.refreshTailscalePeers()
         }
     }
 
     func applyConfig(_ config: AISessionConfig) {
-        guard configBox.get() != config else { return }
-        configBox.set(config)
-        AISessionConfigStore.save(config)
+        let clamped = config.clampedPorts()
+        let previous = configBox.get()
+        guard previous != clamped else { return }
+        configBox.set(clamped)
+        AISessionConfigStore.save(clamped)
+
+        let scanRelevantChanged =
+            previous.enabledTools != clamped.enabledTools ||
+            previous.excludedPathPrefixes != clamped.excludedPathPrefixes ||
+            previous.deduplicateOrchestrators != clamped.deduplicateOrchestrators ||
+            previous.redactSecrets != clamped.redactSecrets ||
+            previous.customSources != clamped.customSources
+
         if started {
-            applyRuntimeServices(config)
-            schedulePeriodicSync(minutes: config.autoSyncIntervalMinutes, enabled: config.enabled)
+            applyRuntimeServices(clamped)
+            schedulePeriodicSync(minutes: clamped.autoSyncIntervalMinutes, enabled: clamped.enabled)
         }
         Task { [weak self] in
-            await self?.refreshLocalAndQuery()
+            await self?.refreshLocalAndQuery(forceFullRescan: scanRelevantChanged)
         }
     }
 
     private func persistConfig(_ config: AISessionConfig) {
-        configBox.set(config)
+        let clamped = config.clampedPorts()
+        configBox.set(clamped)
         if let onConfigMutated {
-            onConfigMutated(config)
+            onConfigMutated(clamped)
         } else {
-            AISessionConfigStore.save(config)
+            AISessionConfigStore.save(clamped)
         }
     }
 
@@ -113,8 +150,13 @@ final class AISessionController: ObservableObject {
         periodicSyncTask = nil
         toastClearTask?.cancel()
         toastClearTask = nil
+        inFlightScanTask?.cancel()
+        inFlightScanTask = nil
         gatewayServer.stop()
         workerServer?.stop()
+        discovery.stop()
+        isDiscoveryScanning = false
+        discoveredNodes = []
         gatewayRunning = false
         gatewayBoundPort = 0
         workerServerRunning = false
@@ -168,88 +210,327 @@ final class AISessionController: ObservableObject {
         }
     }
 
+    // MARK: - Local Node Resolution
+
+    nonisolated private func resolveNodeFilter(_ raw: String?) -> String? {
+        guard let raw, !raw.isEmpty, raw != "all" else { return nil }
+        if raw == "local" { return adapters.nodeID }
+        return raw
+    }
+
     // MARK: - Refresh & Query
 
-    func refreshLocalAndQuery() async {
+    func performLocalScanOnly(forceFullRescan: Bool = false) async {
+        guard let store else { return }
+        if let existing = inFlightScanTask {
+            if forceFullRescan { pendingForceRescan = true }
+            await existing.value
+            if pendingForceRescan {
+                pendingForceRescan = false
+                await performLocalScanOnly(forceFullRescan: true)
+            }
+            return
+        }
+
+        let cfg = configBox.get()
+        let adaptersRef = self.adapters
+        let task = Task<Void, Never> {
+            await Task.detached(priority: .utility) {
+                let storedVersion = store.getMeta("parser_version")
+                let needsMigration = storedVersion != AISessionAdapters.parserVersion
+                let effectiveForce = forceFullRescan || needsMigration
+
+                if needsMigration {
+                    store.clearScanCursors()
+                    try? store.deleteNodeSessions(nodeID: adaptersRef.nodeID)
+                    let legacyID = AISessionAdapters.defaultLocalNodeID()
+                    if legacyID != adaptersRef.nodeID {
+                        try? store.deleteNodeSessions(nodeID: legacyID)
+                    }
+                } else if forceFullRescan {
+                    store.clearScanCursors()
+                }
+
+                let existingCursors = effectiveForce ? [:] : store.allScanCursors()
+                let scan = adaptersRef.scan(config: cfg, existingCursors: existingCursors, forceFullRescan: effectiveForce)
+
+                if effectiveForce {
+                    let finalSessions = cfg.deduplicateOrchestrators
+                        ? AISessionDeduplicator.deduplicate(scan.sessions)
+                        : scan.sessions
+                    if !finalSessions.isEmpty {
+                        try? store.upsertSessions(finalSessions)
+                    }
+                    try? store.pruneSessions(nodeID: adaptersRef.nodeID, keepingGlobalIDs: Set(finalSessions.map(\.globalID)))
+                    if needsMigration {
+                        store.setMeta("parser_version", value: AISessionAdapters.parserVersion)
+                    }
+                } else if !scan.sessions.isEmpty {
+                    if cfg.deduplicateOrchestrators {
+                        // Reconcile orchestrators & runners against existing local rows so cross-scan dedup cleans absorbed rows.
+                        let scannedIDs = Set(scan.sessions.map(\.globalID))
+                        let existingLocal = store.allSessions(nodeID: adaptersRef.nodeID, includeTurns: true)
+                            .filter { !scannedIDs.contains($0.globalID) }
+                        let combined = scan.sessions + existingLocal
+                        let deduped = AISessionDeduplicator.deduplicateWithAbsorbed(combined)
+                        let toUpsert = deduped.sessions.filter { sess in
+                            scannedIDs.contains(sess.globalID) || sess.viaOrchestrator != nil
+                        }
+                        if !toUpsert.isEmpty {
+                            try? store.upsertSessions(toUpsert)
+                        }
+                        if !deduped.absorbedGlobalIDs.isEmpty {
+                            try? store.deleteSessions(globalIDs: Array(deduped.absorbedGlobalIDs))
+                        }
+                    } else {
+                        try? store.upsertSessions(scan.sessions)
+                    }
+                }
+
+                if !scan.updatedCursors.isEmpty {
+                    store.saveScanCursors(scan.updatedCursors)
+                }
+            }.value
+        }
+
+        inFlightScanTask = task
+        await task.value
+        inFlightScanTask = nil
+    }
+
+    func refreshLocalAndQuery(forceFullRescan: Bool = false) async {
+        await performLocalScanOnly(forceFullRescan: forceFullRescan)
+        await queryOnly()
+        if forceFullRescan {
+            showToast(L("已重建本地索引（%ld 条会话）", localSessionCount), symbol: "arrow.triangle.2.circlepath")
+        }
+    }
+
+    func queryOnly() async {
         guard let store else { return }
         let cfg = configBox.get()
         let adaptersRef = self.adapters
-        let nodeFilter = selectedNodeFilter
+        let rawNodeFilter = selectedNodeFilter
+        let resolvedNodeFilter = resolveNodeFilter(rawNodeFilter)
         let toolFilter = selectedToolFilter
         let projectFilter = selectedProjectFilter
         let daysFilter = selectedDaysFilter
         let queryText = searchQuery
+        let currentSelectedID = selectedSessionID
 
-        let result = await Task.detached(priority: .utility) { () -> (
+        let base = await Task.detached(priority: .utility) { () -> (
             sessions: [CanonicalSession],
             stats: [AISessionToolStat],
-            total: Int
+            projects: [String],
+            total: Int,
+            localCount: Int,
+            selectedDetail: CanonicalSession?
         ) in
-            let existingCursors = store.allScanCursors()
-            let scan = adaptersRef.scan(config: cfg, existingCursors: existingCursors)
-            if !scan.sessions.isEmpty {
-                try? store.upsertSessions(scan.sessions)
-            }
-            if !scan.updatedCursors.isEmpty {
-                store.saveScanCursors(scan.updatedCursors)
-            }
+            let detected = adaptersRef.detectAvailableTools(config: cfg)
             let counts = store.countsByTool()
             let stats = AISessionToolCatalog.entries.map { entry in
                 AISessionToolStat(
                     tool: entry.id,
                     displayName: entry.displayName,
-                    detected: scan.detectedTools[entry.id] ?? false,
+                    detected: detected[entry.id] ?? false,
                     sessionCount: counts[entry.id] ?? 0
                 )
             }
             let tools = (toolFilter == "all" || toolFilter.isEmpty) ? [] : [toolFilter]
             let rows = store.querySessions(AISessionQueryFilter(
                 query: queryText,
-                nodeID: nodeFilter == "all" ? nil : nodeFilter,
+                nodeID: resolvedNodeFilter,
                 tools: tools,
                 project: projectFilter == "all" ? nil : projectFilter,
                 days: daysFilter,
                 limit: 100,
                 includeTurns: false
             ))
+            let projects = store.distinctProjects()
             let total = store.totalSessionCount()
-            return (rows, stats, total)
+            let localCount = store.totalSessionCount(nodeID: adaptersRef.nodeID)
+            let detail = currentSelectedID.flatMap { store.sessionDetail(globalID: $0) }
+            return (rows, stats, projects, total, localCount, detail)
         }.value
 
-        self.sessions = result.sessions
-        self.toolStats = result.stats
-        self.totalSessionCount = result.total
-
-        if let sid = selectedSessionID {
-            self.selectedSessionDetail = store.sessionDetail(globalID: sid)
+        var mergedRows = base.sessions
+        if cfg.syncMode == .liveQueryOnly && rawNodeFilter != "local" && resolvedNodeFilter != adapters.nodeID {
+            let matchingNodes = cfg.pairedNodes.filter { node in
+                node.enabled && (resolvedNodeFilter == nil || resolvedNodeFilter == node.nodeID)
+            }
+            if !matchingNodes.isEmpty {
+                let tools = (toolFilter == "all" || toolFilter.isEmpty) ? [] : [toolFilter]
+                let remoteRows = await fetchLiveRemoteSearch(
+                    nodes: matchingNodes,
+                    query: queryText,
+                    tools: tools,
+                    project: projectFilter == "all" ? nil : projectFilter,
+                    days: daysFilter,
+                    limit: 50
+                )
+                var byID = Dictionary(uniqueKeysWithValues: mergedRows.map { ($0.globalID, $0) })
+                for r in remoteRows where byID[r.globalID] == nil {
+                    byID[r.globalID] = r
+                }
+                mergedRows = byID.values.sorted { $0.updatedAtMs > $1.updatedAtMs }
+            }
         }
+
+        self.sessions = mergedRows
+        self.toolStats = base.stats
+        self.availableProjects = base.projects
+        self.totalSessionCount = base.total
+        self.localSessionCount = base.localCount
+
+        if let currentSelectedID {
+            if let localDetail = base.selectedDetail {
+                self.selectedSessionDetail = localDetail
+            } else if cfg.syncMode == .liveQueryOnly,
+                      let remoteDetail = await fetchLiveRemoteDetail(globalID: currentSelectedID) {
+                self.selectedSessionDetail = remoteDetail
+            } else {
+                self.selectedSessionDetail = nil
+            }
+        }
+    }
+
+    nonisolated private func fetchLiveRemoteSearch(
+        nodes: [PairedSessionNode],
+        query: String,
+        tools: [String],
+        project: String?,
+        days: Int,
+        limit: Int
+    ) async -> [CanonicalSession] {
+        enum Event {
+            case result(String, Result<[CanonicalSession], Error>)
+            case timeout
+        }
+        var collected: [CanonicalSession] = []
+        var finished = 0
+        await withTaskGroup(of: Event.self) { group in
+            for node in nodes {
+                group.addTask {
+                    do {
+                        let hits = try await self.nodeClient.searchRemote(node: node, query: query, tools: tools, days: days, limit: limit)
+                        let filtered = hits.filter { sess in
+                            guard let project, !project.isEmpty else { return true }
+                            return sess.projectName == project || sess.projectPath.localizedCaseInsensitiveContains(project)
+                        }
+                        return .result(node.nodeID, .success(filtered))
+                    } catch {
+                        return .result(node.nodeID, .failure(error))
+                    }
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                return .timeout
+            }
+            while let event = await group.next() {
+                switch event {
+                case .result(let nodeID, let res):
+                    finished += 1
+                    switch res {
+                    case .success(let items):
+                        collected.append(contentsOf: items)
+                        await MainActor.run { [weak self] in
+                            self?.nodeStates[nodeID] = AISessionNodeRuntimeState(online: true, syncing: false, lastError: nil, lastCheckedAt: Date())
+                        }
+                    case .failure(let err):
+                        await MainActor.run { [weak self] in
+                            self?.nodeStates[nodeID] = AISessionNodeRuntimeState(online: false, syncing: false, lastError: err.localizedDescription, lastCheckedAt: Date())
+                        }
+                    }
+                    if finished >= nodes.count {
+                        group.cancelAll()
+                        return
+                    }
+                case .timeout:
+                    group.cancelAll()
+                    return
+                }
+            }
+        }
+        return collected
+    }
+
+    nonisolated private func fetchLiveRemoteDetail(globalID: String) async -> CanonicalSession? {
+        let cfg = configBox.get()
+        guard let node = cfg.pairedNodes.first(where: { $0.enabled && globalID.hasPrefix("\($0.nodeID):") }) else {
+            return nil
+        }
+        return try? await nodeClient.fetchDetail(node: node, globalID: globalID)
     }
 
     // MARK: - Remote Node Sync & Discovery
 
-    func syncAllNodes(quickFlush: Bool = false) async {
+    func syncAllNodes(quickFlush: Bool = false, forceFullRescan: Bool = false) async {
         let cfg = configBox.get()
         let enabledNodes = cfg.pairedNodes.filter(\.enabled)
+        if !quickFlush {
+            isSyncing = true
+        }
+        defer {
+            if !quickFlush {
+                isSyncing = false
+            }
+        }
+
+        if forceFullRescan {
+            await performLocalScanOnly(forceFullRescan: true)
+        }
+
         guard !enabledNodes.isEmpty else {
-            await refreshLocalAndQuery()
+            if !quickFlush {
+                await refreshLocalAndQuery(forceFullRescan: false)
+                lastSyncAt = Date()
+                showToast(L("已刷新本机会话（%ld 条）", localSessionCount), symbol: "arrow.triangle.2.circlepath")
+            }
             return
         }
-        isSyncing = true
-        defer { isSyncing = false }
+
+        if cfg.syncMode == .liveQueryOnly {
+            await checkNodesHealth(enabledNodes, quickBudget: quickFlush)
+            if enabledNodes.contains(where: { nodeStates[$0.nodeID]?.online == true }) {
+                lastSyncAt = Date()
+            }
+            if !quickFlush {
+                await refreshLocalAndQuery(forceFullRescan: false)
+            }
+            return
+        }
 
         if quickFlush {
-            await withTaskGroup(of: Void.self) { group in
+            enum FlushEvent {
+                case done
+                case timeout
+            }
+            var completed = 0
+            await withTaskGroup(of: FlushEvent.self) { group in
                 for node in enabledNodes {
                     group.addTask { [weak self] in
                         await self?.syncNode(node)
+                        return .done
                     }
                 }
                 group.addTask {
                     try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    return .timeout
                 }
-                // Wait up to 1.5s budget for quick flush
-                await group.next()
-                group.cancelAll()
+                while let event = await group.next() {
+                    switch event {
+                    case .done:
+                        completed += 1
+                        if completed >= enabledNodes.count {
+                            group.cancelAll()
+                            return
+                        }
+                    case .timeout:
+                        group.cancelAll()
+                        return
+                    }
+                }
             }
         } else {
             await withTaskGroup(of: Void.self) { group in
@@ -260,7 +541,52 @@ final class AISessionController: ObservableObject {
                 }
             }
         }
-        await refreshLocalAndQuery()
+        await refreshLocalAndQuery(forceFullRescan: false)
+        if enabledNodes.contains(where: { nodeStates[$0.nodeID]?.online == true }) {
+            lastSyncAt = Date()
+        }
+    }
+
+    private func checkNodesHealth(_ nodes: [PairedSessionNode], quickBudget: Bool) async {
+        enum HealthEvent { case done, timeout }
+        var finished = 0
+        await withTaskGroup(of: HealthEvent.self) { group in
+            for node in nodes {
+                group.addTask { [weak self] in
+                    guard let self else { return .done }
+                    do {
+                        _ = try await self.nodeClient.checkHealth(hostPort: node.hostPort)
+                        await MainActor.run {
+                            self.nodeStates[node.nodeID] = AISessionNodeRuntimeState(online: true, syncing: false, lastError: nil, lastCheckedAt: Date())
+                        }
+                    } catch {
+                        await MainActor.run {
+                            self.nodeStates[node.nodeID] = AISessionNodeRuntimeState(online: false, syncing: false, lastError: error.localizedDescription, lastCheckedAt: Date())
+                        }
+                    }
+                    return .done
+                }
+            }
+            if quickBudget {
+                group.addTask {
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    return .timeout
+                }
+            }
+            while let event = await group.next() {
+                switch event {
+                case .done:
+                    finished += 1
+                    if finished >= nodes.count {
+                        group.cancelAll()
+                        return
+                    }
+                case .timeout:
+                    group.cancelAll()
+                    return
+                }
+            }
+        }
     }
 
     func syncNode(_ node: PairedSessionNode) async {
@@ -305,6 +631,7 @@ final class AISessionController: ObservableObject {
                 lastError: nil,
                 lastCheckedAt: Date()
             )
+            lastSyncAt = Date()
             if totalFetched > 0 {
                 showToast(L("已同步 %ld 条会话", totalFetched), symbol: "arrow.triangle.2.circlepath")
             }
@@ -318,11 +645,57 @@ final class AISessionController: ObservableObject {
         }
     }
 
+    func setDiscoveryScanning(_ enabled: Bool) {
+        if enabled {
+            isDiscoveryScanning = true
+            let port = configBox.get().workerPort
+            discovery.start(workerPort: port, localNodeID: adapters.nodeID)
+        } else {
+            isDiscoveryScanning = false
+            discovery.stop()
+            discoveredNodes = []
+        }
+    }
+
+    func triggerDiscoveryRescan() {
+        guard isDiscoveryScanning else { return }
+        discovery.triggerRescan()
+    }
+
+    var nearbyUnpairedNodes: [DiscoveredSessionNode] {
+        let pairedIDs = Set(configBox.get().pairedNodes.map(\.nodeID))
+        let pairedHosts = Set(configBox.get().pairedNodes.map(\.hostPort))
+        return discoveredNodes.filter { node in
+            if let nid = node.nodeID, pairedIDs.contains(nid) { return false }
+            if pairedHosts.contains(node.hostPort) { return false }
+            return true
+        }
+    }
+
+    func pairDiscoveredNode(_ node: DiscoveredSessionNode, code: String) async throws -> PairedSessionNode {
+        let uriOrHost: String
+        if let nid = node.nodeID, let fp = node.fingerprint, !nid.isEmpty, !fp.isEmpty {
+            uriOrHost = PrismSessionCrypto.buildPairingURI(
+                hostPort: node.hostPort,
+                nodeID: nid,
+                nodeName: node.nodeName,
+                platform: node.platform,
+                fingerprint: fp,
+                code: code
+            )
+        } else {
+            uriOrHost = node.hostPort
+        }
+        return try await pairNode(uriOrHostPort: uriOrHost, code: code)
+    }
+
     func refreshTailscalePeers() async {
+        guard isDiscoveryScanning else { return }
         let port = configBox.get().workerPort
         let discovered = await AISessionNodeClient.discoverTailscalePeers(workerPort: port)
         tailscaleAvailable = discovered.available
         tailscalePeers = discovered.peers
+        triggerDiscoveryRescan()
     }
 
     func pairNode(uriOrHostPort: String, code: String? = nil) async throws -> PairedSessionNode {
@@ -333,8 +706,26 @@ final class AISessionController: ObservableObject {
         persistConfig(cfg)
         nodeStates[paired.nodeID] = AISessionNodeRuntimeState(online: true, syncing: false, lastError: nil, lastCheckedAt: Date())
         showToast(L("已配对节点：%@", paired.nodeName), symbol: "checkmark.shield")
-        await syncNode(paired)
+        if cfg.syncMode == .incrementalMirror {
+            await syncNode(paired)
+        }
         return paired
+    }
+
+    func setNodeEnabled(_ nodeID: String, enabled: Bool) {
+        var cfg = configBox.get()
+        guard let idx = cfg.pairedNodes.firstIndex(where: { $0.nodeID == nodeID }) else { return }
+        cfg.pairedNodes[idx].enabled = enabled
+        let nodeName = cfg.pairedNodes[idx].nodeName
+        persistConfig(cfg)
+        if enabled {
+            showToast(L("已启用节点：%@", nodeName), symbol: "checkmark.circle")
+        } else {
+            showToast(L("已暂停节点：%@", nodeName), symbol: "pause.circle")
+        }
+        Task { [weak self] in
+            await self?.queryOnly()
+        }
     }
 
     func removePairedNode(_ nodeID: String) {
@@ -345,7 +736,7 @@ final class AISessionController: ObservableObject {
         try? store?.deleteNodeSessions(nodeID: nodeID)
         showToast(L("已移除节点。"), symbol: "trash")
         Task { [weak self] in
-            await self?.refreshLocalAndQuery()
+            await self?.queryOnly()
         }
     }
 
@@ -372,7 +763,21 @@ final class AISessionController: ObservableObject {
             selectedSessionDetail = nil
             return
         }
-        selectedSessionDetail = store.sessionDetail(globalID: globalID)
+        let isLiveOnly = configBox.get().syncMode == .liveQueryOnly
+        Task { [weak self] in
+            let localDetail = await Task.detached(priority: .userInitiated) {
+                store.sessionDetail(globalID: globalID)
+            }.value
+            guard let self, self.selectedSessionID == globalID else { return }
+            if let localDetail {
+                self.selectedSessionDetail = localDetail
+            } else if isLiveOnly, let remoteDetail = await self.fetchLiveRemoteDetail(globalID: globalID) {
+                guard self.selectedSessionID == globalID else { return }
+                self.selectedSessionDetail = remoteDetail
+            } else {
+                self.selectedSessionDetail = nil
+            }
+        }
     }
 
     func exportMarkdown(for session: CanonicalSession) -> String {
@@ -398,7 +803,7 @@ final class AISessionController: ObservableObject {
         skillInstalled = AISessionSkillInstaller.isSkillInstalled()
     }
 
-    private func showToast(_ message: String, symbol: String = "checkmark.circle", isError: Bool = false) {
+    func showToast(_ message: String, symbol: String = "checkmark.circle", isError: Bool = false) {
         toast = AISessionToast(message: message, symbol: symbol, isError: isError)
         toastClearTask?.cancel()
         toastClearTask = Task { [weak self] in
@@ -421,22 +826,25 @@ extension AISessionController: AISessionGatewayDelegate {
             "roleMode": cfg.roleMode.rawValue,
             "syncMode": cfg.syncMode.rawValue,
             "gatewayPort": cfg.gatewayPort,
+            "localNodeID": adapters.nodeID,
             "totalSessionCount": total,
             "countsByTool": counts,
             "pairedNodeCount": cfg.pairedNodes.count,
         ]
     }
 
-    nonisolated func sessionsGatewaySync(quickFlush: Bool) async -> Bool {
-        await MainActor.run { [weak self] in
-            guard let self else { return }
-            Task { await self.syncAllNodes(quickFlush: quickFlush) }
-        }
+    nonisolated func sessionsGatewaySync(quickFlush: Bool, forceFullRescan: Bool) async -> Bool {
+        await syncAllNodes(quickFlush: quickFlush, forceFullRescan: forceFullRescan)
         return true
     }
 
     nonisolated func sessionsGatewayDigest(filter: AISessionQueryFilter, quickFlush: Bool) async -> AISessionDigestResponse {
+        let cfg = configBox.get()
         var flushed = false
+        var resolvedFilter = filter
+        let rawNode = filter.nodeID
+        resolvedFilter.nodeID = resolveNodeFilter(filter.nodeID)
+
         if quickFlush {
             await syncAllNodes(quickFlush: true)
             flushed = true
@@ -444,18 +852,144 @@ extension AISessionController: AISessionGatewayDelegate {
         guard let store else {
             return AISessionDigestResponse(ok: false, query: filter.query, totalMatched: 0, flushedNodes: flushed, items: [])
         }
-        return store.buildDigest(filter: filter, flushedNodes: flushed)
+        var localDigest = store.buildDigest(filter: resolvedFilter, flushedNodes: flushed)
+
+        if cfg.syncMode == .liveQueryOnly && rawNode != "local" && resolvedFilter.nodeID != adapters.nodeID {
+            let matchingNodes = cfg.pairedNodes.filter { node in
+                node.enabled && (resolvedFilter.nodeID == nil || resolvedFilter.nodeID == node.nodeID)
+            }
+            if !matchingNodes.isEmpty {
+                let remoteSessions = await fetchLiveRemoteSearch(
+                    nodes: matchingNodes,
+                    query: resolvedFilter.query,
+                    tools: resolvedFilter.tools,
+                    project: resolvedFilter.project,
+                    days: resolvedFilter.days,
+                    limit: resolvedFilter.limit
+                )
+                var existing = Set(localDigest.items.map(\.globalID))
+                for s in remoteSessions where existing.insert(s.globalID).inserted {
+                    localDigest.items.append(AISessionDigestItem(
+                        globalID: s.globalID,
+                        nodeID: s.nodeID,
+                        nodeName: s.nodeName,
+                        tool: s.tool,
+                        viaOrchestrator: s.viaOrchestrator,
+                        projectName: s.projectName,
+                        projectPath: s.projectPath,
+                        title: s.title,
+                        turnCount: s.turnCount,
+                        updatedAtMs: s.updatedAtMs,
+                        models: s.models,
+                        snippet: AISessionSanitizer.previewText(s.title, maxChars: 140)
+                    ))
+                }
+                localDigest.items.sort { $0.updatedAtMs > $1.updatedAtMs }
+                localDigest.totalMatched = max(localDigest.totalMatched, localDigest.items.count)
+                if localDigest.items.count > resolvedFilter.limit {
+                    localDigest.items = Array(localDigest.items.prefix(resolvedFilter.limit))
+                }
+            }
+        }
+        return localDigest
     }
 
-    nonisolated func sessionsGatewayOutline(globalID: String) -> AISessionOutlineResponse? {
-        store?.buildOutline(globalID: globalID)
+    nonisolated func sessionsGatewayOutline(globalID: String) async -> AISessionOutlineResponse? {
+        if let local = store?.buildOutline(globalID: globalID) {
+            return local
+        }
+        guard configBox.get().syncMode == .liveQueryOnly,
+              let remote = await fetchLiveRemoteDetail(globalID: globalID) else {
+            return nil
+        }
+        let outlineTurns = remote.turns.map { t in
+            AISessionOutlineTurn(
+                turnIndex: t.turnIndex,
+                timestampMs: t.timestampMs,
+                userPreview: AISessionSanitizer.previewText(t.userText, maxChars: 120),
+                assistantPreview: AISessionSanitizer.previewText(t.assistantText, maxChars: 160),
+                toolCount: t.toolSummary.count,
+                approxChars: t.userText.count + t.assistantText.count
+            )
+        }
+        return AISessionOutlineResponse(
+            ok: true,
+            globalID: remote.globalID,
+            nodeID: remote.nodeID,
+            nodeName: remote.nodeName,
+            tool: remote.tool,
+            viaOrchestrator: remote.viaOrchestrator,
+            projectName: remote.projectName,
+            projectPath: remote.projectPath,
+            gitBranch: remote.gitBranch,
+            title: remote.title,
+            models: remote.models,
+            touchedFiles: remote.touchedFiles,
+            startedAtMs: remote.startedAtMs,
+            updatedAtMs: remote.updatedAtMs,
+            turnCount: max(remote.turnCount, remote.turns.count),
+            outline: outlineTurns
+        )
     }
 
-    nonisolated func sessionsGatewayExcerpt(globalID: String, fromTurn: Int, toTurn: Int, maxChars: Int) -> AISessionExcerptResponse? {
-        store?.buildExcerpt(globalID: globalID, fromTurn: fromTurn, toTurn: toTurn, maxChars: maxChars)
+    nonisolated func sessionsGatewayExcerpt(globalID: String, fromTurn: Int, toTurn: Int, maxChars: Int) async -> AISessionExcerptResponse? {
+        if let local = store?.buildExcerpt(globalID: globalID, fromTurn: fromTurn, toTurn: toTurn, maxChars: maxChars) {
+            return local
+        }
+        guard configBox.get().syncMode == .liveQueryOnly,
+              let remote = await fetchLiveRemoteDetail(globalID: globalID),
+              let store else {
+            return nil
+        }
+        // Build excerpt using same budget logic without persisting into local DB
+        let safeFrom = max(1, fromTurn)
+        let safeTo = max(safeFrom, toTurn)
+        let safeMax = max(200, min(maxChars, 100_000))
+        _ = store
+        let filtered = remote.turns.filter { $0.turnIndex >= safeFrom && $0.turnIndex <= safeTo }
+        var acc = 0
+        var truncated = false
+        var chosen: [CanonicalTurn] = []
+        for var turn in filtered {
+            let cost = turn.userText.count + turn.assistantText.count + turn.toolSummary.joined(separator: " ").count
+            if acc + cost <= safeMax {
+                chosen.append(turn)
+                acc += cost
+            } else {
+                let remaining = max(0, safeMax - acc)
+                if remaining > 60 {
+                    let half = remaining / 2
+                    if turn.userText.count > half { turn.userText = String(turn.userText.prefix(half)) + "..." }
+                    let asstBudget = max(20, remaining - turn.userText.count)
+                    if turn.assistantText.count > asstBudget { turn.assistantText = String(turn.assistantText.prefix(asstBudget)) + "..." }
+                    chosen.append(turn)
+                }
+                truncated = true
+                break
+            }
+        }
+        return AISessionExcerptResponse(
+            ok: true,
+            globalID: remote.globalID,
+            title: remote.title,
+            tool: remote.tool,
+            nodeName: remote.nodeName,
+            fromTurn: safeFrom,
+            toTurn: safeTo,
+            maxChars: safeMax,
+            truncated: truncated,
+            turns: chosen
+        )
     }
 
-    nonisolated func sessionsGatewayHandoff(globalID: String, lastTurns: Int) -> String? {
-        store?.buildHandoff(globalID: globalID, lastTurns: lastTurns)
+    nonisolated func sessionsGatewayHandoff(globalID: String, lastTurns: Int) async -> String? {
+        if let local = store?.buildHandoff(globalID: globalID, lastTurns: lastTurns) {
+            return local
+        }
+        guard configBox.get().syncMode == .liveQueryOnly,
+              let remote = await fetchLiveRemoteDetail(globalID: globalID) else {
+            return nil
+        }
+        return AISessionStore.formatHandoffMarkdown(session: remote, lastTurns: lastTurns)
     }
 }

@@ -12,13 +12,18 @@ var (
 	reDataImageURI   = regexp.MustCompile(`data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=_\r\n]{64,}`)
 	reLongBase64Run  = regexp.MustCompile(`[A-Za-z0-9+/]{257,}={0,2}`)
 
-	reOpenAIKey    = regexp.MustCompile(`sk-[A-Za-z0-9_-]{16,}`)
-	reGitHubPAT    = regexp.MustCompile(`ghp_[A-Za-z0-9]{20,}`)
-	reGitHubFine   = regexp.MustCompile(`github_pat_[A-Za-z0-9_]{20,}`)
-	reAWSAccessKey = regexp.MustCompile(`AKIA[0-9A-Z]{16}`)
-	reSlackToken   = regexp.MustCompile(`xox[baprs]-[A-Za-z0-9-]{16,}`)
-	reBearerToken  = regexp.MustCompile(`(Bearer\s+)[A-Za-z0-9._~+/=-]{20,}`)
-	reKeyValueSec  = regexp.MustCompile(`(?i)((?:api[_-]?key|secret|token|password)\s*[:=]\s*["']?)[A-Za-z0-9._-]{16,}`)
+	rePEMPrivateKey = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	reOpenAIKey     = regexp.MustCompile(`sk-[A-Za-z0-9_-]{16,}`)
+	reGitHubPAT     = regexp.MustCompile(`ghp_[A-Za-z0-9]{20,}`)
+	reGitHubFine    = regexp.MustCompile(`github_pat_[A-Za-z0-9_]{20,}`)
+	reAWSAccessKey  = regexp.MustCompile(`AKIA[0-9A-Z]{16}`)
+	reSlackToken    = regexp.MustCompile(`xox[baprs]-[A-Za-z0-9-]{16,}`)
+	reGoogleAPIKey  = regexp.MustCompile(`AIza[0-9A-Za-z_-]{35}`)
+	reGitLabPAT     = regexp.MustCompile(`glpat-[A-Za-z0-9_-]{20,}`)
+	reHFToken       = regexp.MustCompile(`hf_[A-Za-z0-9]{20,}`)
+	reNPMToken      = regexp.MustCompile(`npm_[A-Za-z0-9]{20,}`)
+	reBearerToken   = regexp.MustCompile(`(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{20,}`)
+	reKeyValueSec   = regexp.MustCompile(`(?i)((?:api[_-]?key|secret|token|password)\s*[:=]\s*["']?)[A-Za-z0-9._/+=-]{16,}`)
 )
 
 const (
@@ -67,11 +72,14 @@ func collapseLargeOutput(s string) string {
 		}
 	}
 	if len(s) > maxTurnTextChars {
+		runes := []rune(s)
 		keepHead := 4000
 		keepTail := 1000
-		if keepHead+keepTail < len(s) {
-			collapsedLen := len(s) - keepHead - keepTail
-			return s[:keepHead] + fmt.Sprintf("\n[Tool output collapsed: %d chars]\n", collapsedLen) + s[len(s)-keepTail:]
+		if keepHead+keepTail < len(runes) {
+			headStr := string(runes[:keepHead])
+			tailStr := string(runes[len(runes)-keepTail:])
+			collapsedLen := len(runes) - keepHead - keepTail
+			return headStr + fmt.Sprintf("\n[Tool output collapsed: %d chars]\n", collapsedLen) + tailStr
 		}
 	}
 	return s
@@ -79,17 +87,24 @@ func collapseLargeOutput(s string) string {
 
 // RedactSecrets masks known API key formats and secret key/value assignments.
 func RedactSecrets(s string) string {
+	s = rePEMPrivateKey.ReplaceAllString(s, "[PRIVATE KEY ***REDACTED***]")
 	s = reOpenAIKey.ReplaceAllString(s, "sk-***REDACTED***")
 	s = reGitHubPAT.ReplaceAllString(s, "ghp_***REDACTED***")
 	s = reGitHubFine.ReplaceAllString(s, "github_pat_***REDACTED***")
 	s = reAWSAccessKey.ReplaceAllString(s, "AKIA***REDACTED***")
+	s = reGoogleAPIKey.ReplaceAllString(s, "AIza***REDACTED***")
+	s = reGitLabPAT.ReplaceAllString(s, "glpat-***REDACTED***")
+	s = reHFToken.ReplaceAllString(s, "hf_***REDACTED***")
+	s = reNPMToken.ReplaceAllString(s, "npm_***REDACTED***")
 	s = reSlackToken.ReplaceAllStringFunc(s, func(m string) string {
 		if idx := strings.IndexByte(m, '-'); idx > 0 {
 			return m[:idx+1] + "***REDACTED***"
 		}
 		return "xox-***REDACTED***"
 	})
-	s = reBearerToken.ReplaceAllString(s, "${1}***REDACTED***")
+	s = reBearerToken.ReplaceAllStringFunc(s, func(m string) string {
+		return "Bearer ***REDACTED***"
+	})
 	s = reKeyValueSec.ReplaceAllString(s, "${1}***REDACTED***")
 	return s
 }

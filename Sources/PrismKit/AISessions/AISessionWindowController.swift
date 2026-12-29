@@ -12,7 +12,7 @@ final class AISessionWindowController: NSObject, NSWindowDelegate {
 
     private var window: NSWindow?
     private var keyMonitor: Any?
-    private var fallbackConfig = AISessionConfig()
+    private var fallbackConfig = AISessionConfigStore.load()
     var onOpenSettings: ((SettingsItem.ID?) -> Void)?
     var configBindingProvider: (() -> Binding<AISessionConfig>)?
     var isVisible: Bool { window?.isVisible == true }
@@ -25,6 +25,7 @@ final class AISessionWindowController: NSObject, NSWindowDelegate {
 
     func show(at pointer: CGPoint = NSEvent.mouseLocation) {
         let controller = AISessionController.shared
+        let didExist = window != nil
         controller.startIfNeeded()
         controller.refreshInstallStatus()
 
@@ -75,8 +76,10 @@ final class AISessionWindowController: NSObject, NSWindowDelegate {
         WindowPlacement.place(window, on: WindowPlacement.pointerScreen(at: pointer), centered: center)
         Foreground.bring(window)
 
-        Task {
-            await controller.refreshLocalAndQuery()
+        if didExist {
+            Task {
+                await controller.refreshLocalAndQuery()
+            }
         }
     }
 
@@ -99,6 +102,7 @@ final class AISessionWindowController: NSObject, NSWindowDelegate {
                 NotificationCenter.default.post(name: Self.focusSearchNotification, object: nil)
                 return nil
             case "r":
+                guard !AISessionController.shared.isSyncing else { return nil }
                 NotificationCenter.default.post(name: Self.syncNowNotification, object: nil)
                 Task { @MainActor in
                     await AISessionController.shared.syncAllNodes()

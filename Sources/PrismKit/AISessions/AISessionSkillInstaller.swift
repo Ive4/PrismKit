@@ -27,12 +27,15 @@ enum AISessionSkillInstaller {
     }
 
     static func defaultAppExecutablePath() -> String {
-        let current = Bundle.main.executablePath ?? CommandLine.arguments.first ?? "/Applications/PrismKit.app/Contents/MacOS/PrismKit"
-        if FileManager.default.isExecutableFile(atPath: current) {
+        let installed = "/Applications/PrismKit.app/Contents/MacOS/PrismKit"
+        let current = Bundle.main.executablePath ?? CommandLine.arguments.first ?? installed
+        if current.contains(".app/Contents/MacOS/"), FileManager.default.isExecutableFile(atPath: current) {
             return current
         }
-        let installed = "/Applications/PrismKit.app/Contents/MacOS/PrismKit"
-        return FileManager.default.isExecutableFile(atPath: installed) ? installed : current
+        if FileManager.default.isExecutableFile(atPath: installed) {
+            return installed
+        }
+        return current
     }
 
     static func installCLI(
@@ -48,6 +51,7 @@ enum AISessionSkillInstaller {
         #!/bin/sh
         # Installed by PrismKit AI Sessions Hub
         exec '\(escaped)' --sessions-cli "$@"
+
         """
         try script.write(to: url, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)

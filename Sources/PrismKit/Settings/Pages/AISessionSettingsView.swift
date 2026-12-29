@@ -6,6 +6,7 @@ import SwiftUI
 @MainActor
 private final class AISessionSettingsUIState: ObservableObject {
     @Published var isPairSheetPresented = false
+    @Published var preselectedDiscoveredNode: DiscoveredSessionNode? = nil
     @Published var newExcludedPath = ""
     @Published var statusError: String?
 }
@@ -41,52 +42,75 @@ struct AISessionSettingsView: View {
         return "http://127.0.0.1:\(port)"
     }
 
+    private static let relativeDateFormatter = Locked<RelativeDateTimeFormatter>({
+        let f = RelativeDateTimeFormatter()
+        f.unitsStyle = .short
+        return f
+    }())
+
     var body: some View {
-        ScrollView(.vertical) {
-            VStack(alignment: .leading, spacing: PrismSpacing.medium) {
-                headerView
-                    .padding(.bottom, PrismSpacing.xxSmall)
-                    .settingsAnchor(.aiSessionsEnabled)
+        ZStack(alignment: .bottom) {
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: PrismSpacing.medium) {
+                    headerView
+                        .padding(.bottom, PrismSpacing.xxSmall)
+                        .settingsAnchor(.aiSessionsEnabled)
 
-                if let error = ui.statusError {
-                    SettingsBanner(
-                        tone: .warning,
-                        symbol: "exclamationmark.triangle.fill",
-                        title: L("操作失败"),
-                        detail: error,
-                        secondaryTitle: L("关闭"),
-                        secondaryAction: { ui.statusError = nil }
-                    )
+                    if let error = ui.statusError {
+                        SettingsBanner(
+                            tone: .warning,
+                            symbol: "exclamationmark.triangle.fill",
+                            title: L("操作失败"),
+                            detail: error,
+                            secondaryTitle: L("关闭"),
+                            secondaryAction: { ui.statusError = nil }
+                        )
+                    }
+
+                    generalRoleCard
+                        .disabled(!config.enabled)
+
+                    gatewayAndSkillCard
+                        .disabled(!config.enabled)
+                        .settingsAnchor(.aiSessionsSkillGateway)
+
+                    multiNodeCard
+                        .disabled(!config.enabled)
+                        .settingsAnchor(.aiSessionsNodes)
+
+                    sourcesAndPrivacyCard
+                        .disabled(!config.enabled)
+                        .settingsAnchor(.aiSessionsToolsPrivacy)
                 }
-
-                generalRoleCard
-                    .disabled(!config.enabled)
-
-                gatewayAndSkillCard
-                    .disabled(!config.enabled)
-                    .settingsAnchor(.aiSessionsSkillGateway)
-
-                multiNodeCard
-                    .disabled(!config.enabled)
-                    .settingsAnchor(.aiSessionsNodes)
-
-                sourcesAndPrivacyCard
-                    .disabled(!config.enabled)
-                    .settingsAnchor(.aiSessionsToolsPrivacy)
+                .frame(maxWidth: 680, alignment: .leading)
+                .padding(.horizontal, PrismSpacing.large)
+                .padding(.top, 20)
+                .padding(.bottom, PrismSpacing.large)
+                .frame(maxWidth: .infinity)
             }
-            .frame(maxWidth: 680, alignment: .leading)
-            .padding(.horizontal, PrismSpacing.large)
-            .padding(.top, 20)
-            .padding(.bottom, PrismSpacing.large)
-            .frame(maxWidth: .infinity)
+
+            if let toast = controller.toast {
+                PrismFloatingToast(
+                    message: toast.message,
+                    symbol: toast.symbol,
+                    tint: toast.isError ? .red : .green,
+                    lineLimit: toast.isError ? 2 : 1,
+                    onDismiss: { controller.toast = nil }
+                )
+                .padding(.horizontal, 20)
+                .padding(.bottom, 18)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
+        .animation(PrismMotion.toast, value: controller.toast?.id)
         .background(PrismColors.surfaceBase.ignoresSafeArea())
         .tint(PrismColors.textPrimary)
         .sheet(isPresented: $ui.isPairSheetPresented) {
             AISessionPairNodeSheet(
                 controller: controller,
                 config: $config,
-                isPresented: $ui.isPairSheetPresented
+                isPresented: $ui.isPairSheetPresented,
+                preselectedNode: ui.preselectedDiscoveredNode
             )
         }
         .onAppear {
@@ -221,11 +245,19 @@ struct AISessionSettingsView: View {
                     title: L("子节点监听端口"),
                     subtitle: L("默认 %ld", AISessionConfig.defaultWorkerPort)
                 ) {
-                    TextField(String(AISessionConfig.defaultWorkerPort), value: $config.workerPort, format: .number)
+                    TextField(String(AISessionConfig.defaultWorkerPort), value: $config.workerPort, format: .number.grouping(.never))
                         .textFieldStyle(.roundedBorder)
                         .font(PrismTypography.monospaced(12))
                         .frame(width: 90)
-                        .onSubmit { controller.applyConfig(config) }
+                        .onSubmit {
+                            config = config.clampedPorts()
+                            controller.applyConfig(config)
+                        }
+                        .onChange(of: config.workerPort) {
+                            if (1024...65535).contains(config.workerPort) {
+                                controller.applyConfig(config)
+                            }
+                        }
                 }
             }
 
@@ -295,11 +327,19 @@ struct AISessionSettingsView: View {
                 title: L("网关监听端口"),
                 subtitle: L("默认 %ld", AISessionConfig.defaultGatewayPort)
             ) {
-                TextField(String(AISessionConfig.defaultGatewayPort), value: $config.gatewayPort, format: .number)
+                TextField(String(AISessionConfig.defaultGatewayPort), value: $config.gatewayPort, format: .number.grouping(.never))
                     .textFieldStyle(.roundedBorder)
                     .font(PrismTypography.monospaced(12))
                     .frame(width: 90)
-                    .onSubmit { controller.applyConfig(config) }
+                    .onSubmit {
+                        config = config.clampedPorts()
+                        controller.applyConfig(config)
+                    }
+                    .onChange(of: config.gatewayPort) {
+                        if (1024...65535).contains(config.gatewayPort) {
+                            controller.applyConfig(config)
+                        }
+                    }
             }
 
             SettingsCardDivider()
@@ -317,11 +357,7 @@ struct AISessionSettingsView: View {
                         do {
                             try controller.installCLIAndSkill()
                             ui.statusError = nil
-                            controller.toast = AISessionToast(
-                                message: L("CLI 与 Skill 已部署完成"),
-                                symbol: "checkmark.circle.fill",
-                                isError: false
-                            )
+                            controller.showToast(L("CLI 与 Skill 已部署完成"), symbol: "checkmark.circle.fill")
                         } catch {
                             ui.statusError = error.localizedDescription
                         }
@@ -339,7 +375,7 @@ struct AISessionSettingsView: View {
 
                 commandCopyRow("prism-sessions digest --days 7")
                 commandCopyRow("prism-sessions search \"SwiftUI\" --json")
-                commandCopyRow("prism-sessions handoff <global_id> --last 5")
+                commandCopyRow("prism-sessions handoff <global_id> --last-turns 5")
             }
             .padding(.horizontal, PrismSpacing.medium)
             .padding(.vertical, PrismSpacing.small)
@@ -372,27 +408,86 @@ struct AISessionSettingsView: View {
 
     private var multiNodeCard: some View {
         SettingsCard(
-            title: L("Tailscale 多机节点管理"),
+            title: L("多机节点与服务发现"),
             headerTrailing: {
                 Button(L("关联子节点…")) {
+                    ui.preselectedDiscoveredNode = nil
                     ui.isPairSheetPresented = true
-                    Task { await controller.refreshTailscalePeers() }
                 }
                 .buttonStyle(.prism(.secondary, size: .small))
             }
         ) {
-            SettingsRow(
+            SettingsToggleRow(
                 symbol: "antenna.radiowaves.left.and.right",
-                symbolColor: controller.tailscaleAvailable ? .green : .orange,
-                title: L("Tailscale 组网状态"),
-                subtitle: controller.tailscaleAvailable
-                    ? L("发现 %ld 台可访问设备", controller.tailscalePeers.count)
-                    : L("未检测到 Tailscale，仍可通过手动地址或 URI 配对")
-            ) {
-                Button(L("刷新发现")) {
-                    Task { await controller.refreshTailscalePeers() }
+                symbolColor: controller.isDiscoveryScanning ? .green : .secondary,
+                title: L("开启服务发现扫描"),
+                subtitle: L("关闭时仅管理已注册节点；开启时自动探测局域网与 Tailscale 节点"),
+                isOn: Binding(
+                    get: { controller.isDiscoveryScanning },
+                    set: { controller.setDiscoveryScanning($0) }
+                )
+            )
+
+            if controller.isDiscoveryScanning {
+                SettingsCardDivider()
+
+                let unpaired = controller.nearbyUnpairedNodes
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini).scaleEffect(0.7)
+                            Text(unpaired.isEmpty ? L("正在探测附近节点…") : L("发现 %ld 台可配对节点", unpaired.count))
+                                .font(PrismTypography.metadataEmphasis)
+                                .foregroundStyle(PrismColors.textSecondary)
+                        }
+                        Spacer()
+                        Button(L("重新探测")) {
+                            controller.triggerDiscoveryRescan()
+                        }
+                        .buttonStyle(.prism(.quiet, size: .small))
+                    }
+
+                    ForEach(unpaired) { node in
+                        HStack(spacing: 10) {
+                            Image(systemName: platformSymbol(node.platform))
+                                .font(.system(size: 12))
+                                .foregroundStyle(PrismColors.textSecondary)
+                            VStack(alignment: .leading, spacing: 1) {
+                                HStack(spacing: 6) {
+                                    Text(node.nodeName)
+                                        .font(PrismTypography.callout.weight(.medium))
+                                        .foregroundStyle(PrismColors.textPrimary)
+                                    PrismBadgePill(
+                                        text: node.source.displayLabel,
+                                        textColor: PrismColors.statusNeutralText,
+                                        bgTint: .secondary
+                                    )
+                                    if node.pairingOpen {
+                                        PrismBadgePill(
+                                            text: L("等待配对"),
+                                            textColor: PrismColors.statusSafeText,
+                                            bgTint: .green
+                                        )
+                                    }
+                                }
+                                Text(verbatim: node.hostPort)
+                                    .font(PrismTypography.monospaced(10.5))
+                                    .foregroundStyle(PrismColors.textTertiary)
+                            }
+                            Spacer()
+                            Button(L("配对…")) {
+                                ui.preselectedDiscoveredNode = node
+                                ui.isPairSheetPresented = true
+                            }
+                            .buttonStyle(.prism(.secondary, size: .small))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(RoundedRectangle(cornerRadius: PrismRadius.sm).fill(PrismColors.fillSecondary))
+                    }
                 }
-                .buttonStyle(.prism(.secondary, size: .small))
+                .padding(.horizontal, PrismSpacing.medium)
+                .padding(.vertical, PrismSpacing.small)
             }
 
             SettingsCardDivider()
@@ -440,8 +535,8 @@ struct AISessionSettingsView: View {
                     subtitle: L("在其他 Mac、Windows 或 Linux 上运行 prism-node pair 获取配对码")
                 ) {
                     Button(L("关联子节点…")) {
+                        ui.preselectedDiscoveredNode = nil
                         ui.isPairSheetPresented = true
-                        Task { await controller.refreshTailscalePeers() }
                     }
                     .buttonStyle(.prism(.secondary, size: .small))
                 }
@@ -466,9 +561,8 @@ struct AISessionSettingsView: View {
         let lastSyncText: String = {
             guard let ms = node.lastSyncedAtMs, ms > 0 else { return L("尚未同步") }
             let date = Date(timeIntervalSince1970: TimeInterval(ms) / 1000.0)
-            let formatter = RelativeDateTimeFormatter()
-            formatter.unitsStyle = .short
-            return L("上次同步 %@", formatter.localizedString(for: date, relativeTo: Date()))
+            let rel = Self.relativeDateFormatter.withLock { $0.localizedString(for: date, relativeTo: Date()) }
+            return L("上次同步 %@", rel)
         }()
 
         return SettingsRow(
@@ -492,7 +586,6 @@ struct AISessionSettingsView: View {
 
                 Button {
                     controller.removePairedNode(node.nodeID)
-                    config.pairedNodes.removeAll { $0.nodeID == node.nodeID }
                 } label: {
                     Image(systemName: "link.badge.minus")
                         .font(.system(size: 11))
@@ -530,6 +623,21 @@ struct AISessionSettingsView: View {
             )
             .onChange(of: config.redactSecrets) {
                 controller.applyConfig(config)
+            }
+
+            SettingsCardDivider()
+
+            SettingsRow(
+                symbol: "arrow.triangle.2.circlepath.circle",
+                symbolColor: .blue,
+                title: L("重建本地索引"),
+                subtitle: L("强制重新扫描本机全部会话并清理失效缓存")
+            ) {
+                Button(controller.isSyncing ? L("同步中…") : L("重建本地索引")) {
+                    Task { await controller.refreshLocalAndQuery(forceFullRescan: true) }
+                }
+                .buttonStyle(.prism(.secondary, size: .small))
+                .disabled(controller.isSyncing)
             }
 
             SettingsCardDivider()
@@ -737,7 +845,7 @@ struct AISessionSettingsView: View {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(value, forType: .string)
-        controller.toast = AISessionToast(message: toast, symbol: "doc.on.doc", isError: false)
+        controller.showToast(toast, symbol: "doc.on.doc")
     }
 
     private func pickDirectory(onPick: @escaping (String) -> Void) {

@@ -181,6 +181,23 @@ func LoadOrCreateIdentity(dataDir string) (*NodeIdentity, error) {
 	return id, nil
 }
 
+// UpdateNodeName persists a new display name in node_identity.json.
+func UpdateNodeName(dataDir, newName string) (*NodeIdentity, error) {
+	id, err := LoadOrCreateIdentity(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	cleaned := strings.TrimSpace(newName)
+	if cleaned == "" {
+		cleaned = DefaultNodeName()
+	}
+	id.NodeName = cleaned
+	if err := writeJSONSecure(filepath.Join(dataDir, identityFileName), id); err != nil {
+		return nil, err
+	}
+	return id, nil
+}
+
 // GeneratePairCode returns a cryptographically random 6-digit numeric string.
 func GeneratePairCode() (string, error) {
 	n, err := rand.Int(rand.Reader, big.NewInt(1_000_000))

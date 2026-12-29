@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lingcore/prismkit/clients/prism-node/internal/config"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/protocol"
 )
 
@@ -25,7 +26,10 @@ type Scanner struct {
 	Tools         map[string]bool // nil/empty = all tools
 	Days          int             // 0 = all time
 	DedupEnabled  bool
+	RedactSecrets bool
 	CustomAider   []string
+	CustomDirs    []string
+	ExcludedPaths []string
 	mu            sync.Mutex
 	fileCache     map[string]cacheEntry
 	lastScanCount int
@@ -39,10 +43,38 @@ func NewScanner(homeDir string) *Scanner {
 		}
 	}
 	return &Scanner{
-		HomeDir:      homeDir,
-		DedupEnabled: true,
-		fileCache:    make(map[string]cacheEntry),
+		HomeDir:       homeDir,
+		DedupEnabled:  true,
+		RedactSecrets: true,
+		fileCache:     make(map[string]cacheEntry),
 	}
+}
+
+// ClearCache drops the incremental mtime+size cache so the next Scan rereads all files.
+func (s *Scanner) ClearCache() {
+	s.mu.Lock()
+	clear(s.fileCache)
+	s.mu.Unlock()
+}
+
+// ApplyConfig updates scanner filters from a NodeConfig and clears cache when
+// redaction/dedup/path settings change.
+func (s *Scanner) ApplyConfig(cfg *config.NodeConfig) {
+	if cfg == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tools := make(map[string]bool, len(cfg.EnabledTools))
+	for _, t := range cfg.EnabledTools {
+		tools[strings.ToLower(strings.TrimSpace(t))] = true
+	}
+	s.Tools = tools
+	s.DedupEnabled = cfg.DedupEnabled
+	s.RedactSecrets = cfg.RedactSecrets
+	s.CustomDirs = append([]string{}, cfg.CustomDirs...)
+	s.ExcludedPaths = append([]string{}, cfg.ExcludedPaths...)
+	clear(s.fileCache)
 }
 
 // ListSessions implements protocol.SessionProvider.
@@ -62,8 +94,9 @@ func (s *Scanner) Scan(id *protocol.NodeIdentity) []protocol.CanonicalSession {
 
 	seenPaths := make(map[string]bool)
 	var collected []protocol.CanonicalSession
+	redact := s.RedactSecrets
 
-	addFromFile := func(path, tool string, parse func(string, string, *protocol.NodeIdentity, os.FileInfo) ([]protocol.CanonicalSession, error)) {
+	addFromFile := func(path, tool string, parse func(string, string, *protocol.NodeIdentity, os.FileInfo, bool) ([]protocol.CanonicalSession, error)) {
 		info, err := os.Stat(path)
 		if err != nil || info.IsDir() || info.Size() == 0 {
 			return
@@ -73,7 +106,7 @@ func (s *Scanner) Scan(id *protocol.NodeIdentity) []protocol.CanonicalSession {
 			collected = append(collected, cached.sessions...)
 			return
 		}
-		parsed, err := parse(path, tool, id, info)
+		parsed, err := parse(path, tool, id, info, redact)
 		if err != nil {
 			return
 		}
@@ -85,9 +118,9 @@ func (s *Scanner) Scan(id *protocol.NodeIdentity) []protocol.CanonicalSession {
 		collected = append(collected, parsed...)
 	}
 
-	wrapSingle := func(fn func(string, string, *protocol.NodeIdentity, os.FileInfo) (*protocol.CanonicalSession, error)) func(string, string, *protocol.NodeIdentity, os.FileInfo) ([]protocol.CanonicalSession, error) {
-		return func(p, tool string, id *protocol.NodeIdentity, info os.FileInfo) ([]protocol.CanonicalSession, error) {
-			one, err := fn(p, tool, id, info)
+	wrapSingle := func(fn func(string, string, *protocol.NodeIdentity, os.FileInfo, bool) (*protocol.CanonicalSession, error)) func(string, string, *protocol.NodeIdentity, os.FileInfo, bool) ([]protocol.CanonicalSession, error) {
+		return func(p, tool string, id *protocol.NodeIdentity, info os.FileInfo, r bool) ([]protocol.CanonicalSession, error) {
+			one, err := fn(p, tool, id, info, r)
 			if err != nil || one == nil {
 				return nil, err
 			}
@@ -161,20 +194,35 @@ func (s *Scanner) Scan(id *protocol.NodeIdentity) []protocol.CanonicalSession {
 	}
 	if s.enabled(protocol.ToolAider) {
 		aiderRoots := append([]string{s.HomeDir}, s.CustomAider...)
-		for _, root := range aiderRoots {
+		aiderRoots = append(aiderRoots, s.CustomDirs...)
+		for _, root := range uniquePaths(aiderRoots...) {
 			for _, name := range []string{".aider.chat.history.md", ".aider.chat.history.jsonl"} {
 				p := filepath.Join(root, name)
 				if strings.HasSuffix(p, ".jsonl") {
 					addFromFile(p, protocol.ToolAider, wrapSingle(parseJSONLFile))
 				} else {
-					addFromFile(p, protocol.ToolAider, func(fp, tool string, nid *protocol.NodeIdentity, fi os.FileInfo) ([]protocol.CanonicalSession, error) {
-						one, err := parseAiderMarkdown(fp, nid, fi)
+					addFromFile(p, protocol.ToolAider, func(fp, tool string, nid *protocol.NodeIdentity, fi os.FileInfo, r bool) ([]protocol.CanonicalSession, error) {
+						one, err := parseAiderMarkdown(fp, nid, fi, r)
 						if err != nil || one == nil {
 							return nil, err
 						}
 						return []protocol.CanonicalSession{*one}, nil
 					})
 				}
+			}
+		}
+	}
+	// Custom directories (non-Aider JSON/JSONL/MD files)
+	for _, root := range uniquePaths(s.CustomDirs...) {
+		for _, p := range walkByExt(root, ".json", ".jsonl") {
+			base := filepath.Base(p)
+			if strings.HasPrefix(base, ".aider.") {
+				continue
+			}
+			if strings.HasSuffix(p, ".jsonl") {
+				addFromFile(p, protocol.ToolCustom, wrapSingle(parseJSONLFile))
+			} else {
+				addFromFile(p, protocol.ToolCustom, wrapSingle(parseJSONSessionFile))
 			}
 		}
 	}
@@ -217,10 +265,30 @@ func (s *Scanner) Scan(id *protocol.NodeIdentity) []protocol.CanonicalSession {
 		collected = DeduplicateOrchestrators(collected)
 	}
 
+	excludedNorm := make([]string, 0, len(s.ExcludedPaths))
+	for _, p := range s.ExcludedPaths {
+		if n := normalizeProjectPath(p); n != "" {
+			excludedNorm = append(excludedNorm, n)
+		}
+	}
+
 	out := make([]protocol.CanonicalSession, 0, len(collected))
 	for _, sess := range collected {
 		if cutoffMs > 0 && sess.UpdatedAtMs < cutoffMs {
 			continue
+		}
+		if len(excludedNorm) > 0 && sess.ProjectPath != "" {
+			normProj := normalizeProjectPath(sess.ProjectPath)
+			skip := false
+			for _, pre := range excludedNorm {
+				if normProj == pre || strings.HasPrefix(normProj, pre+"/") {
+					skip = true
+					break
+				}
+			}
+			if skip {
+				continue
+			}
 		}
 		sess.NormalizeSlices()
 		out = append(out, sess)

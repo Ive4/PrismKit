@@ -18,19 +18,25 @@ const (
 
 // Install configures user-level auto-start for prism-node serve.
 func Install(binPath, dataDir string, port int, allowLAN bool) (string, error) {
-	if binPath == "" {
-		exe, err := os.Executable()
-		if err != nil {
-			return "", err
-		}
-		binPath, _ = filepath.Abs(exe)
-	}
 	args := []string{"serve", "--port", fmt.Sprintf("%d", port)}
 	if dataDir != "" {
 		args = append(args, "--data-dir", dataDir)
 	}
 	if allowLAN {
 		args = append(args, "--allow-lan")
+	}
+	return InstallWithArgs(binPath, args)
+}
+
+// InstallWithArgs configures user-level auto-start using arbitrary CLI arguments
+// (used by both the headless CLI and the GUI client with --minimized).
+func InstallWithArgs(binPath string, args []string) (string, error) {
+	if binPath == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			return "", err
+		}
+		binPath, _ = filepath.Abs(exe)
 	}
 
 	switch runtime.GOOS {
@@ -42,6 +48,23 @@ func Install(binPath, dataDir string, port int, allowLAN bool) (string, error) {
 		return installWindowsTask(binPath, args)
 	default:
 		return "", fmt.Errorf("unsupported OS: %s", runtime.GOOS)
+	}
+}
+
+// IsInstalled reports whether the user-level auto-start entry currently exists.
+func IsInstalled() bool {
+	switch runtime.GOOS {
+	case "darwin":
+		_, err := os.Stat(launchdPlistPath())
+		return err == nil
+	case "linux":
+		_, err := os.Stat(systemdUnitPath())
+		return err == nil
+	case "windows":
+		err := exec.Command("schtasks", "/Query", "/TN", winTaskName).Run()
+		return err == nil
+	default:
+		return false
 	}
 }
 
@@ -195,10 +218,10 @@ func uninstallSystemd() (string, error) {
 
 func installWindowsTask(binPath string, args []string) (string, error) {
 	cmdParts := make([]string, 0, len(args)+1)
-	cmdParts = append(cmdParts, `"`+binPath+`"`)
+	cmdParts = append(cmdParts, `"`+strings.ReplaceAll(binPath, `"`, `\"`)+`"`)
 	for _, a := range args {
 		if strings.ContainsAny(a, " \t") {
-			cmdParts = append(cmdParts, `"`+a+`"`)
+			cmdParts = append(cmdParts, `"`+strings.ReplaceAll(a, `"`, `\"`)+`"`)
 		} else {
 			cmdParts = append(cmdParts, a)
 		}

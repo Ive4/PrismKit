@@ -5,11 +5,11 @@ import Network
 
 protocol AISessionGatewayDelegate: AnyObject, Sendable {
     func sessionsGatewayStatus() -> [String: Any]
-    func sessionsGatewaySync(quickFlush: Bool) async -> Bool
+    func sessionsGatewaySync(quickFlush: Bool, forceFullRescan: Bool) async -> Bool
     func sessionsGatewayDigest(filter: AISessionQueryFilter, quickFlush: Bool) async -> AISessionDigestResponse
-    func sessionsGatewayOutline(globalID: String) -> AISessionOutlineResponse?
-    func sessionsGatewayExcerpt(globalID: String, fromTurn: Int, toTurn: Int, maxChars: Int) -> AISessionExcerptResponse?
-    func sessionsGatewayHandoff(globalID: String, lastTurns: Int) -> String?
+    func sessionsGatewayOutline(globalID: String) async -> AISessionOutlineResponse?
+    func sessionsGatewayExcerpt(globalID: String, fromTurn: Int, toTurn: Int, maxChars: Int) async -> AISessionExcerptResponse?
+    func sessionsGatewayHandoff(globalID: String, lastTurns: Int) async -> String?
 }
 
 /// Loopback-only HTTP gateway (`127.0.0.1:11436`) for PrismKit AI Sessions Hub.
@@ -163,7 +163,16 @@ final class AISessionGatewayServer: @unchecked Sendable {
                     guard let colon = trimmed.firstIndex(of: ":") else { continue }
                     headers[trimmed[..<colon].trimmingCharacters(in: .whitespaces).lowercased()] = trimmed[trimmed.index(after: colon)...].trimmingCharacters(in: .whitespaces)
                 }
-                let contentLength = Int(headers["content-length"] ?? "0") ?? 0
+                let rawContentLength = headers["content-length"].flatMap { Int($0) }
+                if let rawContentLength, rawContentLength < 0 {
+                    self.sendError(conn: conn, status: 400, message: "Invalid Content-Length")
+                    return
+                }
+                let contentLength = rawContentLength ?? 0
+                if contentLength > 4 * 1024 * 1024 {
+                    self.sendError(conn: conn, status: 413, message: "Request entity too large")
+                    return
+                }
                 let bodyStart = headerEnd.upperBound
                 if acc.count - bodyStart >= contentLength {
                     Task {
@@ -204,11 +213,12 @@ final class AISessionGatewayServer: @unchecked Sendable {
             sendJSONObject(conn: conn, status: 200, object: payload)
 
         case ("POST", "/v1/sessions/sync"):
-            let ok = await delegate.sessionsGatewaySync(quickFlush: false)
+            let full = query["full"] == "1" || query["full"]?.lowercased() == "true"
+            let ok = await delegate.sessionsGatewaySync(quickFlush: false, forceFullRescan: full)
             sendJSONObject(conn: conn, status: 200, object: ["ok": ok])
 
         case ("GET", "/v1/sessions/digest"), ("GET", "/v1/sessions/search"):
-            let tools = (query["tool"] ?? "").split(separator: ",").map(String.init)
+            let tools = (query["tool"] ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
             let filter = AISessionQueryFilter(
                 query: query["q"] ?? "",
                 nodeID: query["node"],
@@ -227,7 +237,7 @@ final class AISessionGatewayServer: @unchecked Sendable {
                 sendError(conn: conn, status: 400, message: "Missing required query parameter: id")
                 return
             }
-            guard let outline = delegate.sessionsGatewayOutline(globalID: id) else {
+            guard let outline = await delegate.sessionsGatewayOutline(globalID: id) else {
                 sendError(conn: conn, status: 404, message: "Session not found: \(id)")
                 return
             }
@@ -241,7 +251,7 @@ final class AISessionGatewayServer: @unchecked Sendable {
             let fromTurn = Int(query["from"] ?? "1") ?? 1
             let toTurn = Int(query["to"] ?? String(fromTurn + 3)) ?? (fromTurn + 3)
             let maxChars = Int(query["max_chars"] ?? "6000") ?? 6000
-            guard let excerpt = delegate.sessionsGatewayExcerpt(globalID: id, fromTurn: fromTurn, toTurn: toTurn, maxChars: maxChars) else {
+            guard let excerpt = await delegate.sessionsGatewayExcerpt(globalID: id, fromTurn: fromTurn, toTurn: toTurn, maxChars: maxChars) else {
                 sendError(conn: conn, status: 404, message: "Session not found: \(id)")
                 return
             }
@@ -252,8 +262,8 @@ final class AISessionGatewayServer: @unchecked Sendable {
                 sendError(conn: conn, status: 400, message: "Missing required query parameter: id")
                 return
             }
-            let lastTurns = Int(query["last_turns"] ?? "4") ?? 4
-            guard let markdown = delegate.sessionsGatewayHandoff(globalID: id, lastTurns: lastTurns) else {
+            let lastTurns = Int(query["last_turns"] ?? query["last"] ?? "4") ?? 4
+            guard let markdown = await delegate.sessionsGatewayHandoff(globalID: id, lastTurns: lastTurns) else {
                 sendError(conn: conn, status: 404, message: "Session not found: \(id)")
                 return
             }

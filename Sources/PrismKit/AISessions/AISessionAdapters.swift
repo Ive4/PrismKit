@@ -15,6 +15,46 @@ struct AISessionScanResult: Sendable {
 // MARK: - Tool Adapters (Strictly Read-Only)
 
 final class AISessionAdapters: @unchecked Sendable {
+    static let parserVersion = "2"
+
+    private static let isoFracFormatter = Locked<ISO8601DateFormatter>({
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }())
+    private static let isoFormatter = Locked<ISO8601DateFormatter>(ISO8601DateFormatter())
+    private static let sqliteDateFormatter = Locked<DateFormatter>({
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(secondsFromGMT: 0)
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return f
+    }())
+
+    private static let almaIgnoredJSONNames: Set<String> = [
+        "credentials.json",
+        "tool-cookies.json",
+        "window-state.json",
+        "context-limits.json",
+        "reported-context-windows.json",
+        "settings.json",
+        "config.json",
+        "cursor.json",
+        "recent-texts.json",
+        "legion.json",
+        "storage.json",
+    ]
+
+    private static let codexBoilerplatePrefixes: [String] = [
+        "# agents.md instructions",
+        "<environment_context>",
+        "<instructions>",
+        "<permissions instructions>",
+        "<openbot_saved_memories>",
+        "<openbot_section_teammates>",
+        "<collaboration_mode>",
+    ]
+
     let homeDirectory: URL
     let nodeID: String
     let nodeName: String
@@ -42,6 +82,14 @@ final class AISessionAdapters: @unchecked Sendable {
         let raw = defaultLocalNodeName().lowercased()
         let digest = SHA256.hash(data: Data(("prism-local-node:" + raw).utf8))
         return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func resolveLocalNodeID(dataDirectory: URL = AISessionConfigStore.defaultDataDirectory) -> String {
+        let identityURL = dataDirectory.appendingPathComponent("worker_identity.json")
+        if let identity = try? PrismNodeIdentity.loadOrCreate(at: identityURL), !identity.nodeID.isEmpty {
+            return identity.nodeID
+        }
+        return defaultLocalNodeID()
     }
 
     func detectAvailableTools(config: AISessionConfig) -> [String: Bool] {
@@ -109,7 +157,7 @@ final class AISessionAdapters: @unchecked Sendable {
             let normProject = Self.normalizePath(session.projectPath)
             if !normProject.isEmpty {
                 for prefix in excludedPrefixes {
-                    if normProject.hasPrefix(prefix) { return false }
+                    if normProject == prefix || normProject.hasPrefix(prefix + "/") { return false }
                 }
             }
             return true
@@ -187,6 +235,9 @@ final class AISessionAdapters: @unchecked Sendable {
                 let files = findFiles(in: dir, maxDepth: 5, skipDirNames: skipDirs) { url in
                     let ext = url.pathExtension.lowercased()
                     guard ext == "jsonl" || ext == "json" else { return false }
+                    if Self.almaIgnoredJSONNames.contains(url.lastPathComponent.lowercased()) {
+                        return false
+                    }
                     if ext == "json",
                        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
                        Int64(size) > maxJSONBytes {
@@ -315,7 +366,7 @@ final class AISessionAdapters: @unchecked Sendable {
                     recordCursor(file, mtimeMs: meta.mtimeMs, sizeBytes: meta.sizeBytes)
                 }
             }
-            if enabledSet.contains("custom") {
+            if enabledSet.contains("custom") || !config.customSources.filter(\.enabled).isEmpty {
                 let customFiles = findFiles(in: root, maxDepth: 4) { url in
                     let ext = url.pathExtension.lowercased()
                     let name = url.lastPathComponent
@@ -331,9 +382,18 @@ final class AISessionAdapters: @unchecked Sendable {
             }
         }
 
-        let finalSessions = config.deduplicateOrchestrators
-            ? AISessionDeduplicator.deduplicate(collected)
-            : collected
+        let finalSessions: [CanonicalSession]
+        if config.deduplicateOrchestrators {
+            finalSessions = AISessionDeduplicator.deduplicate(collected)
+        } else {
+            finalSessions = collected.map { session in
+                var copy = session
+                if let range = copy.rawSessionID.range(of: "|child:") {
+                    copy.rawSessionID = String(copy.rawSessionID[..<range.lowerBound])
+                }
+                return copy
+            }
+        }
 
         return AISessionScanResult(
             sessions: finalSessions,
@@ -357,11 +417,21 @@ final class AISessionAdapters: @unchecked Sendable {
     private var hermesSessionsDir: URL { homeDirectory.appendingPathComponent(".hermes/sessions") }
 
     private var almaDirectories: [URL] {
-        [
+        let candidates = [
             homeDirectory.appendingPathComponent("Library/Application Support/Alma"),
+            homeDirectory.appendingPathComponent("Library/Application Support/alma"),
             homeDirectory.appendingPathComponent(".alma"),
             homeDirectory.appendingPathComponent(".herdr"),
         ]
+        var seen = Set<String>()
+        var unique: [URL] = []
+        for url in candidates {
+            let key = url.resolvingSymlinksInPath().path.lowercased()
+            if seen.insert(key).inserted {
+                unique.append(url)
+            }
+        }
+        return unique
     }
 
     private func t3CodeDatabaseURL() -> URL? {
@@ -422,12 +492,19 @@ final class AISessionAdapters: @unchecked Sendable {
         func flushTurn() {
             let assistantJoined = currentAssistant.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !currentUser.isEmpty || !assistantJoined.isEmpty || !currentTools.isEmpty else { return }
+            let cappedTools: [String]
+            if currentTools.count > 40 {
+                cappedTools = Array(currentTools.prefix(40)).map { AISessionSanitizer.sanitize($0, redactSecrets: redactSecrets, maxLines: 4, maxChars: 240) }
+                    + ["... (+\(currentTools.count - 40) more)"]
+            } else {
+                cappedTools = currentTools.map { AISessionSanitizer.sanitize($0, redactSecrets: redactSecrets, maxLines: 4, maxChars: 240) }
+            }
             turns.append(CanonicalTurn(
                 turnIndex: turns.count + 1,
                 timestampMs: currentTs > 0 ? currentTs : updatedAtMs,
                 userText: AISessionSanitizer.sanitize(currentUser, redactSecrets: redactSecrets),
                 assistantText: AISessionSanitizer.sanitize(assistantJoined, redactSecrets: redactSecrets),
-                toolSummary: currentTools.map { AISessionSanitizer.sanitize($0, redactSecrets: redactSecrets, maxLines: 4, maxChars: 240) }
+                toolSummary: cappedTools
             ))
             currentUser = ""
             currentAssistant.removeAll(keepingCapacity: true)
@@ -458,33 +535,49 @@ final class AISessionAdapters: @unchecked Sendable {
             let rawRole = ((obj["role"] as? String) ?? "").lowercased()
             let rawType = ((obj["type"] as? String) ?? "").lowercased()
             let rawSource = ((obj["source"] as? String) ?? "").lowercased()
-            if rawType == "system_message" || rawType == "generic" || rawSource == "system" || rawSource == "system_sdk" {
+            if rawType == "system_message" || rawSource == "system" || rawSource == "system_sdk" {
+                if projectPath.isEmpty,
+                   let sysContent = obj["content"] as? String,
+                   let extracted = Self.extractAntigravityWorkspacePath(from: sysContent) {
+                    projectPath = extracted
+                }
+                continue
+            }
+            if rawType == "generic" {
                 continue
             }
             let role = !rawRole.isEmpty ? rawRole : (!rawType.isEmpty ? rawType : ((obj["sender"] as? String) ?? "").lowercased())
-            let content = Self.extractTextContent(obj["content"] ?? obj["text"] ?? obj["message"])
+            let rawContent = Self.extractTextContent(obj["content"] ?? obj["text"] ?? obj["message"])
 
             if role == "user" || role == "human" || role == "user_message" || role == "user_input" {
+                let cleaned = AISessionSanitizer.cleanAntigravityUserInput(rawContent)
                 if !currentUser.isEmpty || !currentAssistant.isEmpty || !currentTools.isEmpty {
                     flushTurn()
                 }
-                currentUser = content
+                currentUser = cleaned
                 currentTs = ts
-                if title.isEmpty && !content.isEmpty {
-                    title = AISessionSanitizer.previewText(content, maxChars: 80)
+                if title.isEmpty && !cleaned.isEmpty {
+                    title = AISessionSanitizer.previewText(cleaned, maxChars: 80)
                 }
             } else if role == "assistant" || role == "model" || role == "assistant_message" || role == "planner_response" {
-                if !content.isEmpty { currentAssistant.append(content) }
+                if !rawContent.isEmpty { currentAssistant.append(rawContent) }
                 if currentTs == 0 { currentTs = ts }
-                Self.extractToolCalls(from: obj, into: &currentTools, files: &files)
+                Self.extractToolCalls(from: obj, into: &currentTools, files: &files, cwdFallback: &projectPath)
             } else if role == "tool" || role == "tool_call" || role == "tool_result" {
                 let name = (obj["tool_name"] as? String) ?? (obj["name"] as? String) ?? "tool"
-                let summary = Self.compactToolSummary(name: name, args: obj["arguments"] ?? obj["args"] ?? obj["input"], files: &files)
+                let summary = Self.compactToolSummary(name: name, args: obj["arguments"] ?? obj["args"] ?? obj["input"], files: &files, cwdFallback: &projectPath)
                 currentTools.append(summary)
             }
         }
         flushTurn()
-        guard !turns.isEmpty else { return nil }
+        guard turns.contains(where: { !$0.userText.isEmpty || !$0.assistantText.isEmpty }) else { return nil }
+        if title.isEmpty {
+            if let firstAsst = turns.first(where: { !$0.assistantText.isEmpty })?.assistantText {
+                title = AISessionSanitizer.previewText(firstAsst, maxChars: 80)
+            } else {
+                title = rawID
+            }
+        }
         let fileMtime = Self.fileMtimeMs(url)
         if startedAtMs == 0 { startedAtMs = fileMtime }
         if updatedAtMs == 0 { updatedAtMs = max(startedAtMs, fileMtime) }
@@ -498,7 +591,7 @@ final class AISessionAdapters: @unchecked Sendable {
             tool: "antigravity",
             projectPath: projectPath,
             gitBranch: gitBranch,
-            title: title.isEmpty ? rawID : title,
+            title: title,
             models: Array(models).sorted(),
             touchedFiles: Array(files).sorted(),
             startedAtMs: startedAtMs,
@@ -641,6 +734,9 @@ final class AISessionAdapters: @unchecked Sendable {
         var currentAssistant: [String] = []
         var currentTools: [String] = []
         var currentTs: Int64 = 0
+        var sawResponseItemMessage = false
+        var lastEventUser = ""
+        var lastEventAssistant = ""
 
         func flush() {
             let assistantJoined = currentAssistant.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -659,7 +755,7 @@ final class AISessionAdapters: @unchecked Sendable {
 
         for line in lines {
             guard let obj = parseJSONObject(line) else { continue }
-            let ts = Self.parseTimestampMs(obj["timestamp"] ?? obj["ts"])
+            let ts = Self.parseTimestampMs(obj["timestamp_ms"] ?? obj["timestamp"] ?? obj["ts"])
             if ts > 0 {
                 if startedAtMs == 0 || ts < startedAtMs { startedAtMs = ts }
                 if ts > updatedAtMs { updatedAtMs = ts }
@@ -704,8 +800,29 @@ final class AISessionAdapters: @unchecked Sendable {
                 continue
             }
 
+            if entryType == "event_msg" && (payloadType == "user_message" || payloadType == "agent_message") {
+                if sawResponseItemMessage { continue }
+                let text = Self.stripCodexBoilerplate(payload["content"] ?? payload["message"] ?? payload["text"])
+                guard !text.isEmpty else { continue }
+                if payloadType == "user_message" {
+                    if text == lastEventUser { continue }
+                    lastEventUser = text
+                    if !currentUser.isEmpty || !currentAssistant.isEmpty || !currentTools.isEmpty { flush() }
+                    currentUser = text
+                    currentTs = ts
+                    if title.isEmpty { title = AISessionSanitizer.previewText(text, maxChars: 80) }
+                } else {
+                    if text == lastEventAssistant { continue }
+                    lastEventAssistant = text
+                    currentAssistant.append(text)
+                    if currentTs == 0 { currentTs = ts }
+                }
+                continue
+            }
+
             if role == "user" || payloadType == "user_message" {
-                let text = Self.extractTextContent(payload["content"] ?? payload["message"] ?? payload["text"])
+                if entryType == "response_item" { sawResponseItemMessage = true }
+                let text = Self.stripCodexBoilerplate(payload["content"] ?? payload["message"] ?? payload["text"])
                 if !text.isEmpty {
                     if !currentUser.isEmpty || !currentAssistant.isEmpty || !currentTools.isEmpty {
                         flush()
@@ -715,13 +832,17 @@ final class AISessionAdapters: @unchecked Sendable {
                     if title.isEmpty { title = AISessionSanitizer.previewText(text, maxChars: 80) }
                 }
             } else if role == "assistant" || payloadType == "agent_message" {
-                let text = Self.extractTextContent(payload["content"] ?? payload["message"] ?? payload["text"])
+                if entryType == "response_item" { sawResponseItemMessage = true }
+                let text = Self.stripCodexBoilerplate(payload["content"] ?? payload["message"] ?? payload["text"])
                 if !text.isEmpty { currentAssistant.append(text) }
                 if currentTs == 0 { currentTs = ts }
             }
         }
         flush()
         guard !turns.isEmpty else { return nil }
+        if title.isEmpty, let firstAsst = turns.first(where: { !$0.assistantText.isEmpty })?.assistantText {
+            title = AISessionSanitizer.previewText(firstAsst, maxChars: 80)
+        }
         let fileMtime = Self.fileMtimeMs(url)
         if startedAtMs == 0 { startedAtMs = fileMtime }
         if updatedAtMs == 0 { updatedAtMs = max(startedAtMs, fileMtime) }
@@ -754,132 +875,194 @@ final class AISessionAdapters: @unchecked Sendable {
     func parseOrchestratorSQLite(at url: URL, tool: String, redactSecrets: Bool) -> [CanonicalSession] {
         withReadOnlySQLite(at: url) { db in
             let tables = inspectTables(db)
+            let tableLookup = Dictionary(uniqueKeysWithValues: tables.keys.map { ($0.lowercased(), $0) })
+
             var threadsByID: [String: (title: String, projectPath: String, gitBranch: String, model: String, childID: String?, startedAt: Int64, updatedAt: Int64)] = [:]
             var turnsByThread: [String: [(role: String, text: String, ts: Int64, toolSummary: [String])]] = [:]
             var filesByThread: [String: Set<String>] = [:]
             var projectsByID: [String: String] = [:]
+            var workspacesByID: [String: (path: String, branch: String)] = [:]
             var providerByThread: [String: (providerSessionID: String, model: String)] = [:]
+            var providerNativeByThread: [String: String] = [:]
 
-            // Pass 1: lookup tables (projects, v2 provider sessions)
-            for (tableName, cols) in tables {
-                let lowerTable = tableName.lowercased()
-                if lowerTable == "projection_projects" {
-                    if let pidCol = firstColumn(cols, matching: ["project_id", "id"]),
-                       let rootCol = firstColumn(cols, matching: ["workspace_root", "project_path", "path"]) {
-                        queryRows(db, sql: "SELECT \"\(pidCol)\", \"\(rootCol)\" FROM \"\(tableName)\" LIMIT 2000;") { row in
-                            guard row.count >= 2, !row[0].isEmpty, !row[1].isEmpty else { return }
-                            projectsByID[row[0]] = row[1]
-                        }
+            // Pass 1: lookup tables (projects, Alma workspaces, v2 provider sessions/threads)
+            if let projTable = tableLookup["projection_projects"], let cols = tables[projTable] {
+                if let pidCol = firstColumn(cols, matching: ["project_id", "id"]),
+                   let rootCol = firstColumn(cols, matching: ["workspace_root", "project_path", "path"]) {
+                    queryRows(db, sql: "SELECT \"\(pidCol)\", \"\(rootCol)\" FROM \"\(projTable)\" LIMIT 2000;") { row in
+                        guard row.count >= 2, !row[0].isEmpty, !row[1].isEmpty else { return }
+                        projectsByID[row[0]] = row[1]
                     }
-                } else if lowerTable == "orchestration_v2_projection_provider_sessions" {
-                    if let tidCol = firstColumn(cols, matching: ["thread_id"]),
-                       let psidCol = firstColumn(cols, matching: ["provider_session_id", "id"]) {
-                        let modelCol = firstColumn(cols, matching: ["model"])
-                        let selectCols = [tidCol, psidCol, modelCol].compactMap { $0 }
-                        let selectSQL = selectCols.map { "\"\($0)\"" }.joined(separator: ", ")
-                        queryRows(db, sql: "SELECT \(selectSQL) FROM \"\(tableName)\" LIMIT 5000;") { row in
-                            let dict = Dictionary(uniqueKeysWithValues: zip(selectCols, row))
-                            let tid = dict[tidCol] ?? ""
-                            let psid = dict[psidCol] ?? ""
-                            let model = modelCol.flatMap { dict[$0] } ?? ""
-                            guard !tid.isEmpty else { return }
-                            providerByThread[tid] = (psid, model)
+                }
+            }
+            if let wsTable = tableLookup["workspaces"], let cols = tables[wsTable] {
+                if let idCol = firstColumn(cols, matching: ["id", "workspace_id"]),
+                   let pathCol = firstColumn(cols, matching: ["path", "workspace_root", "project_path"]) {
+                    let branchCol = firstColumn(cols, matching: ["worktree_branch", "git_branch", "branch"])
+                    let selectCols = [idCol, pathCol, branchCol].compactMap { $0 }
+                    let selectSQL = selectCols.map { "\"\($0)\"" }.joined(separator: ", ")
+                    queryRows(db, sql: "SELECT \(selectSQL) FROM \"\(wsTable)\" LIMIT 2000;") { row in
+                        let dict = Dictionary(uniqueKeysWithValues: zip(selectCols, row))
+                        let wid = dict[idCol] ?? ""
+                        let wpath = dict[pathCol] ?? ""
+                        let wbranch = branchCol.flatMap { dict[$0] } ?? ""
+                        guard !wid.isEmpty, !wpath.isEmpty else { return }
+                        workspacesByID[wid] = (wpath, wbranch)
+                    }
+                }
+            }
+            if let psTable = tableLookup["orchestration_v2_projection_provider_sessions"], let cols = tables[psTable] {
+                if let tidCol = firstColumn(cols, matching: ["thread_id"]),
+                   let psidCol = firstColumn(cols, matching: ["provider_session_id", "id"]) {
+                    let modelCol = firstColumn(cols, matching: ["model"])
+                    let selectCols = [tidCol, psidCol, modelCol].compactMap { $0 }
+                    let selectSQL = selectCols.map { "\"\($0)\"" }.joined(separator: ", ")
+                    queryRows(db, sql: "SELECT \(selectSQL) FROM \"\(psTable)\" LIMIT 5000;") { row in
+                        let dict = Dictionary(uniqueKeysWithValues: zip(selectCols, row))
+                        let tid = dict[tidCol] ?? ""
+                        let psid = dict[psidCol] ?? ""
+                        let model = modelCol.flatMap { dict[$0] } ?? ""
+                        guard !tid.isEmpty else { return }
+                        providerByThread[tid] = (psid, model)
+                    }
+                }
+            }
+            if let ptTable = tableLookup["orchestration_v2_projection_provider_threads"], let cols = tables[ptTable] {
+                if let tidCol = firstColumn(cols, matching: ["thread_id"]),
+                   let ptidCol = firstColumn(cols, matching: ["provider_thread_id", "id"]) {
+                    queryRows(db, sql: "SELECT \"\(tidCol)\", \"\(ptidCol)\" FROM \"\(ptTable)\" LIMIT 10000;") { row in
+                        guard row.count >= 2 else { return }
+                        let tid = row[0]
+                        let ptid = row[1]
+                        guard !tid.isEmpty, let nativeID = Self.extractNativeThreadID(from: ptid) else { return }
+                        if providerNativeByThread[tid] == nil {
+                            providerNativeByThread[tid] = nativeID
                         }
                     }
                 }
             }
 
-            // Pass 2: thread & message tables (supports legacy T3, T3 v2, and Alma chat_threads/chat_messages)
-            for (tableName, cols) in tables {
-                let lowerTable = tableName.lowercased()
-                let lowerCols = Set(cols.map { $0.lowercased() })
+            // Pass 2: pick FIRST matching thread table by priority
+            let threadPriority = [
+                "orchestration_v2_projection_threads",
+                "chat_threads",
+                "threads",
+                "projection_threads",
+                "sessions",
+                "conversations",
+                "chats",
+            ]
+            if let threadTableName = threadPriority.compactMap({ tableLookup[$0] }).first,
+               let cols = tables[threadTableName] {
+                let idCol = firstColumn(cols, matching: ["id", "thread_id", "session_id"])
+                let titleCol = firstColumn(cols, matching: ["title", "name", "summary"])
+                let projIDCol = firstColumn(cols, matching: ["project_id"])
+                let wsIDCol = firstColumn(cols, matching: ["workspace_id"])
+                let projCol = firstColumn(cols, matching: ["project_path", "workspace_path", "workspace_root", "cwd", "project", "directory"])
+                let branchCol = firstColumn(cols, matching: ["git_branch", "branch"])
+                let modelCol = firstColumn(cols, matching: ["model"])
+                let childCol = firstColumn(cols, matching: ["provider_session_id", "child_session_id", "external_session_id", "codex_session_id", "claude_session_id", "active_provider_thread_id"])
+                let createdCol = firstColumn(cols, matching: ["created_at_ms", "created_at", "started_at"])
+                let updatedCol = firstColumn(cols, matching: ["updated_at_ms", "updated_at", "last_active_at"])
+                let deletedCol = firstColumn(cols, matching: ["deleted_at"])
+                let incognitoCol = firstColumn(cols, matching: ["is_incognito"])
+                let payloadCol = firstColumn(cols, matching: ["payload_json", "metadata"])
 
-                if lowerTable.contains("provider_session") || lowerTable == "projection_projects" {
-                    continue
-                }
-
-                let isThreadTable = lowerTable.contains("thread") || lowerTable.contains("session") || lowerTable.contains("conversation")
-                let isMessageTable = lowerTable.contains("message") || lowerTable.contains("turn") || lowerTable.contains("event")
-
-                if isThreadTable && !isMessageTable {
-                    let idCol = firstColumn(cols, matching: ["id", "thread_id", "session_id"])
-                    let titleCol = firstColumn(cols, matching: ["title", "name", "summary"])
-                    let projIDCol = firstColumn(cols, matching: ["project_id"])
-                    let projCol = firstColumn(cols, matching: ["project_path", "workspace_path", "workspace_root", "cwd", "project", "directory"])
-                    let branchCol = firstColumn(cols, matching: ["git_branch", "branch"])
-                    let modelCol = firstColumn(cols, matching: ["model"])
-                    let childCol = firstColumn(cols, matching: ["provider_session_id", "active_provider_thread_id", "child_session_id", "external_session_id", "codex_session_id", "claude_session_id"])
-                    let createdCol = firstColumn(cols, matching: ["created_at", "started_at", "created_at_ms"])
-                    let updatedCol = firstColumn(cols, matching: ["updated_at", "updated_at_ms", "last_active_at"])
-                    let deletedCol = firstColumn(cols, matching: ["deleted_at"])
-                    let payloadCol = firstColumn(cols, matching: ["payload_json", "metadata"])
-
-                    if let idCol {
-                        let activeCols = [idCol, titleCol, projIDCol, projCol, branchCol, modelCol, childCol, createdCol, updatedCol, deletedCol, payloadCol].compactMap { $0 }
-                        let selectSQL = activeCols.map { "\"\($0)\"" }.joined(separator: ", ")
-                        queryRows(db, sql: "SELECT \(selectSQL) FROM \"\(tableName)\" LIMIT 5000;") { row in
-                            let dict = Dictionary(uniqueKeysWithValues: zip(activeCols, row))
-                            let id = dict[idCol] ?? ""
-                            guard !id.isEmpty else { return }
-                            if let deletedCol, let del = dict[deletedCol], !del.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                return
-                            }
-                            let title = titleCol.flatMap { dict[$0] } ?? ""
-                            var proj = projCol.flatMap { dict[$0] } ?? ""
-                            if proj.isEmpty, let projIDCol, let pid = dict[projIDCol], let mapped = projectsByID[pid] {
-                                proj = mapped
-                            }
-                            var branch = branchCol.flatMap { dict[$0] } ?? ""
-                            var model = modelCol.flatMap { dict[$0] } ?? ""
-                            var child = childCol.flatMap { dict[$0] }.flatMap { $0.isEmpty ? nil : $0 }
-
-                            if let payloadCol, let rawPayload = dict[payloadCol],
-                               rawPayload.trimmingCharacters(in: .whitespaces).hasPrefix("{"),
-                               let pobj = parseJSONObject(rawPayload) {
-                                if proj.isEmpty {
-                                    proj = (pobj["worktreePath"] as? String)
-                                        ?? (pobj["workspace_root"] as? String)
-                                        ?? (pobj["projectPath"] as? String)
-                                        ?? (pobj["project_path"] as? String)
-                                        ?? (pobj["cwd"] as? String)
-                                        ?? ""
-                                }
-                                if branch.isEmpty {
-                                    branch = (pobj["branch"] as? String) ?? (pobj["gitBranch"] as? String) ?? ""
-                                }
-                                if model.isEmpty {
-                                    model = (pobj["model"] as? String) ?? ""
-                                }
-                            }
-                            if let ps = providerByThread[id] {
-                                if (child == nil || child?.isEmpty == true), !ps.providerSessionID.isEmpty {
-                                    child = ps.providerSessionID
-                                }
-                                if model.isEmpty && !ps.model.isEmpty {
-                                    model = ps.model
-                                }
-                            }
-                            let created = createdCol.flatMap { dict[$0] }.map { Self.parseTimestampMs($0) } ?? 0
-                            let updated = updatedCol.flatMap { dict[$0] }.map { Self.parseTimestampMs($0) } ?? created
-                            threadsByID[id] = (title, proj, branch, model, child, created, updated)
+                if let idCol {
+                    let activeCols = [idCol, titleCol, projIDCol, wsIDCol, projCol, branchCol, modelCol, childCol, createdCol, updatedCol, deletedCol, incognitoCol, payloadCol].compactMap { $0 }
+                    let selectSQL = activeCols.map { "\"\($0)\"" }.joined(separator: ", ")
+                    queryRows(db, sql: "SELECT \(selectSQL) FROM \"\(threadTableName)\" LIMIT 10000;") { row in
+                        let dict = Dictionary(uniqueKeysWithValues: zip(activeCols, row))
+                        let id = dict[idCol] ?? ""
+                        guard !id.isEmpty else { return }
+                        if let deletedCol, let del = dict[deletedCol], !del.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            return
                         }
-                    }
-                } else if isMessageTable || (lowerCols.contains("thread_id") && (lowerCols.contains("content") || lowerCols.contains("text") || lowerCols.contains("payload") || lowerCols.contains("payload_json") || lowerCols.contains("message"))) {
-                    let threadCol = firstColumn(cols, matching: ["thread_id", "session_id", "conversation_id", "stream_id"])
-                    let roleCol = firstColumn(cols, matching: ["role", "sender", "type"])
-                    let textCol = firstColumn(cols, matching: ["content", "text", "body", "message", "payload_json", "payload"])
-                    let fallbackSearchCol = firstColumn(cols, matching: ["search_text"])
-                    let tsCol = firstColumn(cols, matching: ["timestamp_ms", "timestamp", "created_at", "ts", "occurred_at", "updated_at"])
-                    guard let threadCol, let textCol else { continue }
+                        if let incognitoCol, let inc = dict[incognitoCol], inc == "1" || inc.lowercased() == "true" {
+                            return
+                        }
+                        let title = titleCol.flatMap { dict[$0] } ?? ""
+                        var proj = projCol.flatMap { dict[$0] } ?? ""
+                        var branch = branchCol.flatMap { dict[$0] } ?? ""
+                        if proj.isEmpty, let projIDCol, let pid = dict[projIDCol], let mapped = projectsByID[pid] {
+                            proj = mapped
+                        }
+                        if let wsIDCol, let wid = dict[wsIDCol], let ws = workspacesByID[wid] {
+                            if proj.isEmpty { proj = ws.path }
+                            if branch.isEmpty { branch = ws.branch }
+                        }
+                        var model = modelCol.flatMap { dict[$0] } ?? ""
+                        var child = childCol.flatMap { dict[$0] }.flatMap { raw -> String? in
+                            guard !raw.isEmpty else { return nil }
+                            if let native = Self.extractNativeThreadID(from: raw) { return native }
+                            if raw.lowercased().hasPrefix("provider-thread:") { return nil }
+                            return raw
+                        }
 
+                        if let payloadCol, let rawPayload = dict[payloadCol],
+                           rawPayload.trimmingCharacters(in: .whitespaces).hasPrefix("{"),
+                           let pobj = parseJSONObject(rawPayload) {
+                            if proj.isEmpty {
+                                proj = (pobj["worktreePath"] as? String)
+                                    ?? (pobj["workspace_root"] as? String)
+                                    ?? (pobj["projectPath"] as? String)
+                                    ?? (pobj["project_path"] as? String)
+                                    ?? (pobj["cwd"] as? String)
+                                    ?? ""
+                            }
+                            if branch.isEmpty {
+                                branch = (pobj["branch"] as? String) ?? (pobj["gitBranch"] as? String) ?? ""
+                            }
+                            if model.isEmpty {
+                                model = (pobj["model"] as? String)
+                                    ?? ((pobj["modelSelection"] as? [String: Any])?["model"] as? String)
+                                    ?? ""
+                            }
+                        }
+                        if (child == nil || child?.isEmpty == true), let nativeID = providerNativeByThread[id] {
+                            child = nativeID
+                        }
+                        if let ps = providerByThread[id] {
+                            if (child == nil || child?.isEmpty == true), !ps.providerSessionID.isEmpty,
+                               !ps.providerSessionID.lowercased().hasPrefix("provider-session:") {
+                                child = ps.providerSessionID
+                            }
+                            if model.isEmpty && !ps.model.isEmpty {
+                                model = ps.model
+                            }
+                        }
+                        let created = createdCol.flatMap { dict[$0] }.map { Self.parseTimestampMs($0) } ?? 0
+                        let updated = updatedCol.flatMap { dict[$0] }.map { Self.parseTimestampMs($0) } ?? created
+                        threadsByID[id] = (title, proj, branch, model, child, created, updated)
+                    }
+                }
+            }
+
+            // Pass 3: pick FIRST matching message table by priority
+            let messagePriority = [
+                "orchestration_v2_projection_messages",
+                "chat_messages",
+                "messages",
+                "thread_messages",
+                "turns",
+            ]
+            if let messageTableName = messagePriority.compactMap({ tableLookup[$0] }).first,
+               let cols = tables[messageTableName] {
+                let threadCol = firstColumn(cols, matching: ["thread_id", "session_id", "conversation_id", "stream_id"])
+                let roleCol = firstColumn(cols, matching: ["role", "sender", "type"])
+                let textCol = firstColumn(cols, matching: ["content", "text", "body", "message", "payload_json", "payload"])
+                let fallbackSearchCol = firstColumn(cols, matching: ["search_text"])
+                let tsCol = firstColumn(cols, matching: ["timestamp_ms", "timestamp", "created_at", "ts", "occurred_at", "updated_at"])
+                if let threadCol, let textCol {
                     let activeCols = [threadCol, roleCol, textCol, fallbackSearchCol, tsCol].compactMap { $0 }
                     let selectSQL = activeCols.map { "\"\($0)\"" }.joined(separator: ", ")
-                    queryRows(db, sql: "SELECT \(selectSQL) FROM \"\(tableName)\" LIMIT 20000;") { row in
+                    queryRows(db, sql: "SELECT \(selectSQL) FROM \"\(messageTableName)\" ORDER BY rowid ASC LIMIT 50000;") { row in
                         let dict = Dictionary(uniqueKeysWithValues: zip(activeCols, row))
                         let tid = dict[threadCol] ?? ""
                         let rawText = dict[textCol] ?? ""
                         let fallbackSearch = fallbackSearchCol.flatMap { dict[$0] } ?? ""
                         guard !tid.isEmpty, (!rawText.isEmpty || !fallbackSearch.isEmpty) else { return }
+                        guard threadsByID[tid] != nil else { return }
 
                         var role = (roleCol.flatMap { dict[$0] } ?? "user").lowercased()
                         var text = rawText
@@ -931,17 +1114,18 @@ final class AISessionAdapters: @unchecked Sendable {
             for (tid, meta) in threadsByID {
                 let rawMessages = turnsByThread[tid] ?? []
                 let sorted = rawMessages.enumerated().sorted { a, b in
-                    if a.element.ts != b.element.ts, a.element.ts > 0, b.element.ts > 0 {
-                        return a.element.ts < b.element.ts
-                    }
+                    let ta = a.element.ts > 0 ? a.element.ts : Int64.max
+                    let tb = b.element.ts > 0 ? b.element.ts : Int64.max
+                    if ta != tb { return ta < tb }
                     return a.offset < b.offset
                 }.map(\.element)
 
                 let turns = Self.pairMessagesIntoTurns(sorted, redactSecrets: redactSecrets)
-                guard !turns.isEmpty || !meta.title.isEmpty else { continue }
+                guard !turns.isEmpty else { continue }
                 let started = meta.startedAt > 0 ? meta.startedAt : (turns.first?.timestampMs ?? fallbackTs)
                 let updated = meta.updatedAt > 0 ? meta.updatedAt : (turns.last?.timestampMs ?? started)
-                let finalTitle = meta.title.isEmpty ? AISessionSanitizer.previewText(turns.first?.userText ?? tid, maxChars: 80) : meta.title
+                let fallbackTitle = turns.first?.userText.isEmpty == false ? (turns.first?.userText ?? tid) : (turns.first?.assistantText ?? tid)
+                let finalTitle = meta.title.isEmpty ? AISessionSanitizer.previewText(fallbackTitle, maxChars: 80) : meta.title
 
                 var session = CanonicalSession(
                     globalID: "\(nodeID):\(tool):\(tid)",
@@ -950,7 +1134,7 @@ final class AISessionAdapters: @unchecked Sendable {
                     nodeName: nodeName,
                     platform: platform,
                     tool: tool,
-                    viaOrchestrator: tool,
+                    viaOrchestrator: nil,
                     projectPath: meta.projectPath,
                     gitBranch: meta.gitBranch,
                     title: finalTitle,
@@ -1018,7 +1202,7 @@ final class AISessionAdapters: @unchecked Sendable {
                     composerMeta[cid] = (title, ts, bubbleIDs)
                 }
                 if !composerMeta.isEmpty {
-                    queryRows(db, sql: "SELECT key, value FROM cursorDiskKV WHERE key LIKE 'bubbleId:%' LIMIT 5000;") { row in
+                    queryRows(db, sql: "SELECT key, value FROM cursorDiskKV WHERE key LIKE 'bubbleId:%' ORDER BY rowid DESC LIMIT 20000;") { row in
                         guard row.count >= 2, let obj = parseJSONObject(row[1]) else { return }
                         let bid = String(row[0].split(separator: ":").last ?? "")
                         let typeVal = (obj["type"] as? Int) ?? 0
@@ -1118,7 +1302,7 @@ final class AISessionAdapters: @unchecked Sendable {
         var msgs: [(role: String, text: String, ts: Int64, toolSummary: [String])] = []
         var activeRole: String?
         var buf: [String] = []
-        let ts = Self.fileMtimeMs(url)
+        var ts = Self.fileMtimeMs(url)
 
         func flushBuf() {
             guard let role = activeRole else { return }
@@ -1128,16 +1312,36 @@ final class AISessionAdapters: @unchecked Sendable {
         }
 
         for line in lines {
-            if line.hasPrefix("#### ") {
+            if line.hasPrefix("# aider chat started") {
                 flushBuf()
-                activeRole = "user"
+                activeRole = nil
+                if let atRange = line.range(of: " at ") {
+                    let parsed = Self.parseTimestampMs(String(line[atRange.upperBound...]).trimmingCharacters(in: .whitespaces))
+                    if parsed > 0 { ts = parsed }
+                }
+                continue
+            }
+            if line.hasPrefix("#### ") {
                 let first = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
-                if !first.isEmpty { buf.append(first) }
-            } else if activeRole == "user" && !line.hasPrefix(">") && !line.trimmingCharacters(in: .whitespaces).isEmpty && !buf.isEmpty {
+                if activeRole == "user" {
+                    if !first.isEmpty { buf.append(first) }
+                } else {
+                    flushBuf()
+                    activeRole = "user"
+                    if !first.isEmpty { buf.append(first) }
+                }
+            } else if activeRole == "user" {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix(">") {
+                    continue
+                }
+                if trimmed.isEmpty {
+                    continue
+                }
                 flushBuf()
                 activeRole = "assistant"
                 buf.append(line)
-            } else {
+            } else if activeRole == "assistant" {
                 buf.append(line)
             }
         }
@@ -1205,7 +1409,7 @@ final class AISessionAdapters: @unchecked Sendable {
                 nodeName: nodeName,
                 platform: platform,
                 tool: tool,
-                viaOrchestrator: tool == "alma" ? "alma" : nil,
+                viaOrchestrator: nil,
                 projectPath: projectPath,
                 gitBranch: branch,
                 title: title,
@@ -1246,12 +1450,26 @@ final class AISessionAdapters: @unchecked Sendable {
 
     // MARK: - Read-Only SQLite Helper
 
+    private func probeSQLiteReadable(_ db: OpaquePointer) -> Bool {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT 1 FROM sqlite_master LIMIT 1;", -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return false
+        }
+        defer { sqlite3_finalize(stmt) }
+        let rc = sqlite3_step(stmt)
+        return rc == SQLITE_ROW || rc == SQLITE_DONE
+    }
+
     private func withReadOnlySQLite<T>(at url: URL, _ body: (OpaquePointer) -> T) -> T? {
         var db: OpaquePointer?
         if sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let opened = db {
             sqlite3_busy_timeout(opened, 1500)
-            defer { sqlite3_close_v2(opened) }
-            return body(opened)
+            if probeSQLiteReadable(opened) {
+                defer { sqlite3_close_v2(opened) }
+                return body(opened)
+            }
+            sqlite3_close_v2(opened)
+            db = nil
         }
         if let opened = db { sqlite3_close_v2(opened); db = nil }
 
@@ -1259,8 +1477,12 @@ final class AISessionAdapters: @unchecked Sendable {
         let encoded = url.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? url.path
         let uri = "file://\(encoded)?immutable=1"
         if sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK, let opened = db {
-            defer { sqlite3_close_v2(opened) }
-            return body(opened)
+            if probeSQLiteReadable(opened) {
+                defer { sqlite3_close_v2(opened) }
+                return body(opened)
+            }
+            sqlite3_close_v2(opened)
+            db = nil
         }
         if let opened = db { sqlite3_close_v2(opened); db = nil }
 
@@ -1388,23 +1610,93 @@ final class AISessionAdapters: @unchecked Sendable {
         return Int64(date.timeIntervalSince1970 * 1000)
     }
 
+    private static func normalizeEpochMs(_ raw: Double) -> Int64 {
+        guard raw > 0 else { return 0 }
+        if raw > 100_000_000_000_000_000 { // nanoseconds
+            return Int64(raw / 1_000_000)
+        }
+        if raw > 100_000_000_000_000 { // microseconds
+            return Int64(raw / 1_000)
+        }
+        if raw > 10_000_000_000 { // milliseconds
+            return Int64(raw)
+        }
+        return Int64(raw * 1000) // seconds
+    }
+
     static func parseTimestampMs(_ value: Any?) -> Int64 {
         guard let value else { return 0 }
-        if let n = value as? Int64 { return n > 10_000_000_000 ? n : n * 1000 }
-        if let n = value as? Int { let v = Int64(n); return v > 10_000_000_000 ? v : v * 1000 }
-        if let d = value as? Double { return d > 10_000_000_000 ? Int64(d) : Int64(d * 1000) }
+        if let n = value as? Int64 { return normalizeEpochMs(Double(n)) }
+        if let n = value as? Int { return normalizeEpochMs(Double(n)) }
+        if let d = value as? Double { return normalizeEpochMs(d) }
         if let s = value as? String {
             let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return 0 }
             if let num = Double(trimmed), num > 0 {
-                return num > 10_000_000_000 ? Int64(num) : Int64(num * 1000)
+                return normalizeEpochMs(num)
             }
-            let isoFrac = ISO8601DateFormatter()
-            isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            if let dt = isoFrac.date(from: trimmed) { return Int64(dt.timeIntervalSince1970 * 1000) }
-            let iso = ISO8601DateFormatter()
-            if let dt = iso.date(from: trimmed) { return Int64(dt.timeIntervalSince1970 * 1000) }
+            if let dt = isoFracFormatter.withLock({ $0.date(from: trimmed) }) {
+                return Int64(dt.timeIntervalSince1970 * 1000)
+            }
+            if let dt = isoFormatter.withLock({ $0.date(from: trimmed) }) {
+                return Int64(dt.timeIntervalSince1970 * 1000)
+            }
+            if let dt = sqliteDateFormatter.withLock({ $0.date(from: trimmed) }) {
+                return Int64(dt.timeIntervalSince1970 * 1000)
+            }
         }
         return 0
+    }
+
+    private static func extractAntigravityWorkspacePath(from content: String) -> String? {
+        guard let range = content.range(of: "Active Workspaces:") else { return nil }
+        let tail = content[range.upperBound...]
+        for rawLine in tail.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            if line.hasPrefix("- /") {
+                let path = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                if !path.isEmpty { return path }
+            } else if !line.hasPrefix("-") {
+                break
+            }
+        }
+        return nil
+    }
+
+    private static func extractNativeThreadID(from raw: String) -> String? {
+        guard let range = raw.range(of: "native-thread:") else { return nil }
+        let suffix = String(raw[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let decoded = suffix.removingPercentEncoding ?? suffix
+        guard !decoded.isEmpty else { return nil }
+        let lower = decoded.lowercased()
+        if lower.hasPrefix("pending") { return nil }
+        return decoded
+    }
+
+    private static func isCodexBoilerplate(_ text: String) -> Bool {
+        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return true }
+        return codexBoilerplatePrefixes.contains { lower.hasPrefix($0) }
+    }
+
+    private static func stripCodexBoilerplate(_ raw: Any?) -> String {
+        guard let raw else { return "" }
+        if let s = raw as? String {
+            return isCodexBoilerplate(s) ? "" : s.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let arr = raw as? [[String: Any]] {
+            let kept = arr.compactMap { item -> String? in
+                if let type = item["type"] as? String, type == "tool_use" || type == "tool_result" {
+                    return nil
+                }
+                guard let text = (item["text"] as? String) ?? (item["content"] as? String) else { return nil }
+                return isCodexBoilerplate(text) ? nil : text.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let fallback = extractTextContent(raw)
+        return isCodexBoilerplate(fallback) ? "" : fallback.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func extractTextContent(_ raw: Any?) -> String {
@@ -1435,10 +1727,14 @@ final class AISessionAdapters: @unchecked Sendable {
         var tools: [String] = []
         for item in arr {
             let type = ((item["type"] as? String) ?? "").lowercased()
-            if type == "text", let text = item["text"] as? String {
+            if type == "reasoning" || type == "step-start" || type == "step-finish" {
+                continue
+            }
+            if (type == "text" || type.isEmpty), let text = item["text"] as? String, !text.isEmpty {
                 texts.append(text)
             } else if type == "tool_use" || type == "tool_call" || type.hasPrefix("tool-") {
-                let name = (item["toolName"] as? String) ?? (item["name"] as? String) ?? type
+                let rawName = (item["toolName"] as? String) ?? (item["name"] as? String) ?? type
+                let name = AISessionSanitizer.previewText(rawName, maxChars: 60)
                 tools.append(compactToolSummary(name: name, args: item["input"] ?? item["arguments"] ?? item["args"], files: &files))
             }
         }
@@ -1446,17 +1742,27 @@ final class AISessionAdapters: @unchecked Sendable {
     }
 
     private static func extractToolCalls(from obj: [String: Any], into tools: inout [String], files: inout Set<String>) {
+        var dummy = ""
+        extractToolCalls(from: obj, into: &tools, files: &files, cwdFallback: &dummy)
+    }
+
+    private static func extractToolCalls(from obj: [String: Any], into tools: inout [String], files: inout Set<String>, cwdFallback: inout String) {
         if let calls = obj["tool_calls"] as? [[String: Any]] {
             for call in calls {
                 let fn = call["function"] as? [String: Any]
                 let name = (fn?["name"] as? String) ?? (call["name"] as? String) ?? "tool"
                 let args = fn?["arguments"] ?? call["arguments"] ?? call["args"] ?? call["input"]
-                tools.append(compactToolSummary(name: name, args: args, files: &files))
+                tools.append(compactToolSummary(name: name, args: args, files: &files, cwdFallback: &cwdFallback))
             }
         }
     }
 
     private static func compactToolSummary(name: String, args: Any?, files: inout Set<String>) -> String {
+        var dummy = ""
+        return compactToolSummary(name: name, args: args, files: &files, cwdFallback: &dummy)
+    }
+
+    private static func compactToolSummary(name: String, args: Any?, files: inout Set<String>, cwdFallback: inout String) -> String {
         let lowerName = name.lowercased()
         var detail = ""
         let dict: [String: Any]?
@@ -1470,23 +1776,43 @@ final class AISessionAdapters: @unchecked Sendable {
         }
 
         if let dict {
-            for key in ["file_path", "path", "Path", "TargetFile", "AbsolutePath", "file"] {
-                if let p = dict[key] as? String, !p.isEmpty {
-                    files.insert(p)
-                    detail = p
-                    break
+            if cwdFallback.isEmpty {
+                for cwdKey in ["cwd", "Cwd"] {
+                    if let rawCwd = dict[cwdKey] as? String {
+                        let cleaned = AISessionSanitizer.unquoteJSONString(rawCwd)
+                        if cleaned.hasPrefix("/") {
+                            cwdFallback = cleaned
+                            break
+                        }
+                    }
                 }
             }
-            if detail.isEmpty {
-                for key in ["command", "CommandLine", "cmd", "query", "pattern"] {
-                    if let c = dict[key] as? String, !c.isEmpty {
-                        detail = AISessionSanitizer.previewText(c, maxChars: 80)
+            for key in ["file_path", "path", "Path", "TargetFile", "AbsolutePath", "file"] {
+                if let rawPath = dict[key] as? String {
+                    let p = AISessionSanitizer.unquoteJSONString(rawPath)
+                    if !p.isEmpty {
+                        files.insert(p)
+                        detail = p
                         break
                     }
                 }
             }
-        } else if let s = args as? String, !s.isEmpty {
-            detail = AISessionSanitizer.previewText(s, maxChars: 80)
+            if detail.isEmpty {
+                for key in ["command", "CommandLine", "cmd", "query", "pattern"] {
+                    if let rawCmd = dict[key] as? String {
+                        let c = AISessionSanitizer.unquoteJSONString(rawCmd)
+                        if !c.isEmpty {
+                            detail = AISessionSanitizer.previewText(c, maxChars: 80)
+                            break
+                        }
+                    }
+                }
+            }
+        } else if let raw = args as? String {
+            let s = AISessionSanitizer.unquoteJSONString(raw)
+            if !s.isEmpty {
+                detail = AISessionSanitizer.previewText(s, maxChars: 80)
+            }
         }
 
         if detail.isEmpty { return lowerName }
@@ -1564,11 +1890,12 @@ final class AISessionAdapters: @unchecked Sendable {
             let ts = parseTimestampMs(item["lastUpdatedAt"] ?? item["createdAt"] ?? item["timestamp"])
             var msgs: [(role: String, text: String, ts: Int64, toolSummary: [String])] = []
 
-            if let bubbles = item["bubbles"] as? [[String: Any]] {
+            if let bubbles = (item["bubbles"] as? [[String: Any]]) ?? (item["conversation"] as? [[String: Any]]) {
                 for b in bubbles {
                     let role = ((b["type"] as? String) ?? (b["role"] as? String) ?? "user").lowercased()
                     let text = extractTextContent(b["text"] ?? b["content"])
-                    if !text.isEmpty { msgs.append((role, text, ts, [])) }
+                    let bubbleTs = parseTimestampMs(b["timestamp_ms"] ?? b["timestamp"] ?? b["createdAt"])
+                    if !text.isEmpty { msgs.append((role, text, bubbleTs > 0 ? bubbleTs : ts, [])) }
                 }
             } else if let text = item["text"] as? String, !text.isEmpty {
                 msgs.append(("user", text, ts, []))
@@ -1598,12 +1925,25 @@ final class AISessionAdapters: @unchecked Sendable {
 
 enum AISessionDeduplicator {
     private static let orchestratorTools: Set<String> = ["t3code", "alma"]
-    private static let runnerTools: Set<String> = ["codex", "claude"]
+    private static let runnerTools: Set<String> = ["codex", "claude", "antigravity"]
 
-    /// Merges orchestrator sessions (`t3code`/`alma`) with underlying runner sessions (`codex`/`claude`)
+    /// Merges orchestrator sessions (`t3code`/`alma`) with underlying runner sessions (`codex`/`claude`/`antigravity`)
     /// on the same `nodeID` via explicit child session ID OR `(normalizedProjectPath, firstPromptHash, |ΔstartedAtMs| <= 15_000)`.
     static func deduplicate(_ sessions: [CanonicalSession]) -> [CanonicalSession] {
-        guard sessions.count > 1 else { return sessions }
+        deduplicateWithAbsorbed(sessions).sessions
+    }
+
+    static func deduplicateWithAbsorbed(_ sessions: [CanonicalSession]) -> (sessions: [CanonicalSession], absorbedGlobalIDs: Set<String>) {
+        guard sessions.count > 1 else {
+            let cleaned = sessions.map { session -> CanonicalSession in
+                var copy = session
+                if let baseID = stripChildHint(from: copy.rawSessionID) {
+                    copy.rawSessionID = baseID
+                }
+                return copy
+            }
+            return (cleaned, [])
+        }
 
         var orchestrators: [CanonicalSession] = []
         var runners: [CanonicalSession] = []
@@ -1620,6 +1960,7 @@ enum AISessionDeduplicator {
         }
 
         var consumedOrchIndices = Set<Int>()
+        var absorbedGlobalIDs = Set<String>()
         var mergedRunners = runners
 
         for (orchIdx, orch) in orchestrators.enumerated() {
@@ -1646,6 +1987,7 @@ enum AISessionDeduplicator {
             }
 
             consumedOrchIndices.insert(orchIdx)
+            absorbedGlobalIDs.insert(orch.globalID)
             mergedRunners[matchIdx] = merge(orchestrator: orch, runner: mergedRunners[matchIdx])
         }
 
@@ -1658,7 +2000,7 @@ enum AISessionDeduplicator {
             }
             output.append(cleaned)
         }
-        return output
+        return (output, absorbedGlobalIDs)
     }
 
     private static func merge(orchestrator: CanonicalSession, runner: CanonicalSession) -> CanonicalSession {

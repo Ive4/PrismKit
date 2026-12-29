@@ -291,6 +291,96 @@ func TestDeduplicateByExplicitChildSessionID(t *testing.T) {
 	}
 }
 
+func TestUTF8SafeSanitizeAndRealWorldFormats(t *testing.T) {
+	sqliteBin, err := exec.LookPath("sqlite3")
+	if err != nil {
+		t.Skip("sqlite3 binary not available")
+	}
+
+	// UTF-8 Chinese truncation must remain valid UTF-8
+	bigCJK := strings.Repeat("中文测试字符", 1500)
+	sanitized := SanitizeText(bigCJK, true)
+	if !strings.Contains(sanitized, "[Tool output collapsed:") {
+		t.Fatalf("expected CJK output to collapse")
+	}
+	if strings.ContainsRune(sanitized, '\uFFFD') {
+		t.Fatalf("sanitized CJK contains invalid UTF-8 replacement char")
+	}
+
+	// New secret patterns
+	sec := SanitizeText("bearer abcdefghijklmnopqrstuvwxyz123456\nAIzaSyA123456789012345678901234567890123\nglpat-1234567890abcdefghij\n-----BEGIN RSA PRIVATE KEY-----\nSECRET\n-----END RSA PRIVATE KEY-----", true)
+	for _, want := range []string{"Bearer ***REDACTED***", "AIza***REDACTED***", "glpat-***REDACTED***", "[PRIVATE KEY ***REDACTED***]"} {
+		if !strings.Contains(sec, want) {
+			t.Errorf("expected %q in %q", want, sec)
+		}
+	}
+
+	home := t.TempDir()
+
+	// Antigravity: <USER_REQUEST>, Active Workspaces, created_at, JSON-quoted Path, ghost skipped
+	agGood := filepath.Join(home, ".gemini", "antigravity", "brain", "ag-go-1", ".system_generated", "logs", "transcript.jsonl")
+	writeFile(t, agGood, strings.Join([]string{
+		`{"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-28T08:00:00Z","content":"<USER_REQUEST>\n实现 Go 端解析修复\n</USER_REQUEST>\n<ADDITIONAL_METADATA>time</ADDITIONAL_METADATA>"}`,
+		`{"type":"SYSTEM_MESSAGE","source":"SYSTEM_SDK","created_at":"2026-12-28T08:00:01Z","content":"Active Workspaces:\n- /Users/dev/PrismKit\n"}`,
+		`{"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-12-28T08:00:05Z","content":"已完成","tool_calls":[{"name":"read_file","args":{"Path":"\"/Users/dev/PrismKit/main.go\""}}]}`,
+	}, "\n"))
+	agGhost := filepath.Join(home, ".gemini", "antigravity", "brain", "ag-ghost", ".system_generated", "logs", "transcript.jsonl")
+	writeFile(t, agGhost, `{"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-12-28T08:00:05Z","tool_calls":[{"name":"read_file","args":{"Path":"\"/tmp/a\""}}]}`)
+
+	// Codex boilerplate stripped
+	cdx := filepath.Join(home, ".codex", "sessions", "2026", "r.jsonl")
+	writeFile(t, cdx, strings.Join([]string{
+		`{"type":"session_meta","timestamp_ms":1798444800000,"payload":{"id":"cdx-1","cwd":"/Users/dev/PrismKit"}}`,
+		`{"type":"response_item","timestamp_ms":1798444801000,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions"},{"type":"input_text","text":"<environment_context>ctx</environment_context>"}]}}`,
+		`{"type":"response_item","timestamp_ms":1798444802000,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"真正的问题"}]}}`,
+		`{"type":"response_item","timestamp_ms":1798444803000,"payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"真正的回答"}]}}`,
+	}, "\n"))
+
+	// Cursor cursorDiskKV format
+	curDB := filepath.Join(home, ".config", "Cursor", "User", "globalStorage", "state.vscdb")
+	if err := os.MkdirAll(filepath.Dir(curDB), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	curSQL := `CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT);
+INSERT INTO cursorDiskKV VALUES ('composerData:ckv1', '{"name":"KV Chat","createdAt":1798444800000,"fullConversationHeadersOnly":[{"bubbleId":"b1"},{"bubbleId":"b2"}]}');
+INSERT INTO cursorDiskKV VALUES ('bubbleId:ckv1:b1', '{"type":1,"text":"KV user"}');
+INSERT INTO cursorDiskKV VALUES ('bubbleId:ckv1:b2', '{"type":2,"text":"KV assistant"}');`
+	cmd := exec.Command(sqliteBin, curDB)
+	cmd.Stdin = strings.NewReader(curSQL)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("cursor kv setup failed: %v %s", err, string(out))
+	}
+
+	scanner := NewScanner(home)
+	sessions := scanner.Scan(testIdentity())
+	var agCount int
+	var gotAG, gotCodex, gotCursor *protocol.CanonicalSession
+	for i := range sessions {
+		s := &sessions[i]
+		switch s.Tool {
+		case protocol.ToolAntigravity:
+			agCount++
+			gotAG = s
+		case protocol.ToolCodex:
+			gotCodex = s
+		case protocol.ToolCursor:
+			gotCursor = s
+		}
+	}
+	if agCount != 1 || gotAG == nil || gotAG.Title != "实现 Go 端解析修复" || gotAG.ProjectName != "PrismKit" {
+		t.Fatalf("unexpected AG result: count=%d sess=%+v", agCount, gotAG)
+	}
+	if len(gotAG.TouchedFiles) != 1 || gotAG.TouchedFiles[0] != "/Users/dev/PrismKit/main.go" {
+		t.Fatalf("unexpected AG touched files: %v", gotAG.TouchedFiles)
+	}
+	if gotCodex == nil || gotCodex.Title != "真正的问题" {
+		t.Fatalf("unexpected Codex title: %+v", gotCodex)
+	}
+	if gotCursor == nil || gotCursor.Title != "KV Chat" || len(gotCursor.Turns) != 1 {
+		t.Fatalf("unexpected Cursor KV result: %+v", gotCursor)
+	}
+}
+
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

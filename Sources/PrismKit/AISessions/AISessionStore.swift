@@ -133,8 +133,125 @@ final class AISessionStore: @unchecked Sendable {
             last_synced_at_ms INTEGER NOT NULL,
             cached_session_count INTEGER NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS store_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
         """
         try exec(sql)
+    }
+
+    // MARK: - Metadata & Reconciliation
+
+    func getMeta(_ key: String) -> String? {
+        queue.sync {
+            var value: String?
+            try? withStatement("SELECT value FROM store_meta WHERE key = ? LIMIT 1;") { stmt in
+                bindText(stmt, 1, key)
+                if sqlite3_step(stmt) == SQLITE_ROW {
+                    value = colString(stmt, 0)
+                }
+            }
+            return value
+        }
+    }
+
+    func setMeta(_ key: String, value: String) {
+        queue.sync {
+            try? withStatement("""
+            INSERT INTO store_meta (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+            """) { stmt in
+                bindText(stmt, 1, key)
+                bindText(stmt, 2, value)
+                try stepDone(stmt)
+            }
+        }
+    }
+
+    func clearScanCursors() {
+        queue.sync {
+            try? exec("DELETE FROM scan_cursors;")
+        }
+    }
+
+    func deleteSessions(globalIDs: [String]) throws {
+        let unique = Array(Set(globalIDs)).filter { !$0.isEmpty }
+        guard !unique.isEmpty else { return }
+        try queue.sync {
+            try exec("BEGIN IMMEDIATE TRANSACTION;")
+            do {
+                for gid in unique {
+                    try withStatement("DELETE FROM sessions_fts WHERE global_id = ?;") { stmt in
+                        bindText(stmt, 1, gid)
+                        try stepDone(stmt)
+                    }
+                    try withStatement("DELETE FROM sessions WHERE global_id = ?;") { stmt in
+                        bindText(stmt, 1, gid)
+                        try stepDone(stmt)
+                    }
+                }
+                try exec("COMMIT;")
+            } catch {
+                try? exec("ROLLBACK;")
+                throw error
+            }
+        }
+    }
+
+    func allSessions(nodeID: String, includeTurns: Bool = false) -> [CanonicalSession] {
+        queue.sync {
+            var items: [CanonicalSession] = []
+            try? withStatement("""
+            SELECT global_id, raw_session_id, node_id, node_name, platform, tool, via_orchestrator,
+                   project_path, project_name, git_branch, title, models_json, touched_files_json,
+                   started_at_ms, updated_at_ms, turn_count
+            FROM sessions WHERE node_id = ? ORDER BY updated_at_ms DESC, global_id ASC;
+            """) { stmt in
+                bindText(stmt, 1, nodeID)
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    items.append(decodeSessionRow(stmt))
+                }
+            }
+            if includeTurns {
+                for i in items.indices {
+                    items[i].turns = fetchTurnsLocked(globalID: items[i].globalID)
+                }
+            }
+            return items
+        }
+    }
+
+    func pruneSessions(nodeID: String, keepingGlobalIDs: Set<String>) throws {
+        try queue.sync {
+            var existingIDs: [String] = []
+            try withStatement("SELECT global_id FROM sessions WHERE node_id = ?;") { stmt in
+                bindText(stmt, 1, nodeID)
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    existingIDs.append(colString(stmt, 0))
+                }
+            }
+            let stale = existingIDs.filter { !keepingGlobalIDs.contains($0) }
+            guard !stale.isEmpty else { return }
+            try exec("BEGIN IMMEDIATE TRANSACTION;")
+            do {
+                for gid in stale {
+                    try withStatement("DELETE FROM sessions_fts WHERE global_id = ?;") { stmt in
+                        bindText(stmt, 1, gid)
+                        try stepDone(stmt)
+                    }
+                    try withStatement("DELETE FROM sessions WHERE global_id = ?;") { stmt in
+                        bindText(stmt, 1, gid)
+                        try stepDone(stmt)
+                    }
+                }
+                try exec("COMMIT;")
+            } catch {
+                try? exec("ROLLBACK;")
+                throw error
+            }
+        }
     }
 
     // MARK: - Writes
@@ -148,7 +265,22 @@ final class AISessionStore: @unchecked Sendable {
                 for session in sessions {
                     let modelsJSON = String(data: (try? encoder.encode(session.models)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
                     let filesJSON = String(data: (try? encoder.encode(session.touchedFiles)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
-                    let effectiveTurnCount = max(session.turnCount, session.turns.count)
+                    var effectiveTurnCount = max(session.turnCount, session.turns.count)
+                    let ftsTurns: [CanonicalTurn]
+                    if session.turns.isEmpty {
+                        let existingTurns = fetchTurnsLocked(globalID: session.globalID)
+                        ftsTurns = existingTurns
+                        var existingCount = existingTurns.count
+                        try? withStatement("SELECT turn_count FROM sessions WHERE global_id = ? LIMIT 1;") { stmt in
+                            bindText(stmt, 1, session.globalID)
+                            if sqlite3_step(stmt) == SQLITE_ROW {
+                                existingCount = max(existingCount, Int(sqlite3_column_int64(stmt, 0)))
+                            }
+                        }
+                        effectiveTurnCount = max(effectiveTurnCount, existingCount)
+                    } else {
+                        ftsTurns = session.turns
+                    }
 
                     try withStatement("""
                     INSERT INTO sessions (
@@ -220,7 +352,7 @@ final class AISessionStore: @unchecked Sendable {
                         try stepDone(stmt)
                     }
 
-                    let rawContent = session.turns.map { turn in
+                    let rawContent = ftsTurns.map { turn in
                         [turn.userText, turn.assistantText, turn.toolSummary.joined(separator: " ")]
                             .filter { !$0.isEmpty }
                             .joined(separator: "\n")
@@ -417,6 +549,7 @@ final class AISessionStore: @unchecked Sendable {
     func changedSessions(sinceCursorMs: Int64, limit: Int, nodeID: String? = nil) -> (sessions: [CanonicalSession], nextCursorMs: Int64, hasMore: Bool) {
         let clampedLimit = max(1, min(limit, 200))
         return queue.sync {
+            let hasNode = nodeID != nil && !nodeID!.isEmpty && nodeID != "all"
             var sql = """
             SELECT global_id, raw_session_id, node_id, node_name, platform, tool, via_orchestrator,
                    project_path, project_name, git_branch, title, models_json, touched_files_json,
@@ -424,17 +557,17 @@ final class AISessionStore: @unchecked Sendable {
             FROM sessions
             WHERE updated_at_ms > ?
             """
-            if let nodeID, !nodeID.isEmpty, nodeID != "all" {
+            if hasNode {
                 sql += " AND node_id = ?"
             }
-            sql += " ORDER BY updated_at_ms ASC LIMIT ?;"
+            sql += " ORDER BY updated_at_ms ASC, global_id ASC LIMIT ?;"
 
             var items: [CanonicalSession] = []
             try? withStatement(sql) { stmt in
                 var idx: Int32 = 1
                 sqlite3_bind_int64(stmt, idx, sinceCursorMs)
                 idx += 1
-                if let nodeID, !nodeID.isEmpty, nodeID != "all" {
+                if hasNode, let nodeID {
                     bindText(stmt, idx, nodeID)
                     idx += 1
                 }
@@ -445,9 +578,55 @@ final class AISessionStore: @unchecked Sendable {
                 }
             }
 
-            let hasMore = items.count > clampedLimit
+            var hasMore = items.count > clampedLimit
             if hasMore {
+                let extra = items[clampedLimit]
                 items = Array(items.prefix(clampedLimit))
+                if let boundaryTs = items.last?.updatedAtMs, extra.updatedAtMs == boundaryTs {
+                    var seenIDs = Set(items.map(\.globalID))
+                    var tieSQL = """
+                    SELECT global_id, raw_session_id, node_id, node_name, platform, tool, via_orchestrator,
+                           project_path, project_name, git_branch, title, models_json, touched_files_json,
+                           started_at_ms, updated_at_ms, turn_count
+                    FROM sessions
+                    WHERE updated_at_ms = ?
+                    """
+                    if hasNode {
+                        tieSQL += " AND node_id = ?"
+                    }
+                    tieSQL += " ORDER BY global_id ASC;"
+                    try? withStatement(tieSQL) { stmt in
+                        var idx: Int32 = 1
+                        sqlite3_bind_int64(stmt, idx, boundaryTs)
+                        idx += 1
+                        if hasNode, let nodeID {
+                            bindText(stmt, idx, nodeID)
+                        }
+                        while sqlite3_step(stmt) == SQLITE_ROW {
+                            let row = decodeSessionRow(stmt)
+                            if seenIDs.insert(row.globalID).inserted {
+                                items.append(row)
+                            }
+                        }
+                    }
+                    var moreSQL = "SELECT 1 FROM sessions WHERE updated_at_ms > ?"
+                    if hasNode {
+                        moreSQL += " AND node_id = ?"
+                    }
+                    moreSQL += " LIMIT 1;"
+                    hasMore = false
+                    try? withStatement(moreSQL) { stmt in
+                        var idx: Int32 = 1
+                        sqlite3_bind_int64(stmt, idx, boundaryTs)
+                        idx += 1
+                        if hasNode, let nodeID {
+                            bindText(stmt, idx, nodeID)
+                        }
+                        if sqlite3_step(stmt) == SQLITE_ROW {
+                            hasMore = true
+                        }
+                    }
+                }
             }
             var hydrated: [CanonicalSession] = []
             hydrated.reserveCapacity(items.count)
@@ -462,127 +641,163 @@ final class AISessionStore: @unchecked Sendable {
 
     func querySessions(_ filter: AISessionQueryFilter) -> [CanonicalSession] {
         let clampedLimit = max(1, min(filter.limit, 500))
+        return queue.sync {
+            querySessionsLocked(filter, limit: clampedLimit, includeTurns: filter.includeTurns)
+        }
+    }
+
+    private func querySessionsLocked(_ filter: AISessionQueryFilter, limit: Int, includeTurns: Bool) -> [CanonicalSession] {
         let trimmedQuery = filter.query.trimmingCharacters(in: .whitespacesAndNewlines)
         let ftsQuery = Self.buildFTSMatchQuery(trimmedQuery)
+        let forceLikeFallback = !trimmedQuery.isEmpty && Self.containsSingleCharCJKToken(trimmedQuery)
 
-        return queue.sync {
-            var sql: String
-            var bindStrings: [String] = []
+        var results: [CanonicalSession] = []
+        if !forceLikeFallback && !ftsQuery.isEmpty {
+            var sql = """
+            SELECT s.global_id, s.raw_session_id, s.node_id, s.node_name, s.platform, s.tool, s.via_orchestrator,
+                   s.project_path, s.project_name, s.git_branch, s.title, s.models_json, s.touched_files_json,
+                   s.started_at_ms, s.updated_at_ms, s.turn_count
+            FROM sessions_fts f
+            JOIN sessions s ON s.global_id = f.global_id
+            WHERE sessions_fts MATCH ?
+            """
+            var bindStrings: [String] = [ftsQuery]
             var bindInts: [Int64] = []
-            var useFTS = false
+            appendCommonFilters(filter, to: &sql, strings: &bindStrings, ints: &bindInts)
+            sql += " ORDER BY bm25(sessions_fts), s.updated_at_ms DESC LIMIT ?;"
+            bindInts.append(Int64(limit))
 
-            if !ftsQuery.isEmpty {
-                useFTS = true
-                sql = """
-                SELECT s.global_id, s.raw_session_id, s.node_id, s.node_name, s.platform, s.tool, s.via_orchestrator,
-                       s.project_path, s.project_name, s.git_branch, s.title, s.models_json, s.touched_files_json,
-                       s.started_at_ms, s.updated_at_ms, s.turn_count
-                FROM sessions_fts f
-                JOIN sessions s ON s.global_id = f.global_id
-                WHERE sessions_fts MATCH ?
-                """
-                bindStrings.append(ftsQuery)
-            } else {
-                sql = """
-                SELECT s.global_id, s.raw_session_id, s.node_id, s.node_name, s.platform, s.tool, s.via_orchestrator,
-                       s.project_path, s.project_name, s.git_branch, s.title, s.models_json, s.touched_files_json,
-                       s.started_at_ms, s.updated_at_ms, s.turn_count
-                FROM sessions s
-                WHERE 1=1
-                """
-            }
-
-            if let nodeID = filter.nodeID, !nodeID.isEmpty, nodeID != "all" {
-                sql += " AND s.node_id = ?"
-                bindStrings.append(nodeID)
-            }
-            let normalizedTools = filter.tools.map { $0.lowercased() }.filter { !$0.isEmpty && $0 != "all" }
-            if !normalizedTools.isEmpty {
-                let placeholders = Array(repeating: "?", count: normalizedTools.count).joined(separator: ", ")
-                sql += " AND s.tool IN (\(placeholders))"
-                bindStrings.append(contentsOf: normalizedTools)
-            }
-            if let project = filter.project, !project.isEmpty, project != "all" {
-                sql += " AND (s.project_name = ? OR s.project_path LIKE ?)"
-                bindStrings.append(project)
-                bindStrings.append("%\(project)%")
-            }
-            if filter.days > 0 {
-                let cutoffMs = Int64(Date().timeIntervalSince1970 * 1000) - Int64(filter.days) * 86_400_000
-                sql += " AND s.updated_at_ms >= ?"
-                bindInts.append(cutoffMs)
-            }
-
-            if useFTS {
-                sql += " ORDER BY bm25(sessions_fts), s.updated_at_ms DESC LIMIT ?;"
-            } else {
-                sql += " ORDER BY s.updated_at_ms DESC LIMIT ?;"
-            }
-            bindInts.append(Int64(clampedLimit))
-
-            var results: [CanonicalSession] = []
             try? withStatement(sql) { stmt in
                 var paramIndex: Int32 = 1
-                for s in bindStrings {
-                    bindText(stmt, paramIndex, s)
-                    paramIndex += 1
-                }
-                for n in bindInts {
-                    sqlite3_bind_int64(stmt, paramIndex, n)
-                    paramIndex += 1
-                }
+                for s in bindStrings { bindText(stmt, paramIndex, s); paramIndex += 1 }
+                for n in bindInts { sqlite3_bind_int64(stmt, paramIndex, n); paramIndex += 1 }
                 while sqlite3_step(stmt) == SQLITE_ROW {
                     results.append(decodeSessionRow(stmt))
                 }
             }
+        } else if trimmedQuery.isEmpty {
+            var sql = """
+            SELECT s.global_id, s.raw_session_id, s.node_id, s.node_name, s.platform, s.tool, s.via_orchestrator,
+                   s.project_path, s.project_name, s.git_branch, s.title, s.models_json, s.touched_files_json,
+                   s.started_at_ms, s.updated_at_ms, s.turn_count
+            FROM sessions s
+            WHERE 1=1
+            """
+            var bindStrings: [String] = []
+            var bindInts: [Int64] = []
+            appendCommonFilters(filter, to: &sql, strings: &bindStrings, ints: &bindInts)
+            sql += " ORDER BY s.updated_at_ms DESC LIMIT ?;"
+            bindInts.append(Int64(limit))
 
-            // Fallback LIKE search if FTS query didn't match (e.g., punctuation-only tokens)
-            if results.isEmpty && !trimmedQuery.isEmpty {
-                results = fallbackLikeQueryLocked(filter: filter, query: trimmedQuery, limit: clampedLimit)
-            }
-
-            if filter.includeTurns {
-                for i in results.indices {
-                    results[i].turns = fetchTurnsLocked(globalID: results[i].globalID)
+            try? withStatement(sql) { stmt in
+                var paramIndex: Int32 = 1
+                for s in bindStrings { bindText(stmt, paramIndex, s); paramIndex += 1 }
+                for n in bindInts { sqlite3_bind_int64(stmt, paramIndex, n); paramIndex += 1 }
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    results.append(decodeSessionRow(stmt))
                 }
             }
-            return results
         }
+
+        if results.isEmpty && !trimmedQuery.isEmpty {
+            results = fallbackLikeQueryLocked(filter: filter, query: trimmedQuery, limit: limit)
+        }
+
+        if includeTurns {
+            for i in results.indices {
+                results[i].turns = fetchTurnsLocked(globalID: results[i].globalID)
+            }
+        }
+        return results
     }
 
-    private func fallbackLikeQueryLocked(filter: AISessionQueryFilter, query: String, limit: Int) -> [CanonicalSession] {
-        var sql = """
-        SELECT DISTINCT s.global_id, s.raw_session_id, s.node_id, s.node_name, s.platform, s.tool, s.via_orchestrator,
-               s.project_path, s.project_name, s.git_branch, s.title, s.models_json, s.touched_files_json,
-               s.started_at_ms, s.updated_at_ms, s.turn_count
-        FROM sessions s
-        LEFT JOIN session_turns t ON t.global_id = s.global_id
-        WHERE (s.title LIKE ? OR s.project_name LIKE ? OR t.user_text LIKE ? OR t.assistant_text LIKE ?)
-        """
-        let like = "%\(query)%"
-        var strings = [like, like, like, like]
-        var ints: [Int64] = []
+    private func countSessionsLocked(_ filter: AISessionQueryFilter) -> Int {
+        let trimmedQuery = filter.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ftsQuery = Self.buildFTSMatchQuery(trimmedQuery)
+        let forceLikeFallback = !trimmedQuery.isEmpty && Self.containsSingleCharCJKToken(trimmedQuery)
 
+        if !forceLikeFallback && !ftsQuery.isEmpty {
+            var sql = "SELECT COUNT(*) FROM sessions_fts f JOIN sessions s ON s.global_id = f.global_id WHERE sessions_fts MATCH ?"
+            var strings: [String] = [ftsQuery]
+            var ints: [Int64] = []
+            appendCommonFilters(filter, to: &sql, strings: &strings, ints: &ints)
+            var count = 0
+            try? withStatement(sql) { stmt in
+                var idx: Int32 = 1
+                for s in strings { bindText(stmt, idx, s); idx += 1 }
+                for n in ints { sqlite3_bind_int64(stmt, idx, n); idx += 1 }
+                if sqlite3_step(stmt) == SQLITE_ROW { count = Int(sqlite3_column_int64(stmt, 0)) }
+            }
+            if count > 0 { return count }
+            return countFallbackLikeLocked(filter: filter, query: trimmedQuery)
+        }
+        if trimmedQuery.isEmpty {
+            var sql = "SELECT COUNT(*) FROM sessions s WHERE 1=1"
+            var strings: [String] = []
+            var ints: [Int64] = []
+            appendCommonFilters(filter, to: &sql, strings: &strings, ints: &ints)
+            var count = 0
+            try? withStatement(sql) { stmt in
+                var idx: Int32 = 1
+                for s in strings { bindText(stmt, idx, s); idx += 1 }
+                for n in ints { sqlite3_bind_int64(stmt, idx, n); idx += 1 }
+                if sqlite3_step(stmt) == SQLITE_ROW { count = Int(sqlite3_column_int64(stmt, 0)) }
+            }
+            return count
+        }
+        return countFallbackLikeLocked(filter: filter, query: trimmedQuery)
+    }
+
+    private func appendCommonFilters(_ filter: AISessionQueryFilter, to sql: inout String, strings: inout [String], ints: inout [Int64]) {
         if let nodeID = filter.nodeID, !nodeID.isEmpty, nodeID != "all" {
             sql += " AND s.node_id = ?"
             strings.append(nodeID)
         }
-        let normalizedTools = filter.tools.map { $0.lowercased() }.filter { !$0.isEmpty && $0 != "all" }
+        let normalizedTools = filter.tools.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty && $0 != "all" }
         if !normalizedTools.isEmpty {
             let placeholders = Array(repeating: "?", count: normalizedTools.count).joined(separator: ", ")
             sql += " AND s.tool IN (\(placeholders))"
             strings.append(contentsOf: normalizedTools)
         }
         if let project = filter.project, !project.isEmpty, project != "all" {
-            sql += " AND (s.project_name = ? OR s.project_path LIKE ?)"
+            sql += " AND (s.project_name = ? OR s.project_path LIKE ? ESCAPE '\\')"
             strings.append(project)
-            strings.append("%\(project)%")
+            strings.append("%\(Self.escapeLikePattern(project))%")
         }
         if filter.days > 0 {
             let cutoffMs = Int64(Date().timeIntervalSince1970 * 1000) - Int64(filter.days) * 86_400_000
             sql += " AND s.updated_at_ms >= ?"
             ints.append(cutoffMs)
         }
+    }
+
+    private func buildLikeWhereClause(query: String, sql: inout String, strings: inout [String]) {
+        let tokens = query
+            .split(whereSeparator: { $0.isWhitespace })
+            .map(String.init)
+            .filter { !$0.isEmpty }
+        let effectiveTokens = tokens.isEmpty ? [query] : Array(tokens.prefix(6))
+        for token in effectiveTokens {
+            let like = "%\(Self.escapeLikePattern(token))%"
+            sql += """
+             AND (s.title LIKE ? ESCAPE '\\' OR s.project_name LIKE ? ESCAPE '\\' OR s.project_path LIKE ? ESCAPE '\\' OR s.tool LIKE ? ESCAPE '\\' OR s.touched_files_json LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM session_turns t WHERE t.global_id = s.global_id AND (t.user_text LIKE ? ESCAPE '\\' OR t.assistant_text LIKE ? ESCAPE '\\' OR t.tool_summary_json LIKE ? ESCAPE '\\')))
+            """
+            strings.append(contentsOf: Array(repeating: like, count: 8))
+        }
+    }
+
+    private func fallbackLikeQueryLocked(filter: AISessionQueryFilter, query: String, limit: Int) -> [CanonicalSession] {
+        var sql = """
+        SELECT s.global_id, s.raw_session_id, s.node_id, s.node_name, s.platform, s.tool, s.via_orchestrator,
+               s.project_path, s.project_name, s.git_branch, s.title, s.models_json, s.touched_files_json,
+               s.started_at_ms, s.updated_at_ms, s.turn_count
+        FROM sessions s
+        WHERE 1=1
+        """
+        var strings: [String] = []
+        var ints: [Int64] = []
+        buildLikeWhereClause(query: query, sql: &sql, strings: &strings)
+        appendCommonFilters(filter, to: &sql, strings: &strings, ints: &ints)
         sql += " ORDER BY s.updated_at_ms DESC LIMIT ?;"
         ints.append(Int64(limit))
 
@@ -598,16 +813,41 @@ final class AISessionStore: @unchecked Sendable {
         return rows
     }
 
+    private func countFallbackLikeLocked(filter: AISessionQueryFilter, query: String) -> Int {
+        var sql = "SELECT COUNT(*) FROM sessions s WHERE 1=1"
+        var strings: [String] = []
+        var ints: [Int64] = []
+        buildLikeWhereClause(query: query, sql: &sql, strings: &strings)
+        appendCommonFilters(filter, to: &sql, strings: &strings, ints: &ints)
+        var count = 0
+        try? withStatement(sql) { stmt in
+            var idx: Int32 = 1
+            for s in strings { bindText(stmt, idx, s); idx += 1 }
+            for n in ints { sqlite3_bind_int64(stmt, idx, n); idx += 1 }
+            if sqlite3_step(stmt) == SQLITE_ROW { count = Int(sqlite3_column_int64(stmt, 0)) }
+        }
+        return count
+    }
+
+    static func escapeLikePattern(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "%", with: "\\%")
+            .replacingOccurrences(of: "_", with: "\\_")
+    }
+
     // MARK: - 3-Layer Progressive Disclosure Builders
 
     func buildDigest(filter: AISessionQueryFilter, flushedNodes: Bool = false) -> AISessionDigestResponse {
         var f = filter
         f.includeTurns = false
-        let matched = querySessions(f)
-        let needle = filter.query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let clampedLimit = max(1, min(f.limit, 500))
+        let needle = filter.query.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let items: [AISessionDigestItem] = queue.sync {
-            matched.map { s in
+        return queue.sync {
+            let matched = querySessionsLocked(f, limit: clampedLimit, includeTurns: false)
+            let totalMatched = countSessionsLocked(f)
+            let items: [AISessionDigestItem] = matched.map { s in
                 let turns = fetchTurnsLocked(globalID: s.globalID)
                 let snippet = Self.extractSnippet(from: turns, query: needle, fallbackTitle: s.title)
                 return AISessionDigestItem(
@@ -625,15 +865,15 @@ final class AISessionStore: @unchecked Sendable {
                     snippet: snippet
                 )
             }
-        }
 
-        return AISessionDigestResponse(
-            ok: true,
-            query: filter.query,
-            totalMatched: items.count,
-            flushedNodes: flushedNodes,
-            items: items
-        )
+            return AISessionDigestResponse(
+                ok: true,
+                query: filter.query,
+                totalMatched: max(totalMatched, items.count),
+                flushedNodes: flushedNodes,
+                items: items
+            )
+        }
     }
 
     func buildOutline(globalID: String) -> AISessionOutlineResponse? {
@@ -687,11 +927,25 @@ final class AISessionStore: @unchecked Sendable {
             } else {
                 let remaining = max(0, safeMax - acc)
                 if remaining > 60 {
-                    let half = remaining / 2
+                    let toolsCost = turn.toolSummary.joined(separator: " ").count
+                    var trimmedTools: [String] = []
+                    let maxToolsBudget = min(toolsCost, max(0, remaining / 4))
+                    var usedTools = 0
+                    for tool in turn.toolSummary {
+                        if usedTools + tool.count + 1 <= maxToolsBudget {
+                            trimmedTools.append(tool)
+                            usedTools += tool.count + 1
+                        } else {
+                            break
+                        }
+                    }
+                    turn.toolSummary = trimmedTools
+                    let textRemaining = max(40, remaining - usedTools)
+                    let half = textRemaining / 2
                     if turn.userText.count > half {
                         turn.userText = String(turn.userText.prefix(half)) + "..."
                     }
-                    let assistantBudget = max(20, remaining - turn.userText.count)
+                    let assistantBudget = max(20, textRemaining - turn.userText.count)
                     if turn.assistantText.count > assistantBudget {
                         turn.assistantText = String(turn.assistantText.prefix(assistantBudget)) + "..."
                     }
@@ -840,7 +1094,7 @@ final class AISessionStore: @unchecked Sendable {
             if isCJKCharacter(ch) {
                 flushWord()
                 cjkBuffer.append(ch)
-            } else if ch.isLetter || ch.isNumber || ch == "_" || ch == "-" {
+            } else if ch.isLetter || ch.isNumber || ch == "_" {
                 flushCJK()
                 wordBuffer.append(ch)
             } else {
@@ -853,6 +1107,20 @@ final class AISessionStore: @unchecked Sendable {
         return tokens.joined(separator: " ")
     }
 
+    static func containsSingleCharCJKToken(_ rawQuery: String) -> Bool {
+        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        for part in trimmed.split(whereSeparator: { $0.isWhitespace }) {
+            let tokenized = tokenizeForFTS(String(part))
+            for sub in tokenized.split(separator: " ") {
+                if sub.count == 1, let ch = sub.first, isCJKCharacter(ch) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     static func buildFTSMatchQuery(_ rawQuery: String) -> String {
         let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
@@ -863,6 +1131,8 @@ final class AISessionStore: @unchecked Sendable {
             let tokenized = tokenizeForFTS(String(part))
             let subTokens = tokenized.split(separator: " ")
             for sub in subTokens {
+                let hasSearchableScalar = sub.contains { $0.isLetter || $0.isNumber || isCJKCharacter($0) }
+                guard hasSearchableScalar else { continue }
                 let escaped = sub.replacingOccurrences(of: "\"", with: "\"\"")
                 if sub.count == 2 && sub.allSatisfy(isCJKCharacter) {
                     clauses.append("\"\(escaped)\"")
@@ -895,20 +1165,27 @@ final class AISessionStore: @unchecked Sendable {
     }
 
     private static func extractSnippet(from turns: [CanonicalTurn], query: String, fallbackTitle: String) -> String {
-        if !query.isEmpty {
-            for turn in turns {
-                if let range = turn.userText.lowercased().range(of: query) {
-                    let start = turn.userText.index(range.lowerBound, offsetBy: -24, limitedBy: turn.userText.startIndex) ?? turn.userText.startIndex
-                    return AISessionSanitizer.previewText(String(turn.userText[start...]), maxChars: 140)
-                }
-                if let range = turn.assistantText.lowercased().range(of: query) {
-                    let start = turn.assistantText.index(range.lowerBound, offsetBy: -24, limitedBy: turn.assistantText.startIndex) ?? turn.assistantText.startIndex
-                    return AISessionSanitizer.previewText(String(turn.assistantText[start...]), maxChars: 140)
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            let needles = [trimmed] + trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init).filter { $0 != trimmed }
+            for needle in needles {
+                for turn in turns {
+                    if let range = turn.userText.range(of: needle, options: .caseInsensitive) {
+                        let start = turn.userText.index(range.lowerBound, offsetBy: -24, limitedBy: turn.userText.startIndex) ?? turn.userText.startIndex
+                        return AISessionSanitizer.previewText(String(turn.userText[start...]), maxChars: 140)
+                    }
+                    if let range = turn.assistantText.range(of: needle, options: .caseInsensitive) {
+                        let start = turn.assistantText.index(range.lowerBound, offsetBy: -24, limitedBy: turn.assistantText.startIndex) ?? turn.assistantText.startIndex
+                        return AISessionSanitizer.previewText(String(turn.assistantText[start...]), maxChars: 140)
+                    }
                 }
             }
         }
         if let first = turns.first, !first.userText.isEmpty {
             return AISessionSanitizer.previewText(first.userText, maxChars: 140)
+        }
+        if let first = turns.first, !first.assistantText.isEmpty {
+            return AISessionSanitizer.previewText(first.assistantText, maxChars: 140)
         }
         return AISessionSanitizer.previewText(fallbackTitle, maxChars: 140)
     }

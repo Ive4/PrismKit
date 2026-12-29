@@ -25,7 +25,7 @@ func DeduplicateOrchestrators(sessions []protocol.CanonicalSession) []protocol.C
 		switch sessions[i].Tool {
 		case protocol.ToolT3Code, protocol.ToolAlma:
 			orchestrators = append(orchestrators, i)
-		case protocol.ToolCodex, protocol.ToolClaude:
+		case protocol.ToolCodex, protocol.ToolClaude, protocol.ToolAntigravity:
 			workers = append(workers, i)
 		}
 	}
@@ -122,14 +122,17 @@ func normalizeProjectPath(p string) string {
 
 func firstPromptHash(s *protocol.CanonicalSession) string {
 	for _, t := range s.Turns {
-		txt := strings.TrimSpace(strings.ToLower(t.UserText))
-		if txt != "" {
-			if len(txt) > 512 {
-				txt = txt[:512]
-			}
-			sum := sha256.Sum256([]byte(txt))
-			return hex.EncodeToString(sum[:8])
+		fields := strings.Fields(strings.ToLower(t.UserText))
+		if len(fields) == 0 {
+			continue
 		}
+		txt := strings.Join(fields, " ")
+		runes := []rune(txt)
+		if len(runes) > 512 {
+			txt = string(runes[:512])
+		}
+		sum := sha256.Sum256([]byte(txt))
+		return hex.EncodeToString(sum[:8])
 	}
 	return ""
 }

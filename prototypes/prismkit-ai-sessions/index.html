@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>PrismKit · AI 会话工作台交互原型</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <div class="studio-shell">
+    <header class="studio-header" aria-label="原型控制栏">
+      <div class="studio-brand">
+        <span class="studio-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/>
+            <path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/>
+          </svg>
+        </span>
+        <div class="studio-brand-text">
+          <span class="studio-title">PrismKit · AI 会话工作台交互原型</span>
+          <span class="studio-sub">精简左栏 · 状态灯 Hover 卡片 · 统一设备管理 · Warm Graphite</span>
+        </div>
+      </div>
+
+      <div class="studio-controls">
+        <div class="studio-segmented" role="group" aria-label="快速切换视图">
+          <button type="button" class="seg-btn active" data-view-jump="sessions">会话工作台</button>
+          <button type="button" class="seg-btn" data-view-jump="devices">设备管理</button>
+        </div>
+
+        <div class="studio-segmented" role="group" aria-label="模拟网关状态">
+          <button type="button" class="seg-btn active" data-sim-state="ok">网关正常</button>
+          <button type="button" class="seg-btn" data-sim-state="partial">节点离线</button>
+          <button type="button" class="seg-btn" data-sim-state="stopped">网关未开启</button>
+        </div>
+
+        <div class="studio-segmented" role="group" aria-label="外观模式">
+          <button type="button" class="seg-btn active" data-theme-set="light">浅色</button>
+          <button type="button" class="seg-btn" data-theme-set="dark">深色</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="studio-stage">
+      <div class="mac-window" role="application" aria-label="PrismKit AI 会话窗口预览">
+        <!-- Left Sidebar (232px) -->
+        <aside class="sidebar">
+          <div class="traffic-lights" aria-hidden="true">
+            <span class="tl tl-close"></span>
+            <span class="tl tl-min"></span>
+            <span class="tl tl-max"></span>
+          </div>
+
+          <div class="brand-row">
+            <div class="brand-mark">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/>
+                <path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/>
+              </svg>
+            </div>
+            <div class="brand-text">
+              <div class="brand-title">AI 会话</div>
+              <div class="brand-sub" id="sidebarSubtitle">3 台设备在线 · 194 条会话</div>
+            </div>
+          </div>
+
+          <div class="sidebar-scroll">
+            <section class="sb-section">
+              <div class="sb-section-label">时间范围</div>
+              <div class="time-grid" id="timeGrid"></div>
+            </section>
+
+            <section class="sb-section">
+              <div class="sb-section-label">设备</div>
+              <div class="sb-list" id="deviceList"></div>
+            </section>
+
+            <section class="sb-section">
+              <div class="sb-section-label">AI 工具</div>
+              <div class="sb-list" id="toolList"></div>
+            </section>
+          </div>
+
+          <!-- Unified Bottom Toolbar: status dot (left) + 3 unique icons (right) -->
+          <div class="sidebar-footer">
+            <div class="status-anchor" id="statusAnchor">
+              <button type="button" class="status-dot-btn" id="statusDotBtn" aria-label="系统与网关状态" aria-expanded="false">
+                <span class="status-ring" id="statusRing"></span>
+                <span class="status-dot safe" id="statusDot"></span>
+              </button>
+
+              <!-- Hover / Click-to-Pin Popover -->
+              <div class="status-popover" id="statusPopover" role="dialog" aria-label="节点与网关状态详情">
+                <div class="pop-head">
+                  <span class="status-dot safe" id="popHeadDot"></span>
+                  <span class="pop-title" id="popHeadTitle">本地检索网关 · 运行中</span>
+                  <span class="pop-pin-hint" id="popPinHint">悬停预览</span>
+                </div>
+
+                <div class="pop-divider"></div>
+
+                <div class="pop-row">
+                  <span class="pop-label">网关地址</span>
+                  <div class="pop-val-group">
+                    <span class="mono pop-val" id="popGatewayAddr">127.0.0.1:11436</span>
+                    <button type="button" class="pop-copy-btn" id="popCopyAddrBtn" title="复制网关地址">
+                      <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                        <rect x="9" y="9" width="11" height="11" rx="2"/><path d="M6.5 15h-.7A1.8 1.8 0 014 13.2V5.8A1.8 1.8 0 015.8 4h7.4A1.8 1.8 0 0115 5.8v.7"/>
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="pop-row">
+                  <span class="pop-label">设备在线</span>
+                  <span class="pop-val mono" id="popDevicesOnline">2 / 2 远端在线</span>
+                </div>
+
+                <div class="pop-row">
+                  <span class="pop-label">上次同步</span>
+                  <span class="pop-val" id="popLastSync">2 分钟前</span>
+                </div>
+
+                <div class="pop-row">
+                  <span class="pop-label">会话索引</span>
+                  <span class="pop-val mono" id="popIndexCounts">本机 139 · 远端 55</span>
+                </div>
+
+                <div class="pop-divider"></div>
+
+                <div class="pop-row">
+                  <div class="pop-discovery-info">
+                    <span class="pop-label">服务发现</span>
+                    <span class="pop-discovery-state" id="popDiscoveryState">已关闭 · 仅管理已注册</span>
+                  </div>
+                  <button type="button" class="pop-link-btn" id="popOpenDevicesBtn">设备管理 ›</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="footer-actions">
+              <button type="button" class="tb-icon-btn" id="btnDeviceManager" title="设备管理（已注册与服务发现）" aria-label="设备管理">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="5" width="12" height="9" rx="1.6"/>
+                  <path d="M1.5 17h15"/>
+                  <path d="M18.5 7.5a5 5 0 010 7"/>
+                  <path d="M21 5.5a8 8 0 010 11"/>
+                </svg>
+                <span class="tb-scan-badge" id="scanCornerDot" aria-hidden="true"></span>
+              </button>
+
+              <button type="button" class="tb-icon-btn" id="btnSyncNow" title="立即同步全部设备" aria-label="立即同步">
+                <svg id="syncIconSvg" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M20 7.5A8 8 0 105.2 16.5"/>
+                  <path d="M20 3.5v4h-4"/>
+                </svg>
+              </button>
+
+              <button type="button" class="tb-icon-btn" id="btnOpenSettings" title="打开 PrismKit 设置" aria-label="打开设置">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M4 7h4m5 0h7"/><circle cx="10.5" cy="7" r="2.1"/>
+                  <path d="M4 12h8.5m5 0H20"/><circle cx="15" cy="12" r="2.1"/>
+                  <path d="M4 17h3m5 0h8"/><circle cx="9.5" cy="17" r="2.1"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+        </aside>
+
+        <!-- Main Area: switches between Sessions Workbench and Device Manager -->
+        <main class="main-area" id="mainArea"></main>
+
+        <div class="toast-layer" id="toastLayer" aria-live="polite"></div>
+      </div>
+    </main>
+  </div>
+</body>
+</html>

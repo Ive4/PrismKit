@@ -113,8 +113,29 @@ func runServer(addr string, allowLAN bool, dataDir, homeDir string) error {
 	if err != nil {
 		return err
 	}
-
+	actualPort := ln.Addr().(*net.TCPAddr).Port
+	pub, _ := id.PublicKey()
+	fp := protocol.Fingerprint(pub)
 	tsIP := protocol.DetectTailscaleIPv4()
+
+	responder := protocol.NewDiscoveryResponder()
+	if derr := responder.Start(protocol.DiscoveryUDPPort, func() protocol.DiscoveryBeaconPacket {
+		stats := srvHandler.Stats()
+		return protocol.DiscoveryBeaconPacket{
+			NodeID:      id.NodeID,
+			NodeName:    id.NodeName,
+			Platform:    id.Platform,
+			Port:        actualPort,
+			Fingerprint: fp,
+			TailscaleIP: protocol.DetectTailscaleIPv4(),
+			AllowLAN:    srvHandler.AllowLAN(),
+			PairingOpen: stats.PairingOpen,
+		}
+	}); derr != nil {
+		fmt.Fprintf(os.Stderr, "warning: udp discovery beacon unavailable: %v\n", derr)
+	}
+	defer responder.Stop()
+
 	fmt.Printf("prism-node listening on %s\n", ln.Addr().String())
 	fmt.Printf("node_id=%s node_name=%s platform=%s allow_lan=%v\n", id.NodeID, id.NodeName, id.Platform, allowLAN)
 	if tsIP != "" {
