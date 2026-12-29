@@ -931,6 +931,30 @@ func (u *uiWidgets) layoutSettings(gtx layout.Context, th *material.Theme, p Pal
 			app.ShowToast("端口范围需在 1024–65535 之间")
 		}
 	}
+	if u.refreshIfacesBtn.Clicked(gtx) {
+		app.RefreshNetworkInterfaces()
+		app.ShowToast("已刷新本机网卡列表")
+	}
+	ifaces := app.NetworkInterfaces()
+	if u.getBtn(u.ifaceBtns, "auto").Clicked(gtx) && cfg.BindInterface != "" {
+		if err := app.UpdateConfig(func(c *config.NodeConfig) { c.BindInterface = "" }); err != nil {
+			app.ShowToast("切换网卡失败: " + err.Error())
+		} else {
+			app.ShowToast("已切换为自动监听全部网卡 (0.0.0.0)")
+		}
+	}
+	for _, info := range ifaces {
+		info := info
+		if u.getBtn(u.ifaceBtns, "iface:"+info.Name).Clicked(gtx) && !strings.EqualFold(cfg.BindInterface, info.Name) {
+			if err := app.UpdateConfig(func(c *config.NodeConfig) { c.BindInterface = info.Name }); err != nil {
+				app.ShowToast("绑定网卡失败: " + err.Error())
+			} else if info.IPv4 != "" && !info.IsLinkLocal {
+				app.ShowToast(fmt.Sprintf("已绑定网卡 %s (%s)", info.Name, info.IPv4))
+			} else {
+				app.ShowToast("已绑定网卡 " + info.Name)
+			}
+		}
+	}
 	if u.saveHostBtn.Clicked(gtx) || hostSubmit {
 		val := strings.TrimSpace(u.hostOverrideEd.Text())
 		_ = app.UpdateConfig(func(c *config.NodeConfig) { c.HostOverride = val })
@@ -1191,6 +1215,10 @@ func (u *uiWidgets) layoutSettings(gtx layout.Context, th *material.Theme, p Pal
 						}),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawInsetDivider(gtx, p, 16) }),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return u.bindInterfaceSection(gtx, th, p, cfg, ifaces)
+						}),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawInsetDivider(gtx, p, 16) }),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							return u.settingsRow(gtx, th, p, "允许局域网 (RFC1918) 访问", "关闭时仅放行本机回环与 Tailscale 网段", func(gtx layout.Context) layout.Dimensions {
 								return drawSwitch(gtx, p, &u.allowLANBtn, cfg.AllowLAN)
 							})
@@ -1324,6 +1352,186 @@ func (u *uiWidgets) layoutSettings(gtx layout.Context, th *material.Theme, p Pal
 		}()}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 			return drawCenteredMaxWidth(gtx, 740, sections[i])
 		})
+	})
+}
+
+func drawRadioIndicator(gtx layout.Context, p Palette, selected bool) layout.Dimensions {
+	d := gtx.Dp(16)
+	sz := image.Pt(d, d)
+	if selected {
+		dotD := unit.Dp(6)
+		return layout.Stack{Alignment: layout.Center}.Layout(gtx,
+			layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+				fillRoundedRect(gtx, sz, 8, p.ActionPrimary)
+				return layout.Dimensions{Size: sz}
+			}),
+			layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+				return drawDot(gtx, dotD, p.OnActionPrimary)
+			}),
+		)
+	}
+	fillRoundedRect(gtx, sz, 8, p.SurfaceCard)
+	strokeRoundedRect(gtx, sz, 8, p.BorderStrong, 1.0)
+	return layout.Dimensions{Size: sz}
+}
+
+func (u *uiWidgets) bindInterfaceOptionRow(gtx layout.Context, th *material.Theme, p Palette, btn *widget.Clickable, selected bool, title, badgeText string, badgeBg, badgeFg color.NRGBA, badgeMono bool, rightText string, rightMono bool) layout.Dimensions {
+	minH := gtx.Dp(40)
+	gtx.Constraints.Min.Y = 0
+	return btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		if btn.Hovered() {
+			pointer.CursorPointer.Add(gtx.Ops)
+		}
+		bg := p.SurfaceBase
+		border := p.BorderSubtle
+		titleWt := font.Medium
+		rightCol := p.TextTertiary
+		if selected {
+			bg = p.FillSecondary
+			border = p.BorderStrong
+			titleWt = font.SemiBold
+			rightCol = p.TextPrimary
+		} else if btn.Hovered() {
+			bg = p.SurfaceCardHover
+		}
+		return drawSurfaceBoxStroke(gtx, bg, border, 0.5, 10, func(gtx layout.Context) layout.Dimensions {
+			gtx.Constraints.Min.Y = minH
+			return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				gtx.Constraints.Min = image.Point{}
+				return layout.Inset{Left: 12, Right: 12, Top: 8, Bottom: 8}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Right: 10}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return drawRadioIndicator(gtx, p, selected)
+							})
+						}),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return drawSingleLineLabel(gtx, th, title, 12.5, titleWt, p.TextPrimary)
+						}),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							if badgeText == "" {
+								return layout.Dimensions{}
+							}
+							return layout.Inset{Left: 8}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return drawBadgePillMono(gtx, th, p, badgeText, badgeBg, badgeFg, badgeMono)
+							})
+						}),
+						layout.Flexed(1, drawFlexSpacer),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							if rightText == "" {
+								return layout.Dimensions{}
+							}
+							return layout.Inset{Left: 10}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								if rightMono {
+									return drawSingleLineMono(gtx, th, rightText, 11, font.Normal, rightCol)
+								}
+								return drawSingleLineLabel(gtx, th, rightText, 11, font.Normal, p.TextTertiary)
+							})
+						}),
+					)
+				})
+			})
+		})
+	})
+}
+
+func (u *uiWidgets) bindInterfaceSection(gtx layout.Context, th *material.Theme, p Palette, cfg config.NodeConfig, ifaces []protocol.NetworkInterfaceInfo) layout.Dimensions {
+	foundConfigured := cfg.BindInterface == ""
+	var selectedInfo *protocol.NetworkInterfaceInfo
+	for i := range ifaces {
+		if strings.EqualFold(ifaces[i].Name, cfg.BindInterface) {
+			foundConfigured = true
+			selectedInfo = &ifaces[i]
+			break
+		}
+	}
+	showLANHint := cfg.BindInterface != "" && !cfg.AllowLAN && selectedInfo != nil && !selectedInfo.IsLinkLocal && protocol.IsLANIPv4(selectedInfo.IPv4)
+
+	return layout.Inset{Left: 16, Right: 16, Top: 12, Bottom: 12}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		var rows []layout.FlexChild
+		// Header row
+		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Bottom: 10}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return drawLabel(gtx, th, "绑定网卡", 13, font.Medium, p.TextPrimary)
+							}),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return layout.Inset{Top: 2}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									return drawBodyLabel(gtx, th, "指定监听与配对使用的网卡（支持在多张 Tailscale / 局域网网卡间手动选择）", 11.5, font.Normal, p.TextSecondary, 1.35, 0)
+								})
+							}),
+						)
+					}),
+					layout.Rigid(layout.Spacer{Width: 12}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return drawIconPillButton(gtx, th, p, &u.refreshIfacesBtn, iconRefresh, "刷新网卡", roleQuiet, true)
+					}),
+				)
+			})
+		}))
+
+		// Option 0: Auto (all interfaces)
+		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Bottom: 6}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return u.bindInterfaceOptionRow(gtx, th, p, u.getBtn(u.ifaceBtns, "auto"), cfg.BindInterface == "", "自动（全部网卡）", "0.0.0.0", p.StatusNeutralFill, p.StatusNeutralText, true, "优先 Tailscale", false)
+			})
+		}))
+
+		// Detected network interfaces
+		for idx, info := range ifaces {
+			info := info
+			badgeText, badgeBg, badgeFg := "其他", p.StatusNeutralFill, p.StatusNeutralText
+			switch {
+			case info.IsTailscale && !info.IsLinkLocal:
+				badgeText, badgeBg, badgeFg = "Tailscale", p.StatusSafeFill, p.StatusSafeText
+			case info.IsTailscale && info.IsLinkLocal:
+				badgeText, badgeBg, badgeFg = "Tailscale · 未连接", p.StatusCheckFill, p.StatusCheckText
+			case info.Kind == "lan":
+				badgeText, badgeBg, badgeFg = "局域网", p.StatusInfoFill, p.StatusInfoText
+			case info.Kind == "vpn":
+				badgeText, badgeBg, badgeFg = "VPN", p.StatusNeutralFill, p.StatusNeutralText
+			}
+			bottomGap := unit.Dp(6)
+			if idx == len(ifaces)-1 && foundConfigured && !showLANHint {
+				bottomGap = 0
+			}
+			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Bottom: bottomGap}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return u.bindInterfaceOptionRow(gtx, th, p, u.getBtn(u.ifaceBtns, "iface:"+info.Name), strings.EqualFold(cfg.BindInterface, info.Name), info.Name, badgeText, badgeBg, badgeFg, false, info.IPv4, true)
+				})
+			}))
+		}
+
+		// Configured interface not present in live list -> show offline row
+		if !foundConfigured {
+			bottomGap := unit.Dp(0)
+			if showLANHint {
+				bottomGap = 8
+			}
+			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Bottom: bottomGap}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return u.bindInterfaceOptionRow(gtx, th, p, u.getBtn(u.ifaceBtns, "iface:"+cfg.BindInterface), true, cfg.BindInterface, "当前离线", p.StatusCheckFill, p.StatusCheckText, false, "未检测到", false)
+				})
+			}))
+		}
+
+		// Smart UX Hint for LAN binding without AllowLAN
+		if showLANHint {
+			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Top: 2}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return drawSurfaceBoxStroke(gtx, p.StatusCheckFill, withAlpha(p.StatusCheckText, 0x38), 0.5, 8, func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Left: 10, Right: 10, Top: 7, Bottom: 7}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return drawBodyLabel(gtx, th, "当前绑定了局域网网卡，如需同网段 Mac 连接请开启下方「允许局域网 (RFC1918) 访问」。", 11, font.Medium, p.StatusCheckText, 1.35, 0)
+						})
+					})
+				})
+			}))
+		}
+
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
 	})
 }
 

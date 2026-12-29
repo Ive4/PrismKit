@@ -12,12 +12,14 @@ import (
 
 // StatusSnapshotData is a JSON-serializable view of runtime node status.
 type StatusSnapshotData struct {
-	Running     bool                 `json:"running"`
-	Port        int                  `json:"port"`
-	ErrMsg      string               `json:"err_msg"`
-	TailscaleIP string               `json:"tailscale_ip"`
-	AutoStart   bool                 `json:"auto_start"`
-	Stats       protocol.ServerStats `json:"stats"`
+	Running       bool                 `json:"running"`
+	Port          int                  `json:"port"`
+	ErrMsg        string               `json:"err_msg"`
+	TailscaleIP   string               `json:"tailscale_ip"`
+	BoundIP       string               `json:"bound_ip"`
+	BindInterface string               `json:"bind_interface"`
+	AutoStart     bool                 `json:"auto_start"`
+	Stats         protocol.ServerStats `json:"stats"`
 }
 
 // UIController abstracts local (*NodeApp) and IPC-backed (*RemoteNodeClient) node control.
@@ -25,6 +27,9 @@ type UIController interface {
 	Config() config.NodeConfig
 	Identity() protocol.NodeIdentity
 	StatusSnapshot() (running bool, port int, errMsg string, tsIP string, autoStart bool, stats protocol.ServerStats)
+	BoundStatus() (boundIP string, bindInterface string)
+	NetworkInterfaces() []protocol.NetworkInterfaceInfo
+	RefreshNetworkInterfaces() []protocol.NetworkInterfaceInfo
 	StartServer() error
 	StopServer()
 	UpdateConfig(fn func(*config.NodeConfig)) error

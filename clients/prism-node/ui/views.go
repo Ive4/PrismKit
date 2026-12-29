@@ -87,6 +87,8 @@ type uiWidgets struct {
 	saveNameBtn         widget.Clickable
 	portEd              widget.Editor
 	savePortBtn         widget.Clickable
+	refreshIfacesBtn    widget.Clickable
+	ifaceBtns           map[string]*widget.Clickable
 	hostOverrideEd      widget.Editor
 	saveHostBtn         widget.Clickable
 	autoStartBtn        widget.Clickable
@@ -121,6 +123,7 @@ func newUIWidgets() *uiWidgets {
 		toolExpanded:    make(map[string]bool),
 		revokeBtns:      make(map[string]*widget.Clickable),
 		copyFPBtns:      make(map[string]*widget.Clickable),
+		ifaceBtns:       make(map[string]*widget.Clickable),
 		toolCheckBtns:   make(map[string]*widget.Clickable),
 		rmCustomBtns:    make(map[string]*widget.Clickable),
 		rmExclBtns:      make(map[string]*widget.Clickable),
@@ -229,6 +232,7 @@ func (u *uiWidgets) layoutSidebar(gtx layout.Context, th *material.Theme, p Pale
 	id := app.Identity()
 	cfg := app.Config()
 	running, port, _, tsIP, _, _ := app.StatusSnapshot()
+	boundIP, bindIface := app.BoundStatus()
 	sessCount := app.SessionCount()
 	masterCount := app.MasterCount()
 
@@ -371,8 +375,12 @@ func (u *uiWidgets) layoutSidebar(gtx layout.Context, th *material.Theme, p Pale
 							statusText = "运行中"
 							toggleLabel = "停止"
 						}
-						sub := "回环 / 等待 Tailscale"
-						if tsIP != "" {
+						sub := "全部网卡 · 0.0.0.0"
+						if bindIface != "" && boundIP != "" && boundIP != "0.0.0.0" {
+							sub = bindIface + " · " + boundIP
+						} else if bindIface != "" {
+							sub = bindIface + " · 未连接"
+						} else if tsIP != "" {
 							sub = "TS " + tsIP
 						}
 						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
@@ -430,6 +438,7 @@ func (u *uiWidgets) layoutSidebar(gtx layout.Context, th *material.Theme, p Pale
 func (u *uiWidgets) layoutOverview(gtx layout.Context, th *material.Theme, p Palette, app UIController) layout.Dimensions {
 	cfg := app.Config()
 	running, port, errMsg, _, _, stats := app.StatusSnapshot()
+	boundIP, bindIface := app.BoundStatus()
 	code, uri, rem, qrImg := app.PairingSnapshot()
 	toolStats := app.ToolStats()
 	total := app.SessionCount()
@@ -493,13 +502,17 @@ func (u *uiWidgets) layoutOverview(gtx layout.Context, th *material.Theme, p Pal
 				)
 			})
 		},
-		// Error banner if port bind failed
+		// Error banner if port/interface bind failed
 		func(gtx layout.Context) layout.Dimensions {
 			if errMsg == "" {
 				return layout.Dimensions{}
 			}
-			return layout.Inset{Bottom: 12}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return drawBadgePill(gtx, th, p, "服务异常: "+errMsg, p.StatusDangerFill, p.StatusDangerText)
+			return layout.Inset{Bottom: 14}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return drawSurfaceBoxStroke(gtx, p.StatusDangerFill, withAlpha(p.StatusDangerText, 0x38), 0.5, 10, func(gtx layout.Context) layout.Dimensions {
+					return layout.Inset{Left: 12, Right: 12, Top: 9, Bottom: 9}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return drawBodyLabel(gtx, th, "服务异常: "+errMsg, 12, font.Medium, p.StatusDangerText, 1.38, 0)
+					})
+				})
 			})
 		},
 		// 3-Column Telemetry Strip
@@ -536,7 +549,19 @@ func (u *uiWidgets) layoutOverview(gtx layout.Context, th *material.Theme, p Pal
 										})
 									}),
 									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										return drawSingleLineMono(gtx, th, fmt.Sprintf("0.0.0.0:%d · %d req", port, stats.RequestsServed), 10.5, font.Normal, p.TextSecondary)
+										displayIP := boundIP
+										if displayIP == "" {
+											displayIP = "0.0.0.0"
+										}
+										endpointSub := fmt.Sprintf("%s:%d · %d req", displayIP, port, stats.RequestsServed)
+										if bindIface != "" {
+											if boundIP != "" && boundIP != "0.0.0.0" {
+												endpointSub = fmt.Sprintf("%s · %s:%d · %d req", bindIface, boundIP, port, stats.RequestsServed)
+											} else {
+												endpointSub = fmt.Sprintf("%s · 未绑定 · %d req", bindIface, stats.RequestsServed)
+											}
+										}
+										return drawSingleLineMono(gtx, th, endpointSub, 10.5, font.Normal, p.TextSecondary)
 									}),
 								)
 							})

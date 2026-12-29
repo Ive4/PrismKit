@@ -108,6 +108,8 @@ func startUIIPCServer(app *NodeApp, onQuit func()) (*uiIPCServer, error) {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ui/state", s.auth(s.handleState))
+	mux.HandleFunc("/ui/interfaces", s.auth(s.handleInterfaces))
+	mux.HandleFunc("/ui/interfaces/refresh", s.auth(s.handleInterfacesRefresh))
 	mux.HandleFunc("/ui/sessions", s.auth(s.handleSessions))
 	mux.HandleFunc("/ui/sessions/detail", s.auth(s.handleSessionDetail))
 	mux.HandleFunc("/ui/events", s.auth(s.handleEvents))
@@ -188,6 +190,7 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 
 func (s *uiIPCServer) buildStateDTO() ipcStateDTO {
 	running, port, errMsg, tsIP, autoStart, stats := s.app.StatusSnapshot()
+	boundIP, bindIface := s.app.BoundStatus()
 	code, uri, rem, _ := s.app.PairingSnapshot()
 	_, _, expiryMs := s.app.pairingExpiry()
 	ts := s.app.ToolStats()
@@ -209,12 +212,14 @@ func (s *uiIPCServer) buildStateDTO() ipcStateDTO {
 		Config:   s.app.Config(),
 		Identity: s.app.Identity(),
 		Status: StatusSnapshotData{
-			Running:     running,
-			Port:        port,
-			ErrMsg:      errMsg,
-			TailscaleIP: tsIP,
-			AutoStart:   autoStart,
-			Stats:       stats,
+			Running:       running,
+			Port:          port,
+			ErrMsg:        errMsg,
+			TailscaleIP:   tsIP,
+			BoundIP:       boundIP,
+			BindInterface: bindIface,
+			AutoStart:     autoStart,
+			Stats:         stats,
 		},
 		Pairing: ipcPairingDTO{
 			Code:         code,
@@ -239,6 +244,22 @@ func (s *uiIPCServer) handleState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.buildStateDTO())
+}
+
+func (s *uiIPCServer) handleInterfaces(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.app.NetworkInterfaces())
+}
+
+func (s *uiIPCServer) handleInterfacesRefresh(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.app.RefreshNetworkInterfaces())
 }
 
 func (s *uiIPCServer) handleSessions(w http.ResponseWriter, r *http.Request) {
@@ -492,6 +513,7 @@ type RemoteNodeClient struct {
 	cfg             config.NodeConfig
 	identity        protocol.NodeIdentity
 	status          StatusSnapshotData
+	ifaces          []protocol.NetworkInterfaceInfo
 	pairCode        string
 	pairURI         string
 	pairExpiryMs    int64
@@ -534,6 +556,7 @@ func NewRemoteNodeClient(addr, token string, onChange, onFocus, onQuit func()) (
 		cancel()
 		return nil, err
 	}
+	_ = c.refreshInterfaces()
 	_ = c.refreshSessions()
 	go c.runSSELoop()
 	return c, nil
@@ -643,6 +666,17 @@ func (c *RemoteNodeClient) refreshState() error {
 	return nil
 }
 
+func (c *RemoteNodeClient) refreshInterfaces() error {
+	var list []protocol.NetworkInterfaceInfo
+	if err := c.doJSON(http.MethodGet, "/ui/interfaces", nil, &list); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.ifaces = list
+	c.mu.Unlock()
+	return nil
+}
+
 func (c *RemoteNodeClient) refreshSessions() error {
 	var dto ipcSessionsDTO
 	if err := c.doJSON(http.MethodGet, "/ui/sessions", nil, &dto); err != nil {
@@ -734,6 +768,34 @@ func (c *RemoteNodeClient) StatusSnapshot() (bool, int, string, string, bool, pr
 	return c.status.Running, c.status.Port, c.status.ErrMsg, c.status.TailscaleIP, c.status.AutoStart, c.status.Stats
 }
 
+func (c *RemoteNodeClient) BoundStatus() (string, string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.status.BoundIP, c.status.BindInterface
+}
+
+func (c *RemoteNodeClient) NetworkInterfaces() []protocol.NetworkInterfaceInfo {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	cp := make([]protocol.NetworkInterfaceInfo, len(c.ifaces))
+	copy(cp, c.ifaces)
+	return cp
+}
+
+func (c *RemoteNodeClient) RefreshNetworkInterfaces() []protocol.NetworkInterfaceInfo {
+	var list []protocol.NetworkInterfaceInfo
+	if err := c.doJSON(http.MethodPost, "/ui/interfaces/refresh", nil, &list); err == nil {
+		c.mu.Lock()
+		c.ifaces = list
+		c.mu.Unlock()
+	}
+	_ = c.refreshState()
+	if c.onChange != nil {
+		c.onChange()
+	}
+	return c.NetworkInterfaces()
+}
+
 func (c *RemoteNodeClient) StartServer() error {
 	err := c.doJSON(http.MethodPost, "/ui/server/start", nil, nil)
 	_ = c.refreshState()
@@ -756,12 +818,18 @@ func (c *RemoteNodeClient) UpdateConfig(fn func(*config.NodeConfig)) error {
 	fn(&next)
 	var saved config.NodeConfig
 	if err := c.doJSON(http.MethodPost, "/ui/config", next, &saved); err != nil {
+		_ = c.refreshState()
+		_ = c.refreshInterfaces()
+		if c.onChange != nil {
+			c.onChange()
+		}
 		return err
 	}
 	c.mu.Lock()
 	c.cfg = saved
 	c.mu.Unlock()
 	_ = c.refreshState()
+	_ = c.refreshInterfaces()
 	if c.onChange != nil {
 		c.onChange()
 	}

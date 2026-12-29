@@ -3,6 +3,7 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -313,5 +314,116 @@ func TestUIIPCServerAndRemoteClient(t *testing.T) {
 	}
 	if !quitCalled.Load() {
 		t.Fatalf("expected daemon onQuit callback to run")
+	}
+}
+
+func TestUIIPCNetworkInterfacesAndBinding(t *testing.T) {
+	dataDir := t.TempDir()
+	homeDir := t.TempDir()
+
+	var ipc *uiIPCServer
+	app, err := NewNodeApp(dataDir, homeDir, func() {
+		if ipc != nil {
+			ipc.Broadcast("state")
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.UpdateConfig(func(c *config.NodeConfig) {
+		c.Port = 39423
+		c.AutoStartServer = true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.StartServer(); err != nil {
+		t.Fatal(err)
+	}
+	defer app.StopServer()
+
+	ipc, err = startUIIPCServer(app, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ipc.Close()
+
+	// Unauthenticated /ui/interfaces must return 401
+	unauth, err := http.Get("http://" + ipc.Addr() + "/ui/interfaces")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = unauth.Body.Close()
+	if unauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token on /ui/interfaces, got %d", unauth.StatusCode)
+	}
+
+	// Verify /ui/state exposes bound_ip and bind_interface inside status
+	stateReq, _ := http.NewRequest(http.MethodGet, "http://"+ipc.Addr()+"/ui/state", nil)
+	stateReq.Header.Set(headerUIToken, ipc.Token())
+	stateResp, err := http.DefaultClient.Do(stateReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rawState struct {
+		Status map[string]any `json:"status"`
+	}
+	if err := json.NewDecoder(stateResp.Body).Decode(&rawState); err != nil {
+		_ = stateResp.Body.Close()
+		t.Fatal(err)
+	}
+	_ = stateResp.Body.Close()
+	if rawState.Status["bound_ip"] != "0.0.0.0" {
+		t.Fatalf("expected status.bound_ip=0.0.0.0, got %#v", rawState.Status["bound_ip"])
+	}
+	if rawState.Status["bind_interface"] != "" {
+		t.Fatalf("expected status.bind_interface='', got %#v", rawState.Status["bind_interface"])
+	}
+
+	client, err := NewRemoteNodeClient(ipc.Addr(), ipc.Token(), nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	boundIP, bindIface := client.BoundStatus()
+	if boundIP != "0.0.0.0" || bindIface != "" {
+		t.Fatalf("unexpected initial remote BoundStatus: (%q, %q)", boundIP, bindIface)
+	}
+
+	// GET /ui/interfaces & POST /ui/interfaces/refresh via RemoteNodeClient
+	ifaces := client.NetworkInterfaces()
+	refreshed := client.RefreshNetworkInterfaces()
+	if ifaces == nil || refreshed == nil {
+		t.Fatalf("expected non-nil slices from NetworkInterfaces/RefreshNetworkInterfaces")
+	}
+
+	// Binding to nonexistent interface must return error and NOT fall back to 0.0.0.0
+	if err := client.UpdateConfig(func(c *config.NodeConfig) {
+		c.BindInterface = "nonexistent-ipc-iface-xyz"
+	}); err == nil {
+		t.Fatalf("expected error when binding nonexistent interface over IPC")
+	}
+	running, _, errMsg, _, _, _ := client.StatusSnapshot()
+	if running || errMsg == "" {
+		t.Fatalf("expected stopped server with error message, got running=%v errMsg=%q", running, errMsg)
+	}
+	boundIP, bindIface = client.BoundStatus()
+	if boundIP == "0.0.0.0" || bindIface != "nonexistent-ipc-iface-xyz" {
+		t.Fatalf("expected boundIP empty and bindIface preserved on error, got (%q, %q)", boundIP, bindIface)
+	}
+
+	// Switching back to auto recovers live when AutoStartServer is true
+	if err := client.UpdateConfig(func(c *config.NodeConfig) {
+		c.BindInterface = ""
+	}); err != nil {
+		t.Fatalf("expected clean recovery to auto mode, got %v", err)
+	}
+	running, _, errMsg, _, _, _ = client.StatusSnapshot()
+	if !running || errMsg != "" {
+		t.Fatalf("expected server running with cleared errMsg after recovery, got running=%v errMsg=%q", running, errMsg)
+	}
+	boundIP, bindIface = client.BoundStatus()
+	if boundIP != "0.0.0.0" || bindIface != "" {
+		t.Fatalf("expected auto bound status after recovery, got (%q, %q)", boundIP, bindIface)
 	}
 }
