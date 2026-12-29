@@ -26,11 +26,12 @@ import (
 )
 
 const (
-	dbFileName           = "hub.sqlite"
-	quickFlushBudget     = 1500 * time.Millisecond
-	maxSyncPagesPerNode  = 20
-	syncPageLimit        = 50
-	workerScanMinGap     = 2 * time.Second
+	dbFileName          = "hub.sqlite"
+	quickFlushBudget    = 1500 * time.Millisecond
+	maxSyncPagesPerNode = 20
+	syncPageLimit       = 50
+	workerScanMinGap    = 2 * time.Second
+	syncUpsertChunkSize = 50
 )
 
 // Options configures a unified Hub instance.
@@ -85,6 +86,7 @@ type StatusSnapshot struct {
 	PairedNodeCount   int                  `json:"paired_node_count"`
 	Syncing           bool                 `json:"syncing"`
 	LastSyncMs        int64                `json:"last_sync_ms,omitempty"`
+	LastScanErr       string               `json:"last_scan_err,omitempty"`
 	CLIInstalled      bool                 `json:"cli_installed"`
 	SkillInstalled    bool                 `json:"skill_installed"`
 }
@@ -130,6 +132,7 @@ type Hub struct {
 	syncing          bool
 	lastSyncMs       int64
 	lastLocalScanAt  time.Time
+	lastScanErr      string
 	started          bool
 
 	periodicCancel context.CancelFunc
@@ -839,6 +842,7 @@ func (h *Hub) StatusSnapshot() StatusSnapshot {
 	autoStart := h.autoStartOn
 	syncing := h.syncing
 	lastSyncMs := h.lastSyncMs
+	lastScanErr := h.lastScanErr
 	h.mu.RUnlock()
 
 	gwRunning := h.gatewayServer != nil && h.gatewayServer.IsRunning()
@@ -867,6 +871,7 @@ func (h *Hub) StatusSnapshot() StatusSnapshot {
 		PairedNodeCount:   len(cfg.PairedNodes),
 		Syncing:           syncing,
 		LastSyncMs:        lastSyncMs,
+		LastScanErr:       lastScanErr,
 		CLIInstalled:      h.IsCLIInstalled(),
 		SkillInstalled:    h.IsSkillInstalled(),
 	}
@@ -907,32 +912,51 @@ func (h *Hub) SyncLocal(ctx context.Context, forceFullRescan bool) (int, error) 
 	h.scanning = true
 	h.mu.Unlock()
 	h.notify()
+	var lastErr error
 	defer func() {
 		h.mu.Lock()
 		h.scanning = false
 		h.lastLocalScanAt = time.Now()
+		if lastErr != nil {
+			h.lastScanErr = lastErr.Error()
+		} else {
+			h.lastScanErr = ""
+		}
 		h.mu.Unlock()
 		h.notify()
 	}()
 
 	id := h.Identity()
 
-	if forceFullRescan {
-		h.scanner.ClearCache()
-		_ = h.store.ClearScanCursors()
+	existingList, err := h.store.AllSessions(id.NodeID)
+	if err != nil {
+		lastErr = err
+		return 0, err
+	}
+
+	// Single-pass parallel scan + chunked commits for full rescans and cold-start empty databases.
+	if forceFullRescan || len(existingList) == 0 {
+		if forceFullRescan {
+			h.scanner.ClearCache()
+			_ = h.store.ClearScanCursors()
+		}
 		sessions := h.scanner.Scan(&id)
-		changed, err := h.store.UpsertSessions(sessions, "")
+		changed, err := h.upsertSessionsChunked(ctx, sessions)
 		if err != nil {
-			return 0, err
-		}
-		keep := make(map[string]bool, len(sessions))
-		for _, s := range sessions {
-			keep[s.GlobalID] = true
-		}
-		if err := h.store.PruneSessions(keep, id.NodeID); err != nil {
+			lastErr = err
 			return changed, err
 		}
-		h.bumpSessionsVersion()
+		if forceFullRescan {
+			keep := make(map[string]bool, len(sessions))
+			for _, s := range sessions {
+				keep[s.GlobalID] = true
+			}
+			if err := h.store.PruneSessions(keep, id.NodeID); err != nil {
+				lastErr = err
+				return changed, err
+			}
+			h.bumpSessionsVersion()
+		}
 		return changed, nil
 	}
 
@@ -941,20 +965,23 @@ func (h *Hub) SyncLocal(ctx context.Context, forceFullRescan bool) (int, error) 
 		return 0, nil
 	}
 
-	existingList, err := h.store.AllSessions(id.NodeID)
-	if err != nil {
-		return 0, err
-	}
 	existingMap := make(map[string]protocol.CanonicalSession, len(existingList))
 	for _, s := range existingList {
 		existingMap[s.GlobalID] = s
 	}
 
-	var toUpsert []protocol.CanonicalSession
+	var needUpdate []protocol.CanonicalSession
+	var idsToLoad []string
+	seenIDs := make(map[string]bool, len(summaries))
 	for _, sum := range summaries {
 		if ctx != nil && ctx.Err() != nil {
-			return 0, ctx.Err()
+			lastErr = ctx.Err()
+			return 0, lastErr
 		}
+		if sum.GlobalID == "" || seenIDs[sum.GlobalID] {
+			continue
+		}
+		seenIDs[sum.GlobalID] = true
 		prev, exists := existingMap[sum.GlobalID]
 		needsUpdate := !exists ||
 			sum.UpdatedAtMs > prev.UpdatedAtMs ||
@@ -965,30 +992,62 @@ func (h *Hub) SyncLocal(ctx context.Context, forceFullRescan bool) (int, error) 
 		if !needsUpdate {
 			continue
 		}
-		if detail, ok := h.scanner.LoadSessionDetail(&id, sum.GlobalID); ok && detail != nil {
+		needUpdate = append(needUpdate, sum)
+		idsToLoad = append(idsToLoad, sum.GlobalID)
+	}
+
+	if len(needUpdate) == 0 {
+		return 0, nil
+	}
+
+	// Batch-load all changed/new sessions so shared SQLite DBs (e.g. T3 Code statev2.sqlite)
+	// are opened and parsed at most once per sync cycle.
+	details := h.scanner.LoadSessionDetails(&id, idsToLoad)
+	toUpsert := make([]protocol.CanonicalSession, 0, len(needUpdate))
+	for _, sum := range needUpdate {
+		if detail, ok := details[sum.GlobalID]; ok && detail != nil {
 			toUpsert = append(toUpsert, *detail)
 		} else {
 			toUpsert = append(toUpsert, sum)
 		}
 	}
 
-	if len(toUpsert) == 0 {
-		return 0, nil
-	}
-	changed, err := h.store.UpsertSessions(toUpsert, "")
+	changed, err := h.upsertSessionsChunked(ctx, toUpsert)
 	if err != nil {
-		return 0, err
-	}
-	if changed > 0 {
-		h.bumpSessionsVersion()
+		lastErr = err
+		return changed, err
 	}
 	return changed, nil
+}
+
+func (h *Hub) upsertSessionsChunked(ctx context.Context, sessions []protocol.CanonicalSession) (int, error) {
+	totalChanged := 0
+	for start := 0; start < len(sessions); start += syncUpsertChunkSize {
+		if ctx != nil && ctx.Err() != nil {
+			return totalChanged, ctx.Err()
+		}
+		end := start + syncUpsertChunkSize
+		if end > len(sessions) {
+			end = len(sessions)
+		}
+		changed, err := h.store.UpsertSessions(sessions[start:end], "")
+		if err != nil {
+			return totalChanged, err
+		}
+		if changed > 0 {
+			totalChanged += changed
+			h.bumpSessionsVersion()
+		}
+	}
+	return totalChanged, nil
 }
 
 // ScanAsync runs SyncLocal in a background goroutine and frees transient scan memory.
 func (h *Hub) ScanAsync(forceFullRescan bool) {
 	go func() {
-		_, _ = h.SyncLocal(context.Background(), forceFullRescan)
+		if _, err := h.SyncLocal(context.Background(), forceFullRescan); err != nil {
+			fmt.Fprintf(os.Stderr, "prism-node local scan error: %v\n", err)
+		}
 		debug.FreeOSMemory()
 	}()
 }

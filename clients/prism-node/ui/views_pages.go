@@ -72,12 +72,16 @@ func sessionToolLabel(s protocol.CanonicalSession) (string, bool) {
 	return s.Tool, false
 }
 
-func (u *uiWidgets) ensureAsyncQuery(app UIController, key string, filter store.QueryFilter) (items []protocol.CanonicalSession, snippets map[string]string, total int, loading bool) {
+func (u *uiWidgets) ensureAsyncQuery(app UIController, key string, filter store.QueryFilter) (items []protocol.CanonicalSession, snippets map[string]string, total int, loading bool, qErr string) {
 	u.asyncMu.Lock()
 	sameKey := u.queryKey == key
 	if !sameKey {
 		u.queryKey = key
 		u.queryLoading = true
+		u.queryErr = ""
+		u.queryItems = nil
+		u.queryTotal = 0
+		u.querySnippets = make(map[string]string)
 		u.asyncMu.Unlock()
 
 		go func(expectedKey string, f store.QueryFilter) {
@@ -85,7 +89,13 @@ func (u *uiWidgets) ensureAsyncQuery(app UIController, key string, filter store.
 			u.asyncMu.Lock()
 			if u.queryKey == expectedKey {
 				u.queryLoading = false
-				if err == nil {
+				if err != nil {
+					u.queryErr = err.Error()
+					u.queryItems = nil
+					u.queryTotal = 0
+					u.querySnippets = make(map[string]string)
+				} else {
+					u.queryErr = ""
 					u.queryItems = res.Items
 					u.queryTotal = res.TotalMatched
 					snips := make(map[string]string, len(res.Items))
@@ -113,8 +123,9 @@ func (u *uiWidgets) ensureAsyncQuery(app UIController, key string, filter store.
 	}
 	total = u.queryTotal
 	loading = u.queryLoading
+	qErr = u.queryErr
 	u.asyncMu.Unlock()
-	return out, snips, total, loading
+	return out, snips, total, loading, qErr
 }
 
 // MARK: - Sessions Workbench Page (Mac AISessionWorkbenchView parity)
@@ -226,6 +237,8 @@ func (u *uiWidgets) layoutSessions(gtx layout.Context, th *material.Theme, p Pal
 	var filtered []protocol.CanonicalSession
 	var snippets map[string]string
 	var queryLoading bool
+	var queryErr string
+	var summaryCount int
 	if useBackendQuery {
 		var sinceMs int64
 		if u.daysFilter > 0 {
@@ -245,7 +258,7 @@ func (u *uiWidgets) layoutSessions(gtx layout.Context, th *material.Theme, p Pal
 		}
 		qKey := fmt.Sprintf("v=%d|m=%s|n=%s|t=%s|d=%d|b=%d|q=%s",
 			app.SessionsVersion(), cfg.SyncMode, nodeArg, u.toolFilter, u.daysFilter, dayBucket, queryText)
-		filtered, snippets, _, queryLoading = u.ensureAsyncQuery(app, qKey, store.QueryFilter{
+		filtered, snippets, _, queryLoading, queryErr = u.ensureAsyncQuery(app, qKey, store.QueryFilter{
 			Query:   queryText,
 			NodeID:  nodeArg,
 			Tools:   tools,
@@ -253,9 +266,11 @@ func (u *uiWidgets) layoutSessions(gtx layout.Context, th *material.Theme, p Pal
 			Limit:   200,
 		})
 	} else {
+		sumVer, sumList := app.SessionSummariesWithVersion()
+		summaryCount = len(sumList)
 		filtered = u.filterCache.FilterWithNode(
-			app.SessionsVersion(),
-			app.SessionSummaries,
+			sumVer,
+			func() []protocol.CanonicalSession { return sumList },
 			u.nodeFilter,
 			id.NodeID,
 			"",
@@ -476,8 +491,15 @@ func (u *uiWidgets) layoutSessions(gtx layout.Context, th *material.Theme, p Pal
 					fillRoundedRect(gtx, image.Pt(lw, gtx.Constraints.Max.Y), 0, p.SurfaceCard)
 					if len(filtered) == 0 {
 						emptyMsg := "未找到匹配的会话记录"
-						if queryLoading {
+						switch {
+						case queryLoading:
 							emptyMsg = "正在全文检索…"
+						case queryErr != "":
+							emptyMsg = "检索失败: " + queryErr
+						case !useBackendQuery && app.IsScanning() && summaryCount == 0:
+							emptyMsg = "正在扫描本地会话…"
+						case !useBackendQuery && app.SessionCount() > 0 && summaryCount == 0:
+							emptyMsg = "正在加载会话列表…"
 						}
 						return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 							return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx,

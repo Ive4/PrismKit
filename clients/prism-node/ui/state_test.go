@@ -494,3 +494,37 @@ func TestNodeAppInitialBoundStatusAndRecoveryWithoutAutoStart(t *testing.T) {
 		}
 	}
 }
+
+func TestNodeAppScanAsyncErrorSurfaced(t *testing.T) {
+	dataDir := t.TempDir()
+	homeDir := t.TempDir()
+	seedCodexSession(t, homeDir, "err-sess-1", "/repo/Err", "扫描错误可见性", "测试", time.Now().UnixMilli())
+
+	app, err := NewNodeAppWithOptions(hub.Options{
+		DataDir:         dataDir,
+		HomeDir:         homeDir,
+		DisableUDP:      true,
+		DisableAutoSync: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Close the underlying store so SyncLocal returns a real SQLite error.
+	_ = app.Hub().Store().Close()
+
+	app.ScanAsync(true)
+	deadline := time.Now().Add(3 * time.Second)
+	for app.IsScanning() && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if app.LastScanError() == "" {
+		t.Fatalf("expected LastScanError to be populated when SyncLocal fails")
+	}
+	if !strings.Contains(app.CurrentToast(), "本地扫描失败") {
+		t.Fatalf("expected failure toast to be shown, got %q", app.CurrentToast())
+	}
+	ver, list := app.SessionSummariesWithVersion()
+	if ver != app.SessionsVersion() || len(list) != 0 {
+		t.Fatalf("unexpected SessionSummariesWithVersion on closed store: ver=%d len=%d", ver, len(list))
+	}
+}

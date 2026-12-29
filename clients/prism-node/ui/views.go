@@ -95,6 +95,7 @@ type uiWidgets struct {
 	queryItems    []store.QueryItem
 	queryTotal    int
 	queryLoading  bool
+	queryErr      string
 	querySnippets map[string]string
 	pairingBusy   bool
 	installingCLI bool

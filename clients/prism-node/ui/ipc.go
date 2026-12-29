@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -86,6 +87,15 @@ type ipcExportResp struct {
 	Path string `json:"path"`
 }
 
+type sseSubscriber struct {
+	notify       chan struct{}
+	mu           sync.Mutex
+	pendingState bool
+	pendingFocus bool
+	pendingQuit  bool
+	closed       bool
+}
+
 type uiIPCServer struct {
 	app    *NodeApp
 	token  string
@@ -95,7 +105,7 @@ type uiIPCServer struct {
 	onQuit func()
 
 	mu      sync.Mutex
-	clients map[chan string]struct{}
+	clients map[*sseSubscriber]struct{}
 	closed  bool
 }
 
@@ -122,7 +132,7 @@ func startUIIPCServer(app *NodeApp, onQuit func()) (*uiIPCServer, error) {
 		addr:    ln.Addr().String(),
 		ln:      ln,
 		onQuit:  onQuit,
-		clients: make(map[chan string]struct{}),
+		clients: make(map[*sseSubscriber]struct{}),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ui/state", s.auth(s.handleState))
@@ -180,9 +190,15 @@ func (s *uiIPCServer) Close() {
 		return
 	}
 	s.closed = true
-	for ch := range s.clients {
-		close(ch)
-		delete(s.clients, ch)
+	for sub := range s.clients {
+		sub.mu.Lock()
+		sub.closed = true
+		sub.mu.Unlock()
+		select {
+		case sub.notify <- struct{}{}:
+		default:
+		}
+		delete(s.clients, sub)
 	}
 	s.mu.Unlock()
 	if s.httpSv != nil {
@@ -198,9 +214,21 @@ func (s *uiIPCServer) Broadcast(event string) {
 	if s.closed {
 		return
 	}
-	for ch := range s.clients {
+	for sub := range s.clients {
+		sub.mu.Lock()
+		switch event {
+		case "state":
+			sub.pendingState = true
+		case "focus":
+			sub.pendingFocus = true
+		case "quit":
+			sub.pendingQuit = true
+		default:
+			sub.pendingState = true
+		}
+		sub.mu.Unlock()
 		select {
-		case ch <- event:
+		case sub.notify <- struct{}{}:
 		default:
 		}
 	}
@@ -393,18 +421,18 @@ func (s *uiIPCServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 
-	ch := make(chan string, 16)
+	sub := &sseSubscriber{notify: make(chan struct{}, 1)}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return
 	}
-	s.clients[ch] = struct{}{}
+	s.clients[sub] = struct{}{}
 	s.mu.Unlock()
 
 	defer func() {
 		s.mu.Lock()
-		delete(s.clients, ch)
+		delete(s.clients, sub)
 		s.mu.Unlock()
 	}()
 
@@ -416,12 +444,33 @@ func (s *uiIPCServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-ctx.Done():
 			return
-		case ev, open := <-ch:
-			if !open {
+		case <-sub.notify:
+			sub.mu.Lock()
+			doState := sub.pendingState
+			doFocus := sub.pendingFocus
+			doQuit := sub.pendingQuit
+			closed := sub.closed
+			sub.pendingState = false
+			sub.pendingFocus = false
+			sub.pendingQuit = false
+			sub.mu.Unlock()
+
+			if doState {
+				_, _ = fmt.Fprintf(w, "data: state\n\n")
+				flusher.Flush()
+			}
+			if doFocus {
+				_, _ = fmt.Fprintf(w, "data: focus\n\n")
+				flusher.Flush()
+			}
+			if doQuit {
+				_, _ = fmt.Fprintf(w, "data: quit\n\n")
+				flusher.Flush()
 				return
 			}
-			_, _ = fmt.Fprintf(w, "data: %s\n\n", ev)
-			flusher.Flush()
+			if closed {
+				return
+			}
 		}
 	}
 }
@@ -853,13 +902,17 @@ type RemoteNodeClient struct {
 	countsByNode      map[string]int
 	discoveryScanning bool
 	discoveredNodes   []protocol.DiscoveredNode
-	sessionsVersion   uint64
-	sessionCount      int
-	masterCount       int
-	summaries         []protocol.CanonicalSession
-	loadedVersion     uint64
-	isScanning        bool
-	isSyncing         bool
+	sessionsVersion     uint64
+	sessionCount        int
+	masterCount         int
+	summaries           []protocol.CanonicalSession
+	loadedVersion       uint64
+	summariesGen        uint64
+	sessionsLoaded      bool
+	sessionsFetching    bool
+	sessionsRetryNeeded bool
+	isScanning          bool
+	isSyncing           bool
 	cliInstalled      bool
 	skillInstalled    bool
 	toastMsg          string
@@ -889,12 +942,15 @@ func NewRemoteNodeClient(addr, token string, onChange, onFocus, onQuit func()) (
 		detailCache:   make(map[string]*protocol.CanonicalSession),
 		detailLoading: make(map[string]bool),
 	}
-	if err := c.refreshState(); err != nil {
+	if err := c.fetchState(false); err != nil {
 		cancel()
 		return nil, err
 	}
 	_ = c.refreshInterfaces()
-	_ = c.refreshSessions()
+	if err := c.refreshSessions(); err != nil {
+		fmt.Fprintf(os.Stderr, "PrismNode initial session fetch failed (will retry): %v\n", err)
+		c.triggerRefreshSessions()
+	}
 	go c.runSSELoop()
 	return c, nil
 }
@@ -944,6 +1000,10 @@ func (c *RemoteNodeClient) doJSON(method, path string, body any, out any) error 
 }
 
 func (c *RemoteNodeClient) refreshState() error {
+	return c.fetchState(true)
+}
+
+func (c *RemoteNodeClient) fetchState(asyncSessions bool) error {
 	var dto ipcStateDTO
 	if err := c.doJSON(http.MethodGet, "/ui/state", nil, &dto); err != nil {
 		return err
@@ -961,11 +1021,7 @@ func (c *RemoteNodeClient) refreshState() error {
 	}
 
 	c.mu.Lock()
-	needSessions := dto.SessionsVersion != c.loadedVersion
-	if needSessions {
-		clear(c.detailCache)
-		c.detailOrder = nil
-	}
+	needSessions := !c.sessionsLoaded || dto.SessionsVersion != c.loadedVersion
 	c.cfg = dto.Config
 	c.identity = dto.Identity
 	c.status = dto.Status
@@ -1006,14 +1062,85 @@ func (c *RemoteNodeClient) refreshState() error {
 	}
 	c.mu.Unlock()
 
-	if needSessions {
-		go func() {
-			if err := c.refreshSessions(); err == nil && c.onChange != nil {
-				c.onChange()
-			}
-		}()
+	if asyncSessions && needSessions {
+		c.triggerRefreshSessions()
 	}
 	return nil
+}
+
+func (c *RemoteNodeClient) triggerRefreshSessions() {
+	c.mu.Lock()
+	c.sessionsRetryNeeded = true
+	if c.sessionsFetching {
+		c.mu.Unlock()
+		return
+	}
+	c.sessionsFetching = true
+	c.mu.Unlock()
+
+	go func() {
+		backoff := 100 * time.Millisecond
+		const maxBackoff = 2 * time.Second
+		const maxConsecutiveErrs = 5
+		consecutiveErrs := 0
+
+		for {
+			if c.sseCtx.Err() != nil {
+				c.mu.Lock()
+				c.sessionsFetching = false
+				c.mu.Unlock()
+				return
+			}
+			c.mu.Lock()
+			c.sessionsRetryNeeded = false
+			c.mu.Unlock()
+
+			err := c.refreshSessions()
+			if err == nil {
+				consecutiveErrs = 0
+				backoff = 100 * time.Millisecond
+				if c.onChange != nil {
+					c.onChange()
+				}
+				c.mu.Lock()
+				again := c.sessionsRetryNeeded || !c.sessionsLoaded || c.loadedVersion < c.sessionsVersion
+				if !again {
+					c.sessionsFetching = false
+					c.mu.Unlock()
+					return
+				}
+				c.mu.Unlock()
+				continue
+			}
+
+			fmt.Fprintf(os.Stderr, "PrismNode session fetch failed (retry %d/%d): %v\n", consecutiveErrs+1, maxConsecutiveErrs, err)
+			consecutiveErrs++
+			if consecutiveErrs >= maxConsecutiveErrs {
+				c.mu.Lock()
+				if !c.sessionsRetryNeeded {
+					c.sessionsFetching = false
+					c.mu.Unlock()
+					return
+				}
+				consecutiveErrs = 0
+				c.mu.Unlock()
+			}
+			timer := time.NewTimer(backoff)
+			select {
+			case <-c.sseCtx.Done():
+				timer.Stop()
+				c.mu.Lock()
+				c.sessionsFetching = false
+				c.mu.Unlock()
+				return
+			case <-timer.C:
+			}
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+		}
+	}()
 }
 
 func (c *RemoteNodeClient) refreshInterfaces() error {
@@ -1027,21 +1154,34 @@ func (c *RemoteNodeClient) refreshInterfaces() error {
 	return nil
 }
 
-func (c *RemoteNodeClient) refreshSessions() error {
-	var dto ipcSessionsDTO
-	if err := c.doJSON(http.MethodGet, "/ui/sessions", nil, &dto); err != nil {
-		return err
-	}
+func (c *RemoteNodeClient) applySessionsDTO(dto ipcSessionsDTO) bool {
 	c.mu.Lock()
-	if dto.Version != c.loadedVersion {
+	defer c.mu.Unlock()
+	// Ignore stale out-of-order responses that would roll back newer summaries.
+	if c.sessionsLoaded && dto.Version < c.loadedVersion {
+		return false
+	}
+	if !c.sessionsLoaded || dto.Version != c.loadedVersion {
 		clear(c.detailCache)
 		c.detailOrder = nil
 	}
 	c.summaries = dto.Sessions
 	c.loadedVersion = dto.Version
-	c.sessionsVersion = dto.Version
-	c.sessionCount = len(dto.Sessions)
-	c.mu.Unlock()
+	c.sessionsLoaded = true
+	c.summariesGen++
+	if dto.Version >= c.sessionsVersion {
+		c.sessionsVersion = dto.Version
+		c.sessionCount = len(dto.Sessions)
+	}
+	return true
+}
+
+func (c *RemoteNodeClient) refreshSessions() error {
+	var dto ipcSessionsDTO
+	if err := c.doJSON(http.MethodGet, "/ui/sessions", nil, &dto); err != nil {
+		return err
+	}
+	c.applySessionsDTO(dto)
 	return nil
 }
 
@@ -1450,6 +1590,12 @@ func (c *RemoteNodeClient) SessionSummaries() []protocol.CanonicalSession {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.summaries
+}
+
+func (c *RemoteNodeClient) SessionSummariesWithVersion() (uint64, []protocol.CanonicalSession) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.summariesGen, c.summaries
 }
 
 func (c *RemoteNodeClient) QuerySessions(filter store.QueryFilter) (store.QueryResult, error) {
