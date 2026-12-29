@@ -63,6 +63,8 @@ type UIController interface {
 	SyncAllNodes(quickFlush, forceFullRescan bool) (int, error)
 	SyncNode(nodeID string) (int, error)
 	CheckNodesHealth(quickBudget bool)
+	CheckNodesHealthIfStale(minAgeMs int64, forceBypassBackoff bool)
+	SetUIVisible(visible bool)
 	IsSyncing() bool
 	PairedNodes() []config.PairedNode
 	NodeStates() map[string]hub.NodeRuntimeState
@@ -120,6 +122,10 @@ type UIController interface {
 	MemoryCopyablePrompt(weekly bool) string
 	MemoryToolStatus() MemoryToolStatus
 	MemoryInstallAllTools() error
+	MemoryWikiSkillStatus() memory.WikiSkillStatus
+	MemorySyncWikiSkill() (*memory.WikiSkillSummary, error)
+	MemoryDiscoverRepoSkills(source string) ([]memory.WikiSkillSummary, error)
+	MemoryImportCustomWikiSkill(localPath, preferredName string) (*memory.WikiSkillSummary, error)
 	RestartCoreServices() error
 
 	// Utilities

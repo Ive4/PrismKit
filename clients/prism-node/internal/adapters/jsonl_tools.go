@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/lingcore/prismkit/clients/prism-node/internal/protocol"
+	"github.com/lingcore/prismkit/clients/prism-node/internal/store"
 )
 
 var (
@@ -32,221 +34,293 @@ var (
 )
 
 func parseJSONLFile(path, tool string, id *protocol.NodeIdentity, info os.FileInfo, redactSecrets bool) (*protocol.CanonicalSession, error) {
+	sess, _, err := parseJSONLFileWithOffset(path, tool, id, info, redactSecrets)
+	return sess, err
+}
+
+func isTailAppendTool(tool string) bool {
+	switch tool {
+	case protocol.ToolAntigravity, protocol.ToolClaude, protocol.ToolCodex, protocol.ToolPi:
+		return true
+	default:
+		return false
+	}
+}
+
+type jsonlParseState struct {
+	path               string
+	tool               string
+	id                 *protocol.NodeIdentity
+	defaultRawID       string
+	redactSecrets      bool
+	strictJSON         bool
+	sess               *protocol.CanonicalSession
+	modelSet           map[string]bool
+	fileSet            map[string]bool
+	currentTurn        *protocol.CanonicalTurn
+	sawResponseItemMsg bool
+}
+
+func newJSONLParseState(path, tool string, id *protocol.NodeIdentity, rawID string, redactSecrets, strictJSON bool) *jsonlParseState {
+	return &jsonlParseState{
+		path:          path,
+		tool:          tool,
+		id:            id,
+		defaultRawID:  rawID,
+		redactSecrets: redactSecrets,
+		strictJSON:    strictJSON,
+		sess: &protocol.CanonicalSession{
+			GlobalID:     id.NodeID + ":" + tool + ":" + rawID,
+			RawSessionID: rawID,
+			NodeID:       id.NodeID,
+			NodeName:     id.NodeName,
+			Platform:     id.Platform,
+			Tool:         tool,
+			Models:       []string{},
+			TouchedFiles: []string{},
+			Turns:        []protocol.CanonicalTurn{},
+		},
+		modelSet: make(map[string]bool),
+		fileSet:  make(map[string]bool),
+	}
+}
+
+func (st *jsonlParseState) flushTurn() {
+	if st.currentTurn == nil {
+		return
+	}
+	if st.currentTurn.UserText != "" || st.currentTurn.AssistantText != "" || len(st.currentTurn.ToolSummary) > 0 {
+		st.currentTurn.UserText = SanitizeText(st.currentTurn.UserText, st.redactSecrets)
+		st.currentTurn.AssistantText = SanitizeText(st.currentTurn.AssistantText, st.redactSecrets)
+		if len(st.currentTurn.ToolSummary) > 40 {
+			extra := len(st.currentTurn.ToolSummary) - 40
+			st.currentTurn.ToolSummary = append(st.currentTurn.ToolSummary[:40], fmt.Sprintf("... (+%d more)", extra))
+		}
+		st.currentTurn.TurnIndex = len(st.sess.Turns) + 1
+		st.sess.Turns = append(st.sess.Turns, *st.currentTurn)
+	}
+	st.currentTurn = nil
+}
+
+func (st *jsonlParseState) processLine(rawLine []byte) error {
+	line := bytes.TrimSpace(rawLine)
+	if len(line) == 0 {
+		return nil
+	}
+	if line[0] != '{' {
+		if st.strictJSON {
+			return fmt.Errorf("non-json line in tail")
+		}
+		return nil
+	}
+	if fastSkipJSONLLine(line, st.tool, st.sawResponseItemMsg, st.sess.ProjectPath != "") {
+		if ts := fastExtractTimestampMs(line); ts > 0 {
+			updateSessionBounds(st.sess, ts)
+		}
+		return nil
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(line, &obj); err != nil {
+		if st.strictJSON {
+			return err
+		}
+		return nil
+	}
+
+	ts := extractTimestampMs(obj)
+	updateSessionBounds(st.sess, ts)
+
+	// Extract metadata fields commonly emitted across CLI agents.
+	if sid := firstString(obj, "session_id", "sessionId", "conversation_id", "conversationId"); sid != "" && st.sess.RawSessionID == st.defaultRawID {
+		st.sess.RawSessionID = sid
+		st.sess.GlobalID = st.id.NodeID + ":" + st.tool + ":" + sid
+	}
+	if cwd := extractProjectPath(obj); cwd != "" && st.sess.ProjectPath == "" {
+		st.sess.ProjectPath = cwd
+		st.sess.ProjectName = projectNameFromPath(cwd)
+	}
+	if branch := firstString(obj, "gitBranch", "git_branch", "branch"); branch != "" && st.sess.GitBranch == "" {
+		st.sess.GitBranch = branch
+	}
+	if title := firstString(obj, "title", "summary", "name"); title != "" && st.sess.Title == "" && len(title) < 200 {
+		st.sess.Title = strings.TrimSpace(title)
+	}
+	if m := extractModel(obj); m != "" && !st.modelSet[m] {
+		st.modelSet[m] = true
+		st.sess.Models = append(st.sess.Models, m)
+	}
+
+	upperType := strings.ToUpper(firstString(obj, "type"))
+	upperSource := strings.ToUpper(firstString(obj, "source"))
+	if st.tool == protocol.ToolAntigravity {
+		if upperType == "SYSTEM_MESSAGE" || upperSource == "SYSTEM" || upperSource == "SYSTEM_SDK" {
+			if st.sess.ProjectPath == "" {
+				if ws := extractAGWorkspacePath(firstString(obj, "content")); ws != "" {
+					st.sess.ProjectPath = ws
+					st.sess.ProjectName = projectNameFromPath(ws)
+				}
+			}
+			return nil
+		}
+		if upperType == "GENERIC" {
+			return nil
+		}
+	}
+
+	outerType := strings.ToLower(firstString(obj, "type"))
+	// Tool-specific payload envelope handling.
+	if payload, ok := obj["payload"].(map[string]any); ok {
+		if outerType == "session_meta" {
+			if sid := firstString(payload, "id", "session_id"); sid != "" {
+				st.sess.RawSessionID = sid
+				st.sess.GlobalID = st.id.NodeID + ":" + st.tool + ":" + sid
+			}
+			if cwd := firstString(payload, "cwd", "project_path"); cwd != "" {
+				st.sess.ProjectPath = cwd
+				st.sess.ProjectName = projectNameFromPath(cwd)
+			}
+			if gitObj, ok := payload["git"].(map[string]any); ok {
+				if br := firstString(gitObj, "branch"); br != "" {
+					st.sess.GitBranch = br
+				}
+			}
+			if m := firstString(payload, "model"); m != "" && !st.modelSet[m] {
+				st.modelSet[m] = true
+				st.sess.Models = append(st.sess.Models, m)
+			}
+			return nil
+		}
+		pType := strings.ToLower(firstString(payload, "type"))
+		if outerType == "event_msg" && (pType == "user_message" || pType == "agent_message") && st.sawResponseItemMsg {
+			return nil
+		}
+		if pType == "message" || firstString(payload, "role") != "" {
+			if outerType == "response_item" {
+				st.sawResponseItemMsg = true
+			}
+			obj = payload
+		} else if pType == "function_call" || pType == "custom_tool_call" {
+			name := firstString(payload, "name", "tool")
+			if name != "" {
+				if st.currentTurn == nil {
+					st.currentTurn = &protocol.CanonicalTurn{TimestampMs: ts}
+				}
+				summary := summarizeToolCall(name, payload["arguments"], st.fileSet)
+				if summary != "" {
+					st.currentTurn.ToolSummary = append(st.currentTurn.ToolSummary, summary)
+				}
+			}
+			return nil
+		}
+	}
+
+	role := extractRole(obj)
+	text := extractMessageText(obj)
+	if st.tool == protocol.ToolCodex {
+		text = stripCodexBoilerplateFromObj(obj)
+	}
+	tools := extractToolSummaries(obj, st.fileSet)
+
+	// Antigravity transcript records: {"type":"USER_INPUT",...} / {"type":"PLANNER_RESPONSE",...}
+	if role == "" {
+		switch strings.ToUpper(firstString(obj, "type")) {
+		case "USER_INPUT", "USER", "HUMAN":
+			role = "user"
+		case "PLANNER_RESPONSE", "ASSISTANT", "MODEL":
+			role = "assistant"
+		case "TOOL_CALL", "TOOL_USE":
+			if st.currentTurn == nil {
+				st.currentTurn = &protocol.CanonicalTurn{TimestampMs: ts}
+			}
+			if name := firstString(obj, "name", "tool_name", "tool"); name != "" {
+				st.currentTurn.ToolSummary = append(st.currentTurn.ToolSummary, summarizeToolCall(name, firstNonNil(obj["input"], obj["args"], obj["arguments"]), st.fileSet))
+			}
+			return nil
+		}
+	}
+	if st.tool == protocol.ToolAntigravity && role == "user" {
+		text = cleanAntigravityUserInput(text)
+	}
+
+	if role == "user" {
+		if text == "" {
+			return nil
+		}
+		if st.currentTurn != nil && (st.currentTurn.UserText != "" || st.currentTurn.AssistantText != "") {
+			st.flushTurn()
+		}
+		if st.currentTurn == nil {
+			st.currentTurn = &protocol.CanonicalTurn{TimestampMs: ts}
+		}
+		if st.currentTurn.UserText != "" {
+			st.currentTurn.UserText += "\n"
+		}
+		st.currentTurn.UserText += text
+		if st.currentTurn.TimestampMs == 0 {
+			st.currentTurn.TimestampMs = ts
+		}
+	} else if role == "assistant" {
+		if st.currentTurn == nil {
+			st.currentTurn = &protocol.CanonicalTurn{TimestampMs: ts}
+		}
+		if text != "" {
+			if st.currentTurn.AssistantText != "" {
+				st.currentTurn.AssistantText += "\n"
+			}
+			st.currentTurn.AssistantText += text
+		}
+		if len(tools) > 0 {
+			st.currentTurn.ToolSummary = append(st.currentTurn.ToolSummary, tools...)
+		}
+	} else if len(tools) > 0 {
+		if st.currentTurn == nil {
+			st.currentTurn = &protocol.CanonicalTurn{TimestampMs: ts}
+		}
+		st.currentTurn.ToolSummary = append(st.currentTurn.ToolSummary, tools...)
+	}
+	return nil
+}
+
+func parseJSONLFileWithOffset(path, tool string, id *protocol.NodeIdentity, info os.FileInfo, redactSecrets bool) (*protocol.CanonicalSession, int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer f.Close()
 
 	rawID := deriveRawSessionID(path, tool)
-	sess := &protocol.CanonicalSession{
-		GlobalID:     id.NodeID + ":" + tool + ":" + rawID,
-		RawSessionID: rawID,
-		NodeID:       id.NodeID,
-		NodeName:     id.NodeName,
-		Platform:     id.Platform,
-		Tool:         tool,
-		Models:       []string{},
-		TouchedFiles: []string{},
-		Turns:        []protocol.CanonicalTurn{},
-	}
+	st := newJSONLParseState(path, tool, id, rawID, redactSecrets, false)
 
-	modelSet := make(map[string]bool)
-	fileSet := make(map[string]bool)
-	var currentTurn *protocol.CanonicalTurn
-	sawResponseItemMsg := false
-
-	flushTurn := func() {
-		if currentTurn == nil {
-			return
-		}
-		if currentTurn.UserText != "" || currentTurn.AssistantText != "" || len(currentTurn.ToolSummary) > 0 {
-			currentTurn.UserText = SanitizeText(currentTurn.UserText, redactSecrets)
-			currentTurn.AssistantText = SanitizeText(currentTurn.AssistantText, redactSecrets)
-			if len(currentTurn.ToolSummary) > 40 {
-				extra := len(currentTurn.ToolSummary) - 40
-				currentTurn.ToolSummary = append(currentTurn.ToolSummary[:40], fmt.Sprintf("... (+%d more)", extra))
-			}
-			currentTurn.TurnIndex = len(sess.Turns) + 1
-			sess.Turns = append(sess.Turns, *currentTurn)
-		}
-		currentTurn = nil
-	}
-
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
-
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 || line[0] != '{' {
-			continue
-		}
-		if fastSkipJSONLLine(line, tool, sawResponseItemMsg, sess.ProjectPath != "") {
-			if ts := fastExtractTimestampMs(line); ts > 0 {
-				updateSessionBounds(sess, ts)
-			}
-			continue
-		}
-		var obj map[string]any
-		if err := json.Unmarshal(line, &obj); err != nil {
-			continue
-		}
-
-		ts := extractTimestampMs(obj)
-		updateSessionBounds(sess, ts)
-
-		// Extract metadata fields commonly emitted across CLI agents.
-		if sid := firstString(obj, "session_id", "sessionId", "conversation_id", "conversationId"); sid != "" && rawID == deriveRawSessionID(path, tool) {
-			sess.RawSessionID = sid
-			sess.GlobalID = id.NodeID + ":" + tool + ":" + sid
-		}
-		if cwd := extractProjectPath(obj); cwd != "" && sess.ProjectPath == "" {
-			sess.ProjectPath = cwd
-			sess.ProjectName = projectNameFromPath(cwd)
-		}
-		if branch := firstString(obj, "gitBranch", "git_branch", "branch"); branch != "" && sess.GitBranch == "" {
-			sess.GitBranch = branch
-		}
-		if title := firstString(obj, "title", "summary", "name"); title != "" && sess.Title == "" && len(title) < 200 {
-			sess.Title = strings.TrimSpace(title)
-		}
-		if m := extractModel(obj); m != "" && !modelSet[m] {
-			modelSet[m] = true
-			sess.Models = append(sess.Models, m)
-		}
-
-		upperType := strings.ToUpper(firstString(obj, "type"))
-		upperSource := strings.ToUpper(firstString(obj, "source"))
-		if tool == protocol.ToolAntigravity {
-			if upperType == "SYSTEM_MESSAGE" || upperSource == "SYSTEM" || upperSource == "SYSTEM_SDK" {
-				if sess.ProjectPath == "" {
-					if ws := extractAGWorkspacePath(firstString(obj, "content")); ws != "" {
-						sess.ProjectPath = ws
-						sess.ProjectName = projectNameFromPath(ws)
-					}
-				}
-				continue
-			}
-			if upperType == "GENERIC" {
-				continue
+	reader := bufio.NewReaderSize(f, 64*1024)
+	var byteOffset int64
+	var lastCompleteOffset int64
+	for {
+		line, err := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			byteOffset += int64(len(line))
+			endsWithNL := line[len(line)-1] == '\n'
+			if endsWithNL {
+				lastCompleteOffset = byteOffset
+				_ = st.processLine(line)
+			} else if isTailAppendTool(tool) && !json.Valid(bytes.TrimSpace(line)) {
+				// Genuine partial trailing line: leave lastCompleteOffset before it
+				// so the next incremental read picks it up cleanly once completed.
+			} else {
+				_ = st.processLine(line)
+				lastCompleteOffset = byteOffset
 			}
 		}
-
-		outerType := strings.ToLower(firstString(obj, "type"))
-		// Tool-specific payload envelope handling.
-		if payload, ok := obj["payload"].(map[string]any); ok {
-			if outerType == "session_meta" {
-				if sid := firstString(payload, "id", "session_id"); sid != "" {
-					sess.RawSessionID = sid
-					sess.GlobalID = id.NodeID + ":" + tool + ":" + sid
-				}
-				if cwd := firstString(payload, "cwd", "project_path"); cwd != "" {
-					sess.ProjectPath = cwd
-					sess.ProjectName = projectNameFromPath(cwd)
-				}
-				if gitObj, ok := payload["git"].(map[string]any); ok {
-					if br := firstString(gitObj, "branch"); br != "" {
-						sess.GitBranch = br
-					}
-				}
-				if m := firstString(payload, "model"); m != "" && !modelSet[m] {
-					modelSet[m] = true
-					sess.Models = append(sess.Models, m)
-				}
-				continue
-			}
-			pType := strings.ToLower(firstString(payload, "type"))
-			if outerType == "event_msg" && (pType == "user_message" || pType == "agent_message") && sawResponseItemMsg {
-				continue
-			}
-			if pType == "message" || firstString(payload, "role") != "" {
-				if outerType == "response_item" {
-					sawResponseItemMsg = true
-				}
-				obj = payload
-			} else if pType == "function_call" || pType == "custom_tool_call" {
-				name := firstString(payload, "name", "tool")
-				if name != "" {
-					if currentTurn == nil {
-						currentTurn = &protocol.CanonicalTurn{TimestampMs: ts}
-					}
-					summary := summarizeToolCall(name, payload["arguments"], fileSet)
-					if summary != "" {
-						currentTurn.ToolSummary = append(currentTurn.ToolSummary, summary)
-					}
-				}
-				continue
-			}
+		if err == io.EOF {
+			break
 		}
-
-		role := extractRole(obj)
-		text := extractMessageText(obj)
-		if tool == protocol.ToolCodex {
-			text = stripCodexBoilerplateFromObj(obj)
-		}
-		tools := extractToolSummaries(obj, fileSet)
-
-		// Antigravity transcript records: {"type":"USER_INPUT",...} / {"type":"PLANNER_RESPONSE",...}
-		if role == "" {
-			switch strings.ToUpper(firstString(obj, "type")) {
-			case "USER_INPUT", "USER", "HUMAN":
-				role = "user"
-			case "PLANNER_RESPONSE", "ASSISTANT", "MODEL":
-				role = "assistant"
-			case "TOOL_CALL", "TOOL_USE":
-				if currentTurn == nil {
-					currentTurn = &protocol.CanonicalTurn{TimestampMs: ts}
-				}
-				if name := firstString(obj, "name", "tool_name", "tool"); name != "" {
-					currentTurn.ToolSummary = append(currentTurn.ToolSummary, summarizeToolCall(name, firstNonNil(obj["input"], obj["args"], obj["arguments"]), fileSet))
-				}
-				continue
-			}
-		}
-		if tool == protocol.ToolAntigravity && role == "user" {
-			text = cleanAntigravityUserInput(text)
-		}
-
-		if role == "user" {
-			if text == "" {
-				continue
-			}
-			if currentTurn != nil && (currentTurn.UserText != "" || currentTurn.AssistantText != "") {
-				flushTurn()
-			}
-			if currentTurn == nil {
-				currentTurn = &protocol.CanonicalTurn{TimestampMs: ts}
-			}
-			if currentTurn.UserText != "" {
-				currentTurn.UserText += "\n"
-			}
-			currentTurn.UserText += text
-			if currentTurn.TimestampMs == 0 {
-				currentTurn.TimestampMs = ts
-			}
-		} else if role == "assistant" {
-			if currentTurn == nil {
-				currentTurn = &protocol.CanonicalTurn{TimestampMs: ts}
-			}
-			if text != "" {
-				if currentTurn.AssistantText != "" {
-					currentTurn.AssistantText += "\n"
-				}
-				currentTurn.AssistantText += text
-			}
-			if len(tools) > 0 {
-				currentTurn.ToolSummary = append(currentTurn.ToolSummary, tools...)
-			}
-		} else if len(tools) > 0 {
-			if currentTurn == nil {
-				currentTurn = &protocol.CanonicalTurn{TimestampMs: ts}
-			}
-			currentTurn.ToolSummary = append(currentTurn.ToolSummary, tools...)
+		if err != nil {
+			return nil, 0, err
 		}
 	}
-	flushTurn()
+	st.flushTurn()
 
-	for fpath := range fileSet {
+	sess := st.sess
+	for fpath := range st.fileSet {
 		sess.TouchedFiles = append(sess.TouchedFiles, fpath)
 	}
 	if tool == protocol.ToolAntigravity {
@@ -258,11 +332,11 @@ func parseJSONLFile(path, tool string, id *protocol.NodeIdentity, info os.FileIn
 			}
 		}
 		if !hasText {
-			return nil, nil
+			return nil, lastCompleteOffset, nil
 		}
 	}
 	if len(sess.Turns) == 0 && sess.Title == "" {
-		return nil, nil
+		return nil, lastCompleteOffset, nil
 	}
 	if sess.Title == "" {
 		sess.Title = deriveTitleFromTurns(sess.Turns, sess.RawSessionID)
@@ -276,7 +350,108 @@ func parseJSONLFile(path, tool string, id *protocol.NodeIdentity, info os.FileIn
 	}
 	sess.TurnCount = len(sess.Turns)
 	sess.NormalizeSlices()
-	return sess, nil
+	return sess, lastCompleteOffset, nil
+}
+
+// tailParseJSONLFile reads only newly appended complete newline-terminated lines
+// starting at cur.LastOffset for supported JSONL tools.
+// Returns (append, newOffset, true) when tail-append succeeded (append may be nil if
+// only a partial trailing line or skipped event lines were present).
+// Returns (nil, 0, false) when the caller must fall back to a full file parse.
+func tailParseJSONLFile(
+	path, tool string,
+	id *protocol.NodeIdentity,
+	info os.FileInfo,
+	cur store.ScanCursor,
+	currentInode uint64,
+	stStore *store.Store,
+	redactSecrets bool,
+) (*TailAppend, int64, bool) {
+	if !isTailAppendTool(tool) || stStore == nil {
+		return nil, 0, false
+	}
+	if cur.LastOffset <= 0 || info.Size() <= cur.LastOffset {
+		return nil, 0, false
+	}
+	if cur.FileInode == 0 || currentInode == 0 || cur.FileInode != currentInode {
+		return nil, 0, false
+	}
+
+	rawID := deriveRawSessionID(path, tool)
+	globalID := id.NodeID + ":" + tool + ":" + rawID
+	summary, found, err := stStore.GetSessionSummary(globalID)
+	if err != nil || !found || summary == nil {
+		return nil, 0, false
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0, false
+	}
+	defer f.Close()
+
+	if _, err := f.Seek(cur.LastOffset, io.SeekStart); err != nil {
+		return nil, 0, false
+	}
+	buf, err := io.ReadAll(io.LimitReader(f, 32<<20))
+	if err != nil {
+		return nil, 0, false
+	}
+	lastNL := bytes.LastIndexByte(buf, '\n')
+	if lastNL < 0 {
+		// Only a partial trailing line exists so far; keep existing offset.
+		return nil, cur.LastOffset, true
+	}
+
+	complete := buf[:lastNL+1]
+	newOffset := cur.LastOffset + int64(lastNL+1)
+
+	ps := newJSONLParseState(path, tool, id, rawID, redactSecrets, true)
+	for _, rawLine := range bytes.Split(complete, []byte{'\n'}) {
+		if err := ps.processLine(rawLine); err != nil {
+			// Malformed tail line: safely fall back to full file parse.
+			return nil, 0, false
+		}
+	}
+	ps.flushTurn()
+
+	// If session_meta in the tail changed RawSessionID/GlobalID, fall back cleanly.
+	if ps.sess.GlobalID != globalID {
+		return nil, 0, false
+	}
+
+	if len(ps.sess.Turns) == 0 {
+		return nil, newOffset, true
+	}
+
+	nextIdx := summary.LastTurnIndex
+	for i := range ps.sess.Turns {
+		nextIdx++
+		ps.sess.Turns[i].TurnIndex = nextIdx
+	}
+
+	touched := make([]string, 0, len(ps.fileSet))
+	for fp := range ps.fileSet {
+		touched = append(touched, fp)
+	}
+	updatedMs := ps.sess.UpdatedAtMs
+	if updatedMs == 0 {
+		updatedMs = info.ModTime().UnixMilli()
+	}
+
+	return &TailAppend{
+		GlobalID: globalID,
+		NewTurns: ps.sess.Turns,
+		Meta: store.SessionUpdateMeta{
+			UpdatedAtMs:  updatedMs,
+			Models:       ps.sess.Models,
+			TouchedFiles: touched,
+			Title:        ps.sess.Title,
+			GitBranch:    ps.sess.GitBranch,
+			ProjectPath:  ps.sess.ProjectPath,
+			ProjectName:  ps.sess.ProjectName,
+		},
+	}, newOffset, true
 }
 
 func parseJSONSessionFile(path, tool string, id *protocol.NodeIdentity, info os.FileInfo, redactSecrets bool) (*protocol.CanonicalSession, error) {

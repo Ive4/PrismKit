@@ -54,6 +54,8 @@ PY
     plutil -replace PrismKitUpdateFeed -string "$FEED_URL" "$APP/Contents/Info.plist"
 fi
 cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"   # 图标由 scripts/make-icon.py 生成
+cp "$ROOT"/Resources/AIHubIcon*.svg "$APP/Contents/Resources/"
+cp "$ROOT"/Resources/AIHubIcon*.svg "$APP/Contents/Resources/"
 # 界面文字：英文译文和中文（中文就是代码里的原文），见 scripts/check-l10n.py
 for lang in en zh-Hans; do
     cp -R "$ROOT/Resources/$lang.lproj" "$APP/Contents/Resources/$lang.lproj"

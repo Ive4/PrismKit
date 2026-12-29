@@ -21,7 +21,7 @@
           <div class="ob-role"><span class="f-label">本机身份</span><div class="seg sm"><button type="button" class="on">主力机 · 负责每日与每周整理</button><button type="button">辅助机 · 仅当日 daily</button></div></div>
           <ul class="ob-points">
             <li>${I('lock', 13)}00-Raw/ 只读、Learning/ 受保护，整理后自动校验 5 条红线</li>
-            <li>${I('terminal', 13)}整理复用本机已登录的 Claude Code / Codex / Gemini CLI，零内置 API 费用</li>
+            <li>${I('terminal', 13)}整理复用本机已登录的 Claude Code / Codex / Antigravity (agy)，零内置 API 费用</li>
           </ul>
           <div class="ob-actions"><button type="button" class="btn secondary" data-act="copy" data-msg="已打开文件夹选择器">选择其他文件夹…</button><button type="button" class="btn primary" data-act="vault-connect">使用此 Vault</button></div>
         </section>

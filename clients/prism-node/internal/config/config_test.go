@@ -272,6 +272,61 @@ func TestMemoryConfigDefaultsAndTolariaParsing(t *testing.T) {
 		t.Fatalf("unexpected partial Memory config: %+v", cfg2.Memory)
 	}
 
+	// Legacy "gemini" runner migrates cleanly to "agy"; "agy" stays "agy".
+	for _, raw := range []string{`{"memory":{"agent_runner_preset":"gemini"}}`, `{"memory":{"agent_runner_preset":"agy"}}`} {
+		if err := os.WriteFile(filepath.Join(dir, configFileName), []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := Load(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.Memory.AgentRunnerPreset != MemoryRunnerAGY {
+			t.Fatalf("raw=%s got runner=%q want %q", raw, c.Memory.AgentRunnerPreset, MemoryRunnerAGY)
+		}
+	}
+
+	// Custom schedule & wiki skill defaults / clamping
+	if DefaultWikiSkillName != "llm-wiki" {
+		t.Fatalf("DefaultWikiSkillName = %q, want llm-wiki", DefaultWikiSkillName)
+	}
+	if cfg.Memory.WeeklyDistillMinute != 0 || cfg.Memory.WikiSkillSource != DefaultWikiSkillSource || cfg.Memory.WikiSkillName != DefaultWikiSkillName || cfg.Memory.WikiSkillCustomPath != "" {
+		t.Fatalf("unexpected schedule/wiki skill defaults: %+v", cfg.Memory)
+	}
+	if err := os.WriteFile(filepath.Join(dir, configFileName), []byte(`{"memory":{"weekly_distill_minute":99,"wiki_skill_source":"  ive4/skills  ","wiki_skill_name":""}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg3, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg3.Memory.WeeklyDistillMinute != 0 || cfg3.Memory.WikiSkillSource != "ive4/skills" || cfg3.Memory.WikiSkillName != "" {
+		t.Fatalf("unexpected normalized schedule/wiki skill config: %+v", cfg3.Memory)
+	}
+
+	// Legacy migration for ive4/skills + ai-memory-wiki -> llm-wiki
+	if err := os.WriteFile(filepath.Join(dir, configFileName), []byte(`{"memory":{"wiki_skill_source":"ive4/skills","wiki_skill_name":"ai-memory-wiki"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgLegacy, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfgLegacy.Memory.WikiSkillName != "llm-wiki" {
+		t.Fatalf("legacy default repo skill = %q, want llm-wiki", cfgLegacy.Memory.WikiSkillName)
+	}
+	// Custom repo keeps explicit ai-memory-wiki
+	if err := os.WriteFile(filepath.Join(dir, configFileName), []byte(`{"memory":{"wiki_skill_source":"acme/custom","wiki_skill_name":"ai-memory-wiki"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgCustom, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfgCustom.Memory.WikiSkillName != "ai-memory-wiki" {
+		t.Fatalf("custom repo skill = %q, want ai-memory-wiki", cfgCustom.Memory.WikiSkillName)
+	}
+
 	// Tolaria vaults.json formats
 	cases := []struct {
 		raw  string

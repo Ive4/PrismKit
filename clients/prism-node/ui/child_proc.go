@@ -10,16 +10,21 @@ import (
 )
 
 type windowProcessManager struct {
-	ipc     *uiIPCServer
-	managed bool
+	ipc          *uiIPCServer
+	managed      bool
+	onVisibility func(bool)
 
 	mu   sync.Mutex
 	cmd  *exec.Cmd
 	done chan struct{}
 }
 
-func newWindowProcessManager(ipc *uiIPCServer, managed bool) *windowProcessManager {
-	return &windowProcessManager{ipc: ipc, managed: managed}
+func newWindowProcessManager(ipc *uiIPCServer, managed bool, onVisibility ...func(bool)) *windowProcessManager {
+	var vis func(bool)
+	if len(onVisibility) > 0 {
+		vis = onVisibility[0]
+	}
+	return &windowProcessManager{ipc: ipc, managed: managed, onVisibility: vis}
 }
 
 func (pm *windowProcessManager) showWindow() {
@@ -56,7 +61,12 @@ func (pm *windowProcessManager) showWindow() {
 	done := make(chan struct{})
 	pm.cmd = cmd
 	pm.done = done
+	vis := pm.onVisibility
 	pm.mu.Unlock()
+
+	if vis != nil {
+		vis(true)
+	}
 
 	go func() {
 		_ = cmd.Wait()
@@ -65,7 +75,11 @@ func (pm *windowProcessManager) showWindow() {
 			pm.cmd = nil
 			pm.done = nil
 		}
+		visDone := pm.onVisibility
 		pm.mu.Unlock()
+		if visDone != nil {
+			visDone(false)
+		}
 		close(done)
 	}()
 }

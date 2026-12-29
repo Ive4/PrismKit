@@ -100,6 +100,16 @@ final class AIMemoryStore: @unchecked Sendable {
             );
 
             CREATE INDEX IF NOT EXISTS idx_inbox_status_created ON inbox_items(status, created_at_ms DESC);
+
+            CREATE TABLE IF NOT EXISTS distilled_sessions (
+                session_global_id TEXT PRIMARY KEY,
+                distilled_updated_at_ms INTEGER NOT NULL,
+                target_date TEXT NOT NULL DEFAULT '',
+                run_id TEXT NOT NULL DEFAULT '',
+                distilled_at_ms INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_distilled_sessions_date ON distilled_sessions(target_date);
             """)
 
             // Safe migration for existing databases missing target_path column.
@@ -734,6 +744,163 @@ final class AIMemoryStore: @unchecked Sendable {
 
     // MARK: - Session Distillation State Derivation
 
+    private static let distilledMigrationMetaKey = "distilled_sessions_migrated_v1"
+
+    func hasDistilledSessionTracking() -> Bool {
+        lock.withLock {
+            if getMetaLocked(Self.distilledMigrationMetaKey) == "1" {
+                return true
+            }
+            var count = 0
+            try? withStatement("SELECT COUNT(*) FROM distilled_sessions;") { stmt in
+                if sqlite3_step(stmt) == SQLITE_ROW {
+                    count = Int(sqlite3_column_int(stmt, 0))
+                }
+            }
+            return count > 0
+        }
+    }
+
+    func ensureDistilledSessionsMigrated(sessionStore: AISessionStore?, calendar: Calendar = .current) {
+        let needsMigration = lock.withLock {
+            getMetaLocked(Self.distilledMigrationMetaKey) != "1"
+        }
+        guard needsMigration else { return }
+        let cursor = lastDailyCursorMs()
+        guard cursor > 0 else { return }
+        guard let sessionStore else { return }
+        let legacyEntries = sessionStore.allCalendarEntries(upToMs: cursor)
+        lock.withLock {
+            guard getMetaLocked(Self.distilledMigrationMetaKey) != "1" else { return }
+            try? exec("BEGIN IMMEDIATE TRANSACTION;")
+            do {
+                try withStatement("""
+                INSERT OR IGNORE INTO distilled_sessions (
+                    session_global_id, distilled_updated_at_ms, target_date, run_id, distilled_at_ms
+                ) VALUES (?, ?, ?, ?, ?);
+                """) { stmt in
+                    for entry in legacyEntries {
+                        let dateKey = Self.localDateKey(fromMs: entry.updatedAtMs, calendar: calendar)
+                        sqlite3_reset(stmt)
+                        sqlite3_clear_bindings(stmt)
+                        bindText(stmt, 1, entry.globalID)
+                        sqlite3_bind_int64(stmt, 2, entry.updatedAtMs)
+                        bindText(stmt, 3, dateKey)
+                        bindText(stmt, 4, "legacy-watermark")
+                        sqlite3_bind_int64(stmt, 5, cursor)
+                        try stepDone(stmt)
+                    }
+                }
+                setMetaLocked(Self.distilledMigrationMetaKey, value: "1")
+                try exec("COMMIT;")
+            } catch {
+                try? exec("ROLLBACK;")
+            }
+        }
+    }
+
+    func distilledSessionWatermarks() -> [String: Int64] {
+        lock.withLock {
+            distilledSessionWatermarksLocked()
+        }
+    }
+
+    private func distilledSessionWatermarksLocked() -> [String: Int64] {
+        var map: [String: Int64] = [:]
+        try? withStatement("SELECT session_global_id, distilled_updated_at_ms FROM distilled_sessions;") { stmt in
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                map[colString(stmt, 0)] = sqlite3_column_int64(stmt, 1)
+            }
+        }
+        return map
+    }
+
+    func recordDistilledSessions(
+        _ snapshots: [(globalID: String, updatedAtMs: Int64)],
+        targetDate: String,
+        runID: String = ""
+    ) {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        lock.withLock {
+            try? exec("BEGIN IMMEDIATE TRANSACTION;")
+            do {
+                try withStatement("""
+                INSERT INTO distilled_sessions (
+                    session_global_id, distilled_updated_at_ms, target_date, run_id, distilled_at_ms
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(session_global_id) DO UPDATE SET
+                    distilled_updated_at_ms = MAX(distilled_sessions.distilled_updated_at_ms, excluded.distilled_updated_at_ms),
+                    target_date = excluded.target_date,
+                    run_id = excluded.run_id,
+                    distilled_at_ms = excluded.distilled_at_ms;
+                """) { stmt in
+                    for snap in snapshots where !snap.globalID.isEmpty {
+                        sqlite3_reset(stmt)
+                        sqlite3_clear_bindings(stmt)
+                        bindText(stmt, 1, snap.globalID)
+                        sqlite3_bind_int64(stmt, 2, snap.updatedAtMs)
+                        bindText(stmt, 3, targetDate)
+                        bindText(stmt, 4, runID)
+                        sqlite3_bind_int64(stmt, 5, nowMs)
+                        try stepDone(stmt)
+                    }
+                }
+                setMetaLocked(Self.distilledMigrationMetaKey, value: "1")
+                try exec("COMMIT;")
+            } catch {
+                try? exec("ROLLBACK;")
+            }
+        }
+    }
+
+    private func loadNoteReferenceRowsLocked() -> [(path: String, title: String, sources: [String], body: String)] {
+        var noteRows: [(path: String, title: String, sources: [String], body: String)] = []
+        try? withStatement("SELECT path, title, sources_json, body FROM notes;") { stmt in
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                noteRows.append((
+                    path: colString(stmt, 0),
+                    title: colString(stmt, 1),
+                    sources: decodeJSONStringArray(colString(stmt, 2)),
+                    body: colString(stmt, 3)
+                ))
+            }
+        }
+        return noteRows
+    }
+
+    private func isSessionReferenced(
+        globalID: String,
+        in noteRows: [(path: String, title: String, sources: [String], body: String)]
+    ) -> Bool {
+        guard !globalID.isEmpty else { return false }
+        for row in noteRows {
+            if row.sources.contains(where: { $0 == globalID || $0.contains(globalID) }) || row.body.contains(globalID) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func isSessionDistilled(
+        globalID: String,
+        updatedAtMs: Int64,
+        distilledMap: [String: Int64],
+        isMigrated: Bool,
+        legacyWatermark: Int64,
+        noteRows: [(path: String, title: String, sources: [String], body: String)]
+    ) -> Bool {
+        if let dMs = distilledMap[globalID], dMs >= updatedAtMs {
+            return true
+        }
+        if isSessionReferenced(globalID: globalID, in: noteRows) {
+            return true
+        }
+        if !isMigrated && distilledMap.isEmpty && legacyWatermark > 0 && updatedAtMs <= legacyWatermark {
+            return true
+        }
+        return false
+    }
+
     func sessionMemoryLinks(
         for sessions: [CanonicalSession],
         lastDailyCursorMs: Int64? = nil
@@ -750,18 +917,9 @@ final class AIMemoryStore: @unchecked Sendable {
                 }
             }
 
-            // Collect candidate note references once for O(sessions + notes) lookup.
-            var noteRows: [(path: String, title: String, sources: [String], body: String)] = []
-            try? withStatement("SELECT path, title, sources_json, body FROM notes;") { stmt in
-                while sqlite3_step(stmt) == SQLITE_ROW {
-                    noteRows.append((
-                        path: colString(stmt, 0),
-                        title: colString(stmt, 1),
-                        sources: decodeJSONStringArray(colString(stmt, 2)),
-                        body: colString(stmt, 3)
-                    ))
-                }
-            }
+            let isMigrated = getMetaLocked(Self.distilledMigrationMetaKey) == "1"
+            let distilledMap = distilledSessionWatermarksLocked()
+            let noteRows = loadNoteReferenceRowsLocked()
 
             var result: [String: AISessionMemoryLink] = [:]
             result.reserveCapacity(sessions.count)
@@ -784,10 +942,16 @@ final class AIMemoryStore: @unchecked Sendable {
                     }
                 }
 
+                let trackedDistilled: Bool = {
+                    if let dMs = distilledMap[gid], dMs >= session.updatedAtMs { return true }
+                    return false
+                }()
+                let legacyDistilled = (!isMigrated && distilledMap.isEmpty && watermark > 0 && session.updatedAtMs <= watermark)
+
                 let status: AISessionDistillStatus
                 if !pendingIDs.isEmpty {
                     status = .proposed
-                } else if !notePaths.isEmpty || (watermark > 0 && session.updatedAtMs <= watermark) {
+                } else if !notePaths.isEmpty || trackedDistilled || legacyDistilled {
                     status = .distilled
                 } else {
                     status = .pending
@@ -1105,6 +1269,33 @@ final class AIMemoryStore: @unchecked Sendable {
     }
 
     @discardableResult
+    func markInboxApplied(ids: [String]) -> Int {
+        let uniqueIDs = Array(Set(ids.filter { !$0.isEmpty }))
+        guard !uniqueIDs.isEmpty else { return 0 }
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        return lock.withLock {
+            var total = 0
+            let chunkSize = 400
+            var offset = 0
+            while offset < uniqueIDs.count {
+                let end = min(offset + chunkSize, uniqueIDs.count)
+                let chunk = Array(uniqueIDs[offset..<end])
+                offset = end
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                try? withStatement("UPDATE inbox_items SET status = 'applied', updated_at_ms = ? WHERE status = 'pending' AND id IN (\(placeholders));") { stmt in
+                    sqlite3_bind_int64(stmt, 1, now)
+                    for (idx, id) in chunk.enumerated() {
+                        bindText(stmt, Int32(idx + 2), id)
+                    }
+                    try stepDone(stmt)
+                    total += Int(sqlite3_changes(db))
+                }
+            }
+            return total
+        }
+    }
+
+    @discardableResult
     func deleteInboxItem(id: String) -> Bool {
         lock.withLock {
             var changed = false
@@ -1117,13 +1308,358 @@ final class AIMemoryStore: @unchecked Sendable {
         }
     }
 
+    // MARK: - Date Helpers & Distillation Calendar
+
+    static func localDateKey(fromMs ms: Int64, calendar: Calendar = .current) -> String {
+        guard ms >= 0 else { return "1970-01-01" }
+        let date = Date(timeIntervalSince1970: TimeInterval(ms) / 1000.0)
+        let comps = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", comps.year ?? 1970, comps.month ?? 1, comps.day ?? 1)
+    }
+
+    static func localDateKey(from date: Date, calendar: Calendar = .current) -> String {
+        let comps = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", comps.year ?? 1970, comps.month ?? 1, comps.day ?? 1)
+    }
+
+    static func localDayBoundsMs(forDateKey key: String, calendar: Calendar = .current) -> (startMs: Int64, endMs: Int64)? {
+        let parts = key.split(separator: "-")
+        guard parts.count == 3,
+              let year = Int(parts[0]),
+              let month = Int(parts[1]),
+              let day = Int(parts[2]),
+              month >= 1, month <= 12,
+              day >= 1, day <= 31 else {
+            return nil
+        }
+        var comps = DateComponents()
+        comps.year = year
+        comps.month = month
+        comps.day = day
+        guard let start = calendar.date(from: comps),
+              let end = calendar.date(byAdding: .day, value: 1, to: start) else {
+            return nil
+        }
+        return (Int64((start.timeIntervalSince1970 * 1000).rounded()), Int64((end.timeIntervalSince1970 * 1000).rounded()))
+    }
+
+    static func localMonthBoundsMs(year: Int, month: Int, calendar: Calendar = .current) -> (startMs: Int64, endMs: Int64, dayCount: Int)? {
+        guard month >= 1, month <= 12 else { return nil }
+        var comps = DateComponents()
+        comps.year = year
+        comps.month = month
+        comps.day = 1
+        guard let start = calendar.date(from: comps),
+              let end = calendar.date(byAdding: .month, value: 1, to: start),
+              let range = calendar.range(of: .day, in: .month, for: start) else {
+            return nil
+        }
+        return (Int64((start.timeIntervalSince1970 * 1000).rounded()), Int64((end.timeIntervalSince1970 * 1000).rounded()), range.count)
+    }
+
+    private func preferredDailyFilename(dateKey: String, config: AIMemoryConfig) -> String {
+        let devID = config.deviceID.isEmpty ? (Host.current().localizedName ?? ProcessInfo.processInfo.hostName) : config.deviceID
+        return (config.deviceRole == .primary)
+            ? "\(dateKey).md"
+            : "\(dateKey)-\(sanitizeFilenameSegment(devID)).md"
+    }
+
+    private func existingDailyNotePaths(vaultURL: URL?, config: AIMemoryConfig) -> [String: String] {
+        guard let vaultURL else { return [:] }
+        let dailyDir = vaultURL.appendingPathComponent("20-Memory/daily", isDirectory: true)
+        guard let files = try? FileManager.default.contentsOfDirectory(at: dailyDir, includingPropertiesForKeys: nil) else {
+            return [:]
+        }
+        var result: [String: String] = [:]
+        var isExactMatch: Set<String> = []
+        for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            guard file.pathExtension.lowercased() == "md" else { continue }
+            let name = file.lastPathComponent
+            let stem = file.deletingPathExtension().lastPathComponent
+            guard stem.count >= 10 else { continue }
+            let dateKey = String(stem.prefix(10))
+            let chars = Array(dateKey)
+            guard chars.count == 10, chars[4] == "-", chars[7] == "-",
+                  chars[0].isNumber, chars[1].isNumber, chars[2].isNumber, chars[3].isNumber,
+                  chars[5].isNumber, chars[6].isNumber, chars[8].isNumber, chars[9].isNumber else {
+                continue
+            }
+            let preferred = preferredDailyFilename(dateKey: dateKey, config: config)
+            let relPath = "20-Memory/daily/\(name)"
+            if name == preferred {
+                result[dateKey] = relPath
+                isExactMatch.insert(dateKey)
+            } else if !isExactMatch.contains(dateKey), result[dateKey] == nil {
+                result[dateKey] = relPath
+            }
+        }
+        return result
+    }
+
+    private func summarizeCalendarDay(
+        dateKey: String,
+        entries: [AISessionCalendarEntry],
+        dailyNotePath: String?,
+        todayKey: String,
+        lastCursor: Int64,
+        distilledMap: [String: Int64],
+        isMigrated: Bool,
+        noteRows: [(path: String, title: String, sources: [String], body: String)]
+    ) -> AIMemoryCalendarDaySummary {
+        let hasDailyNote = dailyNotePath != nil
+        var distilledCount = 0
+        var undistilledCount = 0
+        var lateSyncedCount = 0
+        var deviceBreakdown: [String: Int] = [:]
+        var toolBreakdown: [String: Int] = [:]
+
+        for entry in entries {
+            let deviceLabel = entry.nodeName.isEmpty ? entry.nodeID : entry.nodeName
+            if !deviceLabel.isEmpty {
+                deviceBreakdown[deviceLabel, default: 0] += 1
+            }
+            if !entry.tool.isEmpty {
+                toolBreakdown[entry.tool.lowercased(), default: 0] += 1
+            }
+            let distilled = isSessionDistilled(
+                globalID: entry.globalID,
+                updatedAtMs: entry.updatedAtMs,
+                distilledMap: distilledMap,
+                isMigrated: isMigrated,
+                legacyWatermark: lastCursor,
+                noteRows: noteRows
+            )
+            if distilled {
+                distilledCount += 1
+            } else {
+                undistilledCount += 1
+                if hasDailyNote || (lastCursor > 0 && entry.updatedAtMs <= lastCursor) {
+                    lateSyncedCount += 1
+                }
+            }
+        }
+
+        let state: AIMemoryDayDistillState
+        if entries.isEmpty {
+            state = .empty
+        } else if undistilledCount == 0 {
+            state = .distilled
+        } else if distilledCount > 0 || hasDailyNote {
+            state = .partial
+        } else {
+            state = .pending
+        }
+
+        return AIMemoryCalendarDaySummary(
+            dateKey: dateKey,
+            totalSessions: entries.count,
+            distilledSessions: distilledCount,
+            undistilledSessions: undistilledCount,
+            lateSyncedSessions: lateSyncedCount,
+            hasDailyNote: hasDailyNote,
+            dailyNotePath: dailyNotePath,
+            deviceBreakdown: deviceBreakdown,
+            toolBreakdown: toolBreakdown,
+            state: state,
+            isToday: dateKey == todayKey,
+            isFuture: dateKey > todayKey
+        )
+    }
+
+    func buildCalendarMonth(
+        year: Int,
+        month: Int,
+        vaultURL: URL?,
+        config: AIMemoryConfig,
+        sessionStore: AISessionStore?,
+        calendar: Calendar = .current
+    ) -> AIMemoryCalendarMonthSummary {
+        ensureDistilledSessionsMigrated(sessionStore: sessionStore, calendar: calendar)
+        guard let bounds = Self.localMonthBoundsMs(year: year, month: month, calendar: calendar) else {
+            return AIMemoryCalendarMonthSummary(
+                year: year,
+                month: month,
+                days: [],
+                pendingDayKeys: [],
+                totalSessionsInMonth: 0,
+                totalUndistilledInMonth: 0,
+                distilledDayCount: 0
+            )
+        }
+        let entries = sessionStore?.calendarEntries(fromMs: bounds.startMs, toMs: bounds.endMs).filter(\.isMeaningful) ?? []
+        var grouped: [String: [AISessionCalendarEntry]] = [:]
+        for entry in entries {
+            let key = Self.localDateKey(fromMs: entry.updatedAtMs, calendar: calendar)
+            grouped[key, default: []].append(entry)
+        }
+
+        let dailyPaths = existingDailyNotePaths(vaultURL: vaultURL, config: config)
+        let todayKey = Self.localDateKey(from: Date(), calendar: calendar)
+        let lastCursor = lastDailyCursorMs()
+
+        let snapshot = lock.withLock {
+            (
+                isMigrated: getMetaLocked(Self.distilledMigrationMetaKey) == "1",
+                distilledMap: distilledSessionWatermarksLocked(),
+                noteRows: loadNoteReferenceRowsLocked()
+            )
+        }
+
+        var days: [AIMemoryCalendarDaySummary] = []
+        days.reserveCapacity(bounds.dayCount)
+        var pendingDayKeys: [String] = []
+        var totalSessions = 0
+        var totalUndistilled = 0
+        var distilledDayCount = 0
+
+        for day in 1...bounds.dayCount {
+            let dateKey = String(format: "%04d-%02d-%02d", year, month, day)
+            let summary = summarizeCalendarDay(
+                dateKey: dateKey,
+                entries: grouped[dateKey] ?? [],
+                dailyNotePath: dailyPaths[dateKey],
+                todayKey: todayKey,
+                lastCursor: lastCursor,
+                distilledMap: snapshot.distilledMap,
+                isMigrated: snapshot.isMigrated,
+                noteRows: snapshot.noteRows
+            )
+            totalSessions += summary.totalSessions
+            totalUndistilled += summary.undistilledSessions
+            if summary.state == .distilled {
+                distilledDayCount += 1
+            }
+            if !summary.isFuture && summary.undistilledSessions > 0 {
+                pendingDayKeys.append(dateKey)
+            }
+            days.append(summary)
+        }
+
+        return AIMemoryCalendarMonthSummary(
+            year: year,
+            month: month,
+            days: days,
+            pendingDayKeys: pendingDayKeys,
+            totalSessionsInMonth: totalSessions,
+            totalUndistilledInMonth: totalUndistilled,
+            distilledDayCount: distilledDayCount
+        )
+    }
+
+    func recentBacklogDays(
+        days: Int = 30,
+        vaultURL: URL?,
+        config: AIMemoryConfig,
+        sessionStore: AISessionStore?,
+        calendar: Calendar = .current
+    ) -> [AIMemoryCalendarDaySummary] {
+        guard let sessionStore, days > 0 else { return [] }
+        ensureDistilledSessionsMigrated(sessionStore: sessionStore, calendar: calendar)
+        let today = calendar.startOfDay(for: Date())
+        guard let start = calendar.date(byAdding: .day, value: -days, to: today) else { return [] }
+        let startMs = Int64((start.timeIntervalSince1970 * 1000).rounded())
+        let endMs = Int64((today.timeIntervalSince1970 * 1000).rounded())
+        let entries = sessionStore.calendarEntries(fromMs: startMs, toMs: endMs).filter(\.isMeaningful)
+        guard !entries.isEmpty else { return [] }
+
+        var grouped: [String: [AISessionCalendarEntry]] = [:]
+        for entry in entries {
+            let key = Self.localDateKey(fromMs: entry.updatedAtMs, calendar: calendar)
+            grouped[key, default: []].append(entry)
+        }
+
+        let dailyPaths = existingDailyNotePaths(vaultURL: vaultURL, config: config)
+        let todayKey = Self.localDateKey(from: today, calendar: calendar)
+        let lastCursor = lastDailyCursorMs()
+        let snapshot = lock.withLock {
+            (
+                isMigrated: getMetaLocked(Self.distilledMigrationMetaKey) == "1",
+                distilledMap: distilledSessionWatermarksLocked(),
+                noteRows: loadNoteReferenceRowsLocked()
+            )
+        }
+
+        var result: [AIMemoryCalendarDaySummary] = []
+        for dateKey in grouped.keys.sorted() where dateKey < todayKey {
+            let summary = summarizeCalendarDay(
+                dateKey: dateKey,
+                entries: grouped[dateKey] ?? [],
+                dailyNotePath: dailyPaths[dateKey],
+                todayKey: todayKey,
+                lastCursor: lastCursor,
+                distilledMap: snapshot.distilledMap,
+                isMigrated: snapshot.isMigrated,
+                noteRows: snapshot.noteRows
+            )
+            if summary.undistilledSessions > 0 {
+                result.append(summary)
+            }
+        }
+        return result
+    }
+
+    func calendarEntriesForDate(
+        _ dateKey: String,
+        sessionStore: AISessionStore?,
+        calendar: Calendar = .current
+    ) -> [AIMemoryCalendarDaySessionItem] {
+        guard let sessionStore, let bounds = Self.localDayBoundsMs(forDateKey: dateKey, calendar: calendar) else {
+            return []
+        }
+        ensureDistilledSessionsMigrated(sessionStore: sessionStore, calendar: calendar)
+        let entries = sessionStore.calendarEntries(fromMs: bounds.startMs, toMs: bounds.endMs).filter(\.isMeaningful)
+        let lastCursor = lastDailyCursorMs()
+        let snapshot = lock.withLock {
+            (
+                isMigrated: getMetaLocked(Self.distilledMigrationMetaKey) == "1",
+                distilledMap: distilledSessionWatermarksLocked(),
+                noteRows: loadNoteReferenceRowsLocked()
+            )
+        }
+        return entries
+            .sorted { $0.updatedAtMs > $1.updatedAtMs }
+            .map { entry in
+                let distilled = isSessionDistilled(
+                    globalID: entry.globalID,
+                    updatedAtMs: entry.updatedAtMs,
+                    distilledMap: snapshot.distilledMap,
+                    isMigrated: snapshot.isMigrated,
+                    legacyWatermark: lastCursor,
+                    noteRows: snapshot.noteRows
+                )
+                return AIMemoryCalendarDaySessionItem(entry: entry, distilled: distilled)
+            }
+    }
+
     // MARK: - Daily & Weekly Bundles
 
     func countUndistilledSessions(sessionStore: AISessionStore?, sinceCursorMs: Int64? = nil) -> Int {
         guard let sessionStore else { return 0 }
-        let cursor = sinceCursorMs ?? lastDailyCursorMs()
-        let result = sessionStore.changedSessions(sinceCursorMs: cursor, limit: 500)
-        return result.sessions.filter { isMeaningfulSession($0) }.count
+        if let sinceCursorMs {
+            let result = sessionStore.changedSessions(sinceCursorMs: sinceCursorMs, limit: 500)
+            return result.sessions.filter { isMeaningfulSession($0) }.count
+        }
+        ensureDistilledSessionsMigrated(sessionStore: sessionStore)
+        let entries = sessionStore.allCalendarEntries().filter(\.isMeaningful)
+        guard !entries.isEmpty else { return 0 }
+        let lastCursor = lastDailyCursorMs()
+        let snapshot = lock.withLock {
+            (
+                isMigrated: getMetaLocked(Self.distilledMigrationMetaKey) == "1",
+                distilledMap: distilledSessionWatermarksLocked(),
+                noteRows: loadNoteReferenceRowsLocked()
+            )
+        }
+        return entries.filter { entry in
+            !isSessionDistilled(
+                globalID: entry.globalID,
+                updatedAtMs: entry.updatedAtMs,
+                distilledMap: snapshot.distilledMap,
+                isMigrated: snapshot.isMigrated,
+                legacyWatermark: lastCursor,
+                noteRows: snapshot.noteRows
+            )
+        }.count
     }
 
     func buildDailyBundle(
@@ -1132,9 +1668,21 @@ final class AIMemoryStore: @unchecked Sendable {
         sessionStore: AISessionStore?,
         sinceCursorMs: Int64? = nil,
         days: Int? = nil,
+        targetDate: String? = nil,
         maxSessions: Int = 50
     ) -> AIMemoryDailyBundle {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let todayStr = Self.localDateKey(from: Date())
+        let normalizedTarget = targetDate?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeTargetDate: String = (normalizedTarget?.isEmpty == false && Self.localDayBoundsMs(forDateKey: normalizedTarget!) != nil)
+            ? normalizedTarget!
+            : todayStr
+        let isTargetedDate = (normalizedTarget?.isEmpty == false && Self.localDayBoundsMs(forDateKey: normalizedTarget!) != nil)
+
+        let devID = config.deviceID.isEmpty ? (Host.current().localizedName ?? ProcessInfo.processInfo.hostName) : config.deviceID
+        let dailyFile = "20-Memory/daily/\(preferredDailyFilename(dateKey: activeTargetDate, config: config))"
+        let dailyNoteExists = FileManager.default.fileExists(atPath: vaultURL.appendingPathComponent(dailyFile).path)
+
         let resolvedSince: Int64
         if let sinceCursorMs {
             resolvedSince = sinceCursorMs
@@ -1147,55 +1695,166 @@ final class AIMemoryStore: @unchecked Sendable {
 
         var nextCursorMs = resolvedSince
         var digestItems: [AISessionDigestItem] = []
+        var totalUndistilledForScope = 0
+        var includedSessionIDs: Set<String> = []
+        let allPending = listInbox(status: "pending", limit: 200)
+        var scopedPending: [AIMemoryInboxItem] = allPending
 
         if let sessionStore {
-            let changed = sessionStore.changedSessions(sinceCursorMs: resolvedSince, limit: max(1, min(maxSessions * 2, 500)))
-            for s in changed.sessions {
-                if s.updatedAtMs > nextCursorMs {
-                    nextCursorMs = s.updatedAtMs
+            if isTargetedDate, let bounds = Self.localDayBoundsMs(forDateKey: activeTargetDate) {
+                ensureDistilledSessionsMigrated(sessionStore: sessionStore)
+                let lastCursor = lastDailyCursorMs()
+                let snapshot = lock.withLock {
+                    (
+                        isMigrated: getMetaLocked(Self.distilledMigrationMetaKey) == "1",
+                        distilledMap: distilledSessionWatermarksLocked(),
+                        noteRows: loadNoteReferenceRowsLocked()
+                    )
                 }
-                guard isMeaningfulSession(s) else { continue }
-                let firstUser = s.turns.first?.userText ?? ""
-                let snippet = AISessionSanitizer.previewText(firstUser.isEmpty ? s.title : firstUser, maxChars: 160)
-                digestItems.append(AISessionDigestItem(
-                    globalID: s.globalID,
-                    nodeID: s.nodeID,
-                    nodeName: s.nodeName,
-                    tool: s.tool,
-                    viaOrchestrator: s.viaOrchestrator,
-                    projectName: s.projectName,
-                    projectPath: s.projectPath,
-                    title: s.title,
-                    turnCount: max(s.turnCount, s.turns.count),
-                    updatedAtMs: s.updatedAtMs,
-                    models: s.models,
-                    snippet: snippet
-                ))
-                if digestItems.count >= maxSessions { break }
+                let dayEntries = sessionStore.calendarEntries(fromMs: bounds.startMs, toMs: bounds.endMs)
+                    .filter(\.isMeaningful)
+                let undistilledEntries = dayEntries.filter { entry in
+                    !isSessionDistilled(
+                        globalID: entry.globalID,
+                        updatedAtMs: entry.updatedAtMs,
+                        distilledMap: snapshot.distilledMap,
+                        isMigrated: snapshot.isMigrated,
+                        legacyWatermark: lastCursor,
+                        noteRows: snapshot.noteRows
+                    )
+                }
+                totalUndistilledForScope = undistilledEntries.count
+                let selectedIDs = Array(undistilledEntries.prefix(max(1, maxSessions))).map(\.globalID)
+                let hydrated = sessionStore.sessionsByGlobalIDs(selectedIDs, includeTurns: true)
+                for s in hydrated {
+                    guard isMeaningfulSession(s) else { continue }
+                    if s.updatedAtMs > nextCursorMs { nextCursorMs = s.updatedAtMs }
+                    includedSessionIDs.insert(s.globalID)
+                    let firstUser = s.turns.first?.userText ?? ""
+                    let snippet = AISessionSanitizer.previewText(firstUser.isEmpty ? s.title : firstUser, maxChars: 160)
+                    digestItems.append(AISessionDigestItem(
+                        globalID: s.globalID,
+                        nodeID: s.nodeID,
+                        nodeName: s.nodeName,
+                        tool: s.tool,
+                        viaOrchestrator: s.viaOrchestrator,
+                        projectName: s.projectName,
+                        projectPath: s.projectPath,
+                        title: s.title,
+                        turnCount: max(s.turnCount, s.turns.count),
+                        updatedAtMs: s.updatedAtMs,
+                        models: s.models,
+                        snippet: snippet
+                    ))
+                }
+                if activeTargetDate != todayStr {
+                    let allDayIDs = Set(dayEntries.map(\.globalID))
+                    scopedPending = allPending.filter { item in
+                        (!item.sessionGlobalID.isEmpty && allDayIDs.contains(item.sessionGlobalID))
+                            || Self.localDateKey(fromMs: item.createdAtMs) == activeTargetDate
+                    }
+                }
+            } else if sinceCursorMs != nil || days != nil {
+                let changed = sessionStore.changedSessions(sinceCursorMs: resolvedSince, limit: max(1, min(maxSessions * 2, 500)))
+                let meaningful = changed.sessions.filter { isMeaningfulSession($0) }
+                totalUndistilledForScope = meaningful.count
+                for s in meaningful {
+                    if s.updatedAtMs > nextCursorMs {
+                        nextCursorMs = s.updatedAtMs
+                    }
+                    includedSessionIDs.insert(s.globalID)
+                    let firstUser = s.turns.first?.userText ?? ""
+                    let snippet = AISessionSanitizer.previewText(firstUser.isEmpty ? s.title : firstUser, maxChars: 160)
+                    digestItems.append(AISessionDigestItem(
+                        globalID: s.globalID,
+                        nodeID: s.nodeID,
+                        nodeName: s.nodeName,
+                        tool: s.tool,
+                        viaOrchestrator: s.viaOrchestrator,
+                        projectName: s.projectName,
+                        projectPath: s.projectPath,
+                        title: s.title,
+                        turnCount: max(s.turnCount, s.turns.count),
+                        updatedAtMs: s.updatedAtMs,
+                        models: s.models,
+                        snippet: snippet
+                    ))
+                    if digestItems.count >= maxSessions { break }
+                }
+            } else {
+                ensureDistilledSessionsMigrated(sessionStore: sessionStore)
+                let lastCursor = lastDailyCursorMs()
+                let snapshot = lock.withLock {
+                    (
+                        isMigrated: getMetaLocked(Self.distilledMigrationMetaKey) == "1",
+                        distilledMap: distilledSessionWatermarksLocked(),
+                        noteRows: loadNoteReferenceRowsLocked()
+                    )
+                }
+                let undistilledEntries = sessionStore.allCalendarEntries()
+                    .filter(\.isMeaningful)
+                    .filter { entry in
+                        !isSessionDistilled(
+                            globalID: entry.globalID,
+                            updatedAtMs: entry.updatedAtMs,
+                            distilledMap: snapshot.distilledMap,
+                            isMigrated: snapshot.isMigrated,
+                            legacyWatermark: lastCursor,
+                            noteRows: snapshot.noteRows
+                        )
+                    }
+                totalUndistilledForScope = undistilledEntries.count
+                let selectedIDs = Array(undistilledEntries.prefix(max(1, maxSessions))).map(\.globalID)
+                let hydrated = sessionStore.sessionsByGlobalIDs(selectedIDs, includeTurns: true)
+                for s in hydrated {
+                    guard isMeaningfulSession(s) else { continue }
+                    if s.updatedAtMs > nextCursorMs {
+                        nextCursorMs = s.updatedAtMs
+                    }
+                    includedSessionIDs.insert(s.globalID)
+                    let firstUser = s.turns.first?.userText ?? ""
+                    let snippet = AISessionSanitizer.previewText(firstUser.isEmpty ? s.title : firstUser, maxChars: 160)
+                    digestItems.append(AISessionDigestItem(
+                        globalID: s.globalID,
+                        nodeID: s.nodeID,
+                        nodeName: s.nodeName,
+                        tool: s.tool,
+                        viaOrchestrator: s.viaOrchestrator,
+                        projectName: s.projectName,
+                        projectPath: s.projectPath,
+                        title: s.title,
+                        turnCount: max(s.turnCount, s.turns.count),
+                        updatedAtMs: s.updatedAtMs,
+                        models: s.models,
+                        snippet: snippet
+                    ))
+                }
             }
         }
         digestItems.sort { $0.updatedAtMs > $1.updatedAtMs }
 
-        let pending = listInbox(status: "pending", limit: 200)
         let lint = runLint(vaultURL: vaultURL, hotMaxLines: config.hotMaxLines)
-        let dateFormatter = DateFormatter()
-        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
-        dateFormatter.dateFormat = "yyyy-MM-dd"
-        let todayStr = dateFormatter.string(from: Date())
-        let devID = config.deviceID.isEmpty ? (Host.current().localizedName ?? ProcessInfo.processInfo.hostName) : config.deviceID
-        let dailyFile = (config.deviceRole == .primary)
-            ? "20-Memory/daily/\(todayStr).md"
-            : "20-Memory/daily/\(todayStr)-\(sanitizeFilenameSegment(devID)).md"
 
         var md: [String] = []
-        md.append("# Daily Distillation Bundle (\(todayStr))")
+        md.append("# Daily Distillation Bundle (\(activeTargetDate))")
         md.append("")
         md.append("- Vault: `\(vaultURL.path)`")
         md.append("- Device role: `\(config.deviceRole.rawValue)` (target: `\(dailyFile)`)")
+        md.append("- Target date: `\(activeTargetDate)` (existing daily note: `\(dailyNoteExists ? "yes" : "no")`)")
         md.append("- Session cursor: `\(resolvedSince)` -> `\(nextCursorMs)`")
         md.append("- hot.md lines: `\(lint.hotLineCount)/\(config.hotMaxLines)`")
         md.append("- Lint health: `\(lint.healthLevel)` (\(lint.issues.count) issue(s))")
         md.append("")
+        if dailyNoteExists {
+            md.append("## Incremental Merge Notice")
+            md.append("")
+            md.append("`\(dailyFile)` already exists. Append or merge these newly synced or updated sessions into the existing daily note without deleting or overwriting previous sections.")
+            md.append("")
+        }
+        if totalUndistilledForScope > digestItems.count {
+            md.append("> Batch notice: This bundle includes \(digestItems.count) of \(totalUndistilledForScope) undistilled session(s) for this scope. Remaining sessions stay marked pending for subsequent runs.")
+            md.append("")
+        }
         md.append("## Sessions (\(digestItems.count))")
         if digestItems.isEmpty {
             md.append("- (no new meaningful sessions)")
@@ -1205,11 +1864,11 @@ final class AIMemoryStore: @unchecked Sendable {
             }
         }
         md.append("")
-        md.append("## Pending Staging Inbox (\(pending.count))")
-        if pending.isEmpty {
+        md.append("## Pending Staging Inbox (\(scopedPending.count))")
+        if scopedPending.isEmpty {
             md.append("- (empty)")
         } else {
-            for item in pending {
+            for item in scopedPending {
                 let ref = item.sessionGlobalID.isEmpty ? "" : " (session: `\(item.sessionGlobalID)`)"
                 let why = item.why.isEmpty ? "" : " | why: \(item.why)"
                 md.append("- [\(item.kind)] **\(item.title)**\(ref): \(item.content)\(why)")
@@ -1241,13 +1900,16 @@ final class AIMemoryStore: @unchecked Sendable {
             nextCursorMs: nextCursorMs,
             sessionCount: digestItems.count,
             sessions: digestItems,
-            inboxItems: pending,
+            inboxItems: scopedPending,
             unprocessedRaw: lint.unprocessedRaw,
             lintSummary: lint,
             hotLineCount: lint.hotLineCount,
             hotMaxLines: config.hotMaxLines,
             suggestedDailyPath: dailyFile,
-            markdownBrief: md.joined(separator: "\n")
+            markdownBrief: md.joined(separator: "\n"),
+            targetDate: activeTargetDate,
+            dailyNoteExists: dailyNoteExists,
+            totalUndistilledForScope: totalUndistilledForScope
         )
     }
 

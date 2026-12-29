@@ -133,9 +133,9 @@
               <div class="int-row"><span class="osbox sm">${I('terminal', 14)}</span><div class="int-main"><div class="mono">${n}</div><div class="tert">${d}</div></div><span class="mono tert">~/.local/bin/${n}</span>${App.badge('已安装 v1.2.0', 'safe', 'xs')}</div>`).join('')}
           </section>
           <section class="card">
-            <div class="card-head"><div class="card-title">Agent Skills</div><span class="card-sub">渐进式披露：先摘要，再按需下钻</span></div>
+            <div class="card-head"><div class="card-title">Agent Skills</div><span class="card-sub">会话 Skill 全局安装，Wiki Skill 按 Vault 项目级管理</span></div>
             <div class="int-row"><span class="osbox sm">${I('sparkles', 14)}</span><div class="int-main"><div class="mono">ai-session-digest</div><div class="loc"><span class="ok">${I('check', 11)}~/.agents/skills</span><span class="ok">${I('check', 11)}~/.gemini/config/skills</span></div></div>${App.badge('最新', 'safe', 'xs')}</div>
-            <div class="int-row"><span class="osbox sm">${I('sparkles', 14)}</span><div class="int-main"><div class="mono">ai-memory-wiki</div><div class="loc"><span class="ok">${I('check', 11)}~/.agents/skills</span><span class="warn">${I('alert', 11)}~/.gemini/config/skills · 旧版本</span></div></div><button type="button" class="btn secondary sm" data-act="toast" data-msg="已更新 ai-memory-wiki Skill">更新</button></div>
+            <div class="int-row"><span class="osbox sm">${I('book', 14)}</span><div class="int-main"><div class="mono">llm-wiki</div><div class="loc"><span class="ok">${I('check', 11)}Vault 项目级 · .agents/skills/llm-wiki/SKILL.md</span></div></div>${App.badge('已同步', 'safe', 'xs')}<button type="button" class="btn secondary sm" data-act="toast" data-msg="已从 ive4/skills 同步到 Vault">同步</button><button type="button" class="btn quiet sm" data-act="settings-jump" data-v="runner">配置 ›</button></div>
           </section>
           <section class="card">
             <div class="card-head"><div class="card-title">试一试</div></div>
@@ -188,11 +188,23 @@
         ${setRow('hot.md 行数上限', '超过上限时红线校验失败', '<span class="stepper"><button type="button" class="ibtn xs" data-act="toast" data-msg="上限 49 行">−</button><b class="num">50</b><button type="button" class="ibtn xs" data-act="toast" data-msg="上限 51 行">+</button></span>', 'bt')}
         ${setRow('启动时自动刷新索引', '', sw(true), 'bt')}</section>`,
     runner: () => `
-      <section class="card">${setRow('执行器', '复用本机已登录的 CLI，PrismKit 不内置任何模型 API', seg(['Claude Code', 'Codex', 'Gemini CLI', '自定义'], 'Claude Code'))}
+      <section class="card">
+        <div class="card-head"><div class="card-title">执行器与定时整理</div></div>
+        ${setRow('执行器', '复用本机已登录的 CLI，PrismKit 不内置任何模型 API', seg(['Claude Code', 'Codex', 'Antigravity (agy)', '自定义'], 'Claude Code'))}
         <div class="pad bt"><div class="f-label">实际命令</div><code class="mono code-line">claude -p - --add-dir ~/Documents/Ive4-Vualt</code></div>
-        ${setRow('定时整理', '主力机每天 22:30 运行今日整理，周日 21:00 运行每周升维', sw(true), 'bt')}
+        ${setRow('定时整理', '主力机每天 22:30 运行今日整理，每周日 21:00 运行每周升维', sw(true), 'bt')}
+        ${setRow('每日整理时间', '到达设定时间后 5 分钟窗口内触发一次', '<input type="time" class="field sm mono" value="22:30">', 'bt')}
+        ${setRow('每周升维时间', '选择执行星期与时间', `<span style="display:flex;gap:8px;align-items:center">${sel(['周日','周一','周二','周三','周四','周五','周六'],'周日')}<input type="time" class="field sm mono" value="21:00"></span>`, 'bt')}
         ${setRow('整理后自动提交', '红线通过后自动提交；关闭时停在「审阅并提交」等待确认', sw(false), 'bt')}
-        ${setRow('提交后推送到远端', '', sw(false), 'bt')}</section>`,
+        ${setRow('提交后推送到远端', '', sw(false), 'bt')}
+      </section>
+      <section class="card">
+        <div class="card-head"><div class="card-title">Wiki 整理 Skill（Vault 项目级）</div><span class="card-sub">同步到当前 Vault 的 .agents/skills/，不会写入全局 Skill 目录</span></div>
+        ${setRow('llm-wiki', '<span class="mono">.agents/skills/llm-wiki/SKILL.md</span>', `${App.badge('已同步', 'safe', 'xs')} <button type="button" class="btn quiet sm" data-act="toast" data-msg="已打开 SKILL.md">打开 SKILL.md</button>`)}
+        <div class="pad bt"><div class="f-label">Skill 仓库来源</div><input class="field sm mono" value="ive4/skills" style="width:100%"></div>
+        <div class="pad bt"><div class="f-label">Skill 名称</div><div style="display:flex;gap:8px;align-items:center"><input class="field sm mono" value="llm-wiki" style="flex:1"><button type="button" class="btn secondary sm" data-act="toast" data-msg="发现 3 个 Skill">扫描仓库</button><button type="button" class="btn primary sm" data-act="toast" data-msg="已同步到 Vault .agents/skills/">同步到 Vault</button></div></div>
+        <div class="pad bt"><div class="f-label">自定义本地 Wiki Skill</div><div style="display:flex;gap:8px;align-items:center"><input class="field sm mono" placeholder="选择或输入本地 SKILL.md / 目录路径" style="flex:1"><button type="button" class="btn secondary sm" data-act="toast" data-msg="已打开文件选择器">选择…</button></div></div>
+      </section>`,
     reading: () => `
       <section class="card">${setRow('默认渲染 Markdown', '关闭则显示原文', sw(true))}
         ${setRow('默认展开工具调用', '', sw(false), 'bt')}

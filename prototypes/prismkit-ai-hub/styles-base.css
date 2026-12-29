@@ -116,7 +116,7 @@ button:disabled { cursor: default; opacity: .45; }
 .tl span { width: 12px; height: 12px; border-radius: 50%; background: #FF5F57; border: .5px solid rgba(0,0,0,.12); }
 .tl span:nth-child(2) { background: #FEBC2E; } .tl span:nth-child(3) { background: #28C840; }
 .brand { display: flex; align-items: center; gap: 10px; padding: 2px 16px 12px; }
-.brand-mark { width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center; background: var(--fill-secondary); color: var(--text-primary); }
+.brand-mark { width: 32px; height: 32px; display: grid; place-items: center; flex: none; }
 .brand-title { font-weight: 600; font-size: 13.5px; }
 .brand-sub { font-size: 11px; color: var(--text-tertiary); }
 .side-search { display: flex; align-items: center; gap: 7px; margin: 0 12px 8px; height: 28px; padding: 0 6px 0 10px; border-radius: 999px; border: .5px solid var(--border-subtle); background: var(--fill-secondary); color: var(--text-tertiary); font-size: 12px; text-align: left; }

@@ -25,6 +25,7 @@ struct IconBadge: View {
     let symbol: String
     let tint: Color
     var size: CGFloat = 20
+    var customIcon: AnyView? = nil
 
     var body: some View {
         RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
@@ -35,9 +36,14 @@ struct IconBadge: View {
                     .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
             )
             .overlay {
-                Image(systemName: symbol)
-                    .font(.system(size: size * 0.48, weight: .semibold))
-                    .foregroundStyle(resolvedTint)
+                if let customIcon {
+                    customIcon
+                        .foregroundStyle(resolvedTint)
+                } else {
+                    Image(systemName: symbol)
+                        .font(.system(size: size * 0.48, weight: .semibold))
+                        .foregroundStyle(resolvedTint)
+                }
             }
     }
 

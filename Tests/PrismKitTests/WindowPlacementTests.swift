@@ -50,4 +50,27 @@ struct WindowPlacementTests {
         coord.unregister(win)
         #expect(!coord.activeWindows.contains(where: { $0 === win }))
     }
+
+    @MainActor @Test func aiSessionWindowDefaultSizeUsesHarmoniousAspectRatio() {
+        let screens: [CGRect] = [
+            CGRect(x: 0, y: 0, width: 1512, height: 915),
+            CGRect(x: 0, y: 0, width: 1728, height: 1040),
+            CGRect(x: 0, y: 0, width: 1280, height: 730),
+        ]
+        for visibleFrame in screens {
+            let size = AISessionWindowController.defaultContentSize(for: visibleFrame)
+            #expect(size.width >= AISessionWindowController.minWindowSize.width)
+            #expect(size.height >= AISessionWindowController.minWindowSize.height)
+            #expect(size.width <= visibleFrame.width)
+            #expect(size.height <= visibleFrame.height)
+            let aspect = size.width / size.height
+            #expect(aspect >= 1.5 && aspect <= 1.65)
+        }
+
+        let fallback = AISessionWindowController.defaultContentSize(for: nil)
+        #expect(fallback.width >= AISessionWindowController.minWindowSize.width)
+        #expect(fallback.height >= AISessionWindowController.minWindowSize.height)
+        let fallbackAspect = fallback.width / fallback.height
+        #expect(fallbackAspect >= 1.5 && fallbackAspect <= 1.65)
+    }
 }

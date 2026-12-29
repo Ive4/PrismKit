@@ -327,6 +327,38 @@ enum AIHubFormatter {
     }
 }
 
+// MARK: - Titlebar Drag & Double-Click Zoom Area
+
+struct AIHubTitlebarDragArea: NSViewRepresentable {
+    func makeNSView(context: Context) -> AIHubTitlebarDragNSView {
+        AIHubTitlebarDragNSView()
+    }
+
+    func updateNSView(_ nsView: AIHubTitlebarDragNSView, context: Context) {}
+}
+
+final class AIHubTitlebarDragNSView: NSView {
+    override var mouseDownCanMoveWindow: Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let window else { return }
+        if window.styleMask.contains(.fullScreen) { return }
+        if event.clickCount == 2 {
+            let action = UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick") ?? "Maximize"
+            switch action {
+            case "Minimize":
+                window.miniaturize(nil)
+            case "None":
+                break
+            default:
+                window.performZoom(nil)
+            }
+            return
+        }
+        window.performDrag(with: event)
+    }
+}
+
 // MARK: - Borderless Page Header
 
 struct AIHubPageHeader<Actions: View>: View {
@@ -367,6 +399,7 @@ struct AIHubPageHeader<Actions: View>: View {
         .padding(.horizontal, 28)
         .padding(.top, 22)
         .padding(.bottom, 14)
+        .background(AIHubTitlebarDragArea())
     }
 }
 

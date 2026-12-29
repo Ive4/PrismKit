@@ -10,11 +10,8 @@ import (
 )
 
 const (
-	// SkillName is the canonical installed skill directory name for sessions.
+	// SkillName is the canonical installed global skill directory name for sessions.
 	SkillName = "ai-session-digest"
-
-	// SkillNameMemory is the canonical installed skill directory name for AI Memory.
-	SkillNameMemory = "ai-memory-wiki"
 
 	// SkillMarkdown is the cross-platform SKILL.md content (matching Mac AISessionSkillInstaller.swift).
 	SkillMarkdown = `---
@@ -50,76 +47,6 @@ Use the ` + "`prism-sessions`" + ` CLI (zero MCP schema overhead) to recall prio
 - ` + "`prism-sessions status --json`" + ` — index count, gateway port, and tool breakdown
 - ` + "`prism-sessions sync --json`" + ` — trigger immediate local + remote node sync
 - ` + "`prism-sessions install-cli`" + ` / ` + "`prism-sessions install-skill`" + ` — reinstall CLI wrapper or skill file
-`
-
-	// SkillMarkdownMemory is the cross-platform ai-memory-wiki SKILL.md content (matching Mac AIMemorySkillInstaller.swift).
-	SkillMarkdownMemory = `---
-name: ai-memory-wiki
-description: Read, search, stage proposals, lint, prepare daily/weekly distillation bundles, and enforce red-line guardrails on the local LLM Wiki Vault via the ` + "`prism-memory`" + ` CLI.
----
-
-# AI Memory & LLM Wiki (` + "`prism-memory`" + `)
-
-Use the ` + "`prism-memory`" + ` CLI (zero MCP schema overhead) to work with the local LLM Wiki Vault safely and with minimal tokens. The Vault's Markdown files remain the single source of truth; PrismKit manages the derived CJK FTS5 index, wikilink graph, Staging Inbox, session watermarks, deterministic linter, and Git guardrails.
-
-## Progressive Disclosure Read Workflow
-
-1. **L0 — Context (profile, hot memory, project decisions, overview)**
-   ` + "```bash" + `
-   prism-memory context --project "<name>" --max-chars 6000 --json
-   ` + "```" + `
-
-2. **L1 — Search (SQLite FTS5 + CJK bigrams)**
-   ` + "```bash" + `
-   prism-memory search "<keywords>" --layer wiki --limit 10 --json
-   ` + "```" + `
-   Optional filters: ` + "`--layer wiki|memory|learning|raw|templates|root`" + `, ` + "`--type <note_type>`" + `, ` + "`--tag <tag>`" + `, ` + "`--reviewed true|false`" + `.
-
-3. **L2/L3 — Exact Note & Wikilink Graph**
-   ` + "```bash" + `
-   prism-memory get "<path_or_alias>" --max-chars 20000 --json
-   prism-memory links "<path_or_alias>" --json
-   ` + "```" + `
-
-## Frictionless Capture (Staging Inbox)
-
-Never mutate the Vault during routine coding tasks when capturing a quick fact, decision, or bug lesson. Stage it into the inbox instead:
-
-` + "```bash" + `
-prism-memory propose --kind fact|decision|troubleshooting|idea|concept|entity --title "<title>" --content "<content>" --why "<reason>" --project "<name>" --session "<global_id>" --json
-` + "```" + `
-
-Place ` + "`--`" + ` before positional arguments if a value starts with ` + "`-`" + `.
-
-## Daily & Weekly Compilation Workflow
-
-1. **Prepare deterministic bundle** (sessions since watermark + pending inbox + unprocessed ` + "`00-Raw/`" + ` + zero-token lint):
-   ` + "```bash" + `
-   prism-memory prepare-daily --json
-   prism-memory prepare-weekly --days 7 --json
-   ` + "```" + `
-2. **Drill down selectively** using ` + "`prism-sessions outline <global_id> --json`" + ` and ` + "`prism-sessions excerpt <global_id> --from 1 --to 6 --json`" + `.
-3. **Compile edits in the Vault** following ` + "`<vault>/AGENTS.md`" + `.
-4. **Enforce hard guardrails** (` + "`00-Raw/`" + ` read-only, ` + "`Learning/`" + ` protected, ` + "`reviewed: true`" + ` append-only, ` + "`hot.md`" + ` line limit, ` + "`log.md`" + ` append-only):
-   ` + "```bash" + `
-   prism-memory verify-vault --json
-   ` + "```" + `
-5. **Commit & advance watermark** only after verification passes:
-   ` + "```bash" + `
-   prism-memory commit-daily --mark-inbox-applied --message "daily: distill YYYY-MM-DD" --json
-   ` + "```" + `
-   Add ` + "`--push`" + ` only when syncing to remote.
-
-## Maintenance Commands
-
-- ` + "`prism-memory status --json`" + `
-- ` + "`prism-memory reindex [--full] --json`" + `
-- ` + "`prism-memory lint --json`" + `
-- ` + "`prism-memory inbox list [--status pending|applied|discarded|all] --json`" + `
-- ` + "`prism-memory inbox update <id> [--title ...] [--content ...] [--target ...] --json`" + `
-- ` + "`prism-memory diff --json`" + `
-- ` + "`prism-memory runs [--limit N] --json`" + `
-- ` + "`prism-memory install-cli`" + ` / ` + "`prism-memory install-skill`" + `
 `
 )
 
@@ -330,7 +257,7 @@ func formatPOSIXWrapper(executablePath string) string {
 
 func formatPOSIXSubcommandWrapper(executablePath, subcmd string) string {
 	escaped := strings.ReplaceAll(executablePath, "'", `'\''`)
-	return fmt.Sprintf("#!/bin/sh\n# Installed by PrismNode AI Hub\nexec '%s' %s \"$@\"\n", escaped, subcmd)
+	return fmt.Sprintf("#!/bin/sh\n# Installed by PrismNode AI Memory\nexec '%s' %s \"$@\"\n", escaped, subcmd)
 }
 
 func formatWindowsCmdWrapper(executablePath string) string {
@@ -340,7 +267,7 @@ func formatWindowsCmdWrapper(executablePath string) string {
 func formatWindowsSubcommandCmdWrapper(executablePath, subcmd string) string {
 	// Escape any double quotes defensively, though Windows file paths do not contain them.
 	safe := strings.ReplaceAll(executablePath, `"`, `""`)
-	return fmt.Sprintf("@echo off\r\nrem Installed by PrismNode AI Hub\r\n\"%s\" %s %%*\r\n", safe, subcmd)
+	return fmt.Sprintf("@echo off\r\nrem Installed by PrismNode AI Memory\r\n\"%s\" %s %%*\r\n", safe, subcmd)
 }
 
 // Memory CLI & Skill installers.
@@ -360,11 +287,6 @@ func PrimaryMemoryCLIPathWithOptions(opts Options) (string, error) {
 		return filepath.Join(localAppData, "PrismNode", "bin", "prism-memory.cmd"), nil
 	}
 	return filepath.Join(homeDir, ".local", "bin", "prism-memory"), nil
-}
-
-// MemorySkillPaths returns all target ai-memory-wiki SKILL.md paths for the given home directory.
-func MemorySkillPaths(homeDir string) ([]string, error) {
-	return skillPathsFor(SkillNameMemory, homeDir)
 }
 
 func skillPathsFor(skillName, homeDir string) ([]string, error) {
@@ -399,21 +321,6 @@ func IsMemoryCLIInstalledWithOptions(opts Options) bool {
 	}
 	if goos != "windows" && runtime.GOOS != "windows" {
 		return info.Mode()&0o111 != 0
-	}
-	return true
-}
-
-// IsMemorySkillInstalled reports whether every ai-memory-wiki SKILL.md target exists.
-func IsMemorySkillInstalled(homeDir string) bool {
-	paths, err := MemorySkillPaths(homeDir)
-	if err != nil || len(paths) == 0 {
-		return false
-	}
-	for _, p := range paths {
-		info, serr := os.Stat(p)
-		if serr != nil || info.IsDir() {
-			return false
-		}
 	}
 	return true
 }
@@ -463,41 +370,16 @@ func InstallMemoryCLIWithOptions(executablePath string, opts Options) ([]string,
 	return []string{target}, nil
 }
 
-// InstallMemorySkill writes ai-memory-wiki SKILL.md to all standard skill directories.
-func InstallMemorySkill(homeDir string) ([]string, error) {
-	paths, err := MemorySkillPaths(homeDir)
-	if err != nil {
-		return nil, err
-	}
-	data := []byte(SkillMarkdownMemory)
-	for _, p := range paths {
-		if err := writeFileAtomic(p, data, 0o644); err != nil {
-			return nil, err
-		}
-	}
-	return paths, nil
-}
-
-// InstallAllMemory installs both prism-memory CLI and ai-memory-wiki Skill files.
+// InstallAllMemory installs the prism-memory CLI wrapper.
+// Project-scoped Wiki Skills are synced into <vault>/.agents/skills/ by internal/memory.
 func InstallAllMemory(executablePath, homeDir, localAppData string) (cliPaths []string, skillPaths []string, err error) {
 	return InstallAllMemoryWithOptions(executablePath, Options{HomeDir: homeDir, LocalAppData: localAppData})
 }
 
-// InstallAllMemoryWithOptions installs prism-memory CLI and ai-memory-wiki Skill files with explicit options.
+// InstallAllMemoryWithOptions installs the prism-memory CLI wrapper using explicit options.
 func InstallAllMemoryWithOptions(executablePath string, opts Options) (cliPaths []string, skillPaths []string, err error) {
 	cliPaths, err = InstallMemoryCLIWithOptions(executablePath, opts)
-	if err != nil {
-		return nil, nil, err
-	}
-	homeDir, _, _, err := opts.normalized()
-	if err != nil {
-		return cliPaths, nil, err
-	}
-	skillPaths, err = InstallMemorySkill(homeDir)
-	if err != nil {
-		return cliPaths, nil, err
-	}
-	return cliPaths, skillPaths, nil
+	return cliPaths, nil, err
 }
 
 // SkillDirStatuses returns per-directory installation and content freshness status for a skill.
@@ -527,11 +409,6 @@ func SkillDirStatuses(skillName, expectedMarkdown, homeDir string) []DirStatus {
 // SessionsSkillStatuses returns per-directory status for ai-session-digest.
 func SessionsSkillStatuses(homeDir string) []DirStatus {
 	return SkillDirStatuses(SkillName, SkillMarkdown, homeDir)
-}
-
-// MemorySkillStatuses returns per-directory status for ai-memory-wiki.
-func MemorySkillStatuses(homeDir string) []DirStatus {
-	return SkillDirStatuses(SkillNameMemory, SkillMarkdownMemory, homeDir)
 }
 
 func writeFileAtomic(path string, content []byte, perm os.FileMode) error {

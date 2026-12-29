@@ -248,14 +248,17 @@ func (h *Hub) SearchUnified(ctx context.Context, query string, limit int) Unifie
 	return res
 }
 
-// Memory CLI & Skill installers.
+// Memory CLI & project-scoped Wiki Skill management.
 
 func (h *Hub) IsMemoryCLIInstalled() bool {
 	return skill.IsMemoryCLIInstalled(h.homeDir, h.localAppData)
 }
 
 func (h *Hub) IsMemorySkillInstalled() bool {
-	return skill.IsMemorySkillInstalled(h.homeDir)
+	if h.memory == nil {
+		return false
+	}
+	return h.memory.WikiSkillStatus().Installed
 }
 
 func (h *Hub) InstallMemoryCLI() ([]string, error) {
@@ -265,15 +268,21 @@ func (h *Hub) InstallMemoryCLI() ([]string, error) {
 }
 
 func (h *Hub) InstallMemorySkill() ([]string, error) {
-	paths, err := skill.InstallMemorySkill(h.homeDir)
+	if h.memory == nil {
+		return nil, nil
+	}
+	res, err := h.memory.SyncWikiSkill(context.Background())
+	if err != nil {
+		return nil, err
+	}
 	h.notify()
-	return paths, err
+	return []string{res.AbsolutePath}, nil
 }
 
 func (h *Hub) InstallMemoryCLIAndSkill() ([]string, []string, error) {
-	cliPaths, skillPaths, err := skill.InstallAllMemory("", h.homeDir, h.localAppData)
+	cliPaths, err := skill.InstallMemoryCLI("", h.homeDir, h.localAppData)
 	h.notify()
-	return cliPaths, skillPaths, err
+	return cliPaths, nil, err
 }
 
 // SessionsSkillStatuses returns per-directory install/freshness status for ai-session-digest.
@@ -281,7 +290,38 @@ func (h *Hub) SessionsSkillStatuses() []skill.DirStatus {
 	return skill.SessionsSkillStatuses(h.homeDir)
 }
 
-// MemorySkillStatuses returns per-directory install/freshness status for ai-memory-wiki.
+// MemorySkillStatuses returns empty slice (Wiki Skills are now project-scoped inside the Vault).
 func (h *Hub) MemorySkillStatuses() []skill.DirStatus {
-	return skill.MemorySkillStatuses(h.homeDir)
+	return []skill.DirStatus{}
+}
+
+// MemoryWikiSkillStatus returns the active project-scoped Wiki Skill status for the configured Vault.
+func (h *Hub) MemoryWikiSkillStatus() memory.WikiSkillStatus {
+	if h.memory == nil {
+		return memory.WikiSkillStatus{VaultSkills: []memory.WikiSkillSummary{}}
+	}
+	return h.memory.WikiSkillStatus()
+}
+
+// MemorySyncWikiSkill clones the configured repo and installs the selected Wiki Skill into <vault>/.agents/skills/.
+func (h *Hub) MemorySyncWikiSkill(ctx context.Context) (memory.WikiSkillSummary, error) {
+	res, err := h.memory.SyncWikiSkill(ctx)
+	if err == nil {
+		h.notify()
+	}
+	return res, err
+}
+
+// MemoryDiscoverRepoSkills scans a source repository for SKILL.md entries.
+func (h *Hub) MemoryDiscoverRepoSkills(ctx context.Context, source string) ([]memory.WikiSkillSummary, error) {
+	return h.memory.DiscoverRepoSkills(ctx, source)
+}
+
+// MemoryImportCustomWikiSkill imports a local SKILL.md or skill folder into <vault>/.agents/skills/.
+func (h *Hub) MemoryImportCustomWikiSkill(localPath, preferredName string) (memory.WikiSkillSummary, error) {
+	res, err := h.memory.ImportCustomWikiSkill(localPath, preferredName)
+	if err == nil {
+		h.notify()
+	}
+	return res, err
 }

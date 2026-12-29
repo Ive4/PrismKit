@@ -220,6 +220,9 @@ func (c *Client) getState() (*NodeIdentity, *http.Client, func() time.Time) {
 
 // CheckHealth queries GET /v1/health on hostPort.
 func (c *Client) CheckHealth(ctx context.Context, hostPort string) (*HealthResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	hp := normalizeHostPort(hostPort)
 	if hp == "" {
 		return nil, errors.New("invalid host_port")

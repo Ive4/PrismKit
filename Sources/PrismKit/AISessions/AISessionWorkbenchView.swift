@@ -41,7 +41,7 @@ struct AISessionWorkbenchView: View {
     }
 
     private var offlineRemoteCount: Int {
-        enabledRemotes.filter { controller.nodeStates[$0.nodeID]?.online != true }.count
+        enabledRemotes.filter { controller.nodeStates[$0.nodeID]?.connectionStatus == .offline }.count
     }
 
     private var remoteSessionCount: Int {
@@ -111,7 +111,7 @@ struct AISessionWorkbenchView: View {
 
                 mainContent
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(PrismColors.surfaceBase)
+                    .background(PrismColors.surfaceBase.ignoresSafeArea())
             }
 
             if ui.isStatusPopoverOpen {
@@ -210,10 +210,11 @@ struct AISessionWorkbenchView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .frame(minWidth: 980, idealWidth: 1180, minHeight: 620, idealHeight: 740)
+        .frame(minWidth: 980, idealWidth: 1320, minHeight: 640, idealHeight: 825)
         .animation(PrismMotion.toast, value: activeToast?.id)
         .animation(PrismMotion.hover, value: ui.isStatusPopoverOpen)
         .onAppear {
+            Task { await controller.checkNodesHealthIfStale(minAge: 10, forceBypassBackoff: true) }
             if !ui.hasInitializedLanding {
                 ui.hasInitializedLanding = true
                 controller.refreshAvailableInterfaces()
@@ -228,6 +229,12 @@ struct AISessionWorkbenchView: View {
             guard vaultReady else { return }
             Task {
                 await memoryController.refreshSessionMemoryLinks(sessions: controller.sessions)
+            }
+        }
+        .onChange(of: controller.lastSyncAt) {
+            guard vaultReady else { return }
+            Task {
+                await memoryController.refreshStatusAndInbox()
             }
         }
         .onChange(of: controller.pendingOpenMemory) {
@@ -286,15 +293,15 @@ struct AISessionWorkbenchView: View {
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Color.clear.frame(height: PrismLayout.trafficLightClearance)
+            AIHubTitlebarDragArea().frame(height: PrismLayout.trafficLightClearance)
 
             HStack(spacing: 10) {
-                AIHubOSIconBox(symbol: "shippingbox", size: .regular, tint: PrismColors.textPrimary)
+                AIHubBrandIconView(variant: .color, size: 34)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(L("AI 中枢"))
+                    Text(L("AI 记忆"))
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(PrismColors.textPrimary)
-                    Text(L("会话 · 记忆 · 设备"))
+                    Text(L("会话 · 知识 · 设备"))
                         .font(.system(size: 11))
                         .foregroundStyle(PrismColors.textTertiary)
                 }
@@ -302,6 +309,7 @@ struct AISessionWorkbenchView: View {
             }
             .padding(.horizontal, 16)
             .padding(.bottom, 12)
+            .background(AIHubTitlebarDragArea())
 
             Button {
                 ui.isStatusPopoverOpen = false
@@ -590,7 +598,12 @@ struct AISessionWorkbenchView: View {
                     go(.knowledge)
                 },
                 onOpenSession: { openSession($0) },
-                onStartDistill: { startDistill() }
+                onStartDistill: { startDistill() },
+                onOpenDistillDate: { dateKey in
+                    distillUI.mode = .daily
+                    memoryController.selectCalendarDate(dateKey)
+                    go(.distill)
+                }
             )
 
         case .sessions:
@@ -624,7 +637,8 @@ struct AISessionWorkbenchView: View {
                 sessionController: controller,
                 memoryConfig: $memoryConfig,
                 ui: knowledgeUI,
-                onOpenSession: { openSession($0) }
+                onOpenSession: { openSession($0) },
+                onGoToDistill: { go(.distill) }
             )
 
         case .distill:
@@ -641,7 +655,13 @@ struct AISessionWorkbenchView: View {
                 onGoToKnowledgeHealth: {
                     knowledgeUI.mode = .health
                     go(.knowledge)
-                }
+                },
+                onOpenRunnerSettings: {
+                    ui.activeSettingsSection = .runner
+                    go(.settings)
+                },
+                onOpenSession: { openSession($0) },
+                onOpenNote: { openNote($0) }
             )
 
         case .context:
@@ -677,7 +697,11 @@ struct AISessionWorkbenchView: View {
                 sessionConfig: $config,
                 memoryController: memoryController,
                 memoryConfig: $memoryConfig,
-                onGoToDevices: { go(.devices) }
+                onGoToDevices: { go(.devices) },
+                onOpenRunnerSettings: {
+                    ui.activeSettingsSection = .runner
+                    go(.settings)
+                }
             )
 
         case .settings:

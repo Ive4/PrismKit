@@ -18,11 +18,11 @@ struct AISessionDeviceManagerView: View {
     @StateObject private var ui = AISessionDeviceManagerUIState()
 
     private var offlineRemoteCount: Int {
-        config.pairedNodes.filter { $0.enabled && controller.nodeStates[$0.nodeID]?.online != true }.count
+        config.pairedNodes.filter { $0.enabled && controller.nodeStates[$0.nodeID]?.connectionStatus == .offline }.count
     }
 
     private var firstOfflineNode: PairedSessionNode? {
-        config.pairedNodes.first { $0.enabled && controller.nodeStates[$0.nodeID]?.online != true }
+        config.pairedNodes.first { $0.enabled && controller.nodeStates[$0.nodeID]?.connectionStatus == .offline }
     }
 
     private var boundInterfaceSummary: String {
@@ -70,16 +70,16 @@ struct AISessionDeviceManagerView: View {
                     pairedDevicesCard
                     discoveryCard
                 }
-                .frame(maxWidth: 860, alignment: .leading)
                 .padding(.horizontal, 28)
                 .padding(.top, 2)
                 .padding(.bottom, 28)
-                .frame(maxWidth: .infinity)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .background(PrismColors.surfaceBase)
         .onAppear {
             controller.refreshAvailableInterfaces()
+            Task { await controller.checkNodesHealthIfStale(minAge: 10, forceBypassBackoff: true) }
         }
         .onChange(of: config.roleMode) {
             ui.workerPairError = nil
@@ -311,8 +311,18 @@ struct AISessionDeviceManagerView: View {
 
     private func pairedDeviceRow(_ node: PairedSessionNode) -> some View {
         let runtime = controller.nodeStates[node.nodeID]
-        let online = runtime?.online == true
+        let status = runtime?.connectionStatus ?? .checking
         let syncing = runtime?.syncing == true
+        let statusText: String = {
+            if !node.enabled { return L("已暂停") }
+            switch status {
+            case .online: return L("在线")
+            case .checking: return L("检测中…")
+            case .offline: return L("离线缓存")
+            }
+        }()
+        let statusTextColor: Color = (!node.enabled || status != .online) ? PrismColors.statusNeutralText : PrismColors.statusSafeText
+        let statusBgTint: Color = (!node.enabled || status != .online) ? .secondary : .green
         let lastSync = AIHubFormatter.relativeString(fromMs: node.lastSyncedAtMs ?? 0)
         return HStack(spacing: 14) {
             AIHubOSIconBox(symbol: AIHubFormatter.platformSymbol(node.platform))
@@ -324,10 +334,10 @@ struct AISessionDeviceManagerView: View {
                         .foregroundStyle(PrismColors.textPrimary)
                         .lineLimit(1)
                     PrismBadgePill(
-                        text: !node.enabled ? L("已暂停") : (online ? L("在线") : L("离线缓存")),
+                        text: statusText,
                         symbol: "circle.fill",
-                        textColor: !node.enabled ? PrismColors.statusNeutralText : (online ? PrismColors.statusSafeText : PrismColors.statusNeutralText),
-                        bgTint: !node.enabled ? .secondary : (online ? .green : .secondary)
+                        textColor: statusTextColor,
+                        bgTint: statusBgTint
                     )
                 }
                 Text(verbatim: "\(AIHubFormatter.platformLabel(node.platform)) · \(node.hostPort)")

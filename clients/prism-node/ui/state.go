@@ -489,6 +489,14 @@ func (a *NodeApp) CheckNodesHealth(quickBudget bool) {
 	a.hub.CheckNodesHealth(context.Background(), quickBudget)
 }
 
+func (a *NodeApp) CheckNodesHealthIfStale(minAgeMs int64, forceBypassBackoff bool) {
+	a.hub.CheckNodesHealthIfStale(context.Background(), time.Duration(minAgeMs)*time.Millisecond, forceBypassBackoff)
+}
+
+func (a *NodeApp) SetUIVisible(visible bool) {
+	a.hub.SetUIVisible(visible)
+}
+
 func (a *NodeApp) IsSyncing() bool {
 	return a.hub.IsSyncing()
 }

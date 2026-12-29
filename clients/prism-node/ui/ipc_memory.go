@@ -203,6 +203,45 @@ func (s *uiIPCServer) registerMemoryRoutes(mux *http.ServeMux) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	}))
+	mux.HandleFunc("/ui/memory/wiki-skill/status", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.app.MemoryWikiSkillStatus())
+	}))
+	mux.HandleFunc("/ui/memory/wiki-skill/sync", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		res, err := s.app.MemorySyncWikiSkill()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
+	mux.HandleFunc("/ui/memory/wiki-skill/discover", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Source string `json:"source"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		res, err := s.app.MemoryDiscoverRepoSkills(body.Source)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
+	mux.HandleFunc("/ui/memory/wiki-skill/import", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Path string `json:"path"`
+			Name string `json:"name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		res, err := s.app.MemoryImportCustomWikiSkill(body.Path, body.Name)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
 	mux.HandleFunc("/ui/core/restart", s.auth(func(w http.ResponseWriter, r *http.Request) {
 		if err := s.app.RestartCoreServices(); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -382,6 +421,39 @@ func (c *RemoteNodeClient) MemoryToolStatus() MemoryToolStatus {
 
 func (c *RemoteNodeClient) MemoryInstallAllTools() error {
 	return c.doJSON(http.MethodPost, "/ui/memory/tools/install", nil, nil)
+}
+
+func (c *RemoteNodeClient) MemoryWikiSkillStatus() memory.WikiSkillStatus {
+	var out memory.WikiSkillStatus
+	_ = c.doJSON(http.MethodGet, "/ui/memory/wiki-skill/status", nil, &out)
+	if out.VaultSkills == nil {
+		out.VaultSkills = []memory.WikiSkillSummary{}
+	}
+	return out
+}
+
+func (c *RemoteNodeClient) MemorySyncWikiSkill() (*memory.WikiSkillSummary, error) {
+	var out memory.WikiSkillSummary
+	if err := c.doJSON(http.MethodPost, "/ui/memory/wiki-skill/sync", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *RemoteNodeClient) MemoryDiscoverRepoSkills(source string) ([]memory.WikiSkillSummary, error) {
+	var out []memory.WikiSkillSummary
+	if err := c.doJSON(http.MethodPost, "/ui/memory/wiki-skill/discover", map[string]string{"source": source}, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *RemoteNodeClient) MemoryImportCustomWikiSkill(localPath, preferredName string) (*memory.WikiSkillSummary, error) {
+	var out memory.WikiSkillSummary
+	if err := c.doJSON(http.MethodPost, "/ui/memory/wiki-skill/import", map[string]string{"path": localPath, "name": preferredName}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
 
 func (c *RemoteNodeClient) RestartCoreServices() error {

@@ -13,7 +13,14 @@ struct SystemFeatureRow: View {
             HoverReader { hovering in
                 let iconSize = FileSearchRowStyle.iconSize(expanded: expanded)
                 HStack(spacing: FileSearchRowStyle.spacing) {
-                    IconBadge(symbol: feature.symbol, tint: .accentColor, size: iconSize)
+                    IconBadge(
+                        symbol: feature.symbol,
+                        tint: .accentColor,
+                        size: iconSize,
+                        customIcon: feature.destination == .action(.openAISessionsWorkbench)
+                            ? AnyView(AIHubBrandIconView(variant: .mono, size: iconSize * 0.65, fallbackSymbol: feature.symbol))
+                            : nil
+                    )
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(feature.localizedTitle)

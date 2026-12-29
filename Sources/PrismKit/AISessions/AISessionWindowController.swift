@@ -16,11 +16,32 @@ final class AISessionWindowController: NSObject, NSWindowDelegate {
     static let toggleCommandPaletteNotification = Notification.Name("PrismKitAIHubToggleCommandPalette")
     static let dismissOverlayNotification = Notification.Name("PrismKitAIHubDismissOverlay")
 
+    private static let frameAutosaveName = "AIHubWorkbenchWindowV2"
+    static let minWindowSize = NSSize(width: 980, height: 640)
+
+    static func defaultContentSize(for visibleFrame: CGRect?) -> NSSize {
+        let targetAspect: CGFloat = 1.6
+        guard let visibleFrame, visibleFrame.width > 0, visibleFrame.height > 0 else {
+            return NSSize(width: 1320, height: 825)
+        }
+        let maxW = max(minWindowSize.width, floor(visibleFrame.width - 120))
+        let maxH = max(minWindowSize.height, floor(visibleFrame.height - 88))
+        var width = min(maxW, min(1360, max(1080, round(visibleFrame.width * 0.82))))
+        var height = round(width / targetAspect)
+        if height > maxH {
+            height = maxH
+            width = min(maxW, max(minWindowSize.width, round(height * targetAspect)))
+        }
+        height = max(minWindowSize.height, min(850, height))
+        width = max(minWindowSize.width, min(maxW, width))
+        return NSSize(width: width, height: height)
+    }
+
     private var window: NSWindow?
     private var keyMonitor: Any?
-    private var fallbackConfig = AISessionConfigStore.load()
-    private var fallbackMemoryConfig = AIMemoryConfigStore.load()
+    private let fallbackHolder = AIHubFallbackConfigHolder()
     var onOpenSettings: ((SettingsItem.ID?) -> Void)?
+    var configStoreProvider: (() -> ConfigStore?)?
     var configBindingProvider: (() -> Binding<AISessionConfig>)?
     var memoryConfigBindingProvider: (() -> Binding<AIMemoryConfig>)?
     var isVisible: Bool { window?.isVisible == true }
@@ -37,59 +58,74 @@ final class AISessionWindowController: NSObject, NSWindowDelegate {
         controller.startIfNeeded()
         controller.refreshInstallStatus()
 
-        let configBinding: Binding<AISessionConfig>
-        if let provided = configBindingProvider?() {
-            configBinding = provided
-        } else {
-            configBinding = Binding(
-                get: { [weak self] in self?.fallbackConfig ?? AISessionConfig() },
-                set: { [weak self] newValue in
-                    self?.fallbackConfig = newValue
-                    controller.applyConfig(newValue)
-                }
-            )
-        }
-
         let memoryController = AIMemoryController.shared
         memoryController.startIfNeeded()
         memoryController.refreshInstallStatus()
-        let memoryConfigBinding: Binding<AIMemoryConfig>
-        if let providedMem = memoryConfigBindingProvider?() {
-            memoryConfigBinding = providedMem
-        } else {
-            memoryConfigBinding = Binding(
-                get: { [weak self] in self?.fallbackMemoryConfig ?? AIMemoryConfig() },
-                set: { [weak self] newValue in
-                    self?.fallbackMemoryConfig = newValue
-                    memoryController.applyConfig(newValue)
-                }
-            )
-        }
 
         var center = false
         if window == nil {
-            let root = AISessionWorkbenchView(
-                controller: controller,
-                config: configBinding,
-                memoryController: memoryController,
-                memoryConfig: memoryConfigBinding,
-                onOpenSettings: { [weak self] item in self?.onOpenSettings?(item) }
-            )
-            let host = NSHostingController(rootView: root)
+            let rootView: AnyView
+            if let configStore = configStoreProvider?() {
+                rootView = AnyView(
+                    AIHubStoreRootView(
+                        configStore: configStore,
+                        controller: controller,
+                        memoryController: memoryController,
+                        onOpenSettings: { [weak self] item in self?.onOpenSettings?(item) }
+                    )
+                )
+            } else if configBindingProvider != nil || memoryConfigBindingProvider != nil {
+                let configBinding = configBindingProvider?() ?? Binding(
+                    get: { [weak self] in self?.fallbackHolder.aiSessions ?? AISessionConfig() },
+                    set: { [weak self] newValue in
+                        self?.fallbackHolder.aiSessions = newValue
+                        controller.applyConfig(newValue)
+                    }
+                )
+                let memoryConfigBinding = memoryConfigBindingProvider?() ?? Binding(
+                    get: { [weak self] in self?.fallbackHolder.aiMemory ?? AIMemoryConfig() },
+                    set: { [weak self] newValue in
+                        self?.fallbackHolder.aiMemory = newValue
+                        memoryController.applyConfig(newValue)
+                    }
+                )
+                rootView = AnyView(
+                    AISessionWorkbenchView(
+                        controller: controller,
+                        config: configBinding,
+                        memoryController: memoryController,
+                        memoryConfig: memoryConfigBinding,
+                        onOpenSettings: { [weak self] item in self?.onOpenSettings?(item) }
+                    )
+                )
+            } else {
+                rootView = AnyView(
+                    AIHubFallbackRootView(
+                        holder: fallbackHolder,
+                        controller: controller,
+                        memoryController: memoryController,
+                        onOpenSettings: { [weak self] item in self?.onOpenSettings?(item) }
+                    )
+                )
+            }
+            let host = NSHostingController(rootView: rootView)
             host.sizingOptions = []
             let created = NSWindow(contentViewController: host)
             created.identifier = Self.windowID
-            created.setFrameAutosaveName("AISessionWorkbenchWindow")
-            created.title = L("AI 中枢")
+            created.title = L("AI 记忆")
             created.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+            created.collectionBehavior.insert(.fullScreenPrimary)
             created.titlebarAppearsTransparent = true
             created.titleVisibility = .hidden
             created.backgroundColor = NSColor(PrismColors.surfaceBase)
-            created.minSize = NSSize(width: 980, height: 620)
-            center = !created.setFrameUsingName("AISessionWorkbenchWindow")
+            created.minSize = Self.minWindowSize
+            let restored = created.setFrameUsingName(Self.frameAutosaveName)
+            center = !restored
             if center {
-                created.setContentSize(NSSize(width: 1180, height: 740))
+                let visibleFrame = WindowPlacement.pointerScreen(at: pointer)?.visibleFrame ?? NSScreen.main?.visibleFrame
+                created.setContentSize(Self.defaultContentSize(for: visibleFrame))
             }
+            created.setFrameAutosaveName(Self.frameAutosaveName)
             created.isReleasedWhenClosed = false
             created.delegate = self
             window = created
@@ -99,8 +135,11 @@ final class AISessionWindowController: NSObject, NSWindowDelegate {
         guard let window else { return }
         StandaloneWindowCoordinator.shared.register(window)
         if window.isMiniaturized { window.deminiaturize(nil) }
-        WindowPlacement.place(window, on: WindowPlacement.pointerScreen(at: pointer), centered: center)
+        if !window.styleMask.contains(.fullScreen) {
+            WindowPlacement.place(window, on: WindowPlacement.pointerScreen(at: pointer), centered: center)
+        }
         Foreground.bring(window)
+        controller.setWindowVisible(true)
 
         if didExist {
             Task {
@@ -159,6 +198,10 @@ final class AISessionWindowController: NSObject, NSWindowDelegate {
             if flags.isEmpty && event.keyCode == 53 {
                 NotificationCenter.default.post(name: Self.dismissOverlayNotification, object: nil)
                 return event
+            }
+            if flags == [.control, .command], event.charactersIgnoringModifiers?.lowercased() == "f" {
+                window.toggleFullScreen(nil)
+                return nil
             }
             guard flags == .command, let ch = event.charactersIgnoringModifiers?.lowercased() else {
                 return event
@@ -231,8 +274,15 @@ final class AISessionWindowController: NSObject, NSWindowDelegate {
         }
     }
 
+    func windowWillUseStandardFrame(_ window: NSWindow, defaultFrame newFrame: NSRect) -> NSRect {
+        window.screen?.visibleFrame ?? newFrame
+    }
+
     func windowWillClose(_ notification: Notification) {
         guard let closing = notification.object as? NSWindow, closing === window else { return }
+        if AISessionController.isInstantiated {
+            AISessionController.shared.setWindowVisible(false)
+        }
         if let monitor = keyMonitor {
             NSEvent.removeMonitor(monitor)
             keyMonitor = nil
@@ -242,5 +292,45 @@ final class AISessionWindowController: NSObject, NSWindowDelegate {
         window = nil
         StandaloneWindowCoordinator.shared.unregister(closing)
         MemoryReclaimer.scheduleRelief()
+    }
+}
+
+@MainActor
+private final class AIHubFallbackConfigHolder: ObservableObject {
+    @Published var aiSessions: AISessionConfig = AISessionConfigStore.load()
+    @Published var aiMemory: AIMemoryConfig = AIMemoryConfigStore.load()
+}
+
+private struct AIHubStoreRootView: View {
+    @ObservedObject var configStore: ConfigStore
+    @ObservedObject var controller: AISessionController
+    @ObservedObject var memoryController: AIMemoryController
+    let onOpenSettings: (SettingsItem.ID?) -> Void
+
+    var body: some View {
+        AISessionWorkbenchView(
+            controller: controller,
+            config: $configStore.config.aiSessions,
+            memoryController: memoryController,
+            memoryConfig: $configStore.config.aiMemory,
+            onOpenSettings: onOpenSettings
+        )
+    }
+}
+
+private struct AIHubFallbackRootView: View {
+    @ObservedObject var holder: AIHubFallbackConfigHolder
+    @ObservedObject var controller: AISessionController
+    @ObservedObject var memoryController: AIMemoryController
+    let onOpenSettings: (SettingsItem.ID?) -> Void
+
+    var body: some View {
+        AISessionWorkbenchView(
+            controller: controller,
+            config: $holder.aiSessions,
+            memoryController: memoryController,
+            memoryConfig: $holder.aiMemory,
+            onOpenSettings: onOpenSettings
+        )
     }
 }

@@ -108,7 +108,7 @@ struct AIMemoryOnboardingView: View {
                         Image(systemName: "terminal")
                             .font(.system(size: 11.5))
                             .foregroundStyle(PrismColors.textTertiary)
-                        Text(L("整理复用本机已登录的 Claude Code / Codex / Gemini CLI，零内置 API 费用"))
+                        Text(L("整理复用本机已登录的 Claude Code / Codex / Antigravity (agy)，零内置 API 费用"))
                             .font(PrismTypography.callout)
                             .foregroundStyle(PrismColors.textSecondary)
                     }

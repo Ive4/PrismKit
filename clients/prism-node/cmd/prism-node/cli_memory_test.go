@@ -114,7 +114,22 @@ func TestMemoryCLIBinaryNameAndFallbackFlow(t *testing.T) {
 	if code, out, errS := run("install-cli", "--json"); code != 0 || !strings.Contains(out, "prism-memory") {
 		t.Fatalf("install-cli failed (%d): %s / %s", code, out, errS)
 	}
-	if code, out, errS := run("install-skill", "--json"); code != 0 || !strings.Contains(out, "ai-memory-wiki") {
+	// install-skill syncs a project-scoped Wiki Skill into <vault>/.agents/skills/ (not global).
+	skillRepo := t.TempDir()
+	skillDir := filepath.Join(skillRepo, "skills", "ai-memory-wiki")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: ai-memory-wiki\ndescription: CLI test skill\n---\n# Test\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, errS := run("install-skill", "--source", skillRepo, "--skill", "ai-memory-wiki", "--json"); code != 0 || !strings.Contains(out, "ai-memory-wiki") {
 		t.Fatalf("install-skill failed (%d): %s / %s", code, out, errS)
+	}
+	if _, err := os.Stat(filepath.Join(vault, ".agents", "skills", "ai-memory-wiki", "SKILL.md")); err != nil {
+		t.Fatalf("expected project-scoped SKILL.md in vault: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(homeDir, ".agents", "skills", "ai-memory-wiki", "SKILL.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected no global ai-memory-wiki skill write")
 	}
 }

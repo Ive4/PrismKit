@@ -15,6 +15,10 @@ import (
 // parseSQLiteOrchestratorDB inspects T3 Code / Alma SQLite databases dynamically
 // without hardcoding a single table schema version.
 func parseSQLiteOrchestratorDB(dbPath, tool string, id *protocol.NodeIdentity, info os.FileInfo, redactSecrets bool) ([]protocol.CanonicalSession, error) {
+	return parseSQLiteOrchestratorDBIncremental(dbPath, tool, id, info, redactSecrets, nil)
+}
+
+func parseSQLiteOrchestratorDBIncremental(dbPath, tool string, id *protocol.NodeIdentity, info os.FileInfo, redactSecrets bool, existingUpdatedMs map[string]int64) ([]protocol.CanonicalSession, error) {
 	db, openErr := sqlitelite.Open(dbPath)
 	if db != nil {
 		defer db.Close()
@@ -201,6 +205,7 @@ func parseSQLiteOrchestratorDB(dbPath, tool string, id *protocol.NodeIdentity, i
 		if rerr != nil || len(rows) == 0 {
 			continue
 		}
+		skippedByWatermark := 0
 		for _, r := range rows {
 			if deleted := firstRowString(r, "deleted_at", "deletedAt"); deleted != "" {
 				continue
@@ -269,7 +274,20 @@ func parseSQLiteOrchestratorDB(dbPath, tool string, id *protocol.NodeIdentity, i
 				}
 			}
 			tsCreated := extractRowTimestampMsByKeys(r, info.ModTime().UnixMilli(), "created_at_ms", "createdAt", "created_at", "started_at")
-			tsUpdated := extractRowTimestampMsByKeys(r, tsCreated, "updated_at_ms", "updatedAt", "updated_at", "last_message_at")
+			explicitUpdated := extractRowTimestampMsByKeys(r, 0, "updated_at_ms", "updatedAt", "updated_at", "last_message_at")
+			tsUpdated := explicitUpdated
+			if tsUpdated == 0 {
+				tsUpdated = tsCreated
+			}
+			// Layer 3 watermark skip: when the row carries an explicit updated timestamp
+			// that has not advanced past the stored session, skip rebuilding turns.
+			globalID := id.NodeID + ":" + tool + ":" + rawID
+			if explicitUpdated > 0 && len(existingUpdatedMs) > 0 {
+				if prev, ok := existingUpdatedMs[globalID]; ok && prev > 0 && explicitUpdated <= prev {
+					skippedByWatermark++
+					continue
+				}
+			}
 
 			var turns []protocol.CanonicalTurn
 			if raws := msgByThread[rawID]; len(raws) > 0 {
@@ -319,7 +337,7 @@ func parseSQLiteOrchestratorDB(dbPath, tool string, id *protocol.NodeIdentity, i
 			sess.NormalizeSlices()
 			sessions = append(sessions, sess)
 		}
-		if len(sessions) > 0 {
+		if len(sessions) > 0 || skippedByWatermark > 0 {
 			break
 		}
 	}
@@ -333,6 +351,10 @@ func parseSQLiteOrchestratorDB(dbPath, tool string, id *protocol.NodeIdentity, i
 
 // parseVSCodeStateDB reads Cursor / Windsurf ItemTable and cursorDiskKV composer/chat entries read-only.
 func parseVSCodeStateDB(dbPath, tool string, id *protocol.NodeIdentity, info os.FileInfo, redactSecrets bool) ([]protocol.CanonicalSession, error) {
+	return parseVSCodeStateDBIncremental(dbPath, tool, id, info, redactSecrets, nil)
+}
+
+func parseVSCodeStateDBIncremental(dbPath, tool string, id *protocol.NodeIdentity, info os.FileInfo, redactSecrets bool, existingUpdatedMs map[string]int64) ([]protocol.CanonicalSession, error) {
 	var sessions []protocol.CanonicalSession
 	mtimeMs := info.ModTime().UnixMilli()
 
@@ -396,7 +418,14 @@ func parseVSCodeStateDB(dbPath, tool string, id *protocol.NodeIdentity, info os.
 						continue
 					}
 					title := firstString(m, "name", "chatTitle", "title")
-					ts := extractTimestampMs(m)
+					explicitTs := extractTimestampMs(m)
+					if explicitTs > 0 && len(existingUpdatedMs) > 0 {
+						gid := id.NodeID + ":" + tool + ":" + rawID
+						if prev, ok := existingUpdatedMs[gid]; ok && prev > 0 && explicitTs <= prev {
+							continue
+						}
+					}
+					ts := explicitTs
 					if ts == 0 {
 						ts = mtimeMs
 					}
@@ -496,6 +525,18 @@ func parseVSCodeStateDB(dbPath, tool string, id *protocol.NodeIdentity, info os.
 			}
 		}
 		for cid, meta := range composers {
+			maxTs := meta.ts
+			for _, bid := range meta.bubbles {
+				if b, ok := bubblesByID[bid]; ok && b.ts > maxTs {
+					maxTs = b.ts
+				}
+			}
+			if maxTs > 0 && len(existingUpdatedMs) > 0 {
+				gid := id.NodeID + ":" + tool + ":" + cid
+				if prev, ok := existingUpdatedMs[gid]; ok && prev > 0 && maxTs <= prev {
+					continue
+				}
+			}
 			var items []any
 			for _, bid := range meta.bubbles {
 				if b, ok := bubblesByID[bid]; ok {

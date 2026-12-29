@@ -37,6 +37,11 @@ type settingsViewState struct {
 	lastCfgVaultPath    string
 	lastCfgDeviceID     string
 	lastCfgCustomCmd    string
+	lastCfgDailyTime    string
+	lastCfgWeeklyTime   string
+	lastCfgSkillSource  string
+	lastCfgSkillName    string
+	lastCfgSkillCustom  string
 
 	// General
 	memEnabledBtn  widget.Clickable
@@ -92,12 +97,35 @@ type settingsViewState struct {
 	autoIndexBtn       widget.Clickable
 
 	// Distill Runner
-	runnerBtns         [4]widget.Clickable // claude / codex / gemini / custom
-	customCmdEd        widget.Editor
-	saveCustomCmdBtn   widget.Clickable
+	runnerBtns          [4]widget.Clickable // claude / codex / agy / custom
+	customCmdEd         widget.Editor
+	saveCustomCmdBtn    widget.Clickable
 	scheduledDistillBtn widget.Clickable
-	autoCommitBtn      widget.Clickable
-	autoPushBtn        widget.Clickable
+	dailyTimeEd         widget.Editor
+	dailyMinusBtn       widget.Clickable
+	dailyPlusBtn        widget.Clickable
+	dailyApplyBtn       widget.Clickable
+	weeklyDayDropBtn    widget.Clickable
+	weeklyTimeEd        widget.Editor
+	weeklyMinusBtn      widget.Clickable
+	weeklyPlusBtn       widget.Clickable
+	weeklyApplyBtn      widget.Clickable
+	switchRoleBtn       widget.Clickable
+	autoCommitBtn       widget.Clickable
+	autoPushBtn         widget.Clickable
+
+	// Project-scoped Wiki Skill
+	skillSourceEd      widget.Editor
+	skillNameEd        widget.Editor
+	skillPickDropBtn   widget.Clickable
+	skillScanBtn       widget.Clickable
+	skillSyncBtn       widget.Clickable
+	skillCustomEd      widget.Editor
+	skillCustomApply   widget.Clickable
+	skillCustomClear   widget.Clickable
+	skillCustomImport  widget.Clickable
+	skillOpenBtn       widget.Clickable
+	wikiSkillBusy      bool
 
 	// Reading & Export
 	renderMdBtns      [2]widget.Clickable
@@ -120,6 +148,7 @@ func (s *settingsViewState) init() {
 	for _, ed := range []*widget.Editor{
 		&s.newCustomDirEd, &s.newExclPathEd, &s.gwPortEd, &s.workerPortEd,
 		&s.hostOverrideEd, &s.nodeNameEd, &s.vaultPathEd, &s.deviceIDEd, &s.customCmdEd,
+		&s.dailyTimeEd, &s.weeklyTimeEd, &s.skillSourceEd, &s.skillNameEd, &s.skillCustomEd,
 	} {
 		ed.SingleLine = true
 		ed.Submit = true
@@ -135,6 +164,13 @@ func (s *settingsViewState) syncEditorsFromConfig(cfg config.NodeConfig, gwFocus
 		s.vaultPathEd.SetText(cfg.Memory.VaultPath)
 		s.deviceIDEd.SetText(cfg.Memory.DeviceID)
 		s.customCmdEd.SetText(cfg.Memory.CustomRunnerCommand)
+		dailyStr := fmt.Sprintf("%02d:%02d", cfg.Memory.DailyDistillHour, cfg.Memory.DailyDistillMinute)
+		weeklyStr := fmt.Sprintf("%02d:%02d", cfg.Memory.WeeklyDistillHour, cfg.Memory.WeeklyDistillMinute)
+		s.dailyTimeEd.SetText(dailyStr)
+		s.weeklyTimeEd.SetText(weeklyStr)
+		s.skillSourceEd.SetText(cfg.Memory.WikiSkillSource)
+		s.skillNameEd.SetText(cfg.Memory.WikiSkillName)
+		s.skillCustomEd.SetText(cfg.Memory.WikiSkillCustomPath)
 		s.lastCfgGWPort = cfg.GatewayPort
 		s.lastCfgWorkerPort = cfg.Port
 		s.lastCfgNodeName = cfg.NodeName
@@ -142,6 +178,11 @@ func (s *settingsViewState) syncEditorsFromConfig(cfg config.NodeConfig, gwFocus
 		s.lastCfgVaultPath = cfg.Memory.VaultPath
 		s.lastCfgDeviceID = cfg.Memory.DeviceID
 		s.lastCfgCustomCmd = cfg.Memory.CustomRunnerCommand
+		s.lastCfgDailyTime = dailyStr
+		s.lastCfgWeeklyTime = weeklyStr
+		s.lastCfgSkillSource = cfg.Memory.WikiSkillSource
+		s.lastCfgSkillName = cfg.Memory.WikiSkillName
+		s.lastCfgSkillCustom = cfg.Memory.WikiSkillCustomPath
 		s.editorsInited = true
 		return
 	}
@@ -172,6 +213,28 @@ func (s *settingsViewState) syncEditorsFromConfig(cfg config.NodeConfig, gwFocus
 	if cfg.Memory.CustomRunnerCommand != s.lastCfgCustomCmd {
 		s.customCmdEd.SetText(cfg.Memory.CustomRunnerCommand)
 		s.lastCfgCustomCmd = cfg.Memory.CustomRunnerCommand
+	}
+	dailyStr := fmt.Sprintf("%02d:%02d", cfg.Memory.DailyDistillHour, cfg.Memory.DailyDistillMinute)
+	if dailyStr != s.lastCfgDailyTime {
+		s.dailyTimeEd.SetText(dailyStr)
+		s.lastCfgDailyTime = dailyStr
+	}
+	weeklyStr := fmt.Sprintf("%02d:%02d", cfg.Memory.WeeklyDistillHour, cfg.Memory.WeeklyDistillMinute)
+	if weeklyStr != s.lastCfgWeeklyTime {
+		s.weeklyTimeEd.SetText(weeklyStr)
+		s.lastCfgWeeklyTime = weeklyStr
+	}
+	if cfg.Memory.WikiSkillSource != s.lastCfgSkillSource {
+		s.skillSourceEd.SetText(cfg.Memory.WikiSkillSource)
+		s.lastCfgSkillSource = cfg.Memory.WikiSkillSource
+	}
+	if cfg.Memory.WikiSkillName != s.lastCfgSkillName {
+		s.skillNameEd.SetText(cfg.Memory.WikiSkillName)
+		s.lastCfgSkillName = cfg.Memory.WikiSkillName
+	}
+	if cfg.Memory.WikiSkillCustomPath != s.lastCfgSkillCustom {
+		s.skillCustomEd.SetText(cfg.Memory.WikiSkillCustomPath)
+		s.lastCfgSkillCustom = cfg.Memory.WikiSkillCustomPath
 	}
 }
 
@@ -446,7 +509,7 @@ func (u *uiWidgets) layoutSettings(gtx layout.Context, th *material.Theme, p Pal
 
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return drawPageHeader(gtx, th, p, "设置", "AI 中枢 · 会话、记忆与设备共用一套设置", nil)
+			return drawPageHeader(gtx, th, p, "设置", "AI 记忆 · 会话、知识与设备共用一套设置", nil)
 		}),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
 		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
@@ -1245,8 +1308,8 @@ func (u *uiWidgets) settingsMemoryCards(gtx layout.Context, th *material.Theme, 
 
 func (u *uiWidgets) settingsRunnerCards(gtx layout.Context, th *material.Theme, p Palette, app UIController, cfg config.NodeConfig) []layout.Widget {
 	s := &u.settings
-	presets := []string{config.MemoryRunnerClaude, config.MemoryRunnerCodex, config.MemoryRunnerGemini, config.MemoryRunnerCustom}
-	labels := []string{"Claude Code", "Codex", "Gemini CLI", "自定义"}
+	presets := []string{config.MemoryRunnerClaude, config.MemoryRunnerCodex, config.MemoryRunnerAGY, config.MemoryRunnerCustom}
+	labels := []string{"Claude Code", "Codex", "Antigravity (agy)", "自定义"}
 	activeIdx := 0
 	for i, pr := range presets {
 		if s.runnerBtns[i].Clicked(gtx) {
@@ -1266,11 +1329,184 @@ func (u *uiWidgets) settingsRunnerCards(gtx layout.Context, th *material.Theme, 
 	if s.scheduledDistillBtn.Clicked(gtx) {
 		_ = app.UpdateConfig(func(c *config.NodeConfig) { c.Memory.ScheduledDistillEnabled = !c.Memory.ScheduledDistillEnabled })
 	}
+	if s.dailyMinusBtn.Clicked(gtx) {
+		h, m := stepClockMinutes(cfg.Memory.DailyDistillHour, cfg.Memory.DailyDistillMinute, -15)
+		_ = app.UpdateConfig(func(c *config.NodeConfig) { c.Memory.DailyDistillHour = h; c.Memory.DailyDistillMinute = m })
+	}
+	if s.dailyPlusBtn.Clicked(gtx) {
+		h, m := stepClockMinutes(cfg.Memory.DailyDistillHour, cfg.Memory.DailyDistillMinute, 15)
+		_ = app.UpdateConfig(func(c *config.NodeConfig) { c.Memory.DailyDistillHour = h; c.Memory.DailyDistillMinute = m })
+	}
+	if s.dailyApplyBtn.Clicked(gtx) || uiEditorSubmitted(gtx, &s.dailyTimeEd) {
+		if h, m, ok := parseClockHHMM(s.dailyTimeEd.Text()); ok {
+			_ = app.UpdateConfig(func(c *config.NodeConfig) { c.Memory.DailyDistillHour = h; c.Memory.DailyDistillMinute = m })
+			app.ShowToast(fmt.Sprintf("已更新每日整理时间：%02d:%02d", h, m))
+		} else {
+			s.dailyTimeEd.SetText(fmt.Sprintf("%02d:%02d", cfg.Memory.DailyDistillHour, cfg.Memory.DailyDistillMinute))
+			app.ShowErrorToast("请输入 HH:mm 格式时间（如 22:30）")
+		}
+	}
+	if s.weeklyDayDropBtn.Clicked(gtx) {
+		u.openDropdown(dropdownWeeklyWeekday)
+	}
+	if s.weeklyMinusBtn.Clicked(gtx) {
+		h, m := stepClockMinutes(cfg.Memory.WeeklyDistillHour, cfg.Memory.WeeklyDistillMinute, -15)
+		_ = app.UpdateConfig(func(c *config.NodeConfig) { c.Memory.WeeklyDistillHour = h; c.Memory.WeeklyDistillMinute = m })
+	}
+	if s.weeklyPlusBtn.Clicked(gtx) {
+		h, m := stepClockMinutes(cfg.Memory.WeeklyDistillHour, cfg.Memory.WeeklyDistillMinute, 15)
+		_ = app.UpdateConfig(func(c *config.NodeConfig) { c.Memory.WeeklyDistillHour = h; c.Memory.WeeklyDistillMinute = m })
+	}
+	if s.weeklyApplyBtn.Clicked(gtx) || uiEditorSubmitted(gtx, &s.weeklyTimeEd) {
+		if h, m, ok := parseClockHHMM(s.weeklyTimeEd.Text()); ok {
+			_ = app.UpdateConfig(func(c *config.NodeConfig) { c.Memory.WeeklyDistillHour = h; c.Memory.WeeklyDistillMinute = m })
+			app.ShowToast(fmt.Sprintf("已更新每周升维时间：%02d:%02d", h, m))
+		} else {
+			s.weeklyTimeEd.SetText(fmt.Sprintf("%02d:%02d", cfg.Memory.WeeklyDistillHour, cfg.Memory.WeeklyDistillMinute))
+			app.ShowErrorToast("请输入 HH:mm 格式时间（如 21:00）")
+		}
+	}
+	if s.switchRoleBtn.Clicked(gtx) {
+		u.openSettingsSection(setSecMemory)
+	}
 	if s.autoCommitBtn.Clicked(gtx) {
 		_ = app.UpdateConfig(func(c *config.NodeConfig) { c.Memory.AutoCommitOnPass = !c.Memory.AutoCommitOnPass })
 	}
 	if s.autoPushBtn.Clicked(gtx) {
 		_ = app.UpdateConfig(func(c *config.NodeConfig) { c.Memory.AutoPushOnCommit = !c.Memory.AutoPushOnCommit })
+	}
+
+	snap := u.mem.snapshot()
+	skillSt := snap.WikiSkill
+	u.asyncMu.Lock()
+	skillBusy := s.wikiSkillBusy
+	u.asyncMu.Unlock()
+
+	persistSkillFields := func() {
+		src := strings.TrimSpace(s.skillSourceEd.Text())
+		name := strings.TrimSpace(s.skillNameEd.Text())
+		_ = app.UpdateConfig(func(c *config.NodeConfig) {
+			c.Memory.WikiSkillSource = src
+			c.Memory.WikiSkillName = name
+		})
+		s.lastCfgSkillSource = src
+		s.lastCfgSkillName = name
+	}
+	if s.skillPickDropBtn.Clicked(gtx) {
+		u.openDropdown(dropdownWikiSkillPick)
+	}
+	if s.skillScanBtn.Clicked(gtx) && !skillBusy {
+		persistSkillFields()
+		src := strings.TrimSpace(s.skillSourceEd.Text())
+		if src == "" {
+			src = config.DefaultWikiSkillSource
+		}
+		u.asyncMu.Lock()
+		s.wikiSkillBusy = true
+		u.asyncMu.Unlock()
+		go func(target string) {
+			defer func() {
+				u.asyncMu.Lock()
+				s.wikiSkillBusy = false
+				u.asyncMu.Unlock()
+				u.requestInvalidate()
+			}()
+			list, err := app.MemoryDiscoverRepoSkills(target)
+			if err != nil {
+				msg := "扫描仓库失败：" + err.Error()
+				u.mem.setWikiSkillError(msg)
+				app.ShowErrorToast(msg)
+				return
+			}
+			u.mem.setWikiSkillError("")
+			u.mem.setDiscoveredSkills(list)
+			if len(list) == 0 {
+				app.ShowToast("未在仓库中发现 SKILL.md")
+			} else {
+				app.ShowToast(fmt.Sprintf("扫描完成 · 发现 %d 个 Skill", len(list)))
+			}
+		}(src)
+	}
+	if s.skillSyncBtn.Clicked(gtx) && !skillBusy {
+		persistSkillFields()
+		u.asyncMu.Lock()
+		s.wikiSkillBusy = true
+		u.asyncMu.Unlock()
+		go func() {
+			defer func() {
+				u.asyncMu.Lock()
+				s.wikiSkillBusy = false
+				u.asyncMu.Unlock()
+				u.requestInvalidate()
+			}()
+			synced, err := app.MemorySyncWikiSkill()
+			if err != nil {
+				msg := "同步 Skill 失败：" + err.Error()
+				u.mem.setWikiSkillError(msg)
+				app.ShowErrorToast(msg)
+				return
+			}
+			_ = app.UpdateConfig(func(c *config.NodeConfig) {
+				if c.Memory.WikiSkillName != synced.Name {
+					c.Memory.WikiSkillName = synced.Name
+				}
+			})
+			u.mem.setWikiSkillStatus(app.MemoryWikiSkillStatus())
+			app.ShowToast("已同步 Wiki Skill「" + synced.Name + "」到 Vault")
+		}()
+	}
+	if s.skillCustomApply.Clicked(gtx) || uiEditorSubmitted(gtx, &s.skillCustomEd) {
+		val := strings.TrimSpace(s.skillCustomEd.Text())
+		_ = app.UpdateConfig(func(c *config.NodeConfig) { c.Memory.WikiSkillCustomPath = val })
+		s.lastCfgSkillCustom = val
+		go func() {
+			u.mem.setWikiSkillStatus(app.MemoryWikiSkillStatus())
+			u.requestInvalidate()
+		}()
+		app.ShowToast("已保存自定义 Skill 路径")
+	}
+	if s.skillCustomClear.Clicked(gtx) {
+		s.skillCustomEd.SetText("")
+		s.lastCfgSkillCustom = ""
+		_ = app.UpdateConfig(func(c *config.NodeConfig) { c.Memory.WikiSkillCustomPath = "" })
+		go func() {
+			u.mem.setWikiSkillStatus(app.MemoryWikiSkillStatus())
+			u.requestInvalidate()
+		}()
+	}
+	if s.skillCustomImport.Clicked(gtx) && !skillBusy {
+		val := strings.TrimSpace(s.skillCustomEd.Text())
+		if val == "" {
+			app.ShowErrorToast("请先填写本地 SKILL.md 或目录路径")
+		} else {
+			u.asyncMu.Lock()
+			s.wikiSkillBusy = true
+			u.asyncMu.Unlock()
+			go func(p string) {
+				defer func() {
+					u.asyncMu.Lock()
+					s.wikiSkillBusy = false
+					u.asyncMu.Unlock()
+					u.requestInvalidate()
+				}()
+				imported, err := app.MemoryImportCustomWikiSkill(p, "")
+				if err != nil {
+					msg := "导入 Skill 失败：" + err.Error()
+					u.mem.setWikiSkillError(msg)
+					app.ShowErrorToast(msg)
+					return
+				}
+				_ = app.UpdateConfig(func(c *config.NodeConfig) {
+					c.Memory.WikiSkillCustomPath = ""
+					c.Memory.WikiSkillName = imported.Name
+				})
+				u.mem.setWikiSkillStatus(app.MemoryWikiSkillStatus())
+				app.ShowToast("已导入自定义 Skill「" + imported.Name + "」到 Vault")
+			}(val)
+		}
+	}
+	if s.skillOpenBtn.Clicked(gtx) && skillSt.ActiveSkill != nil {
+		_ = openOSPath(skillSt.ActiveSkill.AbsolutePath)
 	}
 	rPtrs := []*widget.Clickable{&s.runnerBtns[0], &s.runnerBtns[1], &s.runnerBtns[2], &s.runnerBtns[3]}
 
@@ -1279,8 +1515,24 @@ func (u *uiWidgets) settingsRunnerCards(gtx layout.Context, th *material.Theme, 
 			var kids []layout.FlexChild
 			kids = append(kids,
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return settingsRow(gtx, th, p, "执行器", "复用本机已登录的 CLI，PrismKit 不内置任何模型 API", false, func(gtx layout.Context) layout.Dimensions {
-						return drawCapsuleSegmented(gtx, th, p, rPtrs, labels, activeIdx, 28)
+					return drawCardHead(gtx, th, p, "执行器与定时整理", "", nil)
+				}),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Inset{Left: unit.Dp(16), Right: unit.Dp(16), Top: unit.Dp(12), Bottom: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return drawSingleLineLabel(gtx, th, "执行器", 12.8, font.Medium, p.TextPrimary)
+							}),
+							layout.Rigid(layout.Spacer{Height: 2}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return drawSingleLineLabel(gtx, th, "复用本机已登录的 CLI，PrismKit 不内置任何模型 API", 11.2, font.Normal, p.TextTertiary)
+							}),
+							layout.Rigid(layout.Spacer{Height: 10}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return drawCapsuleSegmented(gtx, th, p, rPtrs, labels, activeIdx, 28)
+							}),
+						)
 					})
 				}),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
@@ -1323,10 +1575,68 @@ func (u *uiWidgets) settingsRunnerCards(gtx layout.Context, th *material.Theme, 
 			kids = append(kids,
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return settingsRow(gtx, th, p, "定时整理", fmt.Sprintf("主力机每天 %02d:%02d 运行今日整理，周日 %02d:00 运行每周升维", cfg.Memory.DailyDistillHour, cfg.Memory.DailyDistillMinute, cfg.Memory.WeeklyDistillHour), false, func(gtx layout.Context) layout.Dimensions {
+					return settingsRow(gtx, th, p, "定时整理", memoryScheduleSettingsSubtitle(cfg.Memory), false, func(gtx layout.Context) layout.Dimensions {
 						return drawSwitch(gtx, p, &s.scheduledDistillBtn, cfg.Memory.ScheduledDistillEnabled)
 					})
 				}),
+			)
+			if cfg.Memory.ScheduledDistillEnabled {
+				clockControl := func(minusBtn, plusBtn, applyBtn *widget.Clickable, ed *widget.Editor, hint string) layout.Widget {
+					return func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawPillButton(gtx, th, p, minusBtn, "−", roleSecondary, true) }),
+							layout.Rigid(layout.Spacer{Width: 5}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								gtx.Constraints.Min.X = gtx.Dp(68)
+								gtx.Constraints.Max.X = gtx.Dp(68)
+								return drawMonoTextInput(gtx, th, p, ed, hint)
+							}),
+							layout.Rigid(layout.Spacer{Width: 5}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawPillButton(gtx, th, p, plusBtn, "+", roleSecondary, true) }),
+							layout.Rigid(layout.Spacer{Width: 5}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawPillButton(gtx, th, p, applyBtn, "应用", roleQuiet, true) }),
+						)
+					}
+				}
+				kids = append(kids,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return settingsRow(gtx, th, p, "每日整理时间", "到达设定时间后 5 分钟窗口内触发一次", false, clockControl(&s.dailyMinusBtn, &s.dailyPlusBtn, &s.dailyApplyBtn, &s.dailyTimeEd, "22:30"))
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return settingsRow(gtx, th, p, "每周升维时间", "选择执行星期与时间", false, func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return drawDropdownTrigger(gtx, th, p, &s.weeklyDayDropBtn, iconCalendar, memoryWeekdayLabel(cfg.Memory.WeeklyDistillWeekday))
+								}),
+								layout.Rigid(layout.Spacer{Width: 8}.Layout),
+								layout.Rigid(clockControl(&s.weeklyMinusBtn, &s.weeklyPlusBtn, &s.weeklyApplyBtn, &s.weeklyTimeEd, "21:00")),
+							)
+						})
+					}),
+				)
+				if cfg.Memory.DeviceRole != config.MemoryRolePrimary {
+					kids = append(kids,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return drawSurfaceBoxStroke(gtx, p.SurfaceBase, color.NRGBA{}, 0, 0, func(gtx layout.Context) layout.Dimensions {
+								return layout.Inset{Left: unit.Dp(16), Right: unit.Dp(12), Top: unit.Dp(8), Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+										layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+											return drawSingleLineLabel(gtx, th, "当前为辅助机身份，定时整理仅在主力机运行", 11.4, font.Normal, p.StatusCheckText)
+										}),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return drawPillButton(gtx, th, p, &s.switchRoleBtn, "切换身份 ›", roleQuiet, true)
+										}),
+									)
+								})
+							})
+						}),
+					)
+				}
+			}
+			kids = append(kids,
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					return settingsRow(gtx, th, p, "整理后自动提交", "红线通过后自动提交；关闭时停在「审阅并提交」等待确认", false, func(gtx layout.Context) layout.Dimensions {
@@ -1344,7 +1654,192 @@ func (u *uiWidgets) settingsRunnerCards(gtx layout.Context, th *material.Theme, 
 				return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
 			})
 		},
+		// Card 2: Project-scoped Wiki Skill
+		func(gtx layout.Context) layout.Dimensions {
+			activeTitle := "未启用项目 Skill"
+			activeSub := "整理时将回退到 Vault 根目录 AGENTS.md"
+			badgeTxt := "未同步"
+			badgeBg := p.StatusCheckFill
+			badgeFg := p.StatusCheckText
+			if !skillSt.VaultConfigured {
+				badgeTxt = "未配置 Vault"
+			}
+			if skillSt.ActiveSkill != nil {
+				activeTitle = skillSt.ActiveSkill.Name
+				activeSub = skillSt.ActiveSkill.RelativePath
+				badgeBg = p.StatusSafeFill
+				badgeFg = p.StatusSafeText
+				if skillSt.ActiveSkill.IsCustom {
+					badgeTxt = "自定义"
+				} else {
+					badgeTxt = "已同步"
+				}
+			}
+			syncLabel := "同步到 Vault"
+			if skillBusy {
+				syncLabel = "同步中…"
+			}
+			return drawCard(gtx, p, 14, func(gtx layout.Context) layout.Dimensions {
+				var skillKids []layout.FlexChild
+				skillKids = append(skillKids,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return drawCardHead(gtx, th, p, "Wiki 整理 Skill（Vault 项目级）", "同步到当前 Vault 的 .agents/skills/，不会写入全局 Skill 目录", nil)
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return settingsRow(gtx, th, p, activeTitle, activeSub, skillSt.ActiveSkill != nil, func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return drawBadgePill(gtx, th, p, badgeTxt, badgeBg, badgeFg)
+								}),
+								layout.Rigid(layout.Spacer{Width: 6}.Layout),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									if skillSt.ActiveSkill == nil {
+										return layout.Dimensions{}
+									}
+									return drawPillButton(gtx, th, p, &s.skillOpenBtn, "打开", roleQuiet, true)
+								}),
+							)
+						})
+					}),
+				)
+				if skillSt.ErrorMessage != "" {
+					errMsg := skillSt.ErrorMessage
+					skillKids = append(skillKids,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return drawSurfaceBoxStroke(gtx, p.StatusDangerFill, color.NRGBA{}, 0, 0, func(gtx layout.Context) layout.Dimensions {
+								return layout.Inset{Left: unit.Dp(16), Right: unit.Dp(16), Top: unit.Dp(9), Bottom: unit.Dp(9)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									return layout.Flex{Alignment: layout.Start}.Layout(gtx,
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return layout.Inset{Top: unit.Dp(1), Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+												return drawVecIcon(gtx, iconWarning, 13, p.StatusDangerText)
+											})
+										}),
+										layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+											return drawBodyLabel(gtx, th, errMsg, 11.4, font.Normal, p.StatusDangerText, 1.35, 0)
+										}),
+									)
+								})
+							})
+						}),
+					)
+				}
+				skillKids = append(skillKids,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Left: unit.Dp(16), Right: unit.Dp(16), Top: unit.Dp(10), Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return drawSingleLineLabel(gtx, th, "Skill 仓库来源", 11.2, font.Medium, p.TextSecondary)
+								}),
+								layout.Rigid(layout.Spacer{Height: 5}.Layout),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return drawMonoTextInput(gtx, th, p, &s.skillSourceEd, config.DefaultWikiSkillSource)
+								}),
+							)
+						})
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Left: unit.Dp(16), Right: unit.Dp(16), Top: unit.Dp(10), Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return drawSingleLineLabel(gtx, th, "Skill 名称", 11.2, font.Medium, p.TextSecondary)
+								}),
+								layout.Rigid(layout.Spacer{Height: 5}.Layout),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+										layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+											return drawMonoTextInput(gtx, th, p, &s.skillNameEd, "留空则自动选择")
+										}),
+										layout.Rigid(layout.Spacer{Width: 6}.Layout),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											if len(wikiSkillNames(snap)) == 0 {
+												return layout.Dimensions{}
+											}
+											return drawDropdownTrigger(gtx, th, p, &s.skillPickDropBtn, iconNone, "选择")
+										}),
+										layout.Rigid(layout.Spacer{Width: 6}.Layout),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return drawPillButton(gtx, th, p, &s.skillScanBtn, "扫描仓库", roleSecondary, true)
+										}),
+										layout.Rigid(layout.Spacer{Width: 6}.Layout),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return drawPillButton(gtx, th, p, &s.skillSyncBtn, syncLabel, rolePrimary, true)
+										}),
+									)
+								}),
+							)
+						})
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Left: unit.Dp(16), Right: unit.Dp(16), Top: unit.Dp(10), Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return drawSingleLineLabel(gtx, th, "自定义本地 Wiki Skill", 11.2, font.Medium, p.TextSecondary)
+								}),
+								layout.Rigid(layout.Spacer{Height: 5}.Layout),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+										layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+											return drawMonoTextInput(gtx, th, p, &s.skillCustomEd, "输入本地 SKILL.md 或目录路径")
+										}),
+										layout.Rigid(layout.Spacer{Width: 6}.Layout),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return drawPillButton(gtx, th, p, &s.skillCustomApply, "应用", roleSecondary, true)
+										}),
+										layout.Rigid(layout.Spacer{Width: 6}.Layout),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											if strings.TrimSpace(cfg.Memory.WikiSkillCustomPath) == "" && strings.TrimSpace(s.skillCustomEd.Text()) == "" {
+												return layout.Dimensions{}
+											}
+											return drawPillButton(gtx, th, p, &s.skillCustomClear, "清除", roleQuiet, true)
+										}),
+										layout.Rigid(layout.Spacer{Width: 6}.Layout),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											if strings.TrimSpace(s.skillCustomEd.Text()) == "" {
+												return layout.Dimensions{}
+											}
+											return drawPillButton(gtx, th, p, &s.skillCustomImport, "导入", roleSecondary, true)
+										}),
+									)
+								}),
+							)
+						})
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return drawSurfaceBoxStroke(gtx, p.SurfaceBase, color.NRGBA{}, 0, 0, func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Left: unit.Dp(16), Right: unit.Dp(16), Top: unit.Dp(8), Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return drawSingleLineLabel(gtx, th, "PrismKit 不内置具体编译 SOP；整理时会自动注入当前启用的项目 Skill。", 10.8, font.Normal, p.TextTertiary)
+							})
+						})
+					}),
+				)
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx, skillKids...)
+			})
+		},
 	}
+}
+
+func wikiSkillNames(snap MemorySnapshot) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, it := range snap.WikiSkill.VaultSkills {
+		if it.Name != "" && !seen[it.Name] {
+			seen[it.Name] = true
+			out = append(out, it.Name)
+		}
+	}
+	for _, it := range snap.DiscoveredSkills {
+		if it.Name != "" && !seen[it.Name] {
+			seen[it.Name] = true
+			out = append(out, it.Name)
+		}
+	}
+	return out
 }
 
 // MARK: - Section 6: Reading & Export

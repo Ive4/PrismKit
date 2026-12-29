@@ -43,11 +43,31 @@ type QueryResult struct {
 
 // ScanCursor tracks incremental local file scanning state in scan_cursors.
 type ScanCursor struct {
-	Path        string `json:"path"`
-	MtimeMs     int64  `json:"mtime_ms"`
-	SizeBytes   int64  `json:"size_bytes"`
-	LastOffset  int64  `json:"last_offset"`
-	UpdatedAtMs int64  `json:"updated_at_ms"`
+	Path         string `json:"path"`
+	MtimeMs      int64  `json:"mtime_ms"`
+	SizeBytes    int64  `json:"size_bytes"`
+	LastOffset   int64  `json:"last_offset"`
+	UpdatedAtMs  int64  `json:"updated_at_ms"`
+	WalMtimeMs   int64  `json:"wal_mtime_ms"`
+	WalSizeBytes int64  `json:"wal_size_bytes"`
+	FileInode    uint64 `json:"file_inode"`
+}
+
+// SessionSummary holds lightweight session metadata and LastTurnIndex without loading full turns.
+type SessionSummary struct {
+	Session       protocol.CanonicalSession `json:"session"`
+	LastTurnIndex int                       `json:"last_turn_index"`
+}
+
+// SessionUpdateMeta carries metadata updates applied atomically during AppendSessionTurns.
+type SessionUpdateMeta struct {
+	UpdatedAtMs  int64
+	Models       []string
+	TouchedFiles []string
+	Title        string
+	GitBranch    string
+	ProjectPath  string
+	ProjectName  string
 }
 
 // NodeCursor tracks remote peer incremental sync progress in node_cursors.
@@ -175,7 +195,10 @@ CREATE TABLE IF NOT EXISTS scan_cursors (
 	mtime_ms INTEGER NOT NULL,
 	size_bytes INTEGER NOT NULL,
 	last_offset INTEGER NOT NULL,
-	updated_at_ms INTEGER NOT NULL
+	updated_at_ms INTEGER NOT NULL,
+	wal_mtime_ms INTEGER NOT NULL DEFAULT 0,
+	wal_size_bytes INTEGER NOT NULL DEFAULT 0,
+	file_inode INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS node_cursors (
@@ -210,6 +233,26 @@ CREATE TABLE IF NOT EXISTS store_meta (
 	if !cols["origin_via_node_id"] {
 		if _, err := s.db.Exec(`ALTER TABLE sessions ADD COLUMN origin_via_node_id TEXT NOT NULL DEFAULT '';`); err != nil {
 			return fmt.Errorf("migrate origin_via_node_id: %w", err)
+		}
+	}
+
+	cursorCols, err := s.tableColumns("scan_cursors")
+	if err != nil {
+		return err
+	}
+	if !cursorCols["wal_mtime_ms"] {
+		if _, err := s.db.Exec(`ALTER TABLE scan_cursors ADD COLUMN wal_mtime_ms INTEGER NOT NULL DEFAULT 0;`); err != nil {
+			return fmt.Errorf("migrate scan_cursors.wal_mtime_ms: %w", err)
+		}
+	}
+	if !cursorCols["wal_size_bytes"] {
+		if _, err := s.db.Exec(`ALTER TABLE scan_cursors ADD COLUMN wal_size_bytes INTEGER NOT NULL DEFAULT 0;`); err != nil {
+			return fmt.Errorf("migrate scan_cursors.wal_size_bytes: %w", err)
+		}
+	}
+	if !cursorCols["file_inode"] {
+		if _, err := s.db.Exec(`ALTER TABLE scan_cursors ADD COLUMN file_inode INTEGER NOT NULL DEFAULT 0;`); err != nil {
+			return fmt.Errorf("migrate scan_cursors.file_inode: %w", err)
 		}
 	}
 
@@ -1215,6 +1258,191 @@ func (s *Store) DistinctProjects(nodeID string) ([]string, error) {
 	return out, rows.Err()
 }
 
+// GetSessionSummary returns lightweight session metadata plus the highest stored turn_index
+// without loading full turn bodies (used for Layer 3 JSONL tail-append).
+func (s *Store) GetSessionSummary(globalID string) (*SessionSummary, bool, error) {
+	gid := strings.TrimSpace(globalID)
+	if gid == "" {
+		return nil, false, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil, false, errors.New("store closed")
+	}
+	sess, found, err := fetchSessionRowDB(s.db, gid)
+	if err != nil || !found {
+		return nil, false, err
+	}
+	var lastIdx int
+	if err := s.db.QueryRow(`SELECT COALESCE(MAX(turn_index), 0) FROM session_turns WHERE global_id = ?;`, gid).Scan(&lastIdx); err != nil {
+		return nil, false, err
+	}
+	sess.Turns = nil
+	sess.NormalizeSlices()
+	return &SessionSummary{
+		Session:       sess,
+		LastTurnIndex: lastIdx,
+	}, true, nil
+}
+
+// AppendSessionTurns atomically appends new turns to an existing session and updates
+// its sessions row and sessions_fts entry.
+func (s *Store) AppendSessionTurns(globalID string, newTurns []protocol.CanonicalTurn, meta SessionUpdateMeta) error {
+	gid := strings.TrimSpace(globalID)
+	if gid == "" {
+		return errors.New("empty globalID")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return errors.New("store closed")
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+	}()
+
+	existing, found, err := fetchSessionRowTx(tx, gid)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return sql.ErrNoRows
+	}
+
+	var maxIdx int
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(turn_index), 0) FROM session_turns WHERE global_id = ?;`, gid).Scan(&maxIdx); err != nil {
+		return err
+	}
+
+	nextIdx := maxIdx
+	for _, turn := range newTurns {
+		idx := turn.TurnIndex
+		if idx <= nextIdx {
+			nextIdx++
+			idx = nextIdx
+		} else {
+			nextIdx = idx
+		}
+		summary := turn.ToolSummary
+		if summary == nil {
+			summary = []string{}
+		}
+		summaryJSON, _ := json.Marshal(summary)
+		if _, err := tx.Exec(`
+			INSERT OR REPLACE INTO session_turns (
+				global_id, turn_index, timestamp_ms, user_text, assistant_text, tool_summary_json
+			) VALUES (?, ?, ?, ?, ?, ?);
+		`, gid, idx, turn.TimestampMs, turn.UserText, turn.AssistantText, string(summaryJSON)); err != nil {
+			return err
+		}
+	}
+
+	updated := existing
+	if meta.UpdatedAtMs > updated.UpdatedAtMs {
+		updated.UpdatedAtMs = meta.UpdatedAtMs
+	}
+	if strings.TrimSpace(updated.Title) == "" && strings.TrimSpace(meta.Title) != "" {
+		updated.Title = strings.TrimSpace(meta.Title)
+	}
+	if strings.TrimSpace(updated.GitBranch) == "" && strings.TrimSpace(meta.GitBranch) != "" {
+		updated.GitBranch = strings.TrimSpace(meta.GitBranch)
+	}
+	if strings.TrimSpace(updated.ProjectPath) == "" && strings.TrimSpace(meta.ProjectPath) != "" {
+		updated.ProjectPath = strings.TrimSpace(meta.ProjectPath)
+	}
+	if strings.TrimSpace(updated.ProjectName) == "" {
+		if strings.TrimSpace(meta.ProjectName) != "" {
+			updated.ProjectName = strings.TrimSpace(meta.ProjectName)
+		} else if updated.ProjectPath != "" {
+			updated.ProjectName = inferProjectName(updated.ProjectPath)
+		}
+	}
+	updated.Models = mergeStringSliceUnique(updated.Models, meta.Models)
+	updated.TouchedFiles = mergeStringSliceUnique(updated.TouchedFiles, meta.TouchedFiles)
+
+	allTurns, err := fetchTurnsTx(tx, gid)
+	if err != nil {
+		return err
+	}
+	if len(allTurns) > updated.TurnCount {
+		updated.TurnCount = len(allTurns)
+	}
+	if nextIdx > updated.TurnCount {
+		updated.TurnCount = nextIdx
+	}
+
+	syncMs := s.nextSyncedAtMsLocked()
+	modelsJSON, _ := json.Marshal(updated.Models)
+	filesJSON, _ := json.Marshal(updated.TouchedFiles)
+	if _, err := tx.Exec(`
+		UPDATE sessions SET
+			project_path = ?,
+			project_name = ?,
+			git_branch = ?,
+			title = ?,
+			models_json = ?,
+			touched_files_json = ?,
+			updated_at_ms = ?,
+			turn_count = ?,
+			synced_at_ms = ?,
+			origin_via_node_id = ''
+		WHERE global_id = ?;
+	`, updated.ProjectPath, updated.ProjectName, updated.GitBranch, updated.Title,
+		string(modelsJSON), string(filesJSON), updated.UpdatedAtMs, updated.TurnCount, syncMs, gid); err != nil {
+		return err
+	}
+
+	if _, err := tx.Exec(`DELETE FROM sessions_fts WHERE global_id = ?;`, gid); err != nil {
+		return err
+	}
+	fullContent := buildSessionFTSContent(updated, allTurns)
+	if _, err := tx.Exec(
+		`INSERT INTO sessions_fts (global_id, title, project_name, content) VALUES (?, ?, ?, ?);`,
+		gid,
+		TokenizeForFTS(updated.Title),
+		TokenizeForFTS(updated.ProjectName),
+		TokenizeForFTS(fullContent),
+	); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	tx = nil
+	return nil
+}
+
+func mergeStringSliceUnique(base, add []string) []string {
+	seen := make(map[string]bool, len(base)+len(add))
+	out := make([]string, 0, len(base)+len(add))
+	for _, s := range base {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	for _, s := range add {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
+}
+
 // GetScanCursor fetches a single file scan cursor by path.
 func (s *Store) GetScanCursor(path string) (*ScanCursor, bool, error) {
 	s.mu.Lock()
@@ -1223,15 +1451,19 @@ func (s *Store) GetScanCursor(path string) (*ScanCursor, bool, error) {
 		return nil, false, errors.New("store closed")
 	}
 	var c ScanCursor
+	var inode int64
 	err := s.db.QueryRow(`
-		SELECT path, mtime_ms, size_bytes, last_offset, updated_at_ms
+		SELECT path, mtime_ms, size_bytes, last_offset, updated_at_ms, wal_mtime_ms, wal_size_bytes, file_inode
 		FROM scan_cursors WHERE path = ?;
-	`, path).Scan(&c.Path, &c.MtimeMs, &c.SizeBytes, &c.LastOffset, &c.UpdatedAtMs)
+	`, path).Scan(&c.Path, &c.MtimeMs, &c.SizeBytes, &c.LastOffset, &c.UpdatedAtMs, &c.WalMtimeMs, &c.WalSizeBytes, &inode)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
 	if err != nil {
 		return nil, false, err
+	}
+	if inode > 0 {
+		c.FileInode = uint64(inode)
 	}
 	return &c, true, nil
 }
@@ -1243,7 +1475,7 @@ func (s *Store) AllScanCursors() (map[string]ScanCursor, error) {
 	if s.db == nil {
 		return nil, errors.New("store closed")
 	}
-	rows, err := s.db.Query(`SELECT path, mtime_ms, size_bytes, last_offset, updated_at_ms FROM scan_cursors;`)
+	rows, err := s.db.Query(`SELECT path, mtime_ms, size_bytes, last_offset, updated_at_ms, wal_mtime_ms, wal_size_bytes, file_inode FROM scan_cursors;`)
 	if err != nil {
 		return nil, err
 	}
@@ -1251,8 +1483,12 @@ func (s *Store) AllScanCursors() (map[string]ScanCursor, error) {
 	out := make(map[string]ScanCursor)
 	for rows.Next() {
 		var c ScanCursor
-		if err := rows.Scan(&c.Path, &c.MtimeMs, &c.SizeBytes, &c.LastOffset, &c.UpdatedAtMs); err != nil {
+		var inode int64
+		if err := rows.Scan(&c.Path, &c.MtimeMs, &c.SizeBytes, &c.LastOffset, &c.UpdatedAtMs, &c.WalMtimeMs, &c.WalSizeBytes, &inode); err != nil {
 			return nil, err
+		}
+		if inode > 0 {
+			c.FileInode = uint64(inode)
 		}
 		out[c.Path] = c
 	}
@@ -1283,14 +1519,17 @@ func (s *Store) SaveScanCursors(cursors []ScanCursor) error {
 			continue
 		}
 		if _, err := tx.Exec(`
-			INSERT INTO scan_cursors (path, mtime_ms, size_bytes, last_offset, updated_at_ms)
-			VALUES (?, ?, ?, ?, ?)
+			INSERT INTO scan_cursors (path, mtime_ms, size_bytes, last_offset, updated_at_ms, wal_mtime_ms, wal_size_bytes, file_inode)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(path) DO UPDATE SET
 				mtime_ms = excluded.mtime_ms,
 				size_bytes = excluded.size_bytes,
 				last_offset = excluded.last_offset,
-				updated_at_ms = excluded.updated_at_ms;
-		`, c.Path, c.MtimeMs, c.SizeBytes, c.LastOffset, c.UpdatedAtMs); err != nil {
+				updated_at_ms = excluded.updated_at_ms,
+				wal_mtime_ms = excluded.wal_mtime_ms,
+				wal_size_bytes = excluded.wal_size_bytes,
+				file_inode = excluded.file_inode;
+		`, c.Path, c.MtimeMs, c.SizeBytes, c.LastOffset, c.UpdatedAtMs, c.WalMtimeMs, c.WalSizeBytes, int64(c.FileInode)); err != nil {
 			return err
 		}
 	}

@@ -452,19 +452,43 @@ func drawHaloDot(gtx layout.Context, dotDp, haloDp unit.Dp, dotCol, haloCol colo
 	)
 }
 
-func drawBrandBadge(gtx layout.Context, p Palette, sizeDp unit.Dp) layout.Dimensions {
+var (
+	brandBadgeCacheMu sync.Mutex
+	brandBadgeCache   = make(map[int]paint.ImageOp)
+)
+
+func getBrandBadgeOp(px int) paint.ImageOp {
+	brandBadgeCacheMu.Lock()
+	if op, ok := brandBadgeCache[px]; ok {
+		brandBadgeCacheMu.Unlock()
+		return op
+	}
+	if len(brandBadgeCache) > 16 {
+		clear(brandBadgeCache)
+	}
+	imgOp := paint.NewImageOp(buildPrismColorIconImage(px))
+	brandBadgeCache[px] = imgOp
+	brandBadgeCacheMu.Unlock()
+	return imgOp
+}
+
+func drawBrandBadge(gtx layout.Context, _ Palette, sizeDp unit.Dp) layout.Dimensions {
 	px := gtx.Dp(sizeDp)
+	if px <= 0 {
+		return layout.Dimensions{}
+	}
 	sz := image.Pt(px, px)
-	fillRoundedRect(gtx, sz, 7, p.ActionPrimary)
-	iconDp := sizeDp * 0.61
-	return layout.Stack{Alignment: layout.Center}.Layout(gtx,
-		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
-			return layout.Dimensions{Size: sz}
-		}),
-		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
-			return drawVecIcon(gtx, iconPrism, iconDp, p.OnActionPrimary)
-		}),
-	)
+	op := getBrandBadgeOp(px)
+	return widget.Image{
+		Src: op,
+		Fit: widget.Fill,
+	}.Layout(layout.Context{
+		Ops:         gtx.Ops,
+		Constraints: layout.Exact(sz),
+		Metric:      gtx.Metric,
+		Now:         gtx.Now,
+		Locale:      gtx.Locale,
+	})
 }
 
 func drawProgressBar(gtx layout.Context, p Palette, fraction float32, heightDp unit.Dp, fillCol color.NRGBA) layout.Dimensions {

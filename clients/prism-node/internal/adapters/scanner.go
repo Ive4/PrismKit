@@ -12,6 +12,7 @@ import (
 
 	"github.com/lingcore/prismkit/clients/prism-node/internal/config"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/protocol"
+	"github.com/lingcore/prismkit/clients/prism-node/internal/store"
 )
 
 type parserKind uint8
@@ -26,10 +27,29 @@ const (
 
 type fileStatSig struct {
 	modTimeUnixNano int64
+	mtimeMs         int64
 	size            int64
+	inode           uint64
 	walExists       bool
 	walModTimeNano  int64
+	walMtimeMs      int64
 	walSize         int64
+}
+
+// TailAppend carries newly appended turns from a JSONL file (Layer 3).
+type TailAppend struct {
+	GlobalID string
+	NewTurns []protocol.CanonicalTurn
+	Meta     store.SessionUpdateMeta
+}
+
+// IncrementalScanResult is returned by ScanIncremental / ScanDirtyPaths.
+type IncrementalScanResult struct {
+	Sessions       []protocol.CanonicalSession
+	TailAppends    []TailAppend
+	UpdatedCursors []store.ScanCursor
+	SeenPaths      map[string]bool
+	ScannedFiles   int
 }
 
 type cachedSession struct {
@@ -693,6 +713,354 @@ func (s *Scanner) Scan(id *protocol.NodeIdentity) []protocol.CanonicalSession {
 	return out
 }
 
+// WatchedRoots returns existing local root directories that should be monitored
+// by FileWatcher for Layer 1 targeted incremental scanning.
+func (s *Scanner) WatchedRoots() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var candidates []string
+	if s.enabled(protocol.ToolAntigravity) {
+		candidates = append(candidates, filepath.Join(s.HomeDir, ".gemini", "antigravity", "brain"))
+	}
+	if s.enabled(protocol.ToolClaude) {
+		candidates = append(candidates, filepath.Join(s.HomeDir, ".claude", "projects"))
+	}
+	if s.enabled(protocol.ToolCodex) {
+		candidates = append(candidates,
+			filepath.Join(s.HomeDir, ".codex", "sessions"),
+			filepath.Join(s.HomeDir, ".codex", "archived_sessions"),
+		)
+	}
+	if s.enabled(protocol.ToolGemini) {
+		candidates = append(candidates, filepath.Join(s.HomeDir, ".gemini", "tmp"))
+	}
+	if s.enabled(protocol.ToolOpenCode) {
+		candidates = append(candidates, s.openCodeRoots()...)
+	}
+	if s.enabled(protocol.ToolPi) {
+		candidates = append(candidates, filepath.Join(s.HomeDir, ".pi", "agent", "sessions"))
+	}
+	if s.enabled(protocol.ToolAmp) {
+		candidates = append(candidates, s.ampRoots()...)
+	}
+	if s.enabled(protocol.ToolHermes) {
+		candidates = append(candidates, filepath.Join(s.HomeDir, ".hermes", "sessions"))
+	}
+	if s.enabled(protocol.ToolAider) {
+		candidates = append(candidates, s.HomeDir)
+		candidates = append(candidates, s.CustomAider...)
+		candidates = append(candidates, s.CustomDirs...)
+	}
+	candidates = append(candidates, s.CustomDirs...)
+	if s.enabled(protocol.ToolT3Code) {
+		for _, db := range s.t3CodeDBs() {
+			candidates = append(candidates, filepath.Dir(db))
+		}
+	}
+	if s.enabled(protocol.ToolAlma) {
+		candidates = append(candidates, s.almaRoots()...)
+	}
+	if s.enabled(protocol.ToolCursor) {
+		for _, db := range s.vsCodeStateDBs("Cursor") {
+			candidates = append(candidates, filepath.Dir(db))
+		}
+	}
+	if s.enabled(protocol.ToolWindsurf) {
+		for _, db := range s.vsCodeStateDBs("Windsurf") {
+			candidates = append(candidates, filepath.Dir(db))
+		}
+	}
+	return normalizeWatchRoots(candidates)
+}
+
+func cursorMatchesSig(cur store.ScanCursor, ok bool, sig fileStatSig, kind parserKind) bool {
+	if !ok {
+		return false
+	}
+	if cur.MtimeMs != sig.mtimeMs || cur.SizeBytes != sig.size {
+		return false
+	}
+	if kind == parseKindSQLiteOrch || kind == parseKindVSCodeDB {
+		if cur.WalMtimeMs != sig.walMtimeMs || cur.WalSizeBytes != sig.walSize {
+			return false
+		}
+	}
+	if cur.FileInode != 0 && sig.inode != 0 && cur.FileInode != sig.inode {
+		return false
+	}
+	return true
+}
+
+func matchesDirtyPath(jobPath string, dirtyNorm []string, isSQLite bool) bool {
+	cleanJob := filepath.Clean(jobPath)
+	walPath := cleanJob + "-wal"
+	for _, dp := range dirtyNorm {
+		if dp == cleanJob || (isSQLite && dp == walPath) {
+			return true
+		}
+		if strings.HasPrefix(cleanJob, dp+string(os.PathSeparator)) {
+			return true
+		}
+	}
+	return false
+}
+
+// ScanDirtyPaths performs a targeted incremental scan limited to the reported dirty paths.
+func (s *Scanner) ScanDirtyPaths(
+	id *protocol.NodeIdentity,
+	dirtyPaths []string,
+	existingCursors map[string]store.ScanCursor,
+	st *store.Store,
+) IncrementalScanResult {
+	return s.ScanIncremental(id, existingCursors, dirtyPaths, st, false)
+}
+
+// ScanIncremental performs a single-pass incremental scan (Layers 1, 2, and 3):
+//   - Layer 1: when dirtyPaths != nil, only evaluates matching jobs.
+//   - Layer 2: skips unchanged files using persistent scan_cursors (mtime/size/-wal/inode)
+//     and parses changed files ONCE with full turns (no double-parse).
+//   - Layer 3: uses JSONL tail-append for Antigravity/Claude/Codex/Pi when inode & offset
+//     allow, and SQLite row watermark skipping when timestamps are available.
+func (s *Scanner) ScanIncremental(
+	id *protocol.NodeIdentity,
+	existingCursors map[string]store.ScanCursor,
+	dirtyPaths []string,
+	st *store.Store,
+	forceFullRescan bool,
+) IncrementalScanResult {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var result IncrementalScanResult
+	var cutoffMs int64
+	if s.Days > 0 {
+		cutoffMs = time.Now().UnixMilli() - int64(s.Days)*86_400_000
+	}
+
+	allJobs := s.discoverJobs()
+	var jobs []scanJob
+	if dirtyPaths != nil {
+		if len(dirtyPaths) == 0 {
+			return result
+		}
+		dirtyNorm := make([]string, 0, len(dirtyPaths))
+		for _, dp := range dirtyPaths {
+			dp = strings.TrimSpace(dp)
+			if dp != "" {
+				dirtyNorm = append(dirtyNorm, filepath.Clean(dp))
+			}
+		}
+		if len(dirtyNorm) == 0 {
+			return result
+		}
+		for _, job := range allJobs {
+			isSQLite := job.kind == parseKindSQLiteOrch || job.kind == parseKindVSCodeDB
+			if matchesDirtyPath(job.path, dirtyNorm, isSQLite) {
+				jobs = append(jobs, job)
+			}
+		}
+	} else {
+		jobs = allJobs
+		result.SeenPaths = make(map[string]bool, len(allJobs))
+		for _, job := range allJobs {
+			result.SeenPaths[job.path] = true
+		}
+	}
+
+	if len(jobs) == 0 {
+		return result
+	}
+
+	var existingUpdatedMs map[string]int64
+	var existingWorkers []protocol.CanonicalSession
+	if !forceFullRescan && st != nil {
+		if list, err := st.AllSessions(id.NodeID); err == nil && len(list) > 0 {
+			existingUpdatedMs = make(map[string]int64, len(list))
+			for _, sess := range list {
+				if sess.GlobalID != "" && sess.UpdatedAtMs > 0 {
+					existingUpdatedMs[sess.GlobalID] = sess.UpdatedAtMs
+				}
+				switch sess.Tool {
+				case protocol.ToolCodex, protocol.ToolClaude, protocol.ToolAntigravity:
+					existingWorkers = append(existingWorkers, sess)
+				}
+			}
+		}
+	}
+
+	var changedIdx []int
+	for i, job := range jobs {
+		if !forceFullRescan {
+			if cached, ok := s.fileCache[job.path]; ok && cached.sig == job.sig {
+				continue
+			}
+			cur, hasCur := existingCursors[job.path]
+			if cursorMatchesSig(cur, hasCur, job.sig, job.kind) {
+				continue
+			}
+		}
+		changedIdx = append(changedIdx, i)
+	}
+
+	if len(changedIdx) == 0 {
+		return result
+	}
+
+	type jobOutcome struct {
+		sessions []protocol.CanonicalSession
+		tail     *TailAppend
+		cursor   store.ScanCursor
+		hasCur   bool
+		parsed   bool
+	}
+	outcomes := make([]jobOutcome, len(changedIdx))
+	redact := s.RedactSecrets
+	parseHook := s.onParseFile
+	nowMs := time.Now().UnixMilli()
+
+	runParallel(len(changedIdx), func(k int) {
+		job := jobs[changedIdx[k]]
+		out := jobOutcome{}
+		if parseHook != nil {
+			parseHook(job.path)
+		}
+
+		// Layer 3: JSONL tail-append fast path for supported append-only logs.
+		if !forceFullRescan && job.kind == parseKindJSONL && isTailAppendTool(job.tool) {
+			if cur, hasCur := existingCursors[job.path]; hasCur {
+				if tail, newOff, ok := tailParseJSONLFile(job.path, job.tool, id, job.info, cur, job.sig.inode, st, redact); ok {
+					out.tail = tail
+					out.parsed = true
+					out.hasCur = true
+					out.cursor = store.ScanCursor{
+						Path:         job.path,
+						MtimeMs:      job.sig.mtimeMs,
+						SizeBytes:    job.sig.size,
+						LastOffset:   newOff,
+						UpdatedAtMs:  nowMs,
+						WalMtimeMs:   job.sig.walMtimeMs,
+						WalSizeBytes: job.sig.walSize,
+						FileInode:    job.sig.inode,
+					}
+					outcomes[k] = out
+					return
+				}
+			}
+		}
+
+		// Layer 2/3 single-pass parse (with SQLite watermark skip when safe).
+		var lastOffset int64
+		var parsed []protocol.CanonicalSession
+		var err error
+		switch job.kind {
+		case parseKindJSONL:
+			var one *protocol.CanonicalSession
+			one, lastOffset, err = parseJSONLFileWithOffset(job.path, job.tool, id, job.info, redact)
+			if err == nil && one != nil {
+				parsed = []protocol.CanonicalSession{*one}
+			}
+		case parseKindSQLiteOrch:
+			wm := existingUpdatedMs
+			if cur, hasCur := existingCursors[job.path]; forceFullRescan || (hasCur && (cur.SizeBytes > job.sig.size || cur.WalSizeBytes > job.sig.walSize)) {
+				wm = nil
+			}
+			parsed, err = parseSQLiteOrchestratorDBIncremental(job.path, job.tool, id, job.info, redact, wm)
+		case parseKindVSCodeDB:
+			wm := existingUpdatedMs
+			if cur, hasCur := existingCursors[job.path]; forceFullRescan || (hasCur && (cur.SizeBytes > job.sig.size || cur.WalSizeBytes > job.sig.walSize)) {
+				wm = nil
+			}
+			parsed, err = parseVSCodeStateDBIncremental(job.path, job.tool, id, job.info, redact, wm)
+		default:
+			parsed, err = parseByKind(job.path, job.tool, job.kind, id, job.info, redact)
+		}
+		if err != nil {
+			outcomes[k] = out
+			return
+		}
+
+		out.sessions = parsed
+		out.parsed = true
+		out.hasCur = true
+		out.cursor = store.ScanCursor{
+			Path:         job.path,
+			MtimeMs:      job.sig.mtimeMs,
+			SizeBytes:    job.sig.size,
+			LastOffset:   lastOffset,
+			UpdatedAtMs:  nowMs,
+			WalMtimeMs:   job.sig.walMtimeMs,
+			WalSizeBytes: job.sig.walSize,
+			FileInode:    job.sig.inode,
+		}
+		outcomes[k] = out
+	})
+
+	var fullSessions []protocol.CanonicalSession
+	for k, out := range outcomes {
+		if !out.parsed {
+			continue
+		}
+		result.ScannedFiles++
+		job := jobs[changedIdx[k]]
+		if out.hasCur {
+			result.UpdatedCursors = append(result.UpdatedCursors, out.cursor)
+		}
+		if out.tail != nil {
+			result.TailAppends = append(result.TailAppends, *out.tail)
+			if entry, ok := s.fileCache[job.path]; ok {
+				entry.sig = job.sig
+				s.fileCache[job.path] = entry
+			}
+			continue
+		}
+		if out.sessions != nil {
+			compact := make([]cachedSession, 0, len(out.sessions))
+			for _, sess := range out.sessions {
+				compact = append(compact, makeCachedSession(sess, job.path, job.tool, job.kind))
+			}
+			s.fileCache[job.path] = cacheEntry{
+				sig:      job.sig,
+				sessions: compact,
+			}
+			fullSessions = append(fullSessions, out.sessions...)
+		} else {
+			// Empty/watermarked-out parse: still record cursor so unchanged file is skipped next time.
+			if _, ok := s.fileCache[job.path]; !ok {
+				s.fileCache[job.path] = cacheEntry{sig: job.sig}
+			}
+		}
+	}
+
+	if dirtyPaths == nil {
+		for cachedPath := range s.fileCache {
+			if !result.SeenPaths[cachedPath] {
+				delete(s.fileCache, cachedPath)
+			}
+		}
+	}
+
+	if s.DedupEnabled && len(fullSessions) > 1 {
+		fullSessions = DeduplicateOrchestrators(fullSessions)
+	}
+	if s.DedupEnabled && len(existingWorkers) > 0 && len(fullSessions) > 0 {
+		fullSessions = filterAlreadyMergedOrchestrators(fullSessions, existingWorkers)
+	}
+
+	excludedNorm := s.normalizedExcludedPaths()
+	for _, sess := range fullSessions {
+		if cutoffMs > 0 && sess.UpdatedAtMs < cutoffMs {
+			continue
+		}
+		if isExcludedProject(sess.ProjectPath, excludedNorm) {
+			continue
+		}
+		sess.NormalizeSlices()
+		result.Sessions = append(result.Sessions, sess)
+	}
+	return result
+}
+
 func (s *Scanner) discoverJobs() []scanJob {
 	var jobs []scanJob
 	addJob := func(path, tool string, kind parserKind) {
@@ -702,12 +1070,15 @@ func (s *Scanner) discoverJobs() []scanJob {
 		}
 		sig := fileStatSig{
 			modTimeUnixNano: info.ModTime().UnixNano(),
+			mtimeMs:         info.ModTime().UnixMilli(),
 			size:            info.Size(),
+			inode:           fileInode(info),
 		}
 		if kind == parseKindSQLiteOrch || kind == parseKindVSCodeDB {
 			if wi, werr := os.Stat(path + "-wal"); werr == nil && !wi.IsDir() {
 				sig.walExists = true
 				sig.walModTimeNano = wi.ModTime().UnixNano()
+				sig.walMtimeMs = wi.ModTime().UnixMilli()
 				sig.walSize = wi.Size()
 			}
 		}
@@ -722,9 +1093,17 @@ func (s *Scanner) discoverJobs() []scanJob {
 
 	// JSONL & JSON based tools.
 	if s.enabled(protocol.ToolAntigravity) {
-		pattern := filepath.Join(s.HomeDir, ".gemini", "antigravity", "brain", "*", ".system_generated", "logs", "transcript.jsonl")
-		for _, p := range safeGlob(pattern) {
-			addJob(p, protocol.ToolAntigravity, parseKindJSONL)
+		// Direct 1-level lookup under brain/<convID>/.system_generated/logs/transcript.jsonl
+		// (never recurses into scratch/, artifacts/, or screenshots).
+		brainDir := filepath.Join(s.HomeDir, ".gemini", "antigravity", "brain")
+		if entries, err := os.ReadDir(brainDir); err == nil {
+			for _, e := range entries {
+				if !e.IsDir() {
+					continue
+				}
+				p := filepath.Join(brainDir, e.Name(), ".system_generated", "logs", "transcript.jsonl")
+				addJob(p, protocol.ToolAntigravity, parseKindJSONL)
+			}
 		}
 	}
 	if s.enabled(protocol.ToolClaude) {
@@ -821,11 +1200,12 @@ func (s *Scanner) discoverJobs() []scanJob {
 	}
 	if s.enabled(protocol.ToolAlma) {
 		for _, root := range s.almaRoots() {
-			for _, p := range walkByExt(root, ".sqlite", ".db", ".sqlite3") {
-				addJob(p, protocol.ToolAlma, parseKindSQLiteOrch)
-			}
-			for _, p := range walkByExt(root, ".jsonl") {
-				addJob(p, protocol.ToolAlma, parseKindJSONL)
+			for _, p := range walkByExt(root, ".sqlite", ".db", ".sqlite3", ".jsonl") {
+				if strings.HasSuffix(strings.ToLower(p), ".jsonl") {
+					addJob(p, protocol.ToolAlma, parseKindJSONL)
+				} else {
+					addJob(p, protocol.ToolAlma, parseKindSQLiteOrch)
+				}
 			}
 		}
 	}

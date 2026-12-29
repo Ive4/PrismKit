@@ -98,6 +98,74 @@ func DeduplicateOrchestrators(sessions []protocol.CanonicalSession) []protocol.C
 	return out
 }
 
+// filterAlreadyMergedOrchestrators drops orchestrator sessions (t3code/alma) during
+// incremental scans when they already correspond to an existing persisted worker session
+// on the same node_id (without needing to reload worker turns from disk).
+func filterAlreadyMergedOrchestrators(sessions []protocol.CanonicalSession, existingWorkers []protocol.CanonicalSession) []protocol.CanonicalSession {
+	if len(sessions) == 0 || len(existingWorkers) == 0 {
+		return sessions
+	}
+	type workerRef struct {
+		nodeID   string
+		rawLower string
+		viaOrch  string
+		normPath string
+		startMs  int64
+	}
+	refs := make([]workerRef, 0, len(existingWorkers))
+	for _, w := range existingWorkers {
+		refs = append(refs, workerRef{
+			nodeID:   w.NodeID,
+			rawLower: strings.ToLower(w.RawSessionID),
+			viaOrch:  strings.ToLower(w.ViaOrchestrator),
+			normPath: normalizeProjectPath(w.ProjectPath),
+			startMs:  w.StartedAtMs,
+		})
+	}
+
+	out := make([]protocol.CanonicalSession, 0, len(sessions))
+	for _, s := range sessions {
+		if s.Tool != protocol.ToolT3Code && s.Tool != protocol.ToolAlma {
+			out = append(out, s)
+			continue
+		}
+		rawLower := strings.ToLower(s.RawSessionID)
+		titleLower := strings.ToLower(s.Title)
+		toolSumLower := joinToolSummaryLower(s.Turns)
+		normPath := normalizeProjectPath(s.ProjectPath)
+		orchTool := strings.ToLower(s.Tool)
+		merged := false
+		for _, wr := range refs {
+			if wr.nodeID != s.NodeID {
+				continue
+			}
+			// Explicit child session ID match.
+			if rawLower != "" && wr.rawLower != "" &&
+				(rawLower == wr.rawLower ||
+					strings.Contains(titleLower, wr.rawLower) ||
+					(len(wr.rawLower) >= 8 && strings.Contains(toolSumLower, wr.rawLower))) {
+				merged = true
+				break
+			}
+			// Heuristic match against a worker already attributed to this orchestrator tool.
+			if wr.viaOrch == orchTool && normPath != "" && wr.normPath == normPath {
+				diff := s.StartedAtMs - wr.startMs
+				if diff < 0 {
+					diff = -diff
+				}
+				if diff <= dedupStartWindowMs {
+					merged = true
+					break
+				}
+			}
+		}
+		if !merged {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 // deduplicateCached merges compact cachedSession summaries using precomputed
 // normPath, firstHash, and toolSumLower without requiring full Turns in memory.
 // Returns the deduplicated slice and a map from result index -> merged orchestrator input index.

@@ -1,6 +1,7 @@
 // PrismKit AI Hub prototype · monochrome stroke icons (SF Symbols–like)
 (() => {
   const P = {
+    aiHub: '<path d="M10.6 3.2a2.8 2.8 0 0 1 2.8 0l5.3 3.06A2.8 2.8 0 0 1 20.1 8.68v6.64a2.8 2.8 0 0 1-1.4 2.42l-5.3 3.06a2.8 2.8 0 0 1-2.8 0l-5.3-3.06A2.8 2.8 0 0 1 3.9 15.32V8.68a2.8 2.8 0 0 1 1.4-2.42z"/><path d="M12 7.8l3.64 6.3H8.36z"/><path d="M12 7.8l2.34-4.05M15.64 14.1l2.33 4.05M8.36 14.1H3.9"/><circle cx="12" cy="12" r="0.72" fill="currentColor" stroke="none"/>',
     grid: '<rect x="4" y="4" width="7" height="7" rx="1.6"/><rect x="13" y="4" width="7" height="7" rx="1.6"/><rect x="4" y="13" width="7" height="7" rx="1.6"/><rect x="13" y="13" width="7" height="7" rx="1.6"/>',
     chat: '<path d="M5 5h14a1 1 0 011 1v9a1 1 0 01-1 1h-7l-4 3.5V16H5a1 1 0 01-1-1V6a1 1 0 011-1z"/>',
     inbox: '<path d="M4 13.5l2.2-7.3A1.5 1.5 0 017.6 5h8.8a1.5 1.5 0 011.4 1.2l2.2 7.3V18a1 1 0 01-1 1H5a1 1 0 01-1-1z"/><path d="M4 13.5h4.5l1 2h5l1-2H20"/>',

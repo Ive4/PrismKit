@@ -461,7 +461,6 @@ struct AIMemoryInboxView: View {
                         }
                     }
                 }
-                .frame(maxWidth: 760, alignment: .leading)
                 .padding(.horizontal, 28)
                 .padding(.vertical, 20)
                 .frame(maxWidth: .infinity, alignment: .leading)

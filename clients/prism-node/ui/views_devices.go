@@ -75,6 +75,10 @@ func syncDigitsEditor(ed *widget.Editor, maxLen int) (string, bool) {
 }
 
 func (u *uiWidgets) layoutDevices(gtx layout.Context, th *material.Theme, p Palette, app UIController) layout.Dimensions {
+	if u.pendingDevHealth {
+		u.pendingDevHealth = false
+		go app.CheckNodesHealthIfStale(10000, true)
+	}
 	d := &u.devices
 	cfg := app.Config()
 	id := app.Identity()
@@ -202,11 +206,14 @@ func (u *uiWidgets) layoutDevices(gtx layout.Context, th *material.Theme, p Pale
 	}
 
 	var sections []layout.Widget
-	// Offline banner if any paired enabled node is offline
+	// Offline banner if any paired enabled node is confirmed offline (exclude checking nodes)
 	offline := 0
 	for _, n := range pairedNodes {
-		if n.Enabled && !nodeStates[n.NodeID].Online {
-			offline++
+		if n.Enabled {
+			st := nodeStates[n.NodeID]
+			if st.LastCheckedMs > 0 && !st.Online {
+				offline++
+			}
 		}
 	}
 	if offline > 0 {
@@ -470,6 +477,8 @@ func (u *uiWidgets) drawDevicePairedRow(gtx layout.Context, th *material.Theme, 
 		statusTxt, sBg, sFg = "同步中", p.StatusInfoFill, p.StatusInfoText
 	} else if st.Online {
 		statusTxt, sBg, sFg = "在线", p.StatusSafeFill, p.StatusSafeText
+	} else if st.LastCheckedMs == 0 {
+		statusTxt, sBg, sFg = "检测中…", p.StatusNeutralFill, p.StatusNeutralText
 	}
 	return layout.Inset{Left: unit.Dp(16), Right: unit.Dp(16), Top: unit.Dp(11), Bottom: unit.Dp(11)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Alignment: layout.Middle}.Layout(gtx,

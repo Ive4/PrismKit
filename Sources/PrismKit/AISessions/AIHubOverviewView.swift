@@ -12,6 +12,7 @@ struct AIHubOverviewView: View {
     let onGoToKnowledgeHealth: () -> Void
     let onOpenSession: (String) -> Void
     let onStartDistill: () -> Void
+    var onOpenDistillDate: ((String) -> Void)? = nil
 
     private var vaultReady: Bool {
         !memoryConfig.vaultPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -26,7 +27,7 @@ struct AIHubOverviewView: View {
     }
 
     private var offlineRemotes: [PairedSessionNode] {
-        enabledRemotes.filter { sessionController.nodeStates[$0.nodeID]?.online != true }
+        enabledRemotes.filter { sessionController.nodeStates[$0.nodeID]?.connectionStatus == .offline }
     }
 
     private var lintErrorCount: Int {
@@ -104,7 +105,7 @@ struct AIHubOverviewView: View {
                                         activityCard
                                     }
                                 }
-                                .frame(width: min(360, max(280, (geo.size.width - 56) * 0.40)))
+                                .frame(width: min(480, max(300, (geo.size.width - 56) * 0.36)))
                             }
                         }
                     }
@@ -196,6 +197,28 @@ struct AIHubOverviewView: View {
                     onGoPage(.inbox)
                 }
                 .buttonStyle(.prism(.primary, size: .small))
+            }
+        } else if !memoryController.recentBacklogDays.isEmpty && !memoryController.isRunningAgent && !memoryController.backfillQueue.isRunning {
+            let backlogDays = memoryController.recentBacklogDays
+            let totalPending = backlogDays.reduce(0) { $0 + $1.undistilledSessions }
+            let hasLate = backlogDays.contains { $0.lateSyncedSessions > 0 }
+            let oldestKey = backlogDays.first?.dateKey
+            AIHubBanner(
+                tone: .info,
+                symbol: "calendar.badge.clock",
+                title: L("有 %ld 天历史会话待整理（共 %ld 条）", backlogDays.count, totalPending),
+                subtitle: hasLate
+                    ? L("包含离线期间或延迟同步的会话，可在整理日历中一键逐日补齐。")
+                    : L("可在整理日历中按天查看并一键逐日补齐，避免多天内容混入同一篇日记。")
+            ) {
+                Button(L("查看日历")) {
+                    if let oldestKey, let onOpenDistillDate {
+                        onOpenDistillDate(oldestKey)
+                    } else {
+                        onGoPage(.distill)
+                    }
+                }
+                .buttonStyle(.prism(.secondary, size: .small))
             }
         }
     }
@@ -470,6 +493,19 @@ struct AIHubOverviewView: View {
             ))
         }
         if vaultReady {
+            if let verify = memoryController.diffReport?.verifyReport, !verify.passed {
+                let firstPath = verify.violations.first?.path ?? ""
+                rows.append(AttentionRowItem(
+                    id: "verify_failed",
+                    icon: "exclamationmark.shield",
+                    tone: .danger,
+                    title: L("红线校验未通过（%ld 项违规）", verify.violations.count),
+                    subtitle: firstPath.isEmpty ? L("点击用 AI 一键修复") : firstPath,
+                    actionLabel: L("去修复"),
+                    isPrimary: true,
+                    action: { onGoPage(.distill) }
+                ))
+            }
             if hasReviewReady {
                 rows.append(AttentionRowItem(
                     id: "review",
@@ -502,7 +538,7 @@ struct AIHubOverviewView: View {
                     icon: "bubble.left.and.text.bubble.right",
                     tone: .info,
                     title: L("%ld 条会话尚未整理", undistilled),
-                    subtitle: L("使用 %@ 编译", memoryConfig.agentRunnerPreset.title),
+                    subtitle: L("使用 %@ 编译", memoryConfig.runnerDisplayLabel),
                     actionLabel: L("整理"),
                     isPrimary: false,
                     action: onStartDistill
@@ -520,6 +556,25 @@ struct AIHubOverviewView: View {
                     isPrimary: false,
                     action: onGoToKnowledgeHealth
                 ))
+            } else {
+                let lint = memoryController.lintReport
+                let warnTotal = (lint?.unprocessedRaw.count ?? 0)
+                    + (lint?.orphanNotes.count ?? 0)
+                    + (lint?.unindexedWiki.count ?? 0)
+                    + (lint?.missingFrontmatter.count ?? 0)
+                    + (lint?.lowConfidence.count ?? 0)
+                if warnTotal > 0 {
+                    rows.append(AttentionRowItem(
+                        id: "lint_warn",
+                        icon: "waveform.path.ecg",
+                        tone: .check,
+                        title: L("%ld 项体检提醒待处理", warnTotal),
+                        subtitle: L("支持 AI 一键摄入、补链与规范修复"),
+                        actionLabel: L("去处理"),
+                        isPrimary: false,
+                        action: onGoToKnowledgeHealth
+                    ))
+                }
             }
         } else {
             rows.append(AttentionRowItem(
@@ -670,15 +725,24 @@ struct AIHubOverviewView: View {
 
             ForEach(sessionConfig.pairedNodes) { node in
                 Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
-                let online = sessionController.nodeStates[node.nodeID]?.online == true
+                let status = sessionController.nodeStates[node.nodeID]?.connectionStatus ?? .checking
+                let subtitle: String = {
+                    switch status {
+                    case .online:
+                        return L("%ld 条会话 · %@同步", node.cachedSessionCount, AIHubFormatter.relativeString(fromMs: node.lastSyncedAtMs ?? 0))
+                    case .checking:
+                        return L("检测中…")
+                    case .offline:
+                        return L("离线 · 使用缓存 (%ld 条)", node.cachedSessionCount)
+                    }
+                }()
+                let level: AIHubStatusDot.Level = !node.enabled ? .off : (status == .online ? .ok : (status == .checking ? .off : .warn))
                 deviceMiniRow(
                     platform: node.platform,
                     name: node.nodeName,
                     isLocal: false,
-                    subtitle: online
-                        ? L("%ld 条会话 · %@同步", node.cachedSessionCount, AIHubFormatter.relativeString(fromMs: node.lastSyncedAtMs ?? 0))
-                        : L("离线 · 使用缓存 (%ld 条)", node.cachedSessionCount),
-                    level: !node.enabled ? .off : (online ? .ok : .warn)
+                    subtitle: subtitle,
+                    level: level
                 )
             }
         }

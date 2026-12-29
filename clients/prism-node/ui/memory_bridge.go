@@ -34,18 +34,20 @@ type MemoryToolStatus struct {
 
 // MemorySnapshot caches the non-blocking AI Memory state refreshed off the Gio frame loop.
 type MemorySnapshot struct {
-	Status       memory.StatusSummary
-	Lint         *memory.LintReport
-	Context      *memory.ContextResponse
-	Inbox        []memory.InboxItem
-	Notes        []memory.NoteRecord
-	Runs         []memory.RunRecord
-	Activity     []memory.ActivityItem
-	Distill      memory.DistillSnapshot
-	Diff         *memory.DiffReport
-	SessionLinks map[string]memory.SessionMemoryLink
-	ToolStatus   MemoryToolStatus
-	DetectedVaults []string
+	Status           memory.StatusSummary
+	Lint             *memory.LintReport
+	Context          *memory.ContextResponse
+	Inbox            []memory.InboxItem
+	Notes            []memory.NoteRecord
+	Runs             []memory.RunRecord
+	Activity         []memory.ActivityItem
+	Distill          memory.DistillSnapshot
+	Diff             *memory.DiffReport
+	SessionLinks     map[string]memory.SessionMemoryLink
+	ToolStatus       MemoryToolStatus
+	WikiSkill        memory.WikiSkillStatus
+	DiscoveredSkills []memory.WikiSkillSummary
+	DetectedVaults   []string
 }
 
 // memoryViewCache coordinates async refreshes off the Gio UI goroutine.
@@ -140,22 +142,26 @@ func (mc *memoryViewCache) triggerRefresh(app UIController, invalidate func(), c
 		distill := app.MemoryDistillSnapshot()
 		links := app.MemorySessionLinks()
 		tools := app.MemoryToolStatus()
+		wikiSkill := app.MemoryWikiSkillStatus()
 		vaults := detectCandidateVaults()
 
 		mc.mu.Lock()
+		prevDiscovered := mc.snap.DiscoveredSkills
 		mc.snap = MemorySnapshot{
-			Status:         st,
-			Lint:           lint,
-			Context:        ctxResp,
-			Inbox:          inbox,
-			Notes:          notes,
-			Runs:           runs,
-			Activity:       activity,
-			Distill:        distill,
-			Diff:           diff,
-			SessionLinks:   links,
-			ToolStatus:     tools,
-			DetectedVaults: vaults,
+			Status:           st,
+			Lint:             lint,
+			Context:          ctxResp,
+			Inbox:            inbox,
+			Notes:            notes,
+			Runs:             runs,
+			Activity:         activity,
+			Distill:          distill,
+			Diff:             diff,
+			SessionLinks:     links,
+			ToolStatus:       tools,
+			WikiSkill:        wikiSkill,
+			DiscoveredSkills: prevDiscovered,
+			DetectedVaults:   vaults,
 		}
 		needPoll := distill.Running && !mc.distillPoll
 		if needPoll {
@@ -241,6 +247,91 @@ func (mc *memoryViewCache) updateDistill(d memory.DistillSnapshot) {
 	mc.mu.Lock()
 	mc.snap.Distill = d
 	mc.mu.Unlock()
+}
+
+func (mc *memoryViewCache) setDiscoveredSkills(list []memory.WikiSkillSummary) {
+	mc.mu.Lock()
+	mc.snap.DiscoveredSkills = list
+	mc.mu.Unlock()
+}
+
+func (mc *memoryViewCache) setWikiSkillStatus(st memory.WikiSkillStatus) {
+	mc.mu.Lock()
+	mc.snap.WikiSkill = st
+	mc.mu.Unlock()
+}
+
+func (mc *memoryViewCache) setWikiSkillError(msg string) {
+	mc.mu.Lock()
+	mc.snap.WikiSkill.ErrorMessage = msg
+	mc.mu.Unlock()
+}
+
+func memoryWeekdayLabel(wd int) string {
+	switch wd {
+	case 0:
+		return "周日"
+	case 1:
+		return "周一"
+	case 2:
+		return "周二"
+	case 3:
+		return "周三"
+	case 4:
+		return "周四"
+	case 5:
+		return "周五"
+	case 6:
+		return "周六"
+	default:
+		return "周日"
+	}
+}
+
+func memoryScheduleSummary(cfg config.MemoryConfig) string {
+	return fmt.Sprintf(
+		"每日 %02d:%02d · 每%s %02d:%02d（主力机）",
+		cfg.DailyDistillHour,
+		cfg.DailyDistillMinute,
+		memoryWeekdayLabel(cfg.WeeklyDistillWeekday),
+		cfg.WeeklyDistillHour,
+		cfg.WeeklyDistillMinute,
+	)
+}
+
+func memoryScheduleSettingsSubtitle(cfg config.MemoryConfig) string {
+	return fmt.Sprintf(
+		"主力机每天 %02d:%02d 运行今日整理，每%s %02d:%02d 运行每周升维",
+		cfg.DailyDistillHour,
+		cfg.DailyDistillMinute,
+		memoryWeekdayLabel(cfg.WeeklyDistillWeekday),
+		cfg.WeeklyDistillHour,
+		cfg.WeeklyDistillMinute,
+	)
+}
+
+func parseClockHHMM(raw string) (hour, minute int, ok bool) {
+	s := strings.TrimSpace(strings.ReplaceAll(raw, "：", ":"))
+	parts := strings.Split(s, ":")
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	var h, m int
+	if _, err := fmt.Sscanf(strings.TrimSpace(parts[0]), "%d", &h); err != nil || h < 0 || h > 23 {
+		return 0, 0, false
+	}
+	if _, err := fmt.Sscanf(strings.TrimSpace(parts[1]), "%d", &m); err != nil || m < 0 || m > 59 {
+		return 0, 0, false
+	}
+	return h, m, true
+}
+
+func stepClockMinutes(hour, minute, delta int) (int, int) {
+	total := (hour*60 + minute + delta) % 1440
+	if total < 0 {
+		total += 1440
+	}
+	return total / 60, total % 60
 }
 
 // MARK: - Formatting helpers
@@ -351,8 +442,8 @@ func memoryRunnerLabel(preset string) string {
 		return "Claude Code"
 	case config.MemoryRunnerCodex:
 		return "Codex"
-	case config.MemoryRunnerGemini:
-		return "Gemini CLI"
+	case config.MemoryRunnerAGY:
+		return "Antigravity (agy)"
 	case config.MemoryRunnerCustom:
 		return "自定义命令"
 	default:
@@ -368,8 +459,8 @@ func memoryRunnerCommandPreview(cfg config.MemoryConfig) string {
 	switch strings.ToLower(strings.TrimSpace(cfg.AgentRunnerPreset)) {
 	case config.MemoryRunnerCodex:
 		return fmt.Sprintf("codex exec -C %s -", vault)
-	case config.MemoryRunnerGemini:
-		return "gemini -p <prompt>"
+	case config.MemoryRunnerAGY:
+		return fmt.Sprintf("agy --mode accept-edits --add-dir %s -p \"<prompt>\"", vault)
 	case config.MemoryRunnerCustom:
 		if strings.TrimSpace(cfg.CustomRunnerCommand) != "" {
 			return cfg.CustomRunnerCommand

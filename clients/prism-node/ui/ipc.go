@@ -155,6 +155,7 @@ func startUIIPCServer(app *NodeApp, onQuit func()) (*uiIPCServer, error) {
 	mux.HandleFunc("/ui/sync/all", s.auth(s.handleSyncAll))
 	mux.HandleFunc("/ui/sync/node", s.auth(s.handleSyncNode))
 	mux.HandleFunc("/ui/nodes/health", s.auth(s.handleNodesHealth))
+	mux.HandleFunc("/ui/visibility", s.auth(s.handleUIVisibility))
 	mux.HandleFunc("/ui/nodes/pair", s.auth(s.handleNodesPair))
 	mux.HandleFunc("/ui/nodes/pair-discovered", s.auth(s.handleNodesPairDiscovered))
 	mux.HandleFunc("/ui/nodes/unpair", s.auth(s.handleNodesUnpair))
@@ -615,10 +616,32 @@ func (s *uiIPCServer) handleNodesHealth(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req struct {
-		QuickBudget bool `json:"quickBudget"`
+		QuickBudget        bool   `json:"quickBudget"`
+		MinAgeMs           *int64 `json:"minAgeMs"`
+		ForceBypassBackoff bool   `json:"forceBypassBackoff"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
-	s.app.CheckNodesHealth(req.QuickBudget)
+	if req.MinAgeMs != nil {
+		s.app.CheckNodesHealthIfStale(*req.MinAgeMs, req.ForceBypassBackoff)
+	} else {
+		s.app.CheckNodesHealth(req.QuickBudget)
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *uiIPCServer) handleUIVisibility(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Visible bool `json:"visible"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	s.app.SetUIVisible(req.Visible)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -1465,6 +1488,21 @@ func (c *RemoteNodeClient) CheckNodesHealth(quickBudget bool) {
 	if c.onChange != nil {
 		c.onChange()
 	}
+}
+
+func (c *RemoteNodeClient) CheckNodesHealthIfStale(minAgeMs int64, forceBypassBackoff bool) {
+	_ = c.doJSON(http.MethodPost, "/ui/nodes/health", map[string]any{
+		"minAgeMs":           minAgeMs,
+		"forceBypassBackoff": forceBypassBackoff,
+	}, nil)
+	_ = c.refreshState()
+	if c.onChange != nil {
+		c.onChange()
+	}
+}
+
+func (c *RemoteNodeClient) SetUIVisible(visible bool) {
+	_ = c.doJSON(http.MethodPost, "/ui/visibility", map[string]bool{"visible": visible}, nil)
 }
 
 func (c *RemoteNodeClient) IsSyncing() bool {

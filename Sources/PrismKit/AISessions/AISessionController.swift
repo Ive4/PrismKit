@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: MIT
 
+import AppKit
 import Combine
 import Foundation
 
+typealias AISessionHealthProbe = @Sendable (_ node: PairedSessionNode, _ timeout: TimeInterval) async throws -> Void
+
 @MainActor
 final class AISessionController: ObservableObject {
+    static let healthCheckTimeout: TimeInterval = 3.0
+    static let healthFailureBackoffThreshold = 3
+    static let healthFailureBackoffInterval: TimeInterval = 300.0
+    static let startupOfflineSkipWindow: TimeInterval = 10.0
+    static let fullReconcileInterval: TimeInterval = 30 * 60
     static private(set) var isInstantiated = false
     static let shared: AISessionController = {
         isInstantiated = true
@@ -52,8 +60,11 @@ final class AISessionController: ObservableObject {
     private let store: AISessionStore?
     private let adapters: AISessionAdapters
     private let nodeClient: AISessionNodeClient
+    private let healthProbe: AISessionHealthProbe
+    private let nowProvider: @Sendable () -> Date
     private let gatewayServer = AISessionGatewayServer()
     private var workerServer: AISessionWorkerServer?
+    private var fileWatcher: AISessionFileWatcher?
     private lazy var discovery = AISessionDiscovery { [weak self] nodes in
         Task { @MainActor [weak self] in
             guard let self, self.isDiscoveryScanning else { return }
@@ -61,12 +72,26 @@ final class AISessionController: ObservableObject {
         }
     }
     private var started = false
+    private var hasCompletedInitialScan = false
+    private var lastFullReconcileAt: Date? = nil
+    private var isWindowVisible = false
     private var periodicSyncTask: Task<Void, Never>?
+    private var startupSilentSyncTask: Task<Void, Never>?
+    private var healthPollingTask: Task<Void, Never>?
+    private var inFlightHealthTask: Task<Void, Never>?
+    private var wakeHealthTask: Task<Void, Never>?
+    private var wakeObserver: NSObjectProtocol?
     private var toastClearTask: Task<Void, Never>?
     private var inFlightScanTask: Task<Void, Never>?
     private var interfaceRefreshTask: Task<Void, Never>?
     private var workerPairExpiryTask: Task<Void, Never>?
     private var pendingForceRescan = false
+    private var pendingDirtyPaths: Set<String> = []
+    var startupSilentSyncDelayNs: UInt64 = 4_000_000_000
+    var healthPollIntervalNs: UInt64 = 60_000_000_000
+    var wakeHealthDelayNs: UInt64 = 3_000_000_000
+    var isHealthPollingActive: Bool { healthPollingTask != nil }
+    var isStartupSilentSyncPending: Bool { startupSilentSyncTask != nil }
     var onConfigMutated: ((AISessionConfig) -> Void)?
 
     var currentConfig: AISessionConfig { configBox.get() }
@@ -149,13 +174,20 @@ final class AISessionController: ObservableObject {
         config: AISessionConfig = AISessionConfigStore.load(),
         dataDirectory: URL = AISessionConfigStore.defaultDataDirectory,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
-        nodeIDOverride: String? = nil
+        nodeIDOverride: String? = nil,
+        healthProbe: AISessionHealthProbe? = nil,
+        nowProvider: @escaping @Sendable () -> Date = { Date() }
     ) {
         let clamped = config.clampedPorts()
         self.configBox = Locked(clamped)
         let resolvedNodeID = nodeIDOverride ?? AISessionAdapters.resolveLocalNodeID(dataDirectory: dataDirectory)
         self.adapters = AISessionAdapters(homeDirectory: homeDirectory, nodeID: resolvedNodeID)
-        self.nodeClient = AISessionNodeClient(dataDirectory: dataDirectory)
+        let client = AISessionNodeClient(dataDirectory: dataDirectory)
+        self.nodeClient = client
+        self.healthProbe = healthProbe ?? { node, timeout in
+            _ = try await client.checkHealth(hostPort: node.hostPort, timeout: timeout)
+        }
+        self.nowProvider = nowProvider
         self.store = try? AISessionStore(databaseURL: dataDirectory.appendingPathComponent("hub.sqlite"))
         if let store {
             let worker = AISessionWorkerServer(dataDirectory: dataDirectory, store: store)
@@ -195,9 +227,17 @@ final class AISessionController: ObservableObject {
         let cfg = configBox.get()
         refreshAvailableInterfaces()
         applyRuntimeServices(cfg)
+        startFileWatcherIfNeeded(config: cfg)
+        registerWakeObserverIfNeeded()
         schedulePeriodicSync(minutes: cfg.autoSyncIntervalMinutes, enabled: cfg.enabled)
         Task { [weak self] in
             await self?.refreshLocalAndQuery()
+        }
+        if shouldRunRemoteHealthMonitoring(cfg) {
+            Task { [weak self] in
+                await self?.checkNodesHealthIfStale(minAge: 0, forceBypassBackoff: true)
+            }
+            scheduleStartupSilentSync()
         }
     }
 
@@ -205,6 +245,7 @@ final class AISessionController: ObservableObject {
         let clamped = config.clampedPorts()
         let previous = configBox.get()
         guard previous != clamped else { return }
+        objectWillChange.send()
         configBox.set(clamped)
         AISessionConfigStore.save(clamped)
 
@@ -237,6 +278,26 @@ final class AISessionController: ObservableObject {
             if runtimeRelevantChanged {
                 applyRuntimeServices(clamped)
             }
+            if clamped.enabled {
+                if scanRelevantChanged || fileWatcher == nil {
+                    startFileWatcherIfNeeded(config: clamped)
+                }
+            } else {
+                fileWatcher?.stop()
+                fileWatcher = nil
+            }
+            if shouldRunRemoteHealthMonitoring(clamped) {
+                if isWindowVisible {
+                    startHealthPollingIfNeeded()
+                }
+            } else {
+                startupSilentSyncTask?.cancel()
+                startupSilentSyncTask = nil
+                healthPollingTask?.cancel()
+                healthPollingTask = nil
+                wakeHealthTask?.cancel()
+                wakeHealthTask = nil
+            }
             schedulePeriodicSync(minutes: clamped.autoSyncIntervalMinutes, enabled: clamped.enabled)
             if isDiscoveryScanning && (bindChanged || workerPortChanged) {
                 discovery.start(
@@ -253,6 +314,7 @@ final class AISessionController: ObservableObject {
 
     private func persistConfig(_ config: AISessionConfig) {
         let clamped = config.clampedPorts()
+        objectWillChange.send()
         configBox.set(clamped)
         if let onConfigMutated {
             onConfigMutated(clamped)
@@ -264,16 +326,32 @@ final class AISessionController: ObservableObject {
     func shutdownSync() {
         periodicSyncTask?.cancel()
         periodicSyncTask = nil
+        startupSilentSyncTask?.cancel()
+        startupSilentSyncTask = nil
+        healthPollingTask?.cancel()
+        healthPollingTask = nil
+        inFlightHealthTask?.cancel()
+        inFlightHealthTask = nil
+        wakeHealthTask?.cancel()
+        wakeHealthTask = nil
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
         toastClearTask?.cancel()
         toastClearTask = nil
         inFlightScanTask?.cancel()
         inFlightScanTask = nil
+        pendingForceRescan = false
+        pendingDirtyPaths.removeAll()
         interfaceRefreshTask?.cancel()
         interfaceRefreshTask = nil
         workerPairExpiryTask?.cancel()
         workerPairExpiryTask = nil
         activeWorkerPairURI = nil
         activeWorkerPairCode = nil
+        fileWatcher?.stop()
+        fileWatcher = nil
         gatewayServer.stop()
         workerServer?.stop()
         discovery.stop()
@@ -387,22 +465,258 @@ final class AISessionController: ObservableObject {
         return raw
     }
 
+    // MARK: - Health Monitoring, Startup Sync & Watcher
+
+    private func shouldRunRemoteHealthMonitoring(_ config: AISessionConfig) -> Bool {
+        config.enabled && config.roleMode != .workerNode && config.pairedNodes.contains(where: \.enabled)
+    }
+
+    private func startFileWatcherIfNeeded(config: AISessionConfig) {
+        guard config.enabled else {
+            fileWatcher?.stop()
+            fileWatcher = nil
+            return
+        }
+        let roots = adapters.watchedRootPaths(config: config)
+        if let existing = fileWatcher {
+            existing.updatePaths(roots)
+            return
+        }
+        let watcher = AISessionFileWatcher(debounceSeconds: 1.5) { [weak self] dirtyPaths in
+            guard !dirtyPaths.isEmpty else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.started, self.currentConfig.enabled else { return }
+                await self.performLocalScanOnly(forceFullRescan: false, dirtyPaths: dirtyPaths)
+                if self.isWindowVisible {
+                    await self.queryOnly()
+                }
+            }
+        }
+        watcher.start(paths: roots)
+        fileWatcher = watcher
+    }
+
+    private func registerWakeObserverIfNeeded() {
+        guard wakeObserver == nil else { return }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleSystemDidWake()
+            }
+        }
+    }
+
+    private func handleSystemDidWake() {
+        let cfg = configBox.get()
+        guard shouldRunRemoteHealthMonitoring(cfg) else { return }
+        wakeHealthTask?.cancel()
+        wakeHealthTask = Task { [weak self] in
+            guard let self else { return }
+            let delay = self.wakeHealthDelayNs
+            if delay > 0 {
+                try? await Task.sleep(nanoseconds: delay)
+            }
+            guard !Task.isCancelled else { return }
+            self.wakeHealthTask = nil
+            await self.checkNodesHealthIfStale(minAge: 5, forceBypassBackoff: true)
+        }
+    }
+
+    private func scheduleStartupSilentSync() {
+        startupSilentSyncTask?.cancel()
+        startupSilentSyncTask = Task { [weak self] in
+            guard let self else { return }
+            let delay = self.startupSilentSyncDelayNs
+            if delay > 0 {
+                try? await Task.sleep(nanoseconds: delay)
+            }
+            guard !Task.isCancelled else { return }
+            self.startupSilentSyncTask = nil
+            await self.performStartupSilentSync()
+        }
+    }
+
+    private func performStartupSilentSync() async {
+        let cfg = configBox.get()
+        guard cfg.enabled,
+              cfg.roleMode != .workerNode,
+              cfg.syncMode == .incrementalMirror else {
+            return
+        }
+        let now = nowProvider()
+        let candidates = cfg.pairedNodes.filter { node in
+            guard node.enabled else { return false }
+            if let state = nodeStates[node.nodeID],
+               let lastChecked = state.lastCheckedAt,
+               !state.online,
+               now.timeIntervalSince(lastChecked) < Self.startupOfflineSkipWindow {
+                return false
+            }
+            return true
+        }
+        guard !candidates.isEmpty else { return }
+        await withTaskGroup(of: Void.self) { group in
+            for node in candidates {
+                group.addTask { [weak self] in
+                    await self?.syncNode(node, silent: true)
+                }
+            }
+        }
+        await refreshLocalAndQuery(forceFullRescan: false)
+        if candidates.contains(where: { nodeStates[$0.nodeID]?.online == true }) {
+            lastSyncAt = nowProvider()
+        }
+    }
+
+    func setWindowVisible(_ visible: Bool) {
+        isWindowVisible = visible
+        if visible {
+            let cfg = configBox.get()
+            guard shouldRunRemoteHealthMonitoring(cfg) else {
+                healthPollingTask?.cancel()
+                healthPollingTask = nil
+                return
+            }
+            Task { [weak self] in
+                await self?.checkNodesHealthIfStale(minAge: 10, forceBypassBackoff: true)
+            }
+            startHealthPollingIfNeeded()
+        } else {
+            healthPollingTask?.cancel()
+            healthPollingTask = nil
+        }
+    }
+
+    private func startHealthPollingIfNeeded() {
+        guard isWindowVisible, shouldRunRemoteHealthMonitoring(configBox.get()) else {
+            healthPollingTask?.cancel()
+            healthPollingTask = nil
+            return
+        }
+        guard healthPollingTask == nil else { return }
+        healthPollingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { break }
+                let interval = self.healthPollIntervalNs
+                try? await Task.sleep(nanoseconds: max(1, interval))
+                guard !Task.isCancelled, self.isWindowVisible else { break }
+                await self.checkNodesHealthIfStale(minAge: 60, forceBypassBackoff: false)
+            }
+        }
+    }
+
+    func checkNodesHealthIfStale(minAge: TimeInterval = 10, forceBypassBackoff: Bool = false) async {
+        let cfg = configBox.get()
+        guard shouldRunRemoteHealthMonitoring(cfg) else { return }
+
+        if let existing = inFlightHealthTask {
+            await existing.value
+            return
+        }
+
+        let now = nowProvider()
+        let enabledNodes = cfg.pairedNodes.filter(\.enabled)
+        let nodesToProbe = enabledNodes.filter { node in
+            guard let state = nodeStates[node.nodeID], let lastChecked = state.lastCheckedAt else {
+                return true
+            }
+            let age = now.timeIntervalSince(lastChecked)
+            if age < minAge {
+                return false
+            }
+            if !forceBypassBackoff
+                && state.consecutiveFailures >= Self.healthFailureBackoffThreshold
+                && age < Self.healthFailureBackoffInterval {
+                return false
+            }
+            return true
+        }
+        guard !nodesToProbe.isEmpty else { return }
+
+        let probe = self.healthProbe
+        let nowFn = self.nowProvider
+        let task = Task<Void, Never> { [weak self] in
+            await withTaskGroup(of: (String, Result<Void, Error>).self) { group in
+                for node in nodesToProbe {
+                    group.addTask {
+                        do {
+                            try await probe(node, Self.healthCheckTimeout)
+                            return (node.nodeID, .success(()))
+                        } catch {
+                            return (node.nodeID, .failure(error))
+                        }
+                    }
+                }
+                for await (nodeID, result) in group {
+                    guard !Task.isCancelled else { continue }
+                    await MainActor.run { [weak self] in
+                        guard let self, !Task.isCancelled else { return }
+                        var state = self.nodeStates[nodeID] ?? AISessionNodeRuntimeState()
+                        state.lastCheckedAt = nowFn()
+                        switch result {
+                        case .success:
+                            state.online = true
+                            state.lastError = nil
+                            state.consecutiveFailures = 0
+                        case .failure(let error):
+                            state.online = false
+                            state.lastError = error.localizedDescription
+                            state.consecutiveFailures += 1
+                        }
+                        self.nodeStates[nodeID] = state
+                    }
+                }
+            }
+        }
+        inFlightHealthTask = task
+        await task.value
+        if inFlightHealthTask == task {
+            inFlightHealthTask = nil
+        }
+    }
+
     // MARK: - Refresh & Query
 
-    func performLocalScanOnly(forceFullRescan: Bool = false) async {
+    func performLocalScanOnly(forceFullRescan: Bool = false, dirtyPaths: Set<String>? = nil) async {
         guard let store else { return }
         if let existing = inFlightScanTask {
-            if forceFullRescan { pendingForceRescan = true }
+            if forceFullRescan {
+                pendingForceRescan = true
+            } else if let dirtyPaths {
+                pendingDirtyPaths.formUnion(dirtyPaths)
+            }
             await existing.value
             if pendingForceRescan {
                 pendingForceRescan = false
-                await performLocalScanOnly(forceFullRescan: true)
+                pendingDirtyPaths.removeAll()
+                await performLocalScanOnly(forceFullRescan: true, dirtyPaths: nil)
+            } else if !pendingDirtyPaths.isEmpty {
+                let drained = pendingDirtyPaths
+                pendingDirtyPaths.removeAll()
+                await performLocalScanOnly(forceFullRescan: false, dirtyPaths: drained)
             }
             return
         }
 
+        let now = nowProvider()
+        var effectiveDirtyPaths = dirtyPaths
+        if !forceFullRescan && effectiveDirtyPaths == nil && fileWatcher?.isActive == true && hasCompletedInitialScan {
+            let drained = fileWatcher?.drainPendingDirtyPaths() ?? []
+            let reconcileFresh = lastFullReconcileAt.map { now.timeIntervalSince($0) < Self.fullReconcileInterval } ?? false
+            if drained.isEmpty && reconcileFresh {
+                return
+            }
+            if !drained.isEmpty && reconcileFresh {
+                effectiveDirtyPaths = drained
+            }
+        }
+
         let cfg = configBox.get()
         let adaptersRef = self.adapters
+        let dirtySnapshot = effectiveDirtyPaths
         let task = Task<Void, Never> {
             await Task.detached(priority: .utility) {
                 let storedVersion = store.getMeta("parser_version")
@@ -421,7 +735,13 @@ final class AISessionController: ObservableObject {
                 }
 
                 let existingCursors = effectiveForce ? [:] : store.allScanCursors()
-                let scan = adaptersRef.scan(config: cfg, existingCursors: existingCursors, forceFullRescan: effectiveForce)
+                let scan = adaptersRef.scanIncremental(
+                    config: cfg,
+                    existingCursors: existingCursors,
+                    dirtyPaths: effectiveForce ? nil : dirtySnapshot,
+                    store: store,
+                    forceFullRescan: effectiveForce
+                )
 
                 if effectiveForce {
                     let finalSessions = cfg.deduplicateOrchestrators
@@ -434,25 +754,29 @@ final class AISessionController: ObservableObject {
                     if needsMigration {
                         store.setMeta("parser_version", value: AISessionAdapters.parserVersion)
                     }
-                } else if !scan.sessions.isEmpty {
-                    if cfg.deduplicateOrchestrators {
-                        // Reconcile orchestrators & runners against existing local rows so cross-scan dedup cleans absorbed rows.
-                        let scannedIDs = Set(scan.sessions.map(\.globalID))
-                        let existingLocal = store.allSessions(nodeID: adaptersRef.nodeID, includeTurns: true)
-                            .filter { !scannedIDs.contains($0.globalID) }
-                        let combined = scan.sessions + existingLocal
-                        let deduped = AISessionDeduplicator.deduplicateWithAbsorbed(combined)
-                        let toUpsert = deduped.sessions.filter { sess in
-                            scannedIDs.contains(sess.globalID) || sess.viaOrchestrator != nil
+                } else {
+                    if !scan.tailAppends.isEmpty {
+                        try? store.applyTailAppends(scan.tailAppends)
+                    }
+                    if !scan.sessions.isEmpty {
+                        if cfg.deduplicateOrchestrators {
+                            let existingCandidates = store.dedupCandidates(nodeID: adaptersRef.nodeID)
+                            let reconciled = AISessionDeduplicator.reconcileIncremental(
+                                scanned: scan.sessions,
+                                existingCandidates: existingCandidates
+                            )
+                            if !reconciled.sessionsToUpsert.isEmpty {
+                                try? store.upsertSessions(reconciled.sessionsToUpsert)
+                            }
+                            for tag in reconciled.orchestratorTagsToUpdate {
+                                try? store.updateViaOrchestrator(globalID: tag.globalID, viaOrchestrator: tag.viaOrchestrator)
+                            }
+                            if !reconciled.absorbedGlobalIDs.isEmpty {
+                                try? store.deleteSessions(globalIDs: Array(reconciled.absorbedGlobalIDs))
+                            }
+                        } else {
+                            try? store.upsertSessions(scan.sessions)
                         }
-                        if !toUpsert.isEmpty {
-                            try? store.upsertSessions(toUpsert)
-                        }
-                        if !deduped.absorbedGlobalIDs.isEmpty {
-                            try? store.deleteSessions(globalIDs: Array(deduped.absorbedGlobalIDs))
-                        }
-                    } else {
-                        try? store.upsertSessions(scan.sessions)
                     }
                 }
 
@@ -464,7 +788,13 @@ final class AISessionController: ObservableObject {
 
         inFlightScanTask = task
         await task.value
-        inFlightScanTask = nil
+        if inFlightScanTask == task {
+            inFlightScanTask = nil
+        }
+        hasCompletedInitialScan = true
+        if forceFullRescan || dirtySnapshot == nil {
+            lastFullReconcileAt = nowProvider()
+        }
     }
 
     func refreshLocalAndQuery(forceFullRescan: Bool = false) async {
@@ -615,11 +945,26 @@ final class AISessionController: ObservableObject {
                     case .success(let items):
                         collected.append(contentsOf: items)
                         await MainActor.run { [weak self] in
-                            self?.nodeStates[nodeID] = AISessionNodeRuntimeState(online: true, syncing: false, lastError: nil, lastCheckedAt: Date())
+                            guard let self else { return }
+                            self.nodeStates[nodeID] = AISessionNodeRuntimeState(
+                                online: true,
+                                syncing: false,
+                                lastError: nil,
+                                lastCheckedAt: self.nowProvider(),
+                                consecutiveFailures: 0
+                            )
                         }
                     case .failure(let err):
                         await MainActor.run { [weak self] in
-                            self?.nodeStates[nodeID] = AISessionNodeRuntimeState(online: false, syncing: false, lastError: err.localizedDescription, lastCheckedAt: Date())
+                            guard let self else { return }
+                            let prevFailures = self.nodeStates[nodeID]?.consecutiveFailures ?? 0
+                            self.nodeStates[nodeID] = AISessionNodeRuntimeState(
+                                online: false,
+                                syncing: false,
+                                lastError: err.localizedDescription,
+                                lastCheckedAt: self.nowProvider(),
+                                consecutiveFailures: prevFailures + 1
+                            )
                         }
                     }
                     if finished >= nodes.count {
@@ -646,6 +991,8 @@ final class AISessionController: ObservableObject {
     // MARK: - Remote Node Sync & Discovery
 
     func syncAllNodes(quickFlush: Bool = false, forceFullRescan: Bool = false) async {
+        startupSilentSyncTask?.cancel()
+        startupSilentSyncTask = nil
         let cfg = configBox.get()
         let enabledNodes = cfg.pairedNodes.filter(\.enabled)
         if !quickFlush {
@@ -730,18 +1077,33 @@ final class AISessionController: ObservableObject {
     private func checkNodesHealth(_ nodes: [PairedSessionNode], quickBudget: Bool) async {
         enum HealthEvent { case done, timeout }
         var finished = 0
+        let probe = self.healthProbe
+        let nowFn = self.nowProvider
         await withTaskGroup(of: HealthEvent.self) { group in
             for node in nodes {
                 group.addTask { [weak self] in
                     guard let self else { return .done }
                     do {
-                        _ = try await self.nodeClient.checkHealth(hostPort: node.hostPort)
+                        try await probe(node, Self.healthCheckTimeout)
                         await MainActor.run {
-                            self.nodeStates[node.nodeID] = AISessionNodeRuntimeState(online: true, syncing: false, lastError: nil, lastCheckedAt: Date())
+                            self.nodeStates[node.nodeID] = AISessionNodeRuntimeState(
+                                online: true,
+                                syncing: false,
+                                lastError: nil,
+                                lastCheckedAt: nowFn(),
+                                consecutiveFailures: 0
+                            )
                         }
                     } catch {
                         await MainActor.run {
-                            self.nodeStates[node.nodeID] = AISessionNodeRuntimeState(online: false, syncing: false, lastError: error.localizedDescription, lastCheckedAt: Date())
+                            let prevFailures = self.nodeStates[node.nodeID]?.consecutiveFailures ?? 0
+                            self.nodeStates[node.nodeID] = AISessionNodeRuntimeState(
+                                online: false,
+                                syncing: false,
+                                lastError: error.localizedDescription,
+                                lastCheckedAt: nowFn(),
+                                consecutiveFailures: prevFailures + 1
+                            )
                         }
                     }
                     return .done
@@ -769,7 +1131,7 @@ final class AISessionController: ObservableObject {
         }
     }
 
-    func syncNode(_ node: PairedSessionNode) async {
+    func syncNode(_ node: PairedSessionNode, silent: Bool = false) async {
         guard let store else { return }
         var state = nodeStates[node.nodeID] ?? AISessionNodeRuntimeState()
         state.syncing = true
@@ -809,18 +1171,21 @@ final class AISessionController: ObservableObject {
                 online: true,
                 syncing: false,
                 lastError: nil,
-                lastCheckedAt: Date()
+                lastCheckedAt: nowProvider(),
+                consecutiveFailures: 0
             )
-            lastSyncAt = Date()
-            if totalFetched > 0 {
+            lastSyncAt = nowProvider()
+            if !silent && totalFetched > 0 {
                 showToast(L("已同步 %ld 条会话", totalFetched), symbol: "arrow.triangle.2.circlepath")
             }
         } catch {
+            let prevFailures = nodeStates[node.nodeID]?.consecutiveFailures ?? 0
             nodeStates[node.nodeID] = AISessionNodeRuntimeState(
                 online: false,
                 syncing: false,
                 lastError: error.localizedDescription,
-                lastCheckedAt: Date()
+                lastCheckedAt: nowProvider(),
+                consecutiveFailures: prevFailures + 1
             )
         }
     }
@@ -888,7 +1253,13 @@ final class AISessionController: ObservableObject {
         cfg.pairedNodes.removeAll { $0.nodeID == paired.nodeID }
         cfg.pairedNodes.append(paired)
         persistConfig(cfg)
-        nodeStates[paired.nodeID] = AISessionNodeRuntimeState(online: true, syncing: false, lastError: nil, lastCheckedAt: Date())
+        nodeStates[paired.nodeID] = AISessionNodeRuntimeState(
+            online: true,
+            syncing: false,
+            lastError: nil,
+            lastCheckedAt: nowProvider(),
+            consecutiveFailures: 0
+        )
         showToast(L("已配对节点：%@", paired.nodeName), symbol: "checkmark.shield")
         if cfg.syncMode == .incrementalMirror {
             await syncNode(paired)

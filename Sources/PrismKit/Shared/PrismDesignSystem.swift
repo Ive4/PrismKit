@@ -444,6 +444,7 @@ typealias PrismSegmentedControl<Item: Hashable & Identifiable> = SettingsSegment
 
 struct PrismSidebarRow<Trailing: View>: View {
     let symbol: String
+    let customIcon: AnyView?
     let tint: Color
     let title: String
     let isSelected: Bool
@@ -452,6 +453,7 @@ struct PrismSidebarRow<Trailing: View>: View {
 
     init(
         symbol: String,
+        customIcon: AnyView? = nil,
         tint: Color,
         title: String,
         isSelected: Bool,
@@ -459,6 +461,7 @@ struct PrismSidebarRow<Trailing: View>: View {
         @ViewBuilder trailing: @escaping (_ activeSelected: Bool) -> Trailing
     ) {
         self.symbol = symbol
+        self.customIcon = customIcon
         self.tint = tint
         self.title = title
         self.isSelected = isSelected
@@ -468,6 +471,7 @@ struct PrismSidebarRow<Trailing: View>: View {
 
     init(
         symbol: String,
+        customIcon: AnyView? = nil,
         tint: Color,
         title: String,
         isSelected: Bool,
@@ -476,6 +480,7 @@ struct PrismSidebarRow<Trailing: View>: View {
     ) {
         self.init(
             symbol: symbol,
+            customIcon: customIcon,
             tint: tint,
             title: title,
             isSelected: isSelected,
@@ -489,10 +494,16 @@ struct PrismSidebarRow<Trailing: View>: View {
         Button(action: action) {
             HoverReader { hovering in
                 HStack(spacing: PrismSpacing.xSmall) {
-                    Image(systemName: symbol)
-                        .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
-                        .foregroundStyle(isSelected ? PrismColors.textPrimary : PrismColors.textSecondary)
-                        .frame(width: 18)
+                    if let customIcon {
+                        customIcon
+                            .foregroundStyle(isSelected ? PrismColors.textPrimary : PrismColors.textSecondary)
+                            .frame(width: 18)
+                    } else {
+                        Image(systemName: symbol)
+                            .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
+                            .foregroundStyle(isSelected ? PrismColors.textPrimary : PrismColors.textSecondary)
+                            .frame(width: 18)
+                    }
 
                     Text(title)
                         .font(.system(size: 13, weight: isSelected ? .semibold : .medium))

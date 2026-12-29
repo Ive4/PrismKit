@@ -70,7 +70,7 @@ struct AIHubSessionsView: View {
     }
 
     private var offlineRemoteCount: Int {
-        sessionConfig.pairedNodes.filter { $0.enabled && sessionController.nodeStates[$0.nodeID]?.online != true }.count
+        sessionConfig.pairedNodes.filter { $0.enabled && sessionController.nodeStates[$0.nodeID]?.connectionStatus == .offline }.count
     }
 
     var body: some View {
@@ -110,9 +110,9 @@ struct AIHubSessionsView: View {
             HStack(spacing: 0) {
                 sessionListColumn
                     .frame(width: 340)
-                    .background(PrismColors.surfaceCard)
+                    .background(PrismColors.surfaceCard.ignoresSafeArea())
                     .overlay(alignment: .trailing) {
-                        Rectangle().fill(PrismColors.borderSubtle).frame(width: 0.5)
+                        Rectangle().fill(PrismColors.borderSubtle).frame(width: 0.5).ignoresSafeArea()
                     }
 
                 detailPane
@@ -379,8 +379,9 @@ struct AIHubSessionsView: View {
         let isSelected = sessionController.selectedSessionID == session.globalID
         let shape = RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
         let isRemoteOffline = session.nodeID != "local"
+            && session.nodeID != sessionController.localNodeID
             && !session.nodeID.isEmpty
-            && sessionController.nodeStates[session.nodeID]?.online != true
+            && sessionController.nodeStates[session.nodeID]?.connectionStatus == .offline
         let link = vaultReady ? memoryController.memoryLink(for: session) : nil
 
         return Button {
@@ -469,7 +470,7 @@ struct AIHubSessionsView: View {
                             turnsTimeline(session)
                         }
                     }
-                    .frame(maxWidth: 860, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 28)
                     .padding(.top, 16)
                     .padding(.bottom, 32)
@@ -637,7 +638,12 @@ struct AIHubSessionsView: View {
         .padding(.horizontal, 28)
         .padding(.top, 20)
         .padding(.bottom, 14)
-        .background(PrismColors.surfaceBase)
+        .background {
+            ZStack {
+                PrismColors.surfaceBase
+                AIHubTitlebarDragArea()
+            }
+        }
     }
 
     @ViewBuilder

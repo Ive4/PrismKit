@@ -108,7 +108,7 @@ enum PopoverLauncherTool: String, Codable, CaseIterable, Identifiable, Sendable 
         case .downloads: L("下载中心")
         case .archive: L("压缩与解压")
         case .localModels: L("本地模型")
-        case .aiSessions: L("AI 会话")
+        case .aiSessions: L("AI 记忆")
         case .phoneShare: L("手机互传")
         case .captureText: L("屏幕取字")
         case .captureScroll: L("长截图")
@@ -154,7 +154,7 @@ enum PopoverLauncherTool: String, Codable, CaseIterable, Identifiable, Sendable 
         case .downloads: L("下载管理")
         case .archive: L("工作台")
         case .localModels: L("本地推理")
-        case .aiSessions: L("会话汇聚")
+        case .aiSessions: L("会话 · 知识")
         case .phoneShare: L("扫码收发")
         case .captureText: L("OCR 识别")
         case .captureScroll: L("滚动拼接")
@@ -598,18 +598,24 @@ struct PopoverLauncherView: View {
             HoverReader { hovering in
                 ZStack(alignment: .topTrailing) {
                     VStack(spacing: 5) {
-                        Image(systemName: state.symbol)
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(state.isRecordingActive ? Color.white : PrismColors.textPrimary)
-                            .frame(width: 30, height: 30)
-                            .background(
-                                RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
-                                    .fill(
-                                        state.isRecordingActive
-                                            ? PrismColors.actionDestructive
-                                            : (hovering ? PrismColors.fillSecondaryHover : PrismColors.fillSecondary)
-                                    )
-                            )
+                        Group {
+                            if tool == .aiSessions {
+                                AIHubBrandIconView(variant: .mono, size: 19, fallbackSymbol: state.symbol)
+                            } else {
+                                Image(systemName: state.symbol)
+                                    .font(.system(size: 14, weight: .semibold))
+                            }
+                        }
+                        .foregroundStyle(state.isRecordingActive ? Color.white : PrismColors.textPrimary)
+                        .frame(width: 30, height: 30)
+                        .background(
+                            RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+                                .fill(
+                                    state.isRecordingActive
+                                        ? PrismColors.actionDestructive
+                                        : (hovering ? PrismColors.fillSecondaryHover : PrismColors.fillSecondary)
+                                )
+                        )
 
                         Text(state.title)
                             .font(.system(size: 11.5, weight: .medium))

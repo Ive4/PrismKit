@@ -8,6 +8,7 @@ private final class AISessionInWindowSettingsUIState: ObservableObject {
     @Published var newExcludedPath: String = ""
     @Published var gatewayPortText: String = ""
     @Published var workerPortText: String = ""
+    @Published var localSkillPathDraft: String = ""
 }
 
 struct AISessionInWindowSettingsView: View {
@@ -34,7 +35,7 @@ struct AISessionInWindowSettingsView: View {
         VStack(alignment: .leading, spacing: 0) {
             AIHubPageHeader(
                 title: L("设置"),
-                subtitle: L("AI 中枢 · 会话、记忆与设备共用一套设置")
+                subtitle: L("AI 记忆 · 会话、知识与设备共用一套设置")
             )
 
             Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
@@ -53,7 +54,6 @@ struct AISessionInWindowSettingsView: View {
 
                         sectionBody
                     }
-                    .frame(maxWidth: 720, alignment: .leading)
                     .padding(.horizontal, 28)
                     .padding(.top, 18)
                     .padding(.bottom, 32)
@@ -158,7 +158,7 @@ struct AISessionInWindowSettingsView: View {
         let shortcutLabel = config.openShortcut?.title ?? L("未设置")
         return AIHubCard {
             AIHubSettingRow(
-                title: L("启用 AI 中枢"),
+                title: L("启用 AI 记忆"),
                 subtitle: L("关闭后停止扫描、同步与网关，已有索引保留")
             ) {
                 Toggle("", isOn: Binding(
@@ -178,7 +178,7 @@ struct AISessionInWindowSettingsView: View {
 
             AIHubSettingRow(
                 title: L("全局快捷键"),
-                subtitle: L("在任意应用中打开 AI 中枢 · 当前 %@", shortcutLabel)
+                subtitle: L("在任意应用中打开 AI 记忆 · 当前 %@", shortcutLabel)
             ) {
                 Button(L("在 PrismKit 设置中修改 ›")) {
                     onOpenHostSettings(.aiSessionsShortcut)
@@ -190,7 +190,7 @@ struct AISessionInWindowSettingsView: View {
 
             AIHubSettingRow(
                 title: L("打开时显示"),
-                subtitle: L("决定每次打开 AI 中枢窗口的默认落地页")
+                subtitle: L("决定每次打开 AI 记忆窗口的默认落地页")
             ) {
                 Picker("", selection: Binding(
                     get: { memoryConfig.defaultLandingTab },
@@ -543,126 +543,691 @@ struct AISessionInWindowSettingsView: View {
     // MARK: 5. Distill Runner
 
     private var runnerSection: some View {
-        let cmdPreview = memoryConfig.agentRunnerPreset == .custom && !memoryConfig.customRunnerCommand.isEmpty
-            ? memoryConfig.customRunnerCommand
-            : memoryConfig.agentRunnerPreset.defaultCommandHint.replacingOccurrences(of: "<vault>", with: AIHubFormatter.abbreviatePath(memoryConfig.vaultPath))
-        return AIHubCard {
-            AIHubSettingRow(
-                title: L("执行器"),
-                subtitle: L("复用本机已登录的 CLI，PrismKit 不内置任何模型 API")
-            ) {
-                AIHubSegmentedControl(
-                    selection: Binding(
-                        get: { memoryConfig.agentRunnerPreset },
-                        set: { preset in
-                            memoryConfig.agentRunnerPreset = preset
-                            memoryController.applyConfig(memoryConfig)
-                        }
-                    ),
-                    options: AIMemoryRunnerPreset.allCases.map {
-                        AIHubSegmentOption(value: $0, title: $0.title)
-                    },
-                    compact: true
-                )
-            }
+        let cmdPreview = memoryConfig.commandPreview(vaultDisplay: AIHubFormatter.abbreviatePath(memoryConfig.vaultPath))
+        return VStack(alignment: .leading, spacing: 14) {
+            AIHubCard {
+                AIHubCardHeader(title: L("执行器与定时整理"))
 
-            if memoryConfig.agentRunnerPreset == .custom {
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L("执行器"))
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(PrismColors.textPrimary)
+                        Text(L("支持 CLI 与 ACP (Agent Client Protocol) 协议接入本机 Agent，零内置 API 费用"))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(PrismColors.textTertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    AIHubSegmentedControl(
+                        selection: Binding(
+                            get: { memoryConfig.agentRunnerPreset },
+                            set: { preset in
+                                memoryConfig.agentRunnerPreset = preset
+                                memoryController.applyConfig(memoryConfig)
+                            }
+                        ),
+                        options: AIMemoryRunnerPreset.allCases.map {
+                            AIHubSegmentOption(value: $0, title: $0.title)
+                        },
+                        compact: true,
+                        fillWidth: true
+                    )
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+
                 rowDivider()
+
+                AIHubSettingRow(
+                    title: L("接入协议"),
+                    subtitle: memoryConfig.agentRunnerPreset.commandHint(transport: memoryConfig.agentRunnerTransport),
+                    monospacedSubtitle: true
+                ) {
+                    AIHubSegmentedControl(
+                        selection: Binding(
+                            get: { memoryConfig.agentRunnerTransport },
+                            set: { transport in
+                                memoryConfig.agentRunnerTransport = transport
+                                memoryController.applyConfig(memoryConfig)
+                            }
+                        ),
+                        options: AIMemoryRunnerTransport.allCases.map {
+                            AIHubSegmentOption(value: $0, title: $0.title)
+                        },
+                        compact: true
+                    )
+                }
+
+                rowDivider()
+
+                AIHubSettingRow(
+                    title: L("模型"),
+                    subtitle: L("留空使用执行器默认模型，按执行器分别记忆")
+                ) {
+                    HStack(spacing: 6) {
+                        HStack(spacing: 4) {
+                            TextField(memoryConfig.agentRunnerPreset.modelPlaceholder, text: Binding(
+                                get: { memoryConfig.agentModel },
+                                set: { val in
+                                    memoryConfig.agentModel = val
+                                    memoryController.applyConfig(memoryConfig)
+                                }
+                            ))
+                            .textFieldStyle(.plain)
+                            .font(PrismTypography.monospaced(11.5))
+                            .foregroundStyle(PrismColors.textPrimary)
+
+                            if !memoryConfig.agentModel.isEmpty {
+                                Button {
+                                    memoryConfig.agentModel = ""
+                                    memoryController.applyConfig(memoryConfig)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(PrismColors.textTertiary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .frame(width: 210, height: 26)
+                        .background(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).fill(PrismColors.surfaceBase))
+                        .overlay(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).strokeBorder(PrismColors.borderStrong, lineWidth: 1))
+
+                        if !memoryConfig.agentRunnerPreset.suggestedModels.isEmpty {
+                            Menu {
+                                Button {
+                                    memoryConfig.agentModel = ""
+                                    memoryController.applyConfig(memoryConfig)
+                                } label: {
+                                    HStack {
+                                        Text(L("默认（跟随执行器）"))
+                                        if memoryConfig.agentModel.isEmpty {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                                Divider()
+                                ForEach(memoryConfig.agentRunnerPreset.suggestedModels) { item in
+                                    Button {
+                                        memoryConfig.agentModel = item.id
+                                        memoryController.applyConfig(memoryConfig)
+                                    } label: {
+                                        HStack {
+                                            Text("\(item.title) · \(item.note)")
+                                            if memoryConfig.agentModel == item.id {
+                                                Image(systemName: "checkmark")
+                                            }
+                                        }
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(L("预设"))
+                                        .font(.system(size: 11.5, weight: .medium))
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 8.5, weight: .semibold))
+                                }
+                                .foregroundStyle(PrismColors.textSecondary)
+                                .padding(.horizontal, 9)
+                                .frame(height: 26)
+                                .background(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).fill(PrismColors.fillSecondary))
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                        }
+                    }
+                }
+
+                rowDivider()
+
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L("思考等级"))
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(PrismColors.textPrimary)
+                        Text(memoryConfig.agentRunnerPreset.thinkingHint(transport: memoryConfig.agentRunnerTransport))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(PrismColors.textTertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    AIHubSegmentedControl(
+                        selection: Binding(
+                            get: { memoryConfig.agentThinkingLevel },
+                            set: { level in
+                                memoryConfig.agentThinkingLevel = level
+                                memoryController.applyConfig(memoryConfig)
+                            }
+                        ),
+                        options: memoryConfig.agentRunnerPreset.supportedThinkingLevels.map {
+                            AIHubSegmentOption(value: $0, title: $0.shortTitle)
+                        },
+                        compact: true,
+                        fillWidth: true
+                    )
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+
+                if memoryConfig.agentRunnerTransport == .cli && memoryConfig.agentRunnerPreset == .custom {
+                    rowDivider()
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(L("自定义命令模板"))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(PrismColors.textSecondary)
+                        TextField(L("支持 {prompt_file}、{vault_path}、{model} 与 {thinking_level}"), text: Binding(
+                            get: { memoryConfig.customRunnerCommand },
+                            set: { val in
+                                memoryConfig.customRunnerCommand = val
+                                memoryController.applyConfig(memoryConfig)
+                            }
+                        ))
+                        .textFieldStyle(.plain)
+                        .font(PrismTypography.monospaced(11.5))
+                        .padding(.horizontal, 10)
+                        .frame(height: 30)
+                        .background(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).fill(PrismColors.surfaceBase))
+                        .overlay(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).strokeBorder(PrismColors.borderStrong, lineWidth: 1))
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                }
+
+                if memoryConfig.agentRunnerTransport == .acp && memoryConfig.agentRunnerPreset == .custom {
+                    rowDivider()
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(L("自定义 ACP 命令"))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(PrismColors.textSecondary)
+                        TextField(L("例如 opencode acp 或 gemini --experimental-acp，支持 {vault_path}、{model} 与 {thinking_level}"), text: Binding(
+                            get: { memoryConfig.customACPCommand },
+                            set: { val in
+                                memoryConfig.customACPCommand = val
+                                memoryController.applyConfig(memoryConfig)
+                            }
+                        ))
+                        .textFieldStyle(.plain)
+                        .font(PrismTypography.monospaced(11.5))
+                        .padding(.horizontal, 10)
+                        .frame(height: 30)
+                        .background(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).fill(PrismColors.surfaceBase))
+                        .overlay(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).strokeBorder(PrismColors.borderStrong, lineWidth: 1))
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                }
+
+                if memoryConfig.agentRunnerTransport == .acp {
+                    rowDivider()
+                    AIHubSettingRow(
+                        title: L("ACP 连接测试"),
+                        subtitle: memoryController.acpTestResult ?? L("发送 initialize 握手验证本机 ACP Agent 是否就绪")
+                    ) {
+                        Button {
+                            Task { await memoryController.testACPConnection() }
+                        } label: {
+                            HStack(spacing: 5) {
+                                if memoryController.isTestingACP {
+                                    ProgressView().controlSize(.mini)
+                                }
+                                Text(L("测试握手"))
+                            }
+                        }
+                        .buttonStyle(.prism(.secondary, size: .small))
+                        .disabled(memoryController.isTestingACP)
+                    }
+                }
+
+                rowDivider()
+
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(L("自定义命令模板"))
+                    Text(L("实际命令"))
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(PrismColors.textSecondary)
-                    TextField(L("支持 {prompt_file} 与 {vault_path} 占位符"), text: Binding(
-                        get: { memoryConfig.customRunnerCommand },
+                    Text(verbatim: cmdPreview)
+                        .font(PrismTypography.monospaced(11.5))
+                        .foregroundStyle(PrismColors.textPrimary)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).fill(PrismColors.surfaceBase))
+                        .overlay(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5))
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+
+                rowDivider()
+
+                AIHubSettingRow(
+                    title: L("定时整理"),
+                    subtitle: memoryConfig.scheduleSettingsSubtitle
+                ) {
+                    Toggle("", isOn: Binding(
+                        get: { memoryConfig.scheduledDistillEnabled },
+                        set: { on in
+                            memoryConfig.scheduledDistillEnabled = on
+                            memoryController.applyConfig(memoryConfig)
+                        }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .tint(PrismColors.statusSafeText)
+                }
+
+                if memoryConfig.scheduledDistillEnabled {
+                    rowDivider()
+
+                    AIHubSettingRow(
+                        title: L("每日整理时间"),
+                        subtitle: L("到达设定时间后 5 分钟窗口内触发一次")
+                    ) {
+                        DatePicker(
+                            "",
+                            selection: clockBinding(
+                                hour: { memoryConfig.dailyDistillHour },
+                                minute: { memoryConfig.dailyDistillMinute },
+                                set: { h, m in
+                                    memoryConfig.dailyDistillHour = h
+                                    memoryConfig.dailyDistillMinute = m
+                                    memoryController.applyConfig(memoryConfig)
+                                }
+                            ),
+                            displayedComponents: .hourAndMinute
+                        )
+                        .labelsHidden()
+                        .datePickerStyle(.stepperField)
+                        .controlSize(.small)
+                        .frame(width: 96)
+                    }
+
+                    rowDivider()
+
+                    AIHubSettingRow(
+                        title: L("每周升维时间"),
+                        subtitle: L("选择执行星期与时间")
+                    ) {
+                        HStack(spacing: 8) {
+                            Menu {
+                                ForEach(1...7, id: \.self) { day in
+                                    Button {
+                                        memoryConfig.weeklyDistillWeekday = day
+                                        memoryController.applyConfig(memoryConfig)
+                                    } label: {
+                                        HStack {
+                                            Text(AIMemoryConfig.weekdayTitle(for: day))
+                                            if memoryConfig.weeklyDistillWeekday == day {
+                                                Image(systemName: "checkmark")
+                                            }
+                                        }
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(AIMemoryConfig.weekdayTitle(for: memoryConfig.weeklyDistillWeekday))
+                                        .font(.system(size: 12, weight: .medium))
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 8.5, weight: .semibold))
+                                }
+                                .foregroundStyle(PrismColors.textPrimary)
+                                .padding(.horizontal, 10)
+                                .frame(height: 24)
+                                .background(Capsule(style: .continuous).fill(PrismColors.fillSecondary))
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+
+                            DatePicker(
+                                "",
+                                selection: clockBinding(
+                                    hour: { memoryConfig.weeklyDistillHour },
+                                    minute: { memoryConfig.weeklyDistillMinute },
+                                    set: { h, m in
+                                        memoryConfig.weeklyDistillHour = h
+                                        memoryConfig.weeklyDistillMinute = m
+                                        memoryController.applyConfig(memoryConfig)
+                                    }
+                                ),
+                                displayedComponents: .hourAndMinute
+                            )
+                            .labelsHidden()
+                            .datePickerStyle(.stepperField)
+                            .controlSize(.small)
+                            .frame(width: 96)
+                        }
+                    }
+
+                    if memoryConfig.deviceRole != .primary {
+                        rowDivider()
+
+                        HStack(spacing: 8) {
+                            Image(systemName: "info.circle")
+                                .font(.system(size: 12))
+                                .foregroundStyle(PrismColors.statusCheckText)
+                            Text(L("当前为辅助机身份，定时整理仅在主力机运行"))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(PrismColors.statusCheckText)
+                            Spacer(minLength: 8)
+                            Button(L("切换身份 ›")) {
+                                selectedSection = .memory
+                            }
+                            .buttonStyle(.prism(.quiet, size: .small))
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
+                        .background(PrismColors.surfaceBase)
+                    }
+                }
+
+                rowDivider()
+
+                AIHubSettingRow(
+                    title: L("整理后自动提交"),
+                    subtitle: L("红线通过后自动提交；关闭时停在「审阅并提交」等待确认")
+                ) {
+                    Toggle("", isOn: Binding(
+                        get: { memoryConfig.autoCommitOnPass },
+                        set: { on in
+                            memoryConfig.autoCommitOnPass = on
+                            memoryController.applyConfig(memoryConfig)
+                        }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .tint(PrismColors.statusSafeText)
+                }
+
+                rowDivider()
+
+                AIHubSettingRow(title: L("提交后推送到远端")) {
+                    Toggle("", isOn: Binding(
+                        get: { memoryConfig.autoPushOnCommit },
+                        set: { on in
+                            memoryConfig.autoPushOnCommit = on
+                            memoryController.applyConfig(memoryConfig)
+                        }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .tint(PrismColors.statusSafeText)
+                }
+            }
+
+            wikiSkillCard
+        }
+        .onAppear {
+            memoryController.refreshWikiSkillStatus(config: memoryConfig)
+            if ui.localSkillPathDraft.isEmpty {
+                ui.localSkillPathDraft = memoryConfig.wikiSkillCustomPath
+            }
+        }
+    }
+
+    private var wikiSkillCard: some View {
+        let skillStatus = memoryController.wikiSkillStatus
+        let active = skillStatus.activeSkill
+        let badgeText: String = {
+            if let active {
+                return active.isCustom ? L("自定义") : L("已同步")
+            }
+            if !skillStatus.vaultConfigured { return L("未配置 Vault") }
+            return L("未同步")
+        }()
+        let badgeColor = active != nil ? PrismColors.statusSafeText : PrismColors.statusCheckText
+        let badgeTint: Color = active != nil ? .green : .orange
+
+        let pickNames: [String] = {
+            var seen = Set<String>()
+            var out: [String] = []
+            for item in skillStatus.vaultSkills + memoryController.discoveredRepoSkills {
+                if seen.insert(item.name).inserted {
+                    out.append(item.name)
+                }
+            }
+            return out
+        }()
+
+        return AIHubCard {
+            AIHubCardHeader(
+                title: L("Wiki 整理 Skill（Vault 项目级）"),
+                subtitle: L("同步到当前 Vault 的 .agents/skills/，不会写入全局 Skill 目录")
+            )
+
+            AIHubSettingRow(
+                title: active?.name ?? L("未启用项目 Skill"),
+                subtitle: active?.relativePath ?? L("整理时将回退到 Vault 根目录 AGENTS.md"),
+                monospacedSubtitle: active != nil
+            ) {
+                HStack(spacing: 8) {
+                    PrismBadgePill(
+                        text: badgeText,
+                        textColor: badgeColor,
+                        bgTint: badgeTint,
+                        density: .compact
+                    )
+                    if let active {
+                        Button(L("打开 SKILL.md")) {
+                            NSWorkspace.shared.open(URL(fileURLWithPath: active.absolutePath))
+                        }
+                        .buttonStyle(.prism(.quiet, size: .small))
+                    }
+                }
+            }
+
+            if !skillStatus.errorMessage.isEmpty {
+                rowDivider()
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(PrismColors.statusDangerText)
+                        .padding(.top, 1)
+                    Text(skillStatus.errorMessage)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(PrismColors.statusDangerText)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(PrismColors.statusDangerFill.opacity(0.65))
+            }
+
+            rowDivider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L("Skill 仓库来源"))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(PrismColors.textSecondary)
+                TextField(AIMemoryConfig.defaultWikiSkillSource, text: Binding(
+                    get: { memoryConfig.wikiSkillSource },
+                    set: { val in
+                        memoryConfig.wikiSkillSource = val
+                        memoryController.applyConfig(memoryConfig)
+                    }
+                ))
+                .textFieldStyle(.plain)
+                .font(PrismTypography.monospaced(11.5))
+                .padding(.horizontal, 10)
+                .frame(height: 28)
+                .background(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).fill(PrismColors.surfaceBase))
+                .overlay(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).strokeBorder(PrismColors.borderStrong, lineWidth: 1))
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+
+            rowDivider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L("Skill 名称"))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(PrismColors.textSecondary)
+
+                HStack(spacing: 8) {
+                    TextField(L("留空则自动选择"), text: Binding(
+                        get: { memoryConfig.wikiSkillName },
                         set: { val in
-                            memoryConfig.customRunnerCommand = val
+                            memoryConfig.wikiSkillName = val
                             memoryController.applyConfig(memoryConfig)
                         }
                     ))
                     .textFieldStyle(.plain)
                     .font(PrismTypography.monospaced(11.5))
                     .padding(.horizontal, 10)
-                    .frame(height: 30)
+                    .frame(height: 28)
                     .background(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).fill(PrismColors.surfaceBase))
                     .overlay(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).strokeBorder(PrismColors.borderStrong, lineWidth: 1))
+
+                    if !pickNames.isEmpty {
+                        Menu {
+                            ForEach(pickNames, id: \.self) { name in
+                                Button {
+                                    memoryConfig.wikiSkillName = name
+                                    memoryController.applyConfig(memoryConfig)
+                                } label: {
+                                    HStack {
+                                        Text(name)
+                                        if memoryConfig.wikiSkillName == name {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(L("选择"))
+                                    .font(.system(size: 11.5, weight: .medium))
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                            }
+                            .foregroundStyle(PrismColors.textPrimary)
+                            .padding(.horizontal, 9)
+                            .frame(height: 28)
+                            .background(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).fill(PrismColors.fillSecondary))
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                    }
+
+                    Button(L("扫描仓库")) {
+                        Task { await memoryController.discoverRepoSkills(source: memoryConfig.wikiSkillSource) }
+                    }
+                    .buttonStyle(.prism(.secondary, size: .small))
+                    .disabled(memoryController.isSyncingWikiSkill)
+
+                    Button {
+                        Task { await memoryController.syncWikiSkillFromRepo() }
+                    } label: {
+                        if memoryController.isSyncingWikiSkill {
+                            HStack(spacing: 5) {
+                                ProgressView().controlSize(.mini)
+                                Text(L("同步中…"))
+                            }
+                        } else {
+                            Text(L("同步到 Vault"))
+                        }
+                    }
+                    .buttonStyle(.prism(.primary, size: .small))
+                    .disabled(memoryController.isSyncingWikiSkill || !skillStatus.vaultConfigured)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-            }
-
-            rowDivider()
-
-            VStack(alignment: .leading, spacing: 5) {
-                Text(L("实际命令"))
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(PrismColors.textSecondary)
-                Text(verbatim: cmdPreview)
-                    .font(PrismTypography.monospaced(11.5))
-                    .foregroundStyle(PrismColors.textPrimary)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).fill(PrismColors.surfaceBase))
-                    .overlay(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5))
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.vertical, 10)
 
             rowDivider()
 
-            AIHubSettingRow(
-                title: L("定时整理"),
-                subtitle: L("主力机每天 %02d:%02d 运行今日整理，每周 %02d:00 运行每周升维", memoryConfig.dailyDistillHour, memoryConfig.dailyDistillMinute, memoryConfig.weeklyDistillHour)
-            ) {
-                Toggle("", isOn: Binding(
-                    get: { memoryConfig.scheduledDistillEnabled },
-                    set: { on in
-                        memoryConfig.scheduledDistillEnabled = on
-                        memoryController.applyConfig(memoryConfig)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L("自定义本地 Wiki Skill"))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(PrismColors.textSecondary)
+
+                HStack(spacing: 8) {
+                    TextField(L("选择或输入本地 SKILL.md / 目录路径"), text: Binding(
+                        get: { memoryConfig.wikiSkillCustomPath },
+                        set: { val in
+                            memoryConfig.wikiSkillCustomPath = val
+                            ui.localSkillPathDraft = val
+                            memoryController.applyConfig(memoryConfig)
+                        }
+                    ))
+                    .textFieldStyle(.plain)
+                    .font(PrismTypography.monospaced(11.5))
+                    .padding(.horizontal, 10)
+                    .frame(height: 28)
+                    .background(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).fill(PrismColors.surfaceBase))
+                    .overlay(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).strokeBorder(PrismColors.borderStrong, lineWidth: 1))
+
+                    Button(L("选择…")) {
+                        let panel = NSOpenPanel()
+                        panel.canChooseDirectories = true
+                        panel.canChooseFiles = true
+                        panel.allowsMultipleSelection = false
+                        panel.prompt = L("选择 Skill")
+                        if panel.runModal() == .OK, let url = panel.url {
+                            memoryConfig.wikiSkillCustomPath = url.path
+                            ui.localSkillPathDraft = url.path
+                            memoryController.applyConfig(memoryConfig)
+                        }
                     }
-                ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .tint(PrismColors.statusSafeText)
+                    .buttonStyle(.prism(.secondary, size: .small))
+
+                    if !memoryConfig.wikiSkillCustomPath.isEmpty {
+                        Button(L("清除")) {
+                            memoryConfig.wikiSkillCustomPath = ""
+                            ui.localSkillPathDraft = ""
+                            memoryController.applyConfig(memoryConfig)
+                        }
+                        .buttonStyle(.prism(.quiet, size: .small))
+
+                        Button(L("导入到 Vault")) {
+                            let target = memoryConfig.wikiSkillCustomPath
+                            Task { await memoryController.importCustomWikiSkillToVault(path: target) }
+                        }
+                        .buttonStyle(.prism(.secondary, size: .small))
+                        .disabled(memoryController.isSyncingWikiSkill || !skillStatus.vaultConfigured)
+                    }
+                }
             }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
 
             rowDivider()
 
-            AIHubSettingRow(
-                title: L("整理后自动提交"),
-                subtitle: L("红线通过后自动提交；关闭时停在「审阅并提交」等待确认")
-            ) {
-                Toggle("", isOn: Binding(
-                    get: { memoryConfig.autoCommitOnPass },
-                    set: { on in
-                        memoryConfig.autoCommitOnPass = on
-                        memoryController.applyConfig(memoryConfig)
-                    }
-                ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .tint(PrismColors.statusSafeText)
-            }
-
-            rowDivider()
-
-            AIHubSettingRow(title: L("提交后推送到远端")) {
-                Toggle("", isOn: Binding(
-                    get: { memoryConfig.autoPushOnCommit },
-                    set: { on in
-                        memoryConfig.autoPushOnCommit = on
-                        memoryController.applyConfig(memoryConfig)
-                    }
-                ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .tint(PrismColors.statusSafeText)
-            }
+            Text(L("PrismKit 不内置具体编译 SOP；整理时会自动注入当前启用的项目 Skill（若未配置则读取 Vault 根目录 AGENTS.md）。"))
+                .font(.system(size: 11))
+                .foregroundStyle(PrismColors.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(PrismColors.surfaceBase)
         }
+    }
+
+    private func clockBinding(
+        hour: @escaping () -> Int,
+        minute: @escaping () -> Int,
+        set: @escaping (Int, Int) -> Void
+    ) -> Binding<Date> {
+        Binding(
+            get: {
+                var comps = Calendar.current.dateComponents([.year, .month, .day], from: Date())
+                comps.hour = hour()
+                comps.minute = minute()
+                comps.second = 0
+                return Calendar.current.date(from: comps) ?? Date()
+            },
+            set: { date in
+                let comps = Calendar.current.dateComponents([.hour, .minute], from: date)
+                set(comps.hour ?? 0, comps.minute ?? 0)
+            }
+        )
     }
 
     // MARK: 6. Reading & Export

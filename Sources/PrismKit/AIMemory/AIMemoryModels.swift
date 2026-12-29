@@ -18,10 +18,118 @@ enum AIMemoryDeviceRole: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum AIMemoryRunnerTransport: String, Codable, CaseIterable, Identifiable, Sendable {
+    case cli
+    case acp
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .cli: "CLI"
+        case .acp: "ACP"
+        }
+    }
+}
+
+enum AIMemoryAgentTaskKind: String, Codable, Equatable, Sendable {
+    case daily
+    case weekly
+    case fixBrokenLinks = "fix_broken_links"
+    case fixGuardrails = "fix_guardrails"
+    case fixLintIssues = "fix_lint_issues"
+
+    var badgeTitle: String {
+        switch self {
+        case .daily: L("每日")
+        case .weekly: L("每周")
+        case .fixBrokenLinks: L("修断链")
+        case .fixGuardrails: L("修红线")
+        case .fixLintIssues: L("修体检")
+        }
+    }
+
+    var isHealthFixTask: Bool {
+        self == .fixBrokenLinks || self == .fixGuardrails || self == .fixLintIssues
+    }
+}
+
+enum AIMemoryLintFixCategory: String, Codable, CaseIterable, Sendable {
+    case brokenLink = "broken_link"
+    case hotOverLimit = "hot_over_limit"
+    case unprocessedRaw = "unprocessed_raw"
+    case unindexedWiki = "unindexed_wiki"
+    case orphanNote = "orphan_note"
+    case missingFrontmatter = "missing_frontmatter"
+    case lowConfidence = "low_confidence"
+}
+
+enum AIMemoryThinkingLevel: String, Codable, CaseIterable, Identifiable, Sendable {
+    case auto
+    case none
+    case low
+    case medium
+    case high
+    case xhigh
+    case max
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: L("默认（跟随执行器）")
+        case .none: L("关闭思考 (None)")
+        case .low: L("低 (Low)")
+        case .medium: L("中 (Medium)")
+        case .high: L("高 (High)")
+        case .xhigh: L("极高 (XHigh)")
+        case .max: L("最高 (Max)")
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .auto: L("默认")
+        case .none: "Off"
+        case .low: "Low"
+        case .medium: "Medium"
+        case .high: "High"
+        case .xhigh: "XHigh"
+        case .max: "Max"
+        }
+    }
+
+    /// Maps to CLI/ACP effort token, or `nil` when default / unsupported.
+    func cliValue(for preset: AIMemoryRunnerPreset) -> String? {
+        switch self {
+        case .auto:
+            return nil
+        case .none:
+            return preset == .claude ? nil : "none"
+        case .low:
+            return "low"
+        case .medium:
+            return "medium"
+        case .high:
+            return "high"
+        case .xhigh:
+            return "xhigh"
+        case .max:
+            return preset == .codex ? "xhigh" : "max"
+        }
+    }
+}
+
+struct AIMemoryModelSuggestion: Identifiable, Equatable, Sendable {
+    let id: String
+    let title: String
+    let note: String
+}
+
 enum AIMemoryRunnerPreset: String, Codable, CaseIterable, Identifiable, Sendable {
     case claude
     case codex
-    case gemini
+    case agy
     case custom
 
     var id: String { rawValue }
@@ -30,7 +138,7 @@ enum AIMemoryRunnerPreset: String, Codable, CaseIterable, Identifiable, Sendable
         switch self {
         case .claude: "Claude Code"
         case .codex: "Codex"
-        case .gemini: "Gemini CLI"
+        case .agy: "Antigravity (agy)"
         case .custom: L("自定义命令")
         }
     }
@@ -39,8 +147,118 @@ enum AIMemoryRunnerPreset: String, Codable, CaseIterable, Identifiable, Sendable
         switch self {
         case .claude: "claude -p - --add-dir <vault>"
         case .codex: "codex exec -C <vault> -"
-        case .gemini: "gemini -p <prompt>"
+        case .agy: "agy --dangerously-skip-permissions --add-dir <vault> -p \"<prompt>\""
         case .custom: "my-agent --prompt {prompt_file} --vault {vault_path}"
+        }
+    }
+
+    var acpCommandHint: String {
+        switch self {
+        case .claude: "claude-code-acp"
+        case .codex: "codex-acp"
+        case .agy: "agy acp --add-dir <vault>"
+        case .custom: "opencode acp"
+        }
+    }
+
+    func commandHint(transport: AIMemoryRunnerTransport) -> String {
+        transport == .acp ? acpCommandHint : defaultCommandHint
+    }
+
+    var supportedThinkingLevels: [AIMemoryThinkingLevel] {
+        switch self {
+        case .claude:
+            return [.auto, .low, .medium, .high, .xhigh, .max]
+        case .codex:
+            return [.auto, .none, .low, .medium, .high, .xhigh]
+        case .agy, .custom:
+            return AIMemoryThinkingLevel.allCases
+        }
+    }
+
+    var suggestedModels: [AIMemoryModelSuggestion] {
+        switch self {
+        case .claude:
+            return [
+                AIMemoryModelSuggestion(id: "sonnet", title: "Sonnet", note: L("均衡推荐")),
+                AIMemoryModelSuggestion(id: "opus", title: "Opus", note: L("深度推理")),
+                AIMemoryModelSuggestion(id: "haiku", title: "Haiku", note: L("轻量快速")),
+                AIMemoryModelSuggestion(id: "sonnet[1m]", title: "Sonnet 1M", note: L("超长上下文")),
+                AIMemoryModelSuggestion(id: "opus[1m]", title: "Opus 1M", note: L("超长上下文")),
+            ]
+        case .codex:
+            return [
+                AIMemoryModelSuggestion(id: "gpt-5.4", title: "GPT-5.4", note: L("主力通用")),
+                AIMemoryModelSuggestion(id: "gpt-5.4-mini", title: "GPT-5.4 Mini", note: L("轻量快速")),
+                AIMemoryModelSuggestion(id: "gpt-5.3-codex", title: "GPT-5.3 Codex", note: L("代码整理")),
+                AIMemoryModelSuggestion(id: "o3", title: "o3", note: L("深度推理")),
+            ]
+        case .agy:
+            return [
+                AIMemoryModelSuggestion(id: "gemini-2.5-pro", title: "Gemini 2.5 Pro", note: L("深度推理")),
+                AIMemoryModelSuggestion(id: "gemini-2.5-flash", title: "Gemini 2.5 Flash", note: L("轻量快速")),
+                AIMemoryModelSuggestion(id: "claude-sonnet-4-6", title: "Claude Sonnet 4.6", note: L("均衡推荐")),
+                AIMemoryModelSuggestion(id: "claude-opus-4-6", title: "Claude Opus 4.6", note: L("深度推理")),
+            ]
+        case .custom:
+            return []
+        }
+    }
+
+    var modelPlaceholder: String {
+        switch self {
+        case .claude: L("默认（如 sonnet / opus）")
+        case .codex: L("默认（如 gpt-5.4 / o3）")
+        case .agy: L("默认（如 gemini-2.5-pro）")
+        case .custom: L("默认（留空跟随自定义命令）")
+        }
+    }
+
+    func thinkingHint(transport: AIMemoryRunnerTransport) -> String {
+        if transport == .acp {
+            return L("通过 ACP session/set_config_option 传递思考等级；默认跟随 Agent 配置")
+        }
+        switch self {
+        case .claude:
+            return L("通过 --effort 控制思考深度；默认不传参数")
+        case .codex:
+            return L("通过 -c model_reasoning_effort 控制推理深度；默认不传参数")
+        case .agy:
+            return L("通过 --effort 控制思考深度；默认不传参数")
+        case .custom:
+            return L("通过 PRISM_MEMORY_THINKING_LEVEL 与 {thinking_level} 传递")
+        }
+    }
+
+    func sanitizedThinkingLevel(_ level: AIMemoryThinkingLevel) -> AIMemoryThinkingLevel {
+        if supportedThinkingLevels.contains(level) {
+            return level
+        }
+        if self == .codex && level == .max {
+            return .xhigh
+        }
+        return .auto
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        switch raw {
+        case "claude":
+            self = .claude
+        case "codex":
+            self = .codex
+        case "agy", "gemini":
+            self = .agy
+        case "custom":
+            self = .custom
+        default:
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unknown AIMemoryRunnerPreset: \(raw)"
+            )
         }
     }
 }
@@ -162,6 +380,8 @@ struct AISessionMemoryLink: Codable, Equatable, Sendable {
 
 struct AIMemoryConfig: Codable, Equatable, Sendable {
     static let defaultHotMaxLines = 50
+    static let defaultWikiSkillSource = "ive4/skills"
+    static let defaultWikiSkillName = "llm-wiki"
 
     var enabled = true
     var vaultPath: String = AIMemoryConfig.detectDefaultVaultPath()
@@ -170,16 +390,187 @@ struct AIMemoryConfig: Codable, Equatable, Sendable {
     var hotMaxLines: Int = AIMemoryConfig.defaultHotMaxLines
     var autoIndexOnLaunch = true
     var agentRunnerPreset: AIMemoryRunnerPreset = .claude
+    var agentRunnerTransport: AIMemoryRunnerTransport = .cli
     var customRunnerCommand: String = ""
+    var customACPCommand: String = ""
+    var runnerModelsByPreset: [String: String] = [:]
+    var runnerThinkingByPreset: [String: AIMemoryThinkingLevel] = [:]
+
+    var agentModel: String {
+        get {
+            (runnerModelsByPreset[agentRunnerPreset.rawValue] ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        set {
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                runnerModelsByPreset.removeValue(forKey: agentRunnerPreset.rawValue)
+            } else {
+                runnerModelsByPreset[agentRunnerPreset.rawValue] = trimmed
+            }
+        }
+    }
+
+    var agentThinkingLevel: AIMemoryThinkingLevel {
+        get {
+            agentRunnerPreset.sanitizedThinkingLevel(
+                runnerThinkingByPreset[agentRunnerPreset.rawValue] ?? .auto
+            )
+        }
+        set {
+            let sanitized = agentRunnerPreset.sanitizedThinkingLevel(newValue)
+            if sanitized == .auto {
+                runnerThinkingByPreset.removeValue(forKey: agentRunnerPreset.rawValue)
+            } else {
+                runnerThinkingByPreset[agentRunnerPreset.rawValue] = sanitized
+            }
+        }
+    }
+
+    var effectiveThinkingLevel: AIMemoryThinkingLevel {
+        agentThinkingLevel
+    }
+
+    var runnerDisplayLabel: String {
+        var parts = [agentRunnerPreset.title]
+        if agentRunnerTransport == .acp {
+            parts.append("ACP")
+        }
+        if !agentModel.isEmpty {
+            parts.append(agentModel)
+        }
+        let thinking = effectiveThinkingLevel
+        if thinking != .auto {
+            parts.append(thinking.shortTitle)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    var runnerRecordName: String {
+        let base = agentRunnerTransport == .acp ? "\(agentRunnerPreset.rawValue) (acp)" : agentRunnerPreset.rawValue
+        var tags: [String] = []
+        if !agentModel.isEmpty {
+            tags.append(agentModel)
+        }
+        if let effort = effectiveThinkingLevel.cliValue(for: agentRunnerPreset) {
+            tags.append(effort)
+        }
+        return tags.isEmpty ? base : "\(base) [\(tags.joined(separator: ", "))]"
+    }
+
+    func commandPreview(vaultDisplay: String) -> String {
+        let model = agentModel
+        let effort = effectiveThinkingLevel.cliValue(for: agentRunnerPreset)
+
+        if agentRunnerTransport == .acp {
+            let rawCustom = agentRunnerPreset == .custom ? customACPCommand : ""
+            let customHasModel = rawCustom.contains("{model}")
+            let customHasThinking = rawCustom.contains("{thinking_level}")
+            let base: String
+            if agentRunnerPreset == .custom, !rawCustom.isEmpty {
+                var rendered = rawCustom
+                if customHasModel {
+                    rendered = rendered.replacingOccurrences(of: "{model}", with: model)
+                }
+                if customHasThinking {
+                    rendered = rendered.replacingOccurrences(of: "{thinking_level}", with: effort ?? "")
+                }
+                base = rendered
+            } else {
+                base = agentRunnerPreset.acpCommandHint.replacingOccurrences(of: "<vault>", with: vaultDisplay)
+            }
+            var annotations: [String] = []
+            if !model.isEmpty && !customHasModel {
+                annotations.append("model=\(model)")
+            }
+            if let effort, !customHasThinking {
+                annotations.append("thought_level=\(effort)")
+            }
+            return annotations.isEmpty ? base : "\(base)  [session: \(annotations.joined(separator: ", "))]"
+        }
+
+        switch agentRunnerPreset {
+        case .claude:
+            var parts = ["claude"]
+            if !model.isEmpty {
+                parts += ["--model", model]
+            }
+            if let effort {
+                parts += ["--effort", effort]
+            }
+            parts += ["-p", "-", "--add-dir", vaultDisplay]
+            return parts.joined(separator: " ")
+
+        case .codex:
+            var parts = ["codex", "exec"]
+            if !model.isEmpty {
+                parts += ["--model", model]
+            }
+            if let effort {
+                parts += ["-c", "'model_reasoning_effort=\"\(effort)\"'"]
+            }
+            parts += ["-C", vaultDisplay, "-"]
+            return parts.joined(separator: " ")
+
+        case .agy:
+            var parts = ["agy", "--dangerously-skip-permissions", "--add-dir", vaultDisplay]
+            if !model.isEmpty {
+                parts += ["--model", model]
+            }
+            if let effort {
+                parts += ["--effort", effort]
+            }
+            parts += ["-p", "\"<prompt>\""]
+            return parts.joined(separator: " ")
+
+        case .custom:
+            guard !customRunnerCommand.isEmpty else {
+                return agentRunnerPreset.defaultCommandHint
+            }
+            var rendered = customRunnerCommand
+            if rendered.contains("{model}") {
+                rendered = rendered.replacingOccurrences(of: "{model}", with: model)
+            }
+            if rendered.contains("{thinking_level}") {
+                rendered = rendered.replacingOccurrences(of: "{thinking_level}", with: effort ?? "")
+            }
+            return rendered
+        }
+    }
     var autoPushOnCommit = false
     var scheduledDistillEnabled = false
     var dailyDistillHour = 22
     var dailyDistillMinute = 30
     var weeklyDistillWeekday = 1
     var weeklyDistillHour = 21
+    var weeklyDistillMinute = 0
     var autoCommitOnPass = false
     var defaultLandingTab: AIHubLandingTab = .overview
     var showMenuBarBadge = true
+    var wikiSkillSource: String = AIMemoryConfig.defaultWikiSkillSource
+    var wikiSkillName: String = AIMemoryConfig.defaultWikiSkillName
+    var wikiSkillCustomPath: String = ""
+
+    static func weekdayTitle(for weekday: Int) -> String {
+        switch weekday {
+        case 1: return L("周日")
+        case 2: return L("周一")
+        case 3: return L("周二")
+        case 4: return L("周三")
+        case 5: return L("周四")
+        case 6: return L("周五")
+        case 7: return L("周六")
+        default: return L("周日")
+        }
+    }
+
+    var scheduleSummaryText: String {
+        L("每日 %02d:%02d · 每%@ %02d:%02d（主力机）", dailyDistillHour, dailyDistillMinute, Self.weekdayTitle(for: weeklyDistillWeekday), weeklyDistillHour, weeklyDistillMinute)
+    }
+
+    var scheduleSettingsSubtitle: String {
+        L("主力机每天 %02d:%02d 运行今日整理，每%@ %02d:%02d 运行每周升维", dailyDistillHour, dailyDistillMinute, Self.weekdayTitle(for: weeklyDistillWeekday), weeklyDistillHour, weeklyDistillMinute)
+    }
 
     func normalized() -> AIMemoryConfig {
         var copy = self
@@ -187,10 +578,21 @@ struct AIMemoryConfig: Codable, Equatable, Sendable {
         copy.deviceID = copy.deviceID.trimmingCharacters(in: .whitespacesAndNewlines)
         copy.hotMaxLines = min(max(copy.hotMaxLines, 10), 500)
         copy.customRunnerCommand = copy.customRunnerCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.customACPCommand = copy.customACPCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.runnerModelsByPreset = Self.normalizedModels(copy.runnerModelsByPreset)
+        copy.runnerThinkingByPreset = Self.normalizedThinkingLevels(copy.runnerThinkingByPreset)
         copy.dailyDistillHour = min(max(copy.dailyDistillHour, 0), 23)
         copy.dailyDistillMinute = min(max(copy.dailyDistillMinute, 0), 59)
         copy.weeklyDistillWeekday = min(max(copy.weeklyDistillWeekday, 1), 7)
         copy.weeklyDistillHour = min(max(copy.weeklyDistillHour, 0), 23)
+        copy.weeklyDistillMinute = min(max(copy.weeklyDistillMinute, 0), 59)
+        copy.wikiSkillSource = copy.wikiSkillSource.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.wikiSkillName = copy.wikiSkillName.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.wikiSkillCustomPath = copy.wikiSkillCustomPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if (copy.wikiSkillSource.isEmpty || copy.wikiSkillSource.caseInsensitiveCompare(Self.defaultWikiSkillSource) == .orderedSame)
+            && copy.wikiSkillName.caseInsensitiveCompare("ai-memory-wiki") == .orderedSame {
+            copy.wikiSkillName = Self.defaultWikiSkillName
+        }
         return copy
     }
 
@@ -209,8 +611,15 @@ struct AIMemoryConfig: Codable, Equatable, Sendable {
         hotMaxLines = min(max(rawMax, 10), 500)
         autoIndexOnLaunch = (try? c.decodeIfPresent(Bool.self, forKey: .autoIndexOnLaunch)) ?? d.autoIndexOnLaunch
         agentRunnerPreset = (try? c.decodeIfPresent(AIMemoryRunnerPreset.self, forKey: .agentRunnerPreset)) ?? d.agentRunnerPreset
+        agentRunnerTransport = (try? c.decodeIfPresent(AIMemoryRunnerTransport.self, forKey: .agentRunnerTransport)) ?? d.agentRunnerTransport
         customRunnerCommand = ((try? c.decodeIfPresent(String.self, forKey: .customRunnerCommand)) ?? d.customRunnerCommand)
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        customACPCommand = ((try? c.decodeIfPresent(String.self, forKey: .customACPCommand)) ?? d.customACPCommand)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawModels = (try? c.decodeIfPresent([String: String].self, forKey: .runnerModelsByPreset)) ?? [:]
+        runnerModelsByPreset = Self.normalizedModels(rawModels)
+        let rawThinking = (try? c.decodeIfPresent([String: AIMemoryThinkingLevel].self, forKey: .runnerThinkingByPreset)) ?? [:]
+        runnerThinkingByPreset = Self.normalizedThinkingLevels(rawThinking)
         autoPushOnCommit = (try? c.decodeIfPresent(Bool.self, forKey: .autoPushOnCommit)) ?? d.autoPushOnCommit
         scheduledDistillEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .scheduledDistillEnabled)) ?? d.scheduledDistillEnabled
         let rawDailyHour = (try? c.decodeIfPresent(Int.self, forKey: .dailyDistillHour)) ?? d.dailyDistillHour
@@ -221,9 +630,44 @@ struct AIMemoryConfig: Codable, Equatable, Sendable {
         weeklyDistillWeekday = min(max(rawWeeklyDay, 1), 7)
         let rawWeeklyHour = (try? c.decodeIfPresent(Int.self, forKey: .weeklyDistillHour)) ?? d.weeklyDistillHour
         weeklyDistillHour = min(max(rawWeeklyHour, 0), 23)
+        let rawWeeklyMinute = (try? c.decodeIfPresent(Int.self, forKey: .weeklyDistillMinute)) ?? d.weeklyDistillMinute
+        weeklyDistillMinute = min(max(rawWeeklyMinute, 0), 59)
         autoCommitOnPass = (try? c.decodeIfPresent(Bool.self, forKey: .autoCommitOnPass)) ?? d.autoCommitOnPass
         defaultLandingTab = (try? c.decodeIfPresent(AIHubLandingTab.self, forKey: .defaultLandingTab)) ?? d.defaultLandingTab
         showMenuBarBadge = (try? c.decodeIfPresent(Bool.self, forKey: .showMenuBarBadge)) ?? d.showMenuBarBadge
+        wikiSkillSource = ((try? c.decodeIfPresent(String.self, forKey: .wikiSkillSource)) ?? d.wikiSkillSource)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        wikiSkillName = ((try? c.decodeIfPresent(String.self, forKey: .wikiSkillName)) ?? d.wikiSkillName)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if (wikiSkillSource.isEmpty || wikiSkillSource.caseInsensitiveCompare(Self.defaultWikiSkillSource) == .orderedSame)
+            && wikiSkillName.caseInsensitiveCompare("ai-memory-wiki") == .orderedSame {
+            wikiSkillName = Self.defaultWikiSkillName
+        }
+        wikiSkillCustomPath = ((try? c.decodeIfPresent(String.self, forKey: .wikiSkillCustomPath)) ?? d.wikiSkillCustomPath)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func normalizedModels(_ raw: [String: String]) -> [String: String] {
+        var result: [String: String] = [:]
+        for (rawKey, rawValue) in raw {
+            let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty, !value.isEmpty else { continue }
+            result[key] = value
+        }
+        return result
+    }
+
+    private static func normalizedThinkingLevels(_ raw: [String: AIMemoryThinkingLevel]) -> [String: AIMemoryThinkingLevel] {
+        var result: [String: AIMemoryThinkingLevel] = [:]
+        for (rawKey, rawLevel) in raw {
+            let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else { continue }
+            let sanitized = AIMemoryRunnerPreset(rawValue: key)?.sanitizedThinkingLevel(rawLevel) ?? rawLevel
+            guard sanitized != .auto else { continue }
+            result[key] = sanitized
+        }
+        return result
     }
 
     static func detectDefaultVaultPath(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) -> String {
@@ -542,6 +986,73 @@ struct AICLIInstallStatus: Equatable, Identifiable, Sendable {
     var id: String { name }
 }
 
+struct AIWikiSkillSummary: Codable, Equatable, Identifiable, Sendable {
+    var name: String
+    var description: String
+    var relativePath: String
+    var absolutePath: String
+    var source: String
+    var commitHash: String
+    var isCustom: Bool
+    var updatedAtMs: Int64
+
+    var id: String {
+        if !absolutePath.isEmpty { return absolutePath }
+        if !relativePath.isEmpty { return relativePath }
+        return name
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case description
+        case relativePath = "relative_path"
+        case absolutePath = "absolute_path"
+        case source
+        case commitHash = "commit_hash"
+        case isCustom = "is_custom"
+        case updatedAtMs = "updated_at_ms"
+    }
+}
+
+struct AIWikiSkillStatus: Codable, Equatable, Sendable {
+    var vaultConfigured: Bool
+    var installed: Bool
+    var activeSkill: AIWikiSkillSummary?
+    var vaultSkills: [AIWikiSkillSummary]
+    var configuredSource: String
+    var configuredName: String
+    var customPath: String
+    var errorMessage: String
+
+    enum CodingKeys: String, CodingKey {
+        case vaultConfigured = "vault_configured"
+        case installed
+        case activeSkill = "active_skill"
+        case vaultSkills = "vault_skills"
+        case configuredSource = "configured_source"
+        case configuredName = "configured_name"
+        case customPath = "custom_path"
+        case errorMessage = "error_message"
+    }
+
+    static func empty(
+        configuredSource: String = AIMemoryConfig.defaultWikiSkillSource,
+        configuredName: String = AIMemoryConfig.defaultWikiSkillName,
+        customPath: String = ""
+    ) -> AIWikiSkillStatus {
+        AIWikiSkillStatus(
+            vaultConfigured: false,
+            installed: false,
+            activeSkill: nil,
+            vaultSkills: [],
+            configuredSource: configuredSource,
+            configuredName: configuredName,
+            customPath: customPath,
+            errorMessage: ""
+        )
+    }
+}
+
 struct AIMemoryLintIssue: Codable, Equatable, Identifiable, Sendable {
     var id: String
     var category: String
@@ -694,6 +1205,71 @@ struct AIMemoryDailyBundle: Codable, Equatable, Sendable {
     var hotMaxLines: Int
     var suggestedDailyPath: String
     var markdownBrief: String
+    var targetDate: String
+    var dailyNoteExists: Bool
+    var totalUndistilledForScope: Int
+
+    init(
+        ok: Bool,
+        vaultPath: String,
+        deviceRole: String,
+        deviceID: String,
+        sinceCursorMs: Int64,
+        nextCursorMs: Int64,
+        sessionCount: Int,
+        sessions: [AISessionDigestItem],
+        inboxItems: [AIMemoryInboxItem],
+        unprocessedRaw: [String],
+        lintSummary: AIMemoryLintReport,
+        hotLineCount: Int,
+        hotMaxLines: Int,
+        suggestedDailyPath: String,
+        markdownBrief: String,
+        targetDate: String = "",
+        dailyNoteExists: Bool = false,
+        totalUndistilledForScope: Int = 0
+    ) {
+        self.ok = ok
+        self.vaultPath = vaultPath
+        self.deviceRole = deviceRole
+        self.deviceID = deviceID
+        self.sinceCursorMs = sinceCursorMs
+        self.nextCursorMs = nextCursorMs
+        self.sessionCount = sessionCount
+        self.sessions = sessions
+        self.inboxItems = inboxItems
+        self.unprocessedRaw = unprocessedRaw
+        self.lintSummary = lintSummary
+        self.hotLineCount = hotLineCount
+        self.hotMaxLines = hotMaxLines
+        self.suggestedDailyPath = suggestedDailyPath
+        self.markdownBrief = markdownBrief
+        self.targetDate = targetDate
+        self.dailyNoteExists = dailyNoteExists
+        self.totalUndistilledForScope = totalUndistilledForScope
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decode(Bool.self, forKey: .ok)
+        vaultPath = try c.decode(String.self, forKey: .vaultPath)
+        deviceRole = try c.decode(String.self, forKey: .deviceRole)
+        deviceID = try c.decode(String.self, forKey: .deviceID)
+        sinceCursorMs = try c.decode(Int64.self, forKey: .sinceCursorMs)
+        nextCursorMs = try c.decode(Int64.self, forKey: .nextCursorMs)
+        sessionCount = try c.decode(Int.self, forKey: .sessionCount)
+        sessions = try c.decode([AISessionDigestItem].self, forKey: .sessions)
+        inboxItems = try c.decode([AIMemoryInboxItem].self, forKey: .inboxItems)
+        unprocessedRaw = try c.decode([String].self, forKey: .unprocessedRaw)
+        lintSummary = try c.decode(AIMemoryLintReport.self, forKey: .lintSummary)
+        hotLineCount = try c.decode(Int.self, forKey: .hotLineCount)
+        hotMaxLines = try c.decode(Int.self, forKey: .hotMaxLines)
+        suggestedDailyPath = try c.decode(String.self, forKey: .suggestedDailyPath)
+        markdownBrief = try c.decode(String.self, forKey: .markdownBrief)
+        targetDate = (try? c.decodeIfPresent(String.self, forKey: .targetDate)) ?? ""
+        dailyNoteExists = (try? c.decodeIfPresent(Bool.self, forKey: .dailyNoteExists)) ?? false
+        totalUndistilledForScope = (try? c.decodeIfPresent(Int.self, forKey: .totalUndistilledForScope)) ?? sessionCount
+    }
 
     enum CodingKeys: String, CodingKey {
         case ok
@@ -711,6 +1287,72 @@ struct AIMemoryDailyBundle: Codable, Equatable, Sendable {
         case hotMaxLines = "hot_max_lines"
         case suggestedDailyPath = "suggested_daily_path"
         case markdownBrief = "markdown_brief"
+        case targetDate = "target_date"
+        case dailyNoteExists = "daily_note_exists"
+        case totalUndistilledForScope = "total_undistilled_for_scope"
+    }
+}
+
+enum AIMemoryDayDistillState: String, Codable, Equatable, Sendable {
+    case empty
+    case distilled
+    case partial
+    case pending
+}
+
+struct AIMemoryCalendarDaySummary: Codable, Equatable, Identifiable, Sendable {
+    var id: String { dateKey }
+    var dateKey: String
+    var totalSessions: Int
+    var distilledSessions: Int
+    var undistilledSessions: Int
+    var lateSyncedSessions: Int
+    var hasDailyNote: Bool
+    var dailyNotePath: String?
+    var deviceBreakdown: [String: Int]
+    var toolBreakdown: [String: Int]
+    var state: AIMemoryDayDistillState
+    var isToday: Bool
+    var isFuture: Bool
+}
+
+struct AIMemoryCalendarMonthSummary: Equatable, Sendable {
+    var year: Int
+    var month: Int
+    var days: [AIMemoryCalendarDaySummary]
+    var pendingDayKeys: [String]
+    var totalSessionsInMonth: Int
+    var totalUndistilledInMonth: Int
+    var distilledDayCount: Int
+}
+
+struct AIMemoryCalendarDaySessionItem: Equatable, Identifiable, Sendable {
+    var id: String { entry.globalID }
+    var entry: AISessionCalendarEntry
+    var distilled: Bool
+}
+
+struct AIMemoryBackfillQueueState: Equatable, Sendable {
+    var isRunning: Bool = false
+    var dates: [String] = []
+    var currentIndex: Int = 0
+    var currentDate: String? = nil
+    var completedDates: [String] = []
+    var skippedDates: [String] = []
+    var failedDate: String? = nil
+    var failureReason: String = ""
+    var pushAtEnd: Bool = false
+    var cancelRequested: Bool = false
+
+    var totalCount: Int { dates.count }
+    var finishedCount: Int { completedDates.count + skippedDates.count }
+
+    var remainingDates: [String] {
+        if let failedDate, let idx = dates.firstIndex(of: failedDate) {
+            return Array(dates[idx...])
+        }
+        guard currentIndex >= 0, currentIndex < dates.count else { return [] }
+        return Array(dates[currentIndex...])
     }
 }
 

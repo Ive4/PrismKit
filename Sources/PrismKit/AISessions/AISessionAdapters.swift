@@ -10,6 +10,7 @@ struct AISessionScanResult: Sendable {
     var sessions: [CanonicalSession]
     var updatedCursors: [AISessionScanCursor]
     var detectedTools: [String: Bool]
+    var tailAppends: [AISessionTailAppend] = []
 }
 
 // MARK: - Tool Adapters (Strictly Read-Only)
@@ -114,10 +115,67 @@ final class AISessionAdapters: @unchecked Sendable {
         return map
     }
 
+    func watchedRootPaths(config: AISessionConfig) -> [String] {
+        let enabledSet = Set(config.enabledTools.map { $0.lowercased() })
+        var candidates: [URL] = []
+
+        if enabledSet.contains("antigravity") { candidates.append(antigravityBrainDir) }
+        if enabledSet.contains("claude") { candidates.append(claudeProjectsDir) }
+        if enabledSet.contains("codex") {
+            candidates.append(codexSessionsDir)
+            candidates.append(codexArchivedDir)
+        }
+        if enabledSet.contains("t3code") {
+            candidates.append(homeDirectory.appendingPathComponent(".t3/userdata"))
+        }
+        if enabledSet.contains("alma") { candidates.append(contentsOf: almaDirectories) }
+        if enabledSet.contains("gemini") { candidates.append(geminiTmpDir) }
+        if enabledSet.contains("opencode") { candidates.append(opencodeStorageDir) }
+        if enabledSet.contains("cursor") { candidates.append(cursorUserDir) }
+        if enabledSet.contains("windsurf") { candidates.append(windsurfUserDir) }
+        if enabledSet.contains("pi") { candidates.append(piSessionsDir) }
+        if enabledSet.contains("amp") { candidates.append(ampThreadsDir) }
+        if enabledSet.contains("hermes") { candidates.append(hermesSessionsDir) }
+
+        let hasCustomOrAider = enabledSet.contains("aider") || enabledSet.contains("custom")
+            || config.customSources.contains(where: \.enabled)
+        if hasCustomOrAider {
+            for source in config.customSources where source.enabled {
+                candidates.append(URL(fileURLWithPath: source.directoryPath))
+            }
+        }
+
+        let fm = FileManager.default
+        var seen = Set<String>()
+        var result: [String] = []
+        for url in candidates {
+            let path = AISessionFileWatcher.canonicalPath(url.path)
+            guard fm.fileExists(atPath: path), seen.insert(path).inserted else { continue }
+            result.append(path)
+        }
+        return result.sorted()
+    }
+
     func scan(
         config: AISessionConfig,
         existingCursors: [String: AISessionScanCursor] = [:],
         forceFullRescan: Bool = false
+    ) -> AISessionScanResult {
+        scanIncremental(
+            config: config,
+            existingCursors: existingCursors,
+            dirtyPaths: nil,
+            store: nil,
+            forceFullRescan: forceFullRescan
+        )
+    }
+
+    func scanIncremental(
+        config: AISessionConfig,
+        existingCursors: [String: AISessionScanCursor],
+        dirtyPaths: Set<String>?,
+        store: AISessionStore?,
+        forceFullRescan: Bool
     ) -> AISessionScanResult {
         let enabledSet = Set(config.enabledTools.map { $0.lowercased() })
         let excludedPrefixes = config.excludedPathPrefixes
@@ -126,35 +184,84 @@ final class AISessionAdapters: @unchecked Sendable {
         let redact = config.redactSecrets
         let detected = detectAvailableTools(config: config)
 
+        if !forceFullRescan, let dirtyPaths, dirtyPaths.isEmpty {
+            return AISessionScanResult(
+                sessions: [],
+                updatedCursors: [],
+                detectedTools: detected,
+                tailAppends: []
+            )
+        }
+
+        let dirtyFilter: DirtyPathFilter? = (!forceFullRescan) ? dirtyPaths.map { DirtyPathFilter(rawPaths: $0) } : nil
+
         var collected: [CanonicalSession] = []
+        var tailAppends: [AISessionTailAppend] = []
         var updatedCursors: [AISessionScanCursor] = []
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
 
-        func shouldSkipFile(_ url: URL) -> (skip: Bool, mtimeMs: Int64, sizeBytes: Int64) {
-            guard let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]) else {
-                return (true, 0, 0)
+        func cursorCheck(
+            _ url: URL,
+            prefetched: (mtimeMs: Int64, sizeBytes: Int64)? = nil,
+            checkWAL: Bool = false,
+            includeInode: Bool = false
+        ) -> (skip: Bool, meta: ScannedFileMeta) {
+            let mtimeMs: Int64
+            let size: Int64
+            if let prefetched {
+                mtimeMs = prefetched.mtimeMs
+                size = prefetched.sizeBytes
+            } else {
+                guard let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]) else {
+                    return (true, ScannedFileMeta(url: url, mtimeMs: 0, sizeBytes: 0, walMtimeMs: 0, walSizeBytes: 0, fileInode: 0))
+                }
+                mtimeMs = Int64((vals.contentModificationDate?.timeIntervalSince1970 ?? 0) * 1000)
+                size = Int64(vals.fileSize ?? 0)
             }
-            let mtimeMs = Int64((vals.contentModificationDate?.timeIntervalSince1970 ?? 0) * 1000)
-            let size = Int64(vals.fileSize ?? 0)
-            if !forceFullRescan, let cur = existingCursors[url.path], cur.mtimeMs == mtimeMs, cur.sizeBytes == size {
-                return (true, mtimeMs, size)
+
+            var walMtimeMs: Int64 = 0
+            var walSizeBytes: Int64 = 0
+            if checkWAL {
+                let wal = Self.statWALSidecar(for: url)
+                walMtimeMs = wal.mtimeMs
+                walSizeBytes = wal.sizeBytes
             }
-            return (false, mtimeMs, size)
+
+            let inode: UInt64 = includeInode ? Self.fileInode(atPath: url.path) : 0
+            let meta = ScannedFileMeta(
+                url: url,
+                mtimeMs: mtimeMs,
+                sizeBytes: size,
+                walMtimeMs: walMtimeMs,
+                walSizeBytes: walSizeBytes,
+                fileInode: inode
+            )
+
+            if !forceFullRescan, let cur = existingCursors[url.path] {
+                let mainUnchanged = cur.mtimeMs == mtimeMs && cur.sizeBytes == size
+                let walUnchanged = !checkWAL || (cur.walMtimeMs == walMtimeMs && cur.walSizeBytes == walSizeBytes)
+                if mainUnchanged && walUnchanged {
+                    return (true, meta)
+                }
+            }
+            return (false, meta)
         }
 
-        func recordCursor(_ url: URL, mtimeMs: Int64, sizeBytes: Int64) {
+        func recordCursor(_ meta: ScannedFileMeta, lastOffset: Int64? = nil) {
             updatedCursors.append(AISessionScanCursor(
-                path: url.path,
-                mtimeMs: mtimeMs,
-                sizeBytes: sizeBytes,
-                lastOffset: sizeBytes,
-                updatedAtMs: nowMs
+                path: meta.url.path,
+                mtimeMs: meta.mtimeMs,
+                sizeBytes: meta.sizeBytes,
+                lastOffset: lastOffset ?? meta.sizeBytes,
+                updatedAtMs: nowMs,
+                walMtimeMs: meta.walMtimeMs,
+                walSizeBytes: meta.walSizeBytes,
+                fileInode: meta.fileInode
             ))
         }
 
-        func shouldKeepSession(_ session: CanonicalSession) -> Bool {
-            guard !session.rawSessionID.isEmpty else { return false }
-            let normProject = Self.normalizePath(session.projectPath)
+        func shouldKeepProjectPath(_ projectPath: String) -> Bool {
+            let normProject = Self.normalizePath(projectPath)
             if !normProject.isEmpty {
                 for prefix in excludedPrefixes {
                     if normProject == prefix || normProject.hasPrefix(prefix + "/") { return false }
@@ -163,228 +270,308 @@ final class AISessionAdapters: @unchecked Sendable {
             return true
         }
 
-        // 1. Antigravity
-        if enabledSet.contains("antigravity") {
-            let files = findFiles(in: antigravityBrainDir, maxDepth: 4) { url in
-                url.lastPathComponent == "transcript.jsonl" && url.path.contains("/.system_generated/logs/")
+        func shouldKeepSession(_ session: CanonicalSession) -> Bool {
+            guard !session.rawSessionID.isEmpty else { return false }
+            return shouldKeepProjectPath(session.projectPath)
+        }
+
+        func watermarksForDB(_ dbURL: URL, tool: String, meta: ScannedFileMeta) -> [String: Int64] {
+            guard !forceFullRescan,
+                  let store,
+                  let cur = existingCursors[dbURL.path],
+                  cur.mtimeMs > 0 else {
+                return [:]
             }
-            for file in files {
-                let meta = shouldSkipFile(file)
-                if meta.skip { continue }
-                if let session = parseAntigravityTranscript(at: file, redactSecrets: redact), shouldKeepSession(session) {
-                    collected.append(session)
+            // Fall back to full DB parse if WAL shrunk or reset (checkpoint/replace).
+            if meta.walSizeBytes < cur.walSizeBytes {
+                return [:]
+            }
+            return store.sessionWatermarks(nodeID: nodeID, tool: tool)
+        }
+
+        func handleJSONLWithTailAppend(
+            meta: ScannedFileMeta,
+            tool: String,
+            fullParse: () -> CanonicalSession?
+        ) {
+            if !forceFullRescan,
+               let store,
+               let cur = existingCursors[meta.url.path],
+               cur.lastOffset > 0,
+               meta.sizeBytes > cur.lastOffset,
+               cur.fileInode != 0,
+               cur.fileInode == meta.fileInode {
+                switch attemptJSONLTailAppend(
+                    meta: meta,
+                    tool: tool,
+                    cursor: cur,
+                    store: store,
+                    redactSecrets: redact
+                ) {
+                case .appended(let append, let newOffset):
+                    if shouldKeepProjectPath(append.projectPath) {
+                        tailAppends.append(append)
+                    }
+                    recordCursor(meta, lastOffset: newOffset)
+                    return
+                case .advanceOnly(let newOffset):
+                    recordCursor(meta, lastOffset: newOffset)
+                    return
+                case .partialOnly:
+                    // Do not advance offset or mtime/size past an incomplete trailing line.
+                    return
+                case .fallbackToFull:
+                    break
                 }
-                recordCursor(file, mtimeMs: meta.mtimeMs, sizeBytes: meta.sizeBytes)
+            }
+
+            if let session = fullParse(), shouldKeepSession(session) {
+                collected.append(session)
+            }
+            let completeOffset = Self.lastCompleteLineOffset(at: meta.url, fileSize: meta.sizeBytes)
+            recordCursor(meta, lastOffset: completeOffset)
+        }
+
+        // 1. Antigravity (Layer 2: direct 1-level lookup, never recurse into scratch/artifacts)
+        if enabledSet.contains("antigravity"),
+           dirtyFilter?.hasPotentialMatch(under: antigravityBrainDir) ?? true {
+            let files = findAntigravityTranscripts(dirtyFilter: dirtyFilter)
+            for item in files {
+                if let dirtyFilter, !dirtyFilter.matches(item.url) { continue }
+                let check = cursorCheck(item.url, prefetched: (item.mtimeMs, item.sizeBytes), includeInode: true)
+                if check.skip { continue }
+                handleJSONLWithTailAppend(meta: check.meta, tool: "antigravity") {
+                    parseAntigravityTranscript(at: item.url, redactSecrets: redact)
+                }
             }
         }
 
         // 2. Claude Code
-        if enabledSet.contains("claude") {
-            let files = findFiles(in: claudeProjectsDir, maxDepth: 4) { $0.pathExtension.lowercased() == "jsonl" }
-            for file in files {
-                let meta = shouldSkipFile(file)
-                if meta.skip { continue }
-                if let session = parseClaudeJSONL(at: file, redactSecrets: redact), shouldKeepSession(session) {
-                    collected.append(session)
+        if enabledSet.contains("claude"),
+           dirtyFilter?.hasPotentialMatch(under: claudeProjectsDir) ?? true {
+            let files = findFilesWithMeta(in: claudeProjectsDir, maxDepth: 4) { $0.pathExtension.lowercased() == "jsonl" }
+            for item in files {
+                if let dirtyFilter, !dirtyFilter.matches(item.url) { continue }
+                let check = cursorCheck(item.url, prefetched: (item.mtimeMs, item.sizeBytes), includeInode: true)
+                if check.skip { continue }
+                handleJSONLWithTailAppend(meta: check.meta, tool: "claude") {
+                    parseClaudeJSONL(at: item.url, redactSecrets: redact)
                 }
-                recordCursor(file, mtimeMs: meta.mtimeMs, sizeBytes: meta.sizeBytes)
             }
         }
 
         // 3. Codex
         if enabledSet.contains("codex") {
-            let files = findFiles(in: codexSessionsDir, maxDepth: 6) { $0.pathExtension.lowercased() == "jsonl" }
-                + findFiles(in: codexArchivedDir, maxDepth: 6) { $0.pathExtension.lowercased() == "jsonl" }
-            for file in files {
-                let meta = shouldSkipFile(file)
-                if meta.skip { continue }
-                if let session = parseCodexJSONL(at: file, redactSecrets: redact), shouldKeepSession(session) {
-                    collected.append(session)
+            let codexRoots = [codexSessionsDir, codexArchivedDir]
+            for root in codexRoots where dirtyFilter?.hasPotentialMatch(under: root) ?? true {
+                let files = findFilesWithMeta(in: root, maxDepth: 6) { $0.pathExtension.lowercased() == "jsonl" }
+                for item in files {
+                    if let dirtyFilter, !dirtyFilter.matches(item.url) { continue }
+                    let check = cursorCheck(item.url, prefetched: (item.mtimeMs, item.sizeBytes), includeInode: true)
+                    if check.skip { continue }
+                    handleJSONLWithTailAppend(meta: check.meta, tool: "codex") {
+                        parseCodexJSONL(at: item.url, redactSecrets: redact)
+                    }
                 }
-                recordCursor(file, mtimeMs: meta.mtimeMs, sizeBytes: meta.sizeBytes)
             }
         }
 
-        // 4. T3 Code (SQLite strictly read-only)
-        if enabledSet.contains("t3code"), let dbURL = t3CodeDatabaseURL() {
-            let meta = shouldSkipFile(dbURL)
-            if !meta.skip {
-                let sessions = parseOrchestratorSQLite(at: dbURL, tool: "t3code", redactSecrets: redact).filter(shouldKeepSession)
+        // 4. T3 Code (SQLite strictly read-only + WAL check + watermark)
+        if enabledSet.contains("t3code"), let dbURL = t3CodeDatabaseURL(),
+           dirtyFilter?.matches(dbURL) ?? true {
+            let check = cursorCheck(dbURL, checkWAL: true)
+            if !check.skip {
+                let wm = watermarksForDB(dbURL, tool: "t3code", meta: check.meta)
+                let sessions = parseOrchestratorSQLite(at: dbURL, tool: "t3code", redactSecrets: redact, existingWatermarks: wm)
+                    .filter(shouldKeepSession)
                 collected.append(contentsOf: sessions)
-                recordCursor(dbURL, mtimeMs: meta.mtimeMs, sizeBytes: meta.sizeBytes)
+                recordCursor(check.meta)
             }
         }
 
-        // 5. Alma / Herdr
+        // 5. Alma / Herdr (Layer 2: single directory walk per root for both DBs & JSON/JSONL)
         if enabledSet.contains("alma") {
             let skipDirs: Set<String> = ["embedding-models", "node_modules", ".alma-snapshots", ".cache", "Cache", "GPUCache", "Code Cache"]
             let maxJSONBytes: Int64 = 8 * 1024 * 1024
-            for dir in almaDirectories {
-                let dbFiles = findFiles(in: dir, maxDepth: 5, skipDirNames: skipDirs) { url in
-                    let ext = url.pathExtension.lowercased()
-                    return ext == "db" || ext == "sqlite" || ext == "sqlite3"
-                }
-                for dbURL in dbFiles {
-                    let meta = shouldSkipFile(dbURL)
-                    if meta.skip { continue }
-                    let parsed = parseOrchestratorSQLite(at: dbURL, tool: "alma", redactSecrets: redact).filter(shouldKeepSession)
+            for dir in almaDirectories where dirtyFilter?.hasPotentialMatch(under: dir) ?? true {
+                let (dbItems, jsonItems) = findAlmaFilesSinglePass(in: dir, maxDepth: 5, skipDirNames: skipDirs, maxJSONBytes: maxJSONBytes)
+                for item in dbItems {
+                    if let dirtyFilter, !dirtyFilter.matches(item.url) { continue }
+                    let check = cursorCheck(item.url, prefetched: (item.mtimeMs, item.sizeBytes), checkWAL: true)
+                    if check.skip { continue }
+                    let wm = watermarksForDB(item.url, tool: "alma", meta: check.meta)
+                    let parsed = parseOrchestratorSQLite(at: item.url, tool: "alma", redactSecrets: redact, existingWatermarks: wm)
+                        .filter(shouldKeepSession)
                     collected.append(contentsOf: parsed)
-                    recordCursor(dbURL, mtimeMs: meta.mtimeMs, sizeBytes: meta.sizeBytes)
+                    recordCursor(check.meta)
                 }
 
-                let files = findFiles(in: dir, maxDepth: 5, skipDirNames: skipDirs) { url in
-                    let ext = url.pathExtension.lowercased()
-                    guard ext == "jsonl" || ext == "json" else { return false }
-                    if Self.almaIgnoredJSONNames.contains(url.lastPathComponent.lowercased()) {
-                        return false
-                    }
-                    if ext == "json",
-                       let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
-                       Int64(size) > maxJSONBytes {
-                        return false
-                    }
-                    return true
-                }
-                for file in files {
-                    let meta = shouldSkipFile(file)
-                    if meta.skip { continue }
-                    let parsed = parseGenericJSONOrJSONL(at: file, tool: "alma", redactSecrets: redact).filter(shouldKeepSession)
+                for item in jsonItems {
+                    if let dirtyFilter, !dirtyFilter.matches(item.url) { continue }
+                    let check = cursorCheck(item.url, prefetched: (item.mtimeMs, item.sizeBytes))
+                    if check.skip { continue }
+                    let parsed = parseGenericJSONOrJSONL(at: item.url, tool: "alma", redactSecrets: redact).filter(shouldKeepSession)
                     collected.append(contentsOf: parsed)
-                    recordCursor(file, mtimeMs: meta.mtimeMs, sizeBytes: meta.sizeBytes)
+                    recordCursor(check.meta)
                 }
             }
         }
 
         // 6. Gemini CLI
-        if enabledSet.contains("gemini") {
-            let files = findFiles(in: geminiTmpDir, maxDepth: 4) { url in
+        if enabledSet.contains("gemini"),
+           dirtyFilter?.hasPotentialMatch(under: geminiTmpDir) ?? true {
+            let files = findFilesWithMeta(in: geminiTmpDir, maxDepth: 4) { url in
                 url.path.contains("/chats/") && url.lastPathComponent.hasPrefix("session-") && url.pathExtension.lowercased() == "json"
             }
-            for file in files {
-                let meta = shouldSkipFile(file)
-                if meta.skip { continue }
-                if let session = parseGeminiSessionJSON(at: file, redactSecrets: redact), shouldKeepSession(session) {
+            for item in files {
+                if let dirtyFilter, !dirtyFilter.matches(item.url) { continue }
+                let check = cursorCheck(item.url, prefetched: (item.mtimeMs, item.sizeBytes))
+                if check.skip { continue }
+                if let session = parseGeminiSessionJSON(at: item.url, redactSecrets: redact), shouldKeepSession(session) {
                     collected.append(session)
                 }
-                recordCursor(file, mtimeMs: meta.mtimeMs, sizeBytes: meta.sizeBytes)
+                recordCursor(check.meta)
             }
         }
 
         // 7. OpenCode
-        if enabledSet.contains("opencode") {
-            let files = findFiles(in: opencodeStorageDir, maxDepth: 5) { url in
+        if enabledSet.contains("opencode"),
+           dirtyFilter?.hasPotentialMatch(under: opencodeStorageDir) ?? true {
+            let files = findFilesWithMeta(in: opencodeStorageDir, maxDepth: 5) { url in
                 let ext = url.pathExtension.lowercased()
                 return ext == "json" || ext == "jsonl"
             }
-            for file in files {
-                let meta = shouldSkipFile(file)
-                if meta.skip { continue }
-                let parsed = parseGenericJSONOrJSONL(at: file, tool: "opencode", redactSecrets: redact).filter(shouldKeepSession)
+            for item in files {
+                if let dirtyFilter, !dirtyFilter.matches(item.url) { continue }
+                let check = cursorCheck(item.url, prefetched: (item.mtimeMs, item.sizeBytes))
+                if check.skip { continue }
+                let parsed = parseGenericJSONOrJSONL(at: item.url, tool: "opencode", redactSecrets: redact).filter(shouldKeepSession)
                 collected.append(contentsOf: parsed)
-                recordCursor(file, mtimeMs: meta.mtimeMs, sizeBytes: meta.sizeBytes)
+                recordCursor(check.meta)
             }
         }
 
         // 8. Cursor
-        if enabledSet.contains("cursor") {
+        if enabledSet.contains("cursor"),
+           dirtyFilter?.hasPotentialMatch(under: cursorUserDir) ?? true {
             for dbURL in vscodeStateDatabases(under: cursorUserDir) {
-                let meta = shouldSkipFile(dbURL)
-                if meta.skip { continue }
-                let parsed = parseVSCodeStateDB(at: dbURL, tool: "cursor", redactSecrets: redact).filter(shouldKeepSession)
+                if let dirtyFilter, !dirtyFilter.matches(dbURL) { continue }
+                let check = cursorCheck(dbURL, checkWAL: true)
+                if check.skip { continue }
+                let wm = watermarksForDB(dbURL, tool: "cursor", meta: check.meta)
+                let parsed = parseVSCodeStateDB(at: dbURL, tool: "cursor", redactSecrets: redact, existingWatermarks: wm)
+                    .filter(shouldKeepSession)
                 collected.append(contentsOf: parsed)
-                recordCursor(dbURL, mtimeMs: meta.mtimeMs, sizeBytes: meta.sizeBytes)
+                recordCursor(check.meta)
             }
         }
 
         // 9. Windsurf
-        if enabledSet.contains("windsurf") {
+        if enabledSet.contains("windsurf"),
+           dirtyFilter?.hasPotentialMatch(under: windsurfUserDir) ?? true {
             for dbURL in vscodeStateDatabases(under: windsurfUserDir) {
-                let meta = shouldSkipFile(dbURL)
-                if meta.skip { continue }
-                let parsed = parseVSCodeStateDB(at: dbURL, tool: "windsurf", redactSecrets: redact).filter(shouldKeepSession)
+                if let dirtyFilter, !dirtyFilter.matches(dbURL) { continue }
+                let check = cursorCheck(dbURL, checkWAL: true)
+                if check.skip { continue }
+                let wm = watermarksForDB(dbURL, tool: "windsurf", meta: check.meta)
+                let parsed = parseVSCodeStateDB(at: dbURL, tool: "windsurf", redactSecrets: redact, existingWatermarks: wm)
+                    .filter(shouldKeepSession)
                 collected.append(contentsOf: parsed)
-                recordCursor(dbURL, mtimeMs: meta.mtimeMs, sizeBytes: meta.sizeBytes)
+                recordCursor(check.meta)
             }
         }
 
         // 10. Pi
-        if enabledSet.contains("pi") {
-            let files = findFiles(in: piSessionsDir, maxDepth: 5) { $0.pathExtension.lowercased() == "jsonl" }
-            for file in files {
-                let meta = shouldSkipFile(file)
-                if meta.skip { continue }
-                if let session = parseClaudeJSONL(at: file, toolOverride: "pi", redactSecrets: redact), shouldKeepSession(session) {
-                    collected.append(session)
+        if enabledSet.contains("pi"),
+           dirtyFilter?.hasPotentialMatch(under: piSessionsDir) ?? true {
+            let files = findFilesWithMeta(in: piSessionsDir, maxDepth: 5) { $0.pathExtension.lowercased() == "jsonl" }
+            for item in files {
+                if let dirtyFilter, !dirtyFilter.matches(item.url) { continue }
+                let check = cursorCheck(item.url, prefetched: (item.mtimeMs, item.sizeBytes), includeInode: true)
+                if check.skip { continue }
+                handleJSONLWithTailAppend(meta: check.meta, tool: "pi") {
+                    parseClaudeJSONL(at: item.url, toolOverride: "pi", redactSecrets: redact)
                 }
-                recordCursor(file, mtimeMs: meta.mtimeMs, sizeBytes: meta.sizeBytes)
             }
         }
 
         // 11. Amp
-        if enabledSet.contains("amp") {
-            let files = findFiles(in: ampThreadsDir, maxDepth: 5) { url in
+        if enabledSet.contains("amp"),
+           dirtyFilter?.hasPotentialMatch(under: ampThreadsDir) ?? true {
+            let files = findFilesWithMeta(in: ampThreadsDir, maxDepth: 5) { url in
                 let ext = url.pathExtension.lowercased()
                 return ext == "json" || ext == "jsonl"
             }
-            for file in files {
-                let meta = shouldSkipFile(file)
-                if meta.skip { continue }
-                let parsed = parseGenericJSONOrJSONL(at: file, tool: "amp", redactSecrets: redact).filter(shouldKeepSession)
+            for item in files {
+                if let dirtyFilter, !dirtyFilter.matches(item.url) { continue }
+                let check = cursorCheck(item.url, prefetched: (item.mtimeMs, item.sizeBytes))
+                if check.skip { continue }
+                let parsed = parseGenericJSONOrJSONL(at: item.url, tool: "amp", redactSecrets: redact).filter(shouldKeepSession)
                 collected.append(contentsOf: parsed)
-                recordCursor(file, mtimeMs: meta.mtimeMs, sizeBytes: meta.sizeBytes)
+                recordCursor(check.meta)
             }
         }
 
         // 12. Hermes
-        if enabledSet.contains("hermes") {
-            let files = findFiles(in: hermesSessionsDir, maxDepth: 5) { url in
+        if enabledSet.contains("hermes"),
+           dirtyFilter?.hasPotentialMatch(under: hermesSessionsDir) ?? true {
+            let files = findFilesWithMeta(in: hermesSessionsDir, maxDepth: 5) { url in
                 let ext = url.pathExtension.lowercased()
                 return ext == "json" || ext == "jsonl" || ext == "md"
             }
-            for file in files {
-                let meta = shouldSkipFile(file)
-                if meta.skip { continue }
-                let parsed = parseGenericJSONOrJSONL(at: file, tool: "hermes", redactSecrets: redact).filter(shouldKeepSession)
+            for item in files {
+                if let dirtyFilter, !dirtyFilter.matches(item.url) { continue }
+                let check = cursorCheck(item.url, prefetched: (item.mtimeMs, item.sizeBytes))
+                if check.skip { continue }
+                let parsed = parseGenericJSONOrJSONL(at: item.url, tool: "hermes", redactSecrets: redact).filter(shouldKeepSession)
                 collected.append(contentsOf: parsed)
-                recordCursor(file, mtimeMs: meta.mtimeMs, sizeBytes: meta.sizeBytes)
+                recordCursor(check.meta)
             }
         }
 
         // 13. Aider & 14. Custom directories
         for source in config.customSources where source.enabled {
             let root = URL(fileURLWithPath: source.directoryPath)
+            guard dirtyFilter?.hasPotentialMatch(under: root) ?? true else { continue }
             if enabledSet.contains("aider") {
-                let aiderFiles = findFiles(in: root, maxDepth: 3) { url in
+                let aiderFiles = findFilesWithMeta(in: root, maxDepth: 3) { url in
                     url.lastPathComponent == ".aider.chat.history.md" || url.lastPathComponent == ".aider.chat.history.jsonl"
                 }
-                for file in aiderFiles {
-                    let meta = shouldSkipFile(file)
-                    if meta.skip { continue }
-                    if let session = parseAiderHistory(at: file, redactSecrets: redact), shouldKeepSession(session) {
+                for item in aiderFiles {
+                    if let dirtyFilter, !dirtyFilter.matches(item.url) { continue }
+                    let check = cursorCheck(item.url, prefetched: (item.mtimeMs, item.sizeBytes))
+                    if check.skip { continue }
+                    if let session = parseAiderHistory(at: item.url, redactSecrets: redact), shouldKeepSession(session) {
                         collected.append(session)
                     }
-                    recordCursor(file, mtimeMs: meta.mtimeMs, sizeBytes: meta.sizeBytes)
+                    recordCursor(check.meta)
                 }
             }
             if enabledSet.contains("custom") || !config.customSources.filter(\.enabled).isEmpty {
-                let customFiles = findFiles(in: root, maxDepth: 4) { url in
+                let customFiles = findFilesWithMeta(in: root, maxDepth: 4) { url in
                     let ext = url.pathExtension.lowercased()
                     let name = url.lastPathComponent
                     return (ext == "json" || ext == "jsonl" || ext == "md") && !name.hasPrefix(".aider.")
                 }
-                for file in customFiles {
-                    let meta = shouldSkipFile(file)
-                    if meta.skip { continue }
-                    let parsed = parseGenericJSONOrJSONL(at: file, tool: "custom", redactSecrets: redact).filter(shouldKeepSession)
+                for item in customFiles {
+                    if let dirtyFilter, !dirtyFilter.matches(item.url) { continue }
+                    let check = cursorCheck(item.url, prefetched: (item.mtimeMs, item.sizeBytes))
+                    if check.skip { continue }
+                    let parsed = parseGenericJSONOrJSONL(at: item.url, tool: "custom", redactSecrets: redact).filter(shouldKeepSession)
                     collected.append(contentsOf: parsed)
-                    recordCursor(file, mtimeMs: meta.mtimeMs, sizeBytes: meta.sizeBytes)
+                    recordCursor(check.meta)
                 }
             }
         }
 
         let finalSessions: [CanonicalSession]
         if config.deduplicateOrchestrators {
-            finalSessions = AISessionDeduplicator.deduplicate(collected)
+            if store != nil {
+                // Keep explicit |child: hints intact so caller can run reconcileIncremental against store candidates.
+                finalSessions = collected
+            } else {
+                finalSessions = AISessionDeduplicator.deduplicate(collected)
+            }
         } else {
             finalSessions = collected.map { session in
                 var copy = session
@@ -398,7 +585,8 @@ final class AISessionAdapters: @unchecked Sendable {
         return AISessionScanResult(
             sessions: finalSessions,
             updatedCursors: updatedCursors,
-            detectedTools: detected
+            detectedTools: detected,
+            tailAppends: tailAppends
         )
     }
 
@@ -872,7 +1060,12 @@ final class AISessionAdapters: @unchecked Sendable {
         parseOrchestratorSQLite(at: url, tool: "t3code", redactSecrets: redactSecrets)
     }
 
-    func parseOrchestratorSQLite(at url: URL, tool: String, redactSecrets: Bool) -> [CanonicalSession] {
+    func parseOrchestratorSQLite(
+        at url: URL,
+        tool: String,
+        redactSecrets: Bool,
+        existingWatermarks: [String: Int64] = [:]
+    ) -> [CanonicalSession] {
         withReadOnlySQLite(at: url) { db in
             let tables = inspectTables(db)
             let tableLookup = Dictionary(uniqueKeysWithValues: tables.keys.map { ($0.lowercased(), $0) })
@@ -1033,6 +1226,11 @@ final class AISessionAdapters: @unchecked Sendable {
                         }
                         let created = createdCol.flatMap { dict[$0] }.map { Self.parseTimestampMs($0) } ?? 0
                         let updated = updatedCol.flatMap { dict[$0] }.map { Self.parseTimestampMs($0) } ?? created
+                        if updatedCol != nil, updated > 0,
+                           let watermark = existingWatermarks["\(nodeID):\(tool):\(id)"],
+                           updated <= watermark {
+                            return
+                        }
                         threadsByID[id] = (title, proj, branch, model, child, created, updated)
                     }
                 }
@@ -1155,7 +1353,12 @@ final class AISessionAdapters: @unchecked Sendable {
 
     // MARK: - Cursor & Windsurf state.vscdb Parser (Strictly Read-Only)
 
-    func parseVSCodeStateDB(at url: URL, tool: String, redactSecrets: Bool) -> [CanonicalSession] {
+    func parseVSCodeStateDB(
+        at url: URL,
+        tool: String,
+        redactSecrets: Bool,
+        existingWatermarks: [String: Int64] = [:]
+    ) -> [CanonicalSession] {
         withReadOnlySQLite(at: url) { db in
             let tables = inspectTables(db)
             let fallbackTs = Self.fileMtimeMs(url)
@@ -1214,6 +1417,7 @@ final class AISessionAdapters: @unchecked Sendable {
                         }
                     }
                     for (cid, meta) in composerMeta {
+                        let globalID = "\(nodeID):\(tool):\(cid)"
                         let msgs = meta.bubbles.compactMap { bid -> (role: String, text: String, ts: Int64, toolSummary: [String])? in
                             guard let b = bubbleByID[bid] else { return nil }
                             return (b.role, b.text, b.ts, [])
@@ -1222,8 +1426,11 @@ final class AISessionAdapters: @unchecked Sendable {
                         guard !turns.isEmpty else { continue }
                         let started = meta.ts > 0 ? meta.ts : (turns.first?.timestampMs ?? fallbackTs)
                         let updated = turns.last?.timestampMs ?? started
+                        if updated > 0, let wm = existingWatermarks[globalID], updated <= wm {
+                            continue
+                        }
                         sessions.append(AISessionSanitizer.sanitizeSession(CanonicalSession(
-                            globalID: "\(nodeID):\(tool):\(cid)",
+                            globalID: globalID,
                             rawSessionID: cid,
                             nodeID: nodeID,
                             nodeName: nodeName,
@@ -1235,6 +1442,12 @@ final class AISessionAdapters: @unchecked Sendable {
                             turns: turns
                         ), redactSecrets: redactSecrets))
                     }
+                }
+            }
+            if !existingWatermarks.isEmpty {
+                return sessions.filter { s in
+                    guard s.updatedAtMs > 0, let wm = existingWatermarks[s.globalID] else { return true }
+                    return s.updatedAtMs > wm
                 }
             }
             return sessions
@@ -1558,13 +1771,532 @@ final class AISessionAdapters: @unchecked Sendable {
 
     // MARK: - Filesystem & Parsing Helpers
 
-    private func findFiles(in root: URL, maxDepth: Int, skipDirNames: Set<String> = [], predicate: (URL) -> Bool) -> [URL] {
+    private struct PrefetchedFile {
+        var url: URL
+        var mtimeMs: Int64
+        var sizeBytes: Int64
+    }
+
+    private struct ScannedFileMeta {
+        var url: URL
+        var mtimeMs: Int64
+        var sizeBytes: Int64
+        var walMtimeMs: Int64
+        var walSizeBytes: Int64
+        var fileInode: UInt64
+    }
+
+    private struct DirtyPathFilter {
+        let exactFiles: Set<String>
+        let dirtyDirs: [String]
+
+        init(rawPaths: Set<String>) {
+            let fm = FileManager.default
+            var files = Set<String>()
+            var dirs: [String] = []
+            for raw in rawPaths {
+                let canonical = AISessionFileWatcher.canonicalPath(raw)
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: canonical, isDirectory: &isDir), isDir.boolValue {
+                    dirs.append(canonical)
+                } else {
+                    files.insert(canonical)
+                    if canonical.hasSuffix("-wal") || canonical.hasSuffix("-shm") {
+                        files.insert(String(canonical.dropLast(4)))
+                    }
+                }
+            }
+            self.exactFiles = files
+            self.dirtyDirs = dirs
+        }
+
+        func hasPotentialMatch(under root: URL) -> Bool {
+            let rootPath = AISessionFileWatcher.canonicalPath(root.path)
+            if exactFiles.contains(where: { $0 == rootPath || $0.hasPrefix(rootPath + "/") }) {
+                return true
+            }
+            if dirtyDirs.contains(where: { dir in
+                dir == rootPath || dir.hasPrefix(rootPath + "/") || rootPath.hasPrefix(dir + "/")
+            }) {
+                return true
+            }
+            return false
+        }
+
+        func matches(_ url: URL) -> Bool {
+            let path = AISessionFileWatcher.canonicalPath(url.path)
+            if exactFiles.contains(path) { return true }
+            return dirtyDirs.contains { path == $0 || path.hasPrefix($0 + "/") }
+        }
+    }
+
+    private enum TailAppendOutcome {
+        case appended(AISessionTailAppend, newOffset: Int64)
+        case advanceOnly(newOffset: Int64)
+        case partialOnly
+        case fallbackToFull
+    }
+
+    private static func statWALSidecar(for url: URL) -> (mtimeMs: Int64, sizeBytes: Int64) {
+        var st = stat()
+        let walPath = url.path + "-wal"
+        guard stat(walPath, &st) == 0 else { return (0, 0) }
+        let mtimeMs = Int64(st.st_mtimespec.tv_sec) * 1000 + Int64(st.st_mtimespec.tv_nsec) / 1_000_000
+        return (mtimeMs, Int64(st.st_size))
+    }
+
+    private static func fileInode(atPath path: String) -> UInt64 {
+        var st = stat()
+        guard stat(path, &st) == 0 else { return 0 }
+        return UInt64(st.st_ino)
+    }
+
+    private static func lastCompleteLineOffset(at url: URL, fileSize: Int64) -> Int64 {
+        guard fileSize > 0, let handle = try? FileHandle(forReadingFrom: url) else { return fileSize }
+        defer { try? handle.close() }
+        // Scan backwards in 8KB chunks to find the final newline byte without reading whole huge files.
+        let chunkSize: Int64 = 8192
+        var remaining = fileSize
+        while remaining > 0 {
+            let readLen = min(chunkSize, remaining)
+            let start = remaining - readLen
+            do {
+                try handle.seek(toOffset: UInt64(start))
+                guard let chunk = try handle.read(upToCount: Int(readLen)), !chunk.isEmpty else { break }
+                if let nlIdx = chunk.lastIndex(of: 0x0A) {
+                    return start + Int64(chunk.distance(from: chunk.startIndex, to: nlIdx)) + 1
+                }
+            } catch {
+                break
+            }
+            remaining = start
+        }
+        return 0
+    }
+
+    private func resolveTailSessionGlobalID(meta: ScannedFileMeta, tool: String) -> String {
+        switch tool {
+        case "antigravity":
+            let rawID = meta.url.deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .lastPathComponent
+            return "\(nodeID):antigravity:\(rawID)"
+        case "codex":
+            var rawID = meta.url.deletingPathExtension().lastPathComponent
+            if let handle = try? FileHandle(forReadingFrom: meta.url) {
+                defer { try? handle.close() }
+                if let head = try? handle.read(upToCount: 4096),
+                   let nl = head.firstIndex(of: 0x0A),
+                   let line = String(data: head[head.startIndex..<nl], encoding: .utf8),
+                   let obj = parseJSONObject(line) {
+                    let entryType = ((obj["type"] as? String) ?? "").lowercased()
+                    let payload = (obj["payload"] as? [String: Any]) ?? obj
+                    if entryType == "session_meta" || entryType == "session",
+                       let sid = (payload["id"] as? String) ?? (payload["session_id"] as? String),
+                       !sid.isEmpty {
+                        rawID = sid
+                    }
+                }
+            }
+            return "\(nodeID):codex:\(rawID)"
+        default:
+            let rawID = meta.url.deletingPathExtension().lastPathComponent
+            return "\(nodeID):\(tool):\(rawID)"
+        }
+    }
+
+    private func attemptJSONLTailAppend(
+        meta: ScannedFileMeta,
+        tool: String,
+        cursor: AISessionScanCursor,
+        store: AISessionStore,
+        redactSecrets: Bool
+    ) -> TailAppendOutcome {
+        let globalID = resolveTailSessionGlobalID(meta: meta, tool: tool)
+        guard let existing = store.sessionSummaryForTailAppend(globalID: globalID) else {
+            return .fallbackToFull
+        }
+
+        guard let handle = try? FileHandle(forReadingFrom: meta.url) else {
+            return .fallbackToFull
+        }
+        defer { try? handle.close() }
+
+        let tailData: Data
+        do {
+            try handle.seek(toOffset: UInt64(cursor.lastOffset))
+            tailData = (try handle.readToEnd()) ?? Data()
+        } catch {
+            return .fallbackToFull
+        }
+
+        guard !tailData.isEmpty else {
+            return .advanceOnly(newOffset: cursor.lastOffset)
+        }
+        guard let lastNL = tailData.lastIndex(of: 0x0A) else {
+            return .partialOnly
+        }
+
+        let completeSlice = tailData[tailData.startIndex...lastNL]
+        let newOffset = cursor.lastOffset + Int64(tailData.distance(from: tailData.startIndex, to: lastNL) + 1)
+
+        guard let completeText = String(data: completeSlice, encoding: .utf8) else {
+            return .fallbackToFull
+        }
+        let lines = completeText.split(omittingEmptySubsequences: true, whereSeparator: \.isNewline).map(String.init)
+        guard !lines.isEmpty else {
+            return .advanceOnly(newOffset: newOffset)
+        }
+
+        var objects: [[String: Any]] = []
+        objects.reserveCapacity(lines.count)
+        for line in lines {
+            guard let obj = parseJSONObject(line) else {
+                return .fallbackToFull
+            }
+            objects.append(obj)
+        }
+
+        let parsed = parseAppendedObjects(
+            objects,
+            tool: tool,
+            startTurnIndex: existing.turnCount + 1,
+            fallbackTs: meta.mtimeMs,
+            redactSecrets: redactSecrets
+        )
+
+        guard !parsed.turns.isEmpty else {
+            return .advanceOnly(newOffset: newOffset)
+        }
+
+        let mergedProjectPath = existing.projectPath.isEmpty ? parsed.projectPath : existing.projectPath
+        let mergedProjectName = !existing.projectName.isEmpty
+            ? existing.projectName
+            : CanonicalSession.inferProjectName(from: mergedProjectPath)
+        let mergedTitle = existing.title.isEmpty ? parsed.title : existing.title
+        let mergedBranch = existing.gitBranch.isEmpty ? parsed.gitBranch : existing.gitBranch
+        let mergedModels = Array(Set(existing.models).union(parsed.models)).sorted()
+        let mergedFiles = Array(Set(existing.touchedFiles).union(parsed.touchedFiles)).sorted()
+        let updatedAtMs = max(existing.updatedAtMs, parsed.updatedAtMs > 0 ? parsed.updatedAtMs : meta.mtimeMs)
+
+        let append = AISessionTailAppend(
+            globalID: existing.globalID,
+            newTurns: parsed.turns,
+            updatedAtMs: updatedAtMs,
+            turnCount: existing.turnCount + parsed.turns.count,
+            models: mergedModels,
+            touchedFiles: mergedFiles,
+            title: mergedTitle,
+            gitBranch: mergedBranch,
+            projectPath: mergedProjectPath,
+            projectName: mergedProjectName
+        )
+        return .appended(append, newOffset: newOffset)
+    }
+
+    private func parseAppendedObjects(
+        _ objects: [[String: Any]],
+        tool: String,
+        startTurnIndex: Int,
+        fallbackTs: Int64,
+        redactSecrets: Bool
+    ) -> (turns: [CanonicalTurn], updatedAtMs: Int64, models: Set<String>, touchedFiles: Set<String>, title: String, gitBranch: String, projectPath: String) {
+        var turns: [CanonicalTurn] = []
+        var models = Set<String>()
+        var files = Set<String>()
+        var projectPath = ""
+        var gitBranch = ""
+        var title = ""
+        var updatedAtMs: Int64 = 0
+
+        var currentUser = ""
+        var currentAssistant: [String] = []
+        var currentTools: [String] = []
+        var currentTs: Int64 = 0
+
+        func flush() {
+            let assistantJoined = currentAssistant.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !currentUser.isEmpty || !assistantJoined.isEmpty || !currentTools.isEmpty else { return }
+            let cappedTools: [String]
+            if tool == "antigravity" && currentTools.count > 40 {
+                cappedTools = Array(currentTools.prefix(40)).map { AISessionSanitizer.sanitize($0, redactSecrets: redactSecrets, maxLines: 4, maxChars: 240) }
+                    + ["... (+\(currentTools.count - 40) more)"]
+            } else {
+                cappedTools = currentTools.map { AISessionSanitizer.sanitize($0, redactSecrets: redactSecrets, maxLines: 4, maxChars: 240) }
+            }
+            turns.append(CanonicalTurn(
+                turnIndex: startTurnIndex + turns.count,
+                timestampMs: currentTs > 0 ? currentTs : (updatedAtMs > 0 ? updatedAtMs : fallbackTs),
+                userText: AISessionSanitizer.sanitize(currentUser, redactSecrets: redactSecrets),
+                assistantText: AISessionSanitizer.sanitize(assistantJoined, redactSecrets: redactSecrets),
+                toolSummary: cappedTools
+            ))
+            currentUser = ""
+            currentAssistant.removeAll(keepingCapacity: true)
+            currentTools.removeAll(keepingCapacity: true)
+        }
+
+        switch tool {
+        case "antigravity":
+            for obj in objects {
+                let ts = Self.parseTimestampMs(obj["timestamp_ms"] ?? obj["timestamp"] ?? obj["ts"] ?? obj["created_at"])
+                if ts > updatedAtMs { updatedAtMs = ts }
+                if let cwd = obj["cwd"] as? String ?? obj["workspace"] as? String ?? obj["project_path"] as? String,
+                   projectPath.isEmpty, !cwd.isEmpty { projectPath = cwd }
+                if let branch = obj["git_branch"] as? String ?? obj["branch"] as? String,
+                   gitBranch.isEmpty, !branch.isEmpty { gitBranch = branch }
+                if let model = obj["model"] as? String, !model.isEmpty { models.insert(model) }
+                if let t = obj["title"] as? String, title.isEmpty, !t.isEmpty { title = t }
+
+                let rawRole = ((obj["role"] as? String) ?? "").lowercased()
+                let rawType = ((obj["type"] as? String) ?? "").lowercased()
+                let rawSource = ((obj["source"] as? String) ?? "").lowercased()
+                if rawType == "system_message" || rawSource == "system" || rawSource == "system_sdk" {
+                    if projectPath.isEmpty,
+                       let sysContent = obj["content"] as? String,
+                       let extracted = Self.extractAntigravityWorkspacePath(from: sysContent) {
+                        projectPath = extracted
+                    }
+                    continue
+                }
+                if rawType == "generic" { continue }
+                let role = !rawRole.isEmpty ? rawRole : (!rawType.isEmpty ? rawType : ((obj["sender"] as? String) ?? "").lowercased())
+                let rawContent = Self.extractTextContent(obj["content"] ?? obj["text"] ?? obj["message"])
+
+                if role == "user" || role == "human" || role == "user_message" || role == "user_input" {
+                    let cleaned = AISessionSanitizer.cleanAntigravityUserInput(rawContent)
+                    if !currentUser.isEmpty || !currentAssistant.isEmpty || !currentTools.isEmpty { flush() }
+                    currentUser = cleaned
+                    currentTs = ts
+                    if title.isEmpty && !cleaned.isEmpty { title = AISessionSanitizer.previewText(cleaned, maxChars: 80) }
+                } else if role == "assistant" || role == "model" || role == "assistant_message" || role == "planner_response" {
+                    if !rawContent.isEmpty { currentAssistant.append(rawContent) }
+                    if currentTs == 0 { currentTs = ts }
+                    Self.extractToolCalls(from: obj, into: &currentTools, files: &files, cwdFallback: &projectPath)
+                } else if role == "tool" || role == "tool_call" || role == "tool_result" {
+                    let name = (obj["tool_name"] as? String) ?? (obj["name"] as? String) ?? "tool"
+                    currentTools.append(Self.compactToolSummary(name: name, args: obj["arguments"] ?? obj["args"] ?? obj["input"], files: &files, cwdFallback: &projectPath))
+                }
+            }
+        case "codex":
+            var sawResponseItemMessage = false
+            var lastEventUser = ""
+            var lastEventAssistant = ""
+            for obj in objects {
+                let ts = Self.parseTimestampMs(obj["timestamp_ms"] ?? obj["timestamp"] ?? obj["ts"])
+                if ts > updatedAtMs { updatedAtMs = ts }
+                let entryType = ((obj["type"] as? String) ?? "").lowercased()
+                let payload = obj["payload"] as? [String: Any] ?? obj
+                if entryType == "session_meta" || entryType == "session" {
+                    if let cwd = payload["cwd"] as? String, !cwd.isEmpty { projectPath = cwd }
+                    if let git = payload["git"] as? [String: Any], let branch = git["branch"] as? String, !branch.isEmpty { gitBranch = branch }
+                    if let model = payload["model"] as? String, !model.isEmpty { models.insert(model) }
+                    continue
+                }
+                if entryType == "turn_context" {
+                    if let cwd = payload["cwd"] as? String, projectPath.isEmpty, !cwd.isEmpty { projectPath = cwd }
+                    if let model = payload["model"] as? String, !model.isEmpty { models.insert(model) }
+                    continue
+                }
+                if let model = payload["model"] as? String, !model.isEmpty { models.insert(model) }
+                let payloadType = ((payload["type"] as? String) ?? entryType).lowercased()
+                let role = ((payload["role"] as? String) ?? "").lowercased()
+                if payloadType == "function_call" || payloadType == "local_shell_call" || payloadType == "custom_tool_call" {
+                    let name = (payload["name"] as? String) ?? payloadType
+                    currentTools.append(Self.compactToolSummary(name: name, args: payload["arguments"] ?? payload["action"] ?? payload["input"], files: &files))
+                    continue
+                }
+                if entryType == "event_msg" && (payloadType == "user_message" || payloadType == "agent_message") {
+                    if sawResponseItemMessage { continue }
+                    let text = Self.stripCodexBoilerplate(payload["content"] ?? payload["message"] ?? payload["text"])
+                    guard !text.isEmpty else { continue }
+                    if payloadType == "user_message" {
+                        if text == lastEventUser { continue }
+                        lastEventUser = text
+                        if !currentUser.isEmpty || !currentAssistant.isEmpty || !currentTools.isEmpty { flush() }
+                        currentUser = text
+                        currentTs = ts
+                        if title.isEmpty { title = AISessionSanitizer.previewText(text, maxChars: 80) }
+                    } else {
+                        if text == lastEventAssistant { continue }
+                        lastEventAssistant = text
+                        currentAssistant.append(text)
+                        if currentTs == 0 { currentTs = ts }
+                    }
+                    continue
+                }
+                if role == "user" || payloadType == "user_message" {
+                    if entryType == "response_item" { sawResponseItemMessage = true }
+                    let text = Self.stripCodexBoilerplate(payload["content"] ?? payload["message"] ?? payload["text"])
+                    if !text.isEmpty {
+                        if !currentUser.isEmpty || !currentAssistant.isEmpty || !currentTools.isEmpty { flush() }
+                        currentUser = text
+                        currentTs = ts
+                        if title.isEmpty { title = AISessionSanitizer.previewText(text, maxChars: 80) }
+                    }
+                } else if role == "assistant" || payloadType == "agent_message" {
+                    if entryType == "response_item" { sawResponseItemMessage = true }
+                    let text = Self.stripCodexBoilerplate(payload["content"] ?? payload["message"] ?? payload["text"])
+                    if !text.isEmpty { currentAssistant.append(text) }
+                    if currentTs == 0 { currentTs = ts }
+                }
+            }
+        default: // claude, pi
+            for obj in objects {
+                if let cwd = obj["cwd"] as? String, projectPath.isEmpty, !cwd.isEmpty { projectPath = cwd }
+                if let branch = obj["gitBranch"] as? String ?? obj["git_branch"] as? String, gitBranch.isEmpty, !branch.isEmpty { gitBranch = branch }
+                if let summaryTitle = obj["summary"] as? String, title.isEmpty, !summaryTitle.isEmpty { title = summaryTitle }
+                let ts = Self.parseTimestampMs(obj["timestamp"] ?? obj["ts"])
+                if ts > updatedAtMs { updatedAtMs = ts }
+                let entryType = ((obj["type"] as? String) ?? "").lowercased()
+                let message = obj["message"] as? [String: Any]
+                let role = ((message?["role"] as? String) ?? (obj["role"] as? String) ?? entryType).lowercased()
+                if let model = (message?["model"] as? String) ?? (obj["model"] as? String), !model.isEmpty { models.insert(model) }
+                let contentSource = message?["content"] ?? obj["content"] ?? obj["text"]
+                if role == "user" || role == "human" {
+                    let text = Self.extractTextContent(contentSource)
+                    if !text.isEmpty {
+                        if !currentUser.isEmpty || !currentAssistant.isEmpty || !currentTools.isEmpty { flush() }
+                        currentUser = text
+                        currentTs = ts
+                        if title.isEmpty { title = AISessionSanitizer.previewText(text, maxChars: 80) }
+                    }
+                } else if role == "assistant" {
+                    let (text, tools) = Self.extractRichAssistantContent(contentSource, files: &files)
+                    if !text.isEmpty { currentAssistant.append(text) }
+                    currentTools.append(contentsOf: tools)
+                    if currentTs == 0 { currentTs = ts }
+                }
+            }
+        }
+        flush()
+        return (turns, updatedAtMs, models, files, title, gitBranch, projectPath)
+    }
+
+    private func findAntigravityTranscripts(dirtyFilter: DirtyPathFilter?) -> [PrefetchedFile] {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: root.path) else { return [] }
-        var found: [URL] = []
+        let brainPath = AISessionFileWatcher.canonicalPath(antigravityBrainDir.path)
+        guard fm.fileExists(atPath: brainPath) else { return [] }
+
+        // Fast path: if dirtyFilter only contains specific files under brainDir (no whole-dir dirty), check them directly.
+        if let dirtyFilter,
+           !dirtyFilter.dirtyDirs.contains(where: { $0 == brainPath || brainPath.hasPrefix($0 + "/") }) {
+            var convIDs = Set<String>()
+            let prefix = brainPath + "/"
+            for file in dirtyFilter.exactFiles where file.hasPrefix(prefix) {
+                let rel = file.dropFirst(prefix.count)
+                if let slash = rel.firstIndex(of: "/") {
+                    convIDs.insert(String(rel[..<slash]))
+                }
+            }
+            for dir in dirtyFilter.dirtyDirs where dir.hasPrefix(prefix) {
+                let rel = dir.dropFirst(prefix.count)
+                if let slash = rel.firstIndex(of: "/") {
+                    convIDs.insert(String(rel[..<slash]))
+                } else if !rel.isEmpty {
+                    convIDs.insert(String(rel))
+                }
+            }
+            var found: [PrefetchedFile] = []
+            for convID in convIDs where !convID.hasPrefix(".") {
+                let transcript = antigravityBrainDir
+                    .appendingPathComponent(convID, isDirectory: true)
+                    .appendingPathComponent(".system_generated/logs/transcript.jsonl")
+                if let vals = try? transcript.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]),
+                   vals.isRegularFile == true {
+                    let mtimeMs = Int64((vals.contentModificationDate?.timeIntervalSince1970 ?? 0) * 1000)
+                    let size = Int64(vals.fileSize ?? 0)
+                    found.append(PrefetchedFile(url: transcript, mtimeMs: mtimeMs, sizeBytes: size))
+                }
+            }
+            return found
+        }
+
+        // Standard Layer 2 lookup: enumerate 1-level subdirs only; never recurse into scratch/artifacts/screenshots.
+        guard let children = try? fm.contentsOfDirectory(
+            at: antigravityBrainDir,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+
+        var found: [PrefetchedFile] = []
+        for child in children {
+            guard (try? child.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true else { continue }
+            let transcript = child.appendingPathComponent(".system_generated/logs/transcript.jsonl")
+            if let vals = try? transcript.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]),
+               vals.isRegularFile == true {
+                let mtimeMs = Int64((vals.contentModificationDate?.timeIntervalSince1970 ?? 0) * 1000)
+                let size = Int64(vals.fileSize ?? 0)
+                found.append(PrefetchedFile(url: transcript, mtimeMs: mtimeMs, sizeBytes: size))
+            }
+        }
+        return found
+    }
+
+    private func findAlmaFilesSinglePass(
+        in root: URL,
+        maxDepth: Int,
+        skipDirNames: Set<String>,
+        maxJSONBytes: Int64
+    ) -> (dbs: [PrefetchedFile], jsonFiles: [PrefetchedFile]) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: root.path) else { return ([], []) }
         guard let enumerator = fm.enumerator(
             at: root,
-            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .contentModificationDateKey, .fileSizeKey],
+            options: [.skipsPackageDescendants]
+        ) else { return ([], []) }
+
+        var dbs: [PrefetchedFile] = []
+        var jsonFiles: [PrefetchedFile] = []
+
+        for case let url as URL in enumerator {
+            if enumerator.level > maxDepth {
+                enumerator.skipDescendants()
+                continue
+            }
+            guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .contentModificationDateKey, .fileSizeKey]) else {
+                continue
+            }
+            if !skipDirNames.isEmpty, vals.isDirectory == true, skipDirNames.contains(url.lastPathComponent) {
+                enumerator.skipDescendants()
+                continue
+            }
+            guard vals.isRegularFile == true else { continue }
+
+            let ext = url.pathExtension.lowercased()
+            let mtimeMs = Int64((vals.contentModificationDate?.timeIntervalSince1970 ?? 0) * 1000)
+            let size = Int64(vals.fileSize ?? 0)
+
+            if ext == "db" || ext == "sqlite" || ext == "sqlite3" {
+                dbs.append(PrefetchedFile(url: url, mtimeMs: mtimeMs, sizeBytes: size))
+            } else if ext == "jsonl" || ext == "json" {
+                if Self.almaIgnoredJSONNames.contains(url.lastPathComponent.lowercased()) {
+                    continue
+                }
+                if ext == "json" && size > maxJSONBytes {
+                    continue
+                }
+                jsonFiles.append(PrefetchedFile(url: url, mtimeMs: mtimeMs, sizeBytes: size))
+            }
+        }
+        return (dbs, jsonFiles)
+    }
+
+    private func findFiles(in root: URL, maxDepth: Int, skipDirNames: Set<String> = [], predicate: (URL) -> Bool) -> [URL] {
+        findFilesWithMeta(in: root, maxDepth: maxDepth, skipDirNames: skipDirNames, predicate: predicate).map(\.url)
+    }
+
+    private func findFilesWithMeta(in root: URL, maxDepth: Int, skipDirNames: Set<String> = [], predicate: (URL) -> Bool) -> [PrefetchedFile] {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: root.path) else { return [] }
+        var found: [PrefetchedFile] = []
+        guard let enumerator = fm.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .contentModificationDateKey, .fileSizeKey],
             options: [.skipsPackageDescendants]
         ) else { return [] }
 
@@ -1573,15 +2305,17 @@ final class AISessionAdapters: @unchecked Sendable {
                 enumerator.skipDescendants()
                 continue
             }
-            if !skipDirNames.isEmpty,
-               let vals = try? url.resourceValues(forKeys: [.isDirectoryKey]),
-               vals.isDirectory == true,
-               skipDirNames.contains(url.lastPathComponent) {
+            guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .contentModificationDateKey, .fileSizeKey]) else {
+                continue
+            }
+            if !skipDirNames.isEmpty, vals.isDirectory == true, skipDirNames.contains(url.lastPathComponent) {
                 enumerator.skipDescendants()
                 continue
             }
-            if let vals = try? url.resourceValues(forKeys: [.isRegularFileKey]), vals.isRegularFile == true, predicate(url) {
-                found.append(url)
+            if vals.isRegularFile == true, predicate(url) {
+                let mtimeMs = Int64((vals.contentModificationDate?.timeIntervalSince1970 ?? 0) * 1000)
+                let size = Int64(vals.fileSize ?? 0)
+                found.append(PrefetchedFile(url: url, mtimeMs: mtimeMs, sizeBytes: size))
             }
         }
         return found
@@ -2043,11 +2777,131 @@ enum AISessionDeduplicator {
         return String(rawID[..<range.lowerBound])
     }
 
+    static func reconcileIncremental(
+        scanned: [CanonicalSession],
+        existingCandidates: [AISessionDedupCandidate]
+    ) -> (
+        sessionsToUpsert: [CanonicalSession],
+        absorbedGlobalIDs: Set<String>,
+        orchestratorTagsToUpdate: [(globalID: String, viaOrchestrator: String)]
+    ) {
+        var orchestrators: [CanonicalSession] = []
+        var runners: [CanonicalSession] = []
+        var others: [CanonicalSession] = []
+
+        for s in scanned {
+            if orchestratorTools.contains(s.tool) {
+                orchestrators.append(s)
+            } else if runnerTools.contains(s.tool) {
+                runners.append(s)
+            } else {
+                others.append(s)
+            }
+        }
+
+        let existingRunners = existingCandidates.filter { runnerTools.contains($0.tool) }
+        let existingOrchs = existingCandidates.filter { orchestratorTools.contains($0.tool) }
+
+        var consumedOrchIndices = Set<Int>()
+        var absorbedGlobalIDs = Set<String>()
+        var tagUpdates: [(globalID: String, viaOrchestrator: String)] = []
+        var seenTagUpdateIDs = Set<String>()
+        var mergedRunners = runners
+
+        for (orchIdx, orch) in orchestrators.enumerated() {
+            let explicitChild = extractChildHint(from: orch.rawSessionID)
+            let orchProject = AISessionAdapters.normalizePath(orch.projectPath)
+            let orchPromptHash = firstPromptHash(of: orch)
+
+            // 1. Try matching against runners in the current scanned batch.
+            if let matchIdx = mergedRunners.firstIndex(where: { runner in
+                guard runner.nodeID == orch.nodeID else { return false }
+                if let explicitChild, !explicitChild.isEmpty {
+                    if runner.rawSessionID == explicitChild || runner.globalID == explicitChild {
+                        return true
+                    }
+                }
+                let runnerProject = AISessionAdapters.normalizePath(runner.projectPath)
+                let runnerPromptHash = firstPromptHash(of: runner)
+                guard !orchProject.isEmpty, orchProject == runnerProject,
+                      !orchPromptHash.isEmpty, orchPromptHash == runnerPromptHash else {
+                    return false
+                }
+                return abs(orch.startedAtMs - runner.startedAtMs) <= 15_000
+            }) {
+                consumedOrchIndices.insert(orchIdx)
+                absorbedGlobalIDs.insert(orch.globalID)
+                mergedRunners[matchIdx] = merge(orchestrator: orch, runner: mergedRunners[matchIdx])
+                continue
+            }
+
+            // 2. Otherwise try matching against existing runner candidates in the store (no turn loading).
+            if let matchedCandidate = existingRunners.first(where: { cand in
+                guard cand.nodeID == orch.nodeID else { return false }
+                if let explicitChild, !explicitChild.isEmpty {
+                    if cand.rawSessionID == explicitChild || cand.globalID == explicitChild {
+                        return true
+                    }
+                }
+                let candProject = AISessionAdapters.normalizePath(cand.projectPath)
+                let candPromptHash = firstPromptHash(ofText: cand.firstUserText)
+                guard !orchProject.isEmpty, orchProject == candProject,
+                      !orchPromptHash.isEmpty, orchPromptHash == candPromptHash else {
+                    return false
+                }
+                return abs(orch.startedAtMs - cand.startedAtMs) <= 15_000
+            }) {
+                consumedOrchIndices.insert(orchIdx)
+                absorbedGlobalIDs.insert(orch.globalID)
+                if matchedCandidate.viaOrchestrator != orch.tool,
+                   seenTagUpdateIDs.insert(matchedCandidate.globalID).inserted {
+                    tagUpdates.append((globalID: matchedCandidate.globalID, viaOrchestrator: orch.tool))
+                }
+            }
+        }
+
+        // 3. Match newly scanned runners (without orchestrator tag yet) against existing orchestrator candidates.
+        for i in mergedRunners.indices where mergedRunners[i].viaOrchestrator == nil {
+            let runner = mergedRunners[i]
+            let runnerProject = AISessionAdapters.normalizePath(runner.projectPath)
+            let runnerPromptHash = firstPromptHash(of: runner)
+            guard !runnerProject.isEmpty, !runnerPromptHash.isEmpty else { continue }
+            if let matchedOrch = existingOrchs.first(where: { orch in
+                guard orch.nodeID == runner.nodeID else { return false }
+                let orchProject = AISessionAdapters.normalizePath(orch.projectPath)
+                let orchPromptHash = firstPromptHash(ofText: orch.firstUserText)
+                guard !orchProject.isEmpty, orchProject == runnerProject,
+                      !orchPromptHash.isEmpty, orchPromptHash == runnerPromptHash else {
+                    return false
+                }
+                return abs(orch.startedAtMs - runner.startedAtMs) <= 15_000
+            }) {
+                mergedRunners[i].viaOrchestrator = matchedOrch.tool
+                absorbedGlobalIDs.insert(matchedOrch.globalID)
+            }
+        }
+
+        var output = others
+        output.append(contentsOf: mergedRunners)
+        for (idx, orch) in orchestrators.enumerated() where !consumedOrchIndices.contains(idx) {
+            var cleaned = orch
+            if let baseID = stripChildHint(from: cleaned.rawSessionID) {
+                cleaned.rawSessionID = baseID
+            }
+            output.append(cleaned)
+        }
+        return (output, absorbedGlobalIDs, tagUpdates)
+    }
+
     private static func firstPromptHash(of session: CanonicalSession) -> String {
         guard let firstUser = session.turns.first(where: { !$0.userText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.userText else {
             return ""
         }
-        let normalized = firstUser
+        return firstPromptHash(ofText: firstUser)
+    }
+
+    private static func firstPromptHash(ofText text: String) -> String {
+        let normalized = text
             .lowercased()
             .split(whereSeparator: { $0.isWhitespace })
             .joined(separator: " ")

@@ -122,7 +122,7 @@ extension SystemFeature {
               keywords: "Archive|7zip|7z|Zip|Extract|Compress|BetterZip|压缩|解压|压缩包|压缩工作台", subjects: "压缩工作台|压缩与解压|压缩包|archive|7zip", needs: "打开|压缩|解压|open|extract|compress"),
         .init(title: "打开本地模型工作台", destination: .action(.openLocalModelsWorkbench), symbol: "cpu.fill",
               keywords: "Local Model|llama.cpp|MLX|GGUF|Alma|本地模型|本地推理|模型网关|tool model", subjects: "本地模型|模型工作台|local models", needs: "打开|管理|下载|open|manage"),
-        .init(title: "打开 AI 会话工作台", destination: .action(.openAISessionsWorkbench), symbol: "bubble.left.and.text.bubble.right.fill",
-              keywords: "AI Session|Sessions|Codex|Claude|T3 Code|Alma|Antigravity|Tailscale|Skill|会话|跨设备记忆|会话汇聚|复盘", subjects: "AI 会话|会话工作台|会话汇聚|ai sessions", needs: "打开|检索|同步|复盘|open|search|sync"),
+        .init(title: "打开 AI 记忆", destination: .action(.openAISessionsWorkbench), symbol: "bubble.left.and.text.bubble.right.fill",
+              keywords: "AI Memory|AI 记忆|AI 中枢|知识库|Wiki|AI Session|Sessions|Codex|Claude|T3 Code|Alma|Antigravity|Tailscale|Skill|会话|跨设备记忆|会话汇聚|复盘", subjects: "AI 记忆|AI 中枢|ai memory|AI 会话|会话工作台|会话汇聚|ai sessions", needs: "打开|检索|同步|复盘|open|search|sync"),
     ]
 }

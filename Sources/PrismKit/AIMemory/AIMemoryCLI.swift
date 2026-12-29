@@ -139,13 +139,13 @@ enum AIMemoryCLI {
               prism-memory inbox [list|update|discard|apply|mark-applied] [id] [--status pending|applied|discarded|all] [--json]
               prism-memory runs [--limit N] [--json]
               prism-memory lint [--json]
-              prism-memory prepare-daily [--since MS|--days N] [--limit N] [--json]
+              prism-memory prepare-daily [--since MS|--days N|--date YYYY-MM-DD] [--limit N] [--json]
               prism-memory prepare-weekly [--days N] [--json]
               prism-memory verify-vault [--json]
               prism-memory diff [--json]
               prism-memory commit-daily [--message MSG] [--cursor MS] [--push] [--mark-inbox-applied] [--json]
               prism-memory install-cli [--json]
-              prism-memory install-skill [--json]
+              prism-memory install-skill [--source owner/repo] [--skill NAME] [--custom PATH] [--json]
             """
             if wantsJSON, let data = try? JSONSerialization.data(withJSONObject: ["ok": true, "help": text]) {
                 outputJSON(data)
@@ -168,16 +168,36 @@ enum AIMemoryCLI {
             }
 
         case "install-skill":
+            guard let vaultURL = requireVaultURL() else {
+                return outputError("Vault directory not found: \(config.vaultPath)")
+            }
+            let opts = parseOptions(tail, valueFlags: ["--source", "--skill", "--custom"])
             do {
-                let urls = try AIMemorySkillInstaller.installSkill()
-                if wantsJSON, let data = try? JSONSerialization.data(withJSONObject: ["ok": true, "paths": urls.map(\.path)]) {
-                    outputJSON(data)
+                let summary: AIWikiSkillSummary
+                if let customPath = opts.values["--custom"], !customPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let preferred = opts.values["--skill"] ?? ""
+                    summary = try AIMemorySkillInstaller.importCustomWikiSkill(
+                        vaultURL: vaultURL,
+                        localPath: customPath,
+                        preferredName: preferred
+                    )
                 } else {
-                    writeStdout("Installed Skill:\n" + urls.map(\.path).joined(separator: "\n"))
+                    let source = opts.values["--source"] ?? config.wikiSkillSource
+                    let skillName = opts.values["--skill"] ?? config.wikiSkillName
+                    summary = try AIMemorySkillInstaller.syncWikiSkill(
+                        vaultURL: vaultURL,
+                        source: source,
+                        skillName: skillName
+                    )
+                }
+                if wantsJSON {
+                    outputEncodable(summary)
+                } else {
+                    writeStdout("Synced Wiki Skill to Vault: \(summary.absolutePath)")
                 }
                 return 0
             } catch {
-                return outputError("Failed to install Skill: \(error.localizedDescription)")
+                return outputError("Failed to sync Wiki Skill: \(error.localizedDescription)")
             }
 
         case "status":
@@ -630,10 +650,11 @@ enum AIMemoryCLI {
             }
 
         case "prepare-daily":
-            let opts = parseOptions(tail, valueFlags: ["--since", "--days", "--limit"])
+            let opts = parseOptions(tail, valueFlags: ["--since", "--days", "--date", "--limit"])
             var q: [URLQueryItem] = []
             if let s = opts.values["--since"] { q.append(URLQueryItem(name: "since", value: s)) }
             if let d = opts.values["--days"] { q.append(URLQueryItem(name: "days", value: d)) }
+            if let date = opts.values["--date"] { q.append(URLQueryItem(name: "date", value: date)) }
             if let l = opts.values["--limit"] { q.append(URLQueryItem(name: "limit", value: l)) }
 
             let gw = requestGateway(method: "GET", path: "/v1/memory/prepare-daily", queryItems: q, timeout: 30)
@@ -658,6 +679,7 @@ enum AIMemoryCLI {
                     sessionStore: openSessionStore(),
                     sinceCursorMs: opts.values["--since"].flatMap(Int64.init),
                     days: opts.values["--days"].flatMap(Int.init),
+                    targetDate: opts.values["--date"],
                     maxSessions: Int(opts.values["--limit"] ?? "50") ?? 50
                 )
                 if wantsJSON { outputEncodable(bundle) } else { writeStdout(bundle.markdownBrief) }

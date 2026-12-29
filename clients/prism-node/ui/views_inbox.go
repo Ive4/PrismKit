@@ -270,7 +270,7 @@ func (u *uiWidgets) layoutVaultOnboardingPage(gtx layout.Context, th *material.T
 									layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawVecIcon(gtx, iconTerminal, 12.5, p.TextTertiary) }),
 									layout.Rigid(layout.Spacer{Width: 7}.Layout),
 									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										return drawSingleLineLabel(gtx, th, "复用本机已登录的 Claude Code / Codex / Gemini CLI，零内置费用", 11.5, font.Normal, p.TextSecondary)
+										return drawSingleLineLabel(gtx, th, "复用本机已登录的 Claude Code / Codex / Antigravity (agy)，零内置费用", 11.5, font.Normal, p.TextSecondary)
 									}),
 								)
 							}),

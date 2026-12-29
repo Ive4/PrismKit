@@ -488,6 +488,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        AISessionWindowController.shared.configStoreProvider = { [weak self] in
+            self?.configStore
+        }
         AISessionWindowController.shared.configBindingProvider = { [weak self] in
             Binding(
                 get: { self?.configStore.config.aiSessions ?? AISessionConfig() },

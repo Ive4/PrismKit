@@ -183,7 +183,7 @@ func runWindowProcess() {
 	go func() {
 		w := &app.Window{}
 		w.Option(
-			app.Title("PrismKit · AI 中枢"),
+			app.Title("PrismKit · AI 记忆"),
 			app.Size(unit.Dp(1180), unit.Dp(740)),
 			app.MinSize(unit.Dp(980), unit.Dp(620)),
 		)
@@ -315,7 +315,7 @@ func runDaemonMode(opts launchOpts, guard *instance.Guard) {
 		fmt.Fprintf(os.Stderr, "PrismNode UI IPC init failed: %v\n", err)
 		os.Exit(1)
 	}
-	childMgr = newWindowProcessManager(ipc, opts.managedByPrismKit)
+	childMgr = newWindowProcessManager(ipc, opts.managedByPrismKit, nodeApp.SetUIVisible)
 	// A second launch of the app activates this instance instead of starting another one.
 	if err := guard.ServeActivation(childMgr.showWindow); err != nil {
 		fmt.Fprintf(os.Stderr, "PrismNode single-instance activation unavailable: %v\n", err)
@@ -352,9 +352,6 @@ func runDaemonMode(opts launchOpts, guard *instance.Guard) {
 	}
 
 	nodeApp.ScanAsync(false)
-	if cfg.IsMaster() {
-		go nodeApp.CheckNodesHealth(true)
-	}
 
 	if !opts.managedByPrismKit {
 		if tc, terr := startSystemTray(nodeApp, childMgr.showWindow, quit); terr == nil {
@@ -450,11 +447,14 @@ func runSingleProcessFallback(nodeApp *NodeApp, minimized bool, guard *instance.
 		}
 	}()
 
+	nodeApp.SetUIVisible(true)
+	defer nodeApp.SetUIVisible(false)
+
 	widgets := newUIWidgets(invalidate)
 	go func() {
 		w := &app.Window{}
 		w.Option(
-			app.Title("PrismKit · AI 中枢"),
+			app.Title("PrismKit · AI 记忆"),
 			app.Size(unit.Dp(1180), unit.Dp(740)),
 			app.MinSize(unit.Dp(980), unit.Dp(620)),
 		)
@@ -466,6 +466,7 @@ func runSingleProcessFallback(nodeApp *NodeApp, minimized bool, guard *instance.
 		for {
 			switch e := w.Event().(type) {
 			case app.DestroyEvent:
+				nodeApp.SetUIVisible(false)
 				_ = nodeApp.Close()
 				guard.Release()
 				os.Exit(0)
@@ -541,9 +542,6 @@ func main() {
 			nodeApp.StopServer()
 		}
 		nodeApp.ScanAsync(false)
-		if cfg.IsMaster() {
-			go nodeApp.CheckNodesHealth(true)
-		}
 		runSingleProcessFallback(nodeApp, opts.minimized, guard)
 		return
 	}

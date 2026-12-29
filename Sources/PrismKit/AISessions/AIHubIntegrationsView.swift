@@ -9,6 +9,7 @@ struct AIHubIntegrationsView: View {
     @ObservedObject var memoryController: AIMemoryController
     @Binding var memoryConfig: AIMemoryConfig
     let onGoToDevices: () -> Void
+    var onOpenRunnerSettings: (() -> Void)? = nil
 
     private var activePort: Int {
         sessionController.gatewayBoundPort > 0 ? sessionController.gatewayBoundPort : sessionConfig.gatewayPort
@@ -23,7 +24,7 @@ struct AIHubIntegrationsView: View {
     }
 
     private var offlineRemoteCount: Int {
-        sessionConfig.pairedNodes.filter { $0.enabled && sessionController.nodeStates[$0.nodeID]?.online != true }.count
+        sessionConfig.pairedNodes.filter { $0.enabled && sessionController.nodeStates[$0.nodeID]?.connectionStatus == .offline }.count
     }
 
     var body: some View {
@@ -54,11 +55,10 @@ struct AIHubIntegrationsView: View {
                     skillsCard
                     tryItCard
                 }
-                .frame(maxWidth: 860, alignment: .leading)
                 .padding(.horizontal, 28)
                 .padding(.top, 2)
                 .padding(.bottom, 28)
-                .frame(maxWidth: .infinity)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .background(PrismColors.surfaceBase)
@@ -257,29 +257,26 @@ struct AIHubIntegrationsView: View {
 
     private var skillsCard: some View {
         let overviews = memoryController.skillOverviews
+        let wikiStatus = memoryController.wikiSkillStatus
+        let activeWiki = wikiStatus.activeSkill
+        let wikiBadge: String = {
+            if let activeWiki {
+                return activeWiki.isCustom ? L("自定义") : L("已同步")
+            }
+            return wikiStatus.vaultConfigured ? L("未同步") : L("未配置 Vault")
+        }()
+
         return AIHubCard {
-            AIHubCardHeader(title: "Agent Skills", subtitle: L("渐进式披露：先摘要，再按需下钻"))
+            AIHubCardHeader(title: "Agent Skills", subtitle: L("渐进式披露：会话 Skill 全局安装，Wiki Skill 按 Vault 项目级管理"))
 
             if overviews.isEmpty {
-                let fallbackNames = ["ai-session-digest", "ai-memory-wiki"]
-                ForEach(Array(fallbackNames.enumerated()), id: \.offset) { idx, name in
-                    if idx > 0 {
-                        Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
-                    }
-                    let locs = checkSkillPaths(name: name)
-                    skillRow(
-                        name: name,
-                        locations: locs,
-                        allUpToDate: locs.allSatisfy(\.exists),
-                        onUpdate: {
-                            if name == "ai-session-digest" {
-                                memoryController.installSessionSkill()
-                            } else {
-                                memoryController.installSkill()
-                            }
-                        }
-                    )
-                }
+                let locs = checkSkillPaths(name: "ai-session-digest")
+                skillRow(
+                    name: "ai-session-digest",
+                    locations: locs,
+                    allUpToDate: locs.allSatisfy(\.exists),
+                    onUpdate: { memoryController.installSessionSkill() }
+                )
             } else {
                 ForEach(Array(overviews.enumerated()), id: \.element.id) { idx, overview in
                     if idx > 0 {
@@ -297,16 +294,62 @@ struct AIHubIntegrationsView: View {
                         name: overview.skillName,
                         locations: locs,
                         allUpToDate: overview.allUpToDate,
-                        onUpdate: {
-                            if overview.skillName == "ai-session-digest" {
-                                memoryController.installSessionSkill()
-                            } else {
-                                memoryController.installSkill()
-                            }
-                        }
+                        onUpdate: { memoryController.installSessionSkill() }
                     )
                 }
             }
+
+            Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+
+            HStack(spacing: PrismSpacing.small) {
+                AIHubOSIconBox(symbol: "book.closed", size: .small)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(verbatim: activeWiki?.name ?? L("Wiki 整理 Skill（项目级）"))
+                        .font(PrismTypography.monospaced(12.5, weight: .medium))
+                        .foregroundStyle(PrismColors.textPrimary)
+
+                    Text(
+                        activeWiki != nil
+                            ? (activeWiki?.isCustom == true
+                                ? L("自定义 · %@", activeWiki?.relativePath ?? "")
+                                : L("Vault 项目级 · %@", activeWiki?.relativePath ?? ""))
+                            : L("来源：%@ · 点击同步写入 <vault>/.agents/skills/", wikiStatus.configuredSource)
+                    )
+                    .font(PrismTypography.monospaced(11))
+                    .foregroundStyle(PrismColors.textTertiary)
+                    .lineLimit(1)
+                }
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+
+                PrismBadgePill(
+                    text: wikiBadge,
+                    textColor: activeWiki != nil ? PrismColors.statusSafeText : PrismColors.statusCheckText,
+                    bgTint: activeWiki != nil ? .green : .orange,
+                    density: .compact
+                )
+
+                Button {
+                    Task { await memoryController.syncWikiSkillFromRepo() }
+                } label: {
+                    if memoryController.isSyncingWikiSkill {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Text(L("同步"))
+                    }
+                }
+                .buttonStyle(.prism(.secondary, size: .small))
+                .disabled(memoryController.isSyncingWikiSkill || !wikiStatus.vaultConfigured)
+
+                if let onOpenRunnerSettings {
+                    Button(L("配置 ›")) {
+                        onOpenRunnerSettings()
+                    }
+                    .buttonStyle(.prism(.quiet, size: .small))
+                }
+            }
+            .padding(.horizontal, PrismSpacing.medium)
+            .padding(.vertical, 10)
         }
     }
 

@@ -160,7 +160,7 @@ window.PK_DATA = (() => {
 
   const distill = {
     watermark: '昨天 22:30', undistilled: 23, rawPending: 2,
-    runners: [['claude', 'Claude Code', 'claude -p - --add-dir ~/Documents/Ive4-Vualt'], ['codex', 'Codex', 'codex exec -C ~/Documents/Ive4-Vualt -'], ['gemini', 'Gemini CLI', 'gemini -p <prompt>'], ['custom', '自定义命令', 'my-agent --prompt {prompt_file} --vault {vault_path}']],
+    runners: [['claude', 'Claude Code', 'claude -p - --add-dir ~/Documents/Ive4-Vualt'], ['codex', 'Codex', 'codex exec -C ~/Documents/Ive4-Vualt -'], ['agy', 'Antigravity (agy)', 'agy --mode accept-edits --add-dir ~/Documents/Ive4-Vualt -p "<prompt>"'], ['custom', '自定义命令', 'my-agent --prompt {prompt_file} --vault {vault_path}']],
     log: [
       '› prism-memory prepare-daily --json',
       '  bundle: 23 sessions · 6 inbox · 2 raw · lint warning(9)',

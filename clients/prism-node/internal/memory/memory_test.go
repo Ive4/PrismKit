@@ -470,3 +470,114 @@ func TestDailyWeeklyBundlesRunsAndCustomAgentRunner(t *testing.T) {
 		t.Fatal("expected scheduler disabled by default")
 	}
 }
+
+func TestCustomScheduleAndProjectWikiSkill(t *testing.T) {
+	vault := t.TempDir()
+	dataDir := t.TempDir()
+	repo := t.TempDir()
+
+	// Multiline YAML folded scalar description parsing
+	fn, fd := ParseSkillFrontmatter("---\nname: llm-wiki\ndescription: >-\n  Personal knowledge base gateway.\n  Supports ingest and lint.\n\n  Second paragraph.\nnested:\n  name: ignored\n---\n# Body\n")
+	if fn != "llm-wiki" || fd != "Personal knowledge base gateway. Supports ingest and lint.\nSecond paragraph." {
+		t.Fatalf("unexpected folded frontmatter: name=%q desc=%q", fn, fd)
+	}
+
+	// Mock local repo mimicking real ive4/skills (llm-wiki, no ai-memory-wiki)
+	writeFile(t, repo, "skills/llm-wiki/SKILL.md", "---\nname: llm-wiki\ndescription: >-\n  Repo skill\n  spanning lines.\n---\n\nGO-REPO-SOP-MARKER\n")
+	writeFile(t, repo, "skills/llm-wiki/extra.md", "extra\n")
+	writeFile(t, repo, "skills/alt-wiki/SKILL.md", "---\nname: alt-wiki\ndescription: Alt\n---\nALT\n")
+	for _, args := range [][]string{
+		{"init", "-b", "main"},
+		{"config", "user.email", "t@example.com"},
+		{"config", "user.name", "Test"},
+		{"add", "-A"},
+		{"commit", "-m", "init"},
+	} {
+		res := RunGit(repo, args, 10*time.Second)
+		if res.ExitCode != 0 {
+			t.Fatalf("git %v failed: %s", args, res.Stderr)
+		}
+	}
+
+	discovered, err := DiscoverRepoSkills(context.Background(), repo)
+	if err != nil || len(discovered) != 2 {
+		t.Fatalf("DiscoverRepoSkills got %d err=%v", len(discovered), err)
+	}
+	if discovered[1].Description != "Repo skill spanning lines." {
+		t.Fatalf("expected folded description, got %q", discovered[1].Description)
+	}
+
+	// Legacy requested name ai-memory-wiki falls back to llm-wiki
+	legacySynced, err := SyncWikiSkill(context.Background(), vault, repo, "ai-memory-wiki")
+	if err != nil || legacySynced.Name != "llm-wiki" {
+		t.Fatalf("legacy SyncWikiSkill fallback failed: %+v err=%v", legacySynced, err)
+	}
+
+	synced, err := SyncWikiSkill(context.Background(), vault, repo, "llm-wiki")
+	if err != nil {
+		t.Fatalf("SyncWikiSkill failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(vault, ".agents", "skills", "llm-wiki", "SKILL.md")); err != nil {
+		t.Fatalf("expected synced SKILL.md in vault: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(vault, ".agents", "skills", "llm-wiki", ".prism-skill.json")); err != nil {
+		t.Fatalf("expected provenance file in vault: %v", err)
+	}
+
+	// BuildPrompt injects active skill content and removes hardcoded SOP
+	prompt := BuildPrompt(false, vault, "# Bundle", &synced, ReadSkillContent(&synced, 24000))
+	if !strings.Contains(prompt, "GO-REPO-SOP-MARKER") || strings.Contains(prompt, "#idea/promoted") {
+		t.Fatalf("unexpected injected prompt: %s", prompt)
+	}
+
+	// Import custom local SKILL.md
+	customFile := filepath.Join(t.TempDir(), "custom-sop.md")
+	if err := os.WriteFile(customFile, []byte("---\nname: custom-sop\ndescription: Custom\n---\nCUSTOM-MARKER\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	imported, err := ImportCustomWikiSkill(vault, customFile, "")
+	if err != nil || !imported.IsCustom || imported.Name != "custom-sop" {
+		t.Fatalf("ImportCustomWikiSkill failed: %+v err=%v", imported, err)
+	}
+
+	// Custom schedule window & dedup test
+	cfg := config.DefaultMemoryConfig()
+	cfg.VaultPath = vault
+	cfg.Enabled = true
+	cfg.ScheduledDistillEnabled = true
+	cfg.DeviceRole = DeviceRolePrimary
+	cfg.DailyDistillHour = 22
+	cfg.DailyDistillMinute = 58
+	cfg.WeeklyDistillWeekday = int(time.Wednesday)
+	cfg.WeeklyDistillHour = 19
+	cfg.WeeklyDistillMinute = 45
+	cfg.AgentRunnerPreset = RunnerCustom
+	cfg.CustomRunnerCommand = "echo sched-ok"
+
+	svc, err := NewService(dataDir, cfg, nil, nil)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+
+	crossHour := time.Date(2026, 12, 29, 23, 2, 0, 0, time.Local) // Tuesday 23:02 within 22:58..23:03
+	if !svc.MaybeRunScheduledDistill(crossHour) {
+		t.Fatal("expected daily scheduled distill to fire inside 5-min cross-hour window")
+	}
+	if svc.MaybeRunScheduledDistill(crossHour) {
+		t.Fatal("expected dedup to suppress second fire in same day")
+	}
+	// Wait for echo runner goroutine before switching to weekly
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && svc.DistillSnapshot().Running {
+		time.Sleep(25 * time.Millisecond)
+	}
+	wed := time.Date(2026, 12, 30, 19, 47, 0, 0, time.Local) // Wednesday 19:47 within 19:45..19:50
+	if !svc.MaybeRunScheduledDistill(wed) {
+		t.Fatal("expected weekly scheduled distill to fire inside 5-min custom minute window")
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && svc.DistillSnapshot().Running {
+		time.Sleep(25 * time.Millisecond)
+	}
+}

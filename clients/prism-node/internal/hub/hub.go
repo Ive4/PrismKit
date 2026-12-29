@@ -3,6 +3,7 @@ package hub
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net"
@@ -27,12 +28,22 @@ import (
 )
 
 const (
-	dbFileName          = "hub.sqlite"
-	quickFlushBudget    = 1500 * time.Millisecond
-	maxSyncPagesPerNode = 20
-	syncPageLimit       = 50
-	workerScanMinGap    = 2 * time.Second
-	syncUpsertChunkSize = 50
+	dbFileName             = "hub.sqlite"
+	quickFlushBudget       = 1500 * time.Millisecond
+	maxSyncPagesPerNode    = 20
+	syncPageLimit          = 50
+	workerScanMinGap       = 2 * time.Second
+	syncUpsertChunkSize    = 50
+	healthBackoffThreshold = 3
+	fullReconcileInterval  = 30 * time.Minute
+)
+
+var (
+	healthCheckTimeout       = 3 * time.Second
+	healthBackoffDuration    = 5 * time.Minute
+	healthPollInterval       = 60 * time.Second
+	startupSilentSyncDelay   = 4 * time.Second
+	startupOfflineSkipWindow = 10 * time.Second
 )
 
 // Options configures a unified Hub instance.
@@ -51,10 +62,11 @@ type Options struct {
 
 // NodeRuntimeState tracks live health/sync status of a paired remote peer.
 type NodeRuntimeState struct {
-	Online        bool   `json:"online"`
-	Syncing       bool   `json:"syncing"`
-	LastError     string `json:"last_error,omitempty"`
-	LastCheckedMs int64  `json:"last_checked_ms,omitempty"`
+	Online              bool   `json:"online"`
+	Syncing             bool   `json:"syncing"`
+	LastError           string `json:"last_error,omitempty"`
+	LastCheckedMs       int64  `json:"last_checked_ms,omitempty"`
+	ConsecutiveFailures int    `json:"consecutive_failures,omitempty"`
 }
 
 // ToolStat describes per-tool counts and enablement for UI / gateway status.
@@ -144,6 +156,17 @@ type Hub struct {
 	lastLocalScanAt  time.Time
 	lastScanErr      string
 	started          bool
+
+	uiVisible           bool
+	healthPollCancel    context.CancelFunc
+	healthMu            sync.Mutex
+	healthInFlight      bool
+	healthWaitCh        chan struct{}
+	startupSyncCancel   context.CancelFunc
+	manualSyncRan       bool
+	fileWatcher         *adapters.FileWatcher
+	hasInitialScan      bool
+	lastFullReconcileAt time.Time
 
 	periodicCancel     context.CancelFunc
 	schedMemCancel     context.CancelFunc
@@ -371,6 +394,11 @@ func (h *Hub) Start(ctx context.Context) error {
 	if err := h.applyRuntimeServices(&cfg); err != nil {
 		return err
 	}
+	h.startFileWatcher()
+	if cfg.IsMaster() && !h.disableAutoSync && countEnabledPaired(cfg.PairedNodes) > 0 {
+		go h.CheckNodesHealthIfStale(context.Background(), 0, true)
+		h.scheduleStartupSilentSync()
+	}
 	if cfg.Memory.Enabled && cfg.Memory.AutoIndexOnLaunch && memory.VaultExists(cfg.Memory.VaultPath) {
 		h.memory.ReindexAsync(false)
 	}
@@ -378,7 +406,8 @@ func (h *Hub) Start(ctx context.Context) error {
 	return nil
 }
 
-// Stop stops all network servers, UDP beacons, opt-in discovery, and periodic sync.
+// Stop stops all network servers, UDP beacons, opt-in discovery, health polling,
+// startup silent sync, file watcher, and periodic sync.
 // The underlying SQLite store remains open until Close() is called.
 func (h *Hub) Stop(ctx context.Context) error {
 	h.mu.Lock()
@@ -387,6 +416,12 @@ func (h *Hub) Stop(ctx context.Context) error {
 	h.periodicCancel = nil
 	schedCancel := h.schedMemCancel
 	h.schedMemCancel = nil
+	healthCancel := h.healthPollCancel
+	h.healthPollCancel = nil
+	startupCancel := h.startupSyncCancel
+	h.startupSyncCancel = nil
+	fw := h.fileWatcher
+	h.fileWatcher = nil
 	h.mu.Unlock()
 
 	if cancel != nil {
@@ -394,6 +429,15 @@ func (h *Hub) Stop(ctx context.Context) error {
 	}
 	if schedCancel != nil {
 		schedCancel()
+	}
+	if healthCancel != nil {
+		healthCancel()
+	}
+	if startupCancel != nil {
+		startupCancel()
+	}
+	if fw != nil {
+		fw.Stop()
 	}
 	if h.discoveryClient != nil {
 		h.discoveryClient.Stop()
@@ -750,6 +794,16 @@ func (h *Hub) UpdateConfig(fn func(*config.NodeConfig)) error {
 	h.workerServer.SetRoleMode(newCfg.RoleMode)
 	h.workerServer.SetRelayEnabled(newCfg.EffectiveRelayEnabled())
 	h.scanner.ApplyConfig(&newCfg)
+	h.mu.RLock()
+	fw := h.fileWatcher
+	uiVis := h.uiVisible
+	h.mu.RUnlock()
+	if fw != nil {
+		fw.UpdateRoots(h.scanner.WatchedRoots())
+	}
+	if uiVis {
+		h.updateHealthTickerLocked(uiVis && newCfg.IsMaster() && countEnabledPaired(newCfg.PairedNodes) > 0)
+	}
 	if h.memory != nil {
 		h.memory.SetConfig(newCfg.Memory)
 		if wasStarted && newCfg.Memory.VaultPath != oldCfg.Memory.VaultPath && newCfg.Memory.Enabled && memory.VaultExists(newCfg.Memory.VaultPath) {
@@ -1113,96 +1167,107 @@ func (h *Hub) SyncLocal(ctx context.Context, forceFullRescan bool) (int, error) 
 
 	id := h.Identity()
 
-	existingList, err := h.store.AllSessions(id.NodeID)
-	if err != nil {
-		lastErr = err
-		return 0, err
-	}
-
-	// Single-pass parallel scan + chunked commits for full rescans and cold-start empty databases.
-	if forceFullRescan || len(existingList) == 0 {
-		if forceFullRescan {
-			h.scanner.ClearCache()
-			_ = h.store.ClearScanCursors()
-		}
-		sessions := h.scanner.Scan(&id)
-		changed, err := h.upsertSessionsChunked(ctx, sessions)
-		if err != nil {
-			lastErr = err
-			return changed, err
-		}
-		if forceFullRescan {
-			keep := make(map[string]bool, len(sessions))
-			for _, s := range sessions {
-				keep[s.GlobalID] = true
+	// Layer 1 fast-path: when watcher is active and initial scan completed, skip
+	// disk walking if there are no dirty paths and last full reconcile was < 30 min ago.
+	if !forceFullRescan {
+		h.mu.RLock()
+		fw := h.fileWatcher
+		initDone := h.hasInitialScan
+		lastRec := h.lastFullReconcileAt
+		h.mu.RUnlock()
+		if fw != nil && fw.IsActive() && initDone && time.Since(lastRec) < fullReconcileInterval {
+			dirty := fw.DrainDirtyPaths()
+			if len(dirty) == 0 {
+				return 0, nil
 			}
-			if err := h.store.PruneSessions(keep, id.NodeID); err != nil {
+			changed, err := h.runIncrementalScanLocked(ctx, &id, dirty, false)
+			if err != nil {
 				lastErr = err
 				return changed, err
 			}
-			h.bumpSessionsVersion()
-		}
-		return changed, nil
-	}
-
-	summaries := h.scanner.ScanSummaries(&id)
-	if len(summaries) == 0 {
-		return 0, nil
-	}
-
-	existingMap := make(map[string]protocol.CanonicalSession, len(existingList))
-	for _, s := range existingList {
-		existingMap[s.GlobalID] = s
-	}
-
-	var needUpdate []protocol.CanonicalSession
-	var idsToLoad []string
-	seenIDs := make(map[string]bool, len(summaries))
-	for _, sum := range summaries {
-		if ctx != nil && ctx.Err() != nil {
-			lastErr = ctx.Err()
-			return 0, lastErr
-		}
-		if sum.GlobalID == "" || seenIDs[sum.GlobalID] {
-			continue
-		}
-		seenIDs[sum.GlobalID] = true
-		prev, exists := existingMap[sum.GlobalID]
-		needsUpdate := !exists ||
-			sum.UpdatedAtMs > prev.UpdatedAtMs ||
-			sum.TurnCount > prev.TurnCount ||
-			sum.Title != prev.Title ||
-			sum.ViaOrchestrator != prev.ViaOrchestrator ||
-			sum.ProjectPath != prev.ProjectPath
-		if !needsUpdate {
-			continue
-		}
-		needUpdate = append(needUpdate, sum)
-		idsToLoad = append(idsToLoad, sum.GlobalID)
-	}
-
-	if len(needUpdate) == 0 {
-		return 0, nil
-	}
-
-	// Batch-load all changed/new sessions so shared SQLite DBs (e.g. T3 Code statev2.sqlite)
-	// are opened and parsed at most once per sync cycle.
-	details := h.scanner.LoadSessionDetails(&id, idsToLoad)
-	toUpsert := make([]protocol.CanonicalSession, 0, len(needUpdate))
-	for _, sum := range needUpdate {
-		if detail, ok := details[sum.GlobalID]; ok && detail != nil {
-			toUpsert = append(toUpsert, *detail)
-		} else {
-			toUpsert = append(toUpsert, sum)
+			return changed, nil
 		}
 	}
 
-	changed, err := h.upsertSessionsChunked(ctx, toUpsert)
+	if forceFullRescan {
+		h.scanner.ClearCache()
+		_ = h.store.ClearScanCursors()
+	}
+	changed, err := h.runIncrementalScanLocked(ctx, &id, nil, forceFullRescan)
 	if err != nil {
 		lastErr = err
 		return changed, err
 	}
 	return changed, nil
+}
+
+func (h *Hub) runIncrementalScanLocked(ctx context.Context, id *protocol.NodeIdentity, dirtyPaths []string, forceFullRescan bool) (int, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	var existingCursors map[string]store.ScanCursor
+	if !forceFullRescan {
+		loaded, err := h.store.AllScanCursors()
+		if err != nil {
+			return 0, err
+		}
+		existingCursors = loaded
+	}
+
+	res := h.scanner.ScanIncremental(id, existingCursors, dirtyPaths, h.store, forceFullRescan)
+	totalChanged := 0
+
+	// Layer 3: apply JSONL tail-appends atomically.
+	for _, ta := range res.TailAppends {
+		if ctx != nil && ctx.Err() != nil {
+			return totalChanged, ctx.Err()
+		}
+		if err := h.store.AppendSessionTurns(ta.GlobalID, ta.NewTurns, ta.Meta); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			return totalChanged, err
+		}
+		totalChanged++
+	}
+	if totalChanged > 0 {
+		h.bumpSessionsVersion()
+	}
+
+	// Layer 2: upsert single-pass parsed full sessions in chunks.
+	if len(res.Sessions) > 0 {
+		changed, err := h.upsertSessionsChunked(ctx, res.Sessions)
+		if err != nil {
+			return totalChanged, err
+		}
+		totalChanged += changed
+	}
+
+	// Persist updated cursors (including WAL mtime/size & inode).
+	if len(res.UpdatedCursors) > 0 {
+		if err := h.store.SaveScanCursors(res.UpdatedCursors); err != nil {
+			return totalChanged, err
+		}
+	}
+
+	if forceFullRescan && dirtyPaths == nil {
+		keep := make(map[string]bool, len(res.Sessions))
+		for _, s := range res.Sessions {
+			keep[s.GlobalID] = true
+		}
+		if err := h.store.PruneSessions(keep, id.NodeID); err != nil {
+			return totalChanged, err
+		}
+		h.bumpSessionsVersion()
+	}
+
+	if dirtyPaths == nil {
+		h.mu.Lock()
+		h.hasInitialScan = true
+		h.lastFullReconcileAt = time.Now()
+		h.mu.Unlock()
+	}
+	return totalChanged, nil
 }
 
 func (h *Hub) upsertSessionsChunked(ctx context.Context, sessions []protocol.CanonicalSession) (int, error) {
@@ -1250,6 +1315,8 @@ func (h *Hub) SyncAllNodes(ctx context.Context, quickFlush bool, forceFullRescan
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// Cancel any pending startup silent sync because an explicit sync is running now.
+	h.cancelStartupSilentSync(true)
 	cfg := h.Config()
 	if !quickFlush {
 		h.mu.Lock()
@@ -1370,23 +1437,13 @@ func (h *Hub) SyncNode(ctx context.Context, nodeID string) (int, error) {
 	totalUpserted := 0
 	for pageNum := 0; pageNum < maxSyncPagesPerNode; pageNum++ {
 		if ctx.Err() != nil {
-			h.setNodeState(nodeID, NodeRuntimeState{
-				Online:        false,
-				Syncing:       false,
-				LastError:     ctx.Err().Error(),
-				LastCheckedMs: time.Now().UnixMilli(),
-			})
+			h.recordNodeFailure(nodeID, ctx.Err().Error(), time.Now().UnixMilli())
 			return totalUpserted, ctx.Err()
 		}
 
 		page, err := h.client.FetchChanges(ctx, target.HostPort, cursor, syncPageLimit, includeRemote, selfID)
 		if err != nil {
-			h.setNodeState(nodeID, NodeRuntimeState{
-				Online:        false,
-				Syncing:       false,
-				LastError:     err.Error(),
-				LastCheckedMs: time.Now().UnixMilli(),
-			})
+			h.recordNodeFailure(nodeID, err.Error(), time.Now().UnixMilli())
 			return totalUpserted, err
 		}
 
@@ -1455,10 +1512,11 @@ func (h *Hub) SyncNode(ctx context.Context, nodeID string) (int, error) {
 	}
 
 	h.setNodeState(nodeID, NodeRuntimeState{
-		Online:        true,
-		Syncing:       false,
-		LastError:     "",
-		LastCheckedMs: nowMs,
+		Online:              true,
+		Syncing:             false,
+		LastError:           "",
+		LastCheckedMs:       nowMs,
+		ConsecutiveFailures: 0,
 	})
 	return totalUpserted, nil
 }
@@ -1470,28 +1528,297 @@ func (h *Hub) setNodeState(nodeID string, state NodeRuntimeState) {
 	h.notify()
 }
 
+func (h *Hub) recordNodeFailure(nodeID, errMsg string, nowMs int64) {
+	h.mu.Lock()
+	prev := h.nodeStates[nodeID]
+	h.nodeStates[nodeID] = NodeRuntimeState{
+		Online:              false,
+		Syncing:             false,
+		LastError:           errMsg,
+		LastCheckedMs:       nowMs,
+		ConsecutiveFailures: prev.ConsecutiveFailures + 1,
+	}
+	h.mu.Unlock()
+	h.notify()
+}
+
+func countEnabledPaired(nodes []config.PairedNode) int {
+	n := 0
+	for _, node := range nodes {
+		if node.Enabled {
+			n++
+		}
+	}
+	return n
+}
+
+func (h *Hub) startFileWatcher() {
+	h.mu.Lock()
+	if h.fileWatcher != nil {
+		h.mu.Unlock()
+		return
+	}
+	fw := adapters.NewFileWatcher(1500*time.Millisecond, func(dirty []string) {
+		h.syncDirtyPaths(dirty)
+	})
+	h.fileWatcher = fw
+	h.mu.Unlock()
+	_ = fw.Start(h.scanner.WatchedRoots())
+}
+
+func (h *Hub) syncDirtyPaths(dirty []string) {
+	if len(dirty) == 0 {
+		return
+	}
+	h.scanMu.Lock()
+	defer h.scanMu.Unlock()
+
+	h.mu.Lock()
+	started := h.started
+	if !started {
+		h.mu.Unlock()
+		return
+	}
+	h.scanning = true
+	h.mu.Unlock()
+	h.notify()
+
+	var lastErr error
+	defer func() {
+		h.mu.Lock()
+		h.scanning = false
+		h.lastLocalScanAt = time.Now()
+		if lastErr != nil {
+			h.lastScanErr = lastErr.Error()
+		} else {
+			h.lastScanErr = ""
+		}
+		h.mu.Unlock()
+		h.notify()
+	}()
+
+	id := h.Identity()
+	if _, err := h.runIncrementalScanLocked(context.Background(), &id, dirty, false); err != nil {
+		lastErr = err
+	}
+}
+
+func (h *Hub) cancelStartupSilentSync(markManual bool) {
+	h.mu.Lock()
+	if markManual {
+		h.manualSyncRan = true
+	}
+	cancel := h.startupSyncCancel
+	h.startupSyncCancel = nil
+	h.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (h *Hub) scheduleStartupSilentSync() {
+	h.mu.Lock()
+	if h.manualSyncRan {
+		h.mu.Unlock()
+		return
+	}
+	if h.startupSyncCancel != nil {
+		h.startupSyncCancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	h.startupSyncCancel = cancel
+	delay := startupSilentSyncDelay
+	offlineSkip := startupOfflineSkipWindow
+	h.mu.Unlock()
+
+	go func() {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+
+		h.mu.Lock()
+		if !h.started || h.manualSyncRan {
+			h.startupSyncCancel = nil
+			h.mu.Unlock()
+			return
+		}
+		cfg := *h.cfg
+		cfg.PairedNodes = append([]config.PairedNode{}, h.cfg.PairedNodes...)
+		states := make(map[string]NodeRuntimeState, len(h.nodeStates))
+		for k, v := range h.nodeStates {
+			states[k] = v
+		}
+		h.mu.Unlock()
+
+		if !cfg.IsMaster() || cfg.SyncMode != config.SyncIncrementalMirror {
+			h.mu.Lock()
+			h.startupSyncCancel = nil
+			h.mu.Unlock()
+			return
+		}
+
+		now := time.Now()
+		var targets []config.PairedNode
+		for _, n := range cfg.PairedNodes {
+			if !n.Enabled {
+				continue
+			}
+			st := states[n.NodeID]
+			if st.LastCheckedMs > 0 && !st.Online && now.Sub(time.UnixMilli(st.LastCheckedMs)) < offlineSkip {
+				// Skip nodes confirmed offline within the last 10s.
+				continue
+			}
+			targets = append(targets, n)
+		}
+
+		if len(targets) > 0 {
+			var wg sync.WaitGroup
+			for _, n := range targets {
+				node := n
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					_, _ = h.SyncNode(ctx, node.NodeID)
+				}()
+			}
+			wg.Wait()
+		}
+
+		h.mu.Lock()
+		h.startupSyncCancel = nil
+		h.mu.Unlock()
+	}()
+}
+
+// SetUIVisible toggles visibility-driven 60s health polling.
+// When visible and configured as master/multi_master with enabled paired nodes,
+// runs a 60s ticker respecting backoff and staleness; when hidden, stops the ticker.
+func (h *Hub) SetUIVisible(visible bool) {
+	cfg := h.Config()
+	h.mu.Lock()
+	h.uiVisible = visible
+	h.mu.Unlock()
+	shouldPoll := visible && cfg.IsMaster() && countEnabledPaired(cfg.PairedNodes) > 0
+	h.updateHealthTickerLocked(shouldPoll)
+}
+
+func (h *Hub) updateHealthTickerLocked(enable bool) {
+	h.mu.Lock()
+	oldCancel := h.healthPollCancel
+	h.healthPollCancel = nil
+	if !enable {
+		h.mu.Unlock()
+		if oldCancel != nil {
+			oldCancel()
+		}
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	h.healthPollCancel = cancel
+	interval := healthPollInterval
+	h.mu.Unlock()
+
+	if oldCancel != nil {
+		oldCancel()
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				h.CheckNodesHealthIfStale(ctx, interval, false)
+			}
+		}
+	}()
+}
+
+// CheckNodesHealthIfStale probes enabled paired peers with:
+//   - single-flight coalescing across concurrent callers
+//   - per-probe 3s timeout (healthCheckTimeout)
+//   - minAge staleness skip per node
+//   - 5-min backoff after 3 consecutive failures unless forceBypassBackoff is true
+func (h *Hub) CheckNodesHealthIfStale(ctx context.Context, minAge time.Duration, forceBypassBackoff bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	h.healthMu.Lock()
+	if h.healthInFlight {
+		waitCh := h.healthWaitCh
+		h.healthMu.Unlock()
+		if waitCh != nil {
+			select {
+			case <-waitCh:
+			case <-ctx.Done():
+			}
+		}
+		return
+	}
+	h.healthInFlight = true
+	doneCh := make(chan struct{})
+	h.healthWaitCh = doneCh
+	h.healthMu.Unlock()
+
+	defer func() {
+		h.healthMu.Lock()
+		h.healthInFlight = false
+		h.healthWaitCh = nil
+		close(doneCh)
+		h.healthMu.Unlock()
+	}()
+
+	h.probeNodesHealth(ctx, false, minAge, forceBypassBackoff)
+}
+
 // CheckNodesHealth probes /v1/health on all enabled paired peers concurrently and
 // refreshes their advertised role_mode and relay_enabled flags.
 func (h *Hub) CheckNodesHealth(ctx context.Context, quickBudget bool) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	h.probeNodesHealth(ctx, quickBudget, 0, true)
+}
+
+func (h *Hub) probeNodesHealth(ctx context.Context, quickBudget bool, minAge time.Duration, forceBypassBackoff bool) {
 	cfg := h.Config()
+	now := time.Now()
+	h.mu.RLock()
+	states := make(map[string]NodeRuntimeState, len(h.nodeStates))
+	for k, v := range h.nodeStates {
+		states[k] = v
+	}
+	h.mu.RUnlock()
+
 	var nodes []config.PairedNode
 	for _, n := range cfg.PairedNodes {
-		if n.Enabled {
-			nodes = append(nodes, n)
+		if !n.Enabled {
+			continue
 		}
+		st := states[n.NodeID]
+		if st.LastCheckedMs > 0 {
+			age := now.Sub(time.UnixMilli(st.LastCheckedMs))
+			if minAge > 0 && age < minAge {
+				continue
+			}
+			if !forceBypassBackoff && st.ConsecutiveFailures >= healthBackoffThreshold && age < healthBackoffDuration {
+				continue
+			}
+		}
+		nodes = append(nodes, n)
 	}
 	if len(nodes) == 0 {
 		return
 	}
 
-	runCtx := ctx
-	var cancel context.CancelFunc
-	if quickBudget {
-		runCtx, cancel = context.WithTimeout(ctx, quickFlushBudget)
-		defer cancel()
+	probeTimeout := healthCheckTimeout
+	if quickBudget && quickFlushBudget < probeTimeout {
+		probeTimeout = quickFlushBudget
 	}
 
 	var wg sync.WaitGroup
@@ -1500,15 +1827,12 @@ func (h *Hub) CheckNodesHealth(ctx context.Context, quickBudget bool) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			health, err := h.client.CheckHealth(runCtx, n.HostPort)
+			probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+			defer cancel()
+			health, err := h.client.CheckHealth(probeCtx, n.HostPort)
 			nowMs := time.Now().UnixMilli()
 			if err != nil {
-				h.setNodeState(n.NodeID, NodeRuntimeState{
-					Online:        false,
-					Syncing:       false,
-					LastError:     err.Error(),
-					LastCheckedMs: nowMs,
-				})
+				h.recordNodeFailure(n.NodeID, err.Error(), nowMs)
 				return
 			}
 			// Update peer role/relay metadata if it changed.
@@ -1553,10 +1877,11 @@ func (h *Hub) CheckNodesHealth(ctx context.Context, quickBudget bool) {
 			}
 
 			h.setNodeState(n.NodeID, NodeRuntimeState{
-				Online:        true,
-				Syncing:       false,
-				LastError:     "",
-				LastCheckedMs: nowMs,
+				Online:              true,
+				Syncing:             false,
+				LastError:           "",
+				LastCheckedMs:       nowMs,
+				ConsecutiveFailures: 0,
 			})
 		}()
 	}
@@ -1587,12 +1912,7 @@ func (h *Hub) LiveRemoteSearch(ctx context.Context, nodes []config.PairedNode, q
 			resp, err := h.client.SearchRemote(runCtx, n.HostPort, query, tools, days, limit)
 			nowMs := time.Now().UnixMilli()
 			if err != nil {
-				h.setNodeState(n.NodeID, NodeRuntimeState{
-					Online:        false,
-					Syncing:       false,
-					LastError:     err.Error(),
-					LastCheckedMs: nowMs,
-				})
+				h.recordNodeFailure(n.NodeID, err.Error(), nowMs)
 				return
 			}
 			h.setNodeState(n.NodeID, NodeRuntimeState{
@@ -2365,7 +2685,18 @@ type hubSessionProvider struct {
 func (p *hubSessionProvider) ensureFreshLocal() {
 	p.hub.mu.RLock()
 	last := p.hub.lastLocalScanAt
+	fw := p.hub.fileWatcher
+	initDone := p.hub.hasInitialScan
+	lastRec := p.hub.lastFullReconcileAt
 	p.hub.mu.RUnlock()
+	if fw != nil && fw.IsActive() && initDone && time.Since(lastRec) < fullReconcileInterval {
+		dirty := fw.DrainDirtyPaths()
+		if len(dirty) == 0 {
+			return
+		}
+		p.hub.syncDirtyPaths(dirty)
+		return
+	}
 	if time.Since(last) >= workerScanMinGap {
 		_, _ = p.hub.SyncLocal(context.Background(), false)
 	}

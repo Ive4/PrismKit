@@ -69,12 +69,15 @@ const (
 	dropdownHandoffTurns
 	dropdownLandingTab
 	dropdownRunnerPreset
+	dropdownWeeklyWeekday
+	dropdownWikiSkillPick
 )
 
 type uiWidgets struct {
 	page           navPage
 	activeSettings settingsSection
 	activeDropdown dropdownKind
+	pendingDevHealth bool
 	onInvalidate   func()
 	landingApplied bool
 
@@ -147,6 +150,9 @@ func newUIWidgets(onInvalidate func()) *uiWidgets {
 func (u *uiWidgets) setPage(p navPage) {
 	u.dismissStatusPopover()
 	u.closeDropdown()
+	if p == pageDevices && u.page != pageDevices {
+		u.pendingDevHealth = true
+	}
 	u.page = p
 }
 
@@ -624,8 +630,11 @@ func (u *uiWidgets) layoutSidebar(gtx layout.Context, th *material.Theme, p Pale
 	hasLint := (errs + warns) > 0
 	offlineNodes := 0
 	for _, n := range pairedNodes {
-		if n.Enabled && !nodeStates[n.NodeID].Online {
-			offlineNodes++
+		if n.Enabled {
+			st := nodeStates[n.NodeID]
+			if st.LastCheckedMs > 0 && !st.Online {
+				offlineNodes++
+			}
 		}
 	}
 	dotCol, haloCol, level := sidebarStatusLevel(p, cfg, hubSnap, pairedNodes, nodeStates)
@@ -735,16 +744,16 @@ func (u *uiWidgets) layoutSidebar(gtx layout.Context, th *material.Theme, p Pale
 			return layout.Inset{Left: unit.Dp(14), Right: unit.Dp(14), Top: topPad, Bottom: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return drawBrandBadge(gtx, p, 30)
+						return drawBrandBadge(gtx, p, 32)
 					}),
 					layout.Rigid(layout.Spacer{Width: 10}.Layout),
 					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return drawSingleLineLabel(gtx, th, "AI 中枢", 13.5, font.SemiBold, p.TextPrimary)
+								return drawSingleLineLabel(gtx, th, "AI 记忆", 13.5, font.SemiBold, p.TextPrimary)
 							}),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return drawSingleLineLabel(gtx, th, "会话 · 记忆 · 设备", 10.8, font.Normal, p.TextTertiary)
+								return drawSingleLineLabel(gtx, th, "会话 · 知识 · 设备", 10.8, font.Normal, p.TextTertiary)
 							}),
 						)
 					}),
@@ -844,8 +853,11 @@ func sidebarStatusLevel(p Palette, cfg config.NodeConfig, snap hub.StatusSnapsho
 			return p.TextTertiary, p.FillSecondary, "stopped"
 		}
 		for _, n := range paired {
-			if n.Enabled && !states[n.NodeID].Online {
-				return p.StatusCheckText, p.StatusCheckFill, "partial"
+			if n.Enabled {
+				st := states[n.NodeID]
+				if st.LastCheckedMs > 0 && !st.Online {
+					return p.StatusCheckText, p.StatusCheckFill, "partial"
+				}
 			}
 		}
 		return p.StatusSafeText, p.StatusSafeFill, "ok"
@@ -864,12 +876,16 @@ func (u *uiWidgets) layoutStatusPopover(gtx layout.Context, th *material.Theme, 
 	states := app.NodeStates()
 	dotCol, haloCol, level := sidebarStatusLevel(p, cfg, snap, paired, states)
 	online := 0
+	offline := 0
 	total := 0
 	for _, n := range paired {
 		if n.Enabled {
 			total++
-			if states[n.NodeID].Online {
+			st := states[n.NodeID]
+			if st.Online {
 				online++
+			} else if st.LastCheckedMs > 0 {
+				offline++
 			}
 		}
 	}
@@ -877,7 +893,7 @@ func (u *uiWidgets) layoutStatusPopover(gtx layout.Context, th *material.Theme, 
 	if cfg.IsMaster() && level == "stopped" {
 		title = "检索网关未开启"
 	} else if cfg.IsMaster() && level == "partial" {
-		title = fmt.Sprintf("%d 台设备离线", total-online)
+		title = fmt.Sprintf("%d 台设备离线", offline)
 	} else if !cfg.IsMaster() {
 		title = condStr(snap.WorkerRunning, "工作节点运行中", "工作节点未启动")
 	}
@@ -1124,8 +1140,8 @@ func (u *uiWidgets) layoutDropdownOverlay(gtx layout.Context, th *material.Theme
 		}
 
 	case dropdownDistillRunner, dropdownRunnerPreset:
-		vals := []string{config.MemoryRunnerClaude, config.MemoryRunnerCodex, config.MemoryRunnerGemini, config.MemoryRunnerCustom}
-		items = []string{"Claude Code", "Codex", "Gemini CLI", "自定义命令"}
+		vals := []string{config.MemoryRunnerClaude, config.MemoryRunnerCodex, config.MemoryRunnerAGY, config.MemoryRunnerCustom}
+		items = []string{"Claude Code", "Codex", "Antigravity (agy)", "自定义命令"}
 		selectedIdx = 0
 		for i, v := range vals {
 			if strings.EqualFold(cfg.Memory.AgentRunnerPreset, v) {
@@ -1228,6 +1244,37 @@ func (u *uiWidgets) layoutDropdownOverlay(gtx layout.Context, th *material.Theme
 				v := vals[idx]
 				_ = app.UpdateConfig(func(c *config.NodeConfig) { c.Memory.DefaultLandingTab = v })
 				app.ShowToast("已设置打开时显示：" + items[idx])
+			}
+		}
+
+	case dropdownWeeklyWeekday:
+		items = []string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}
+		selectedIdx = cfg.Memory.WeeklyDistillWeekday
+		if selectedIdx < 0 || selectedIdx > 6 {
+			selectedIdx = 0
+		}
+		onSelect = func(idx int) {
+			if idx >= 0 && idx <= 6 {
+				_ = app.UpdateConfig(func(c *config.NodeConfig) { c.Memory.WeeklyDistillWeekday = idx })
+				app.ShowToast("已设置每周升维日：" + items[idx])
+			}
+		}
+
+	case dropdownWikiSkillPick:
+		names := wikiSkillNames(snap)
+		items = names
+		selectedIdx = -1
+		for i, n := range names {
+			if strings.EqualFold(cfg.Memory.WikiSkillName, n) {
+				selectedIdx = i
+				break
+			}
+		}
+		onSelect = func(idx int) {
+			if idx >= 0 && idx < len(names) {
+				chosen := names[idx]
+				_ = app.UpdateConfig(func(c *config.NodeConfig) { c.Memory.WikiSkillName = chosen })
+				app.ShowToast("已选择 Wiki Skill：" + chosen)
 			}
 		}
 	default:

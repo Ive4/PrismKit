@@ -9,6 +9,35 @@ struct AISessionScanCursor: Equatable, Sendable {
     var sizeBytes: Int64
     var lastOffset: Int64
     var updatedAtMs: Int64
+    var walMtimeMs: Int64 = 0
+    var walSizeBytes: Int64 = 0
+    var fileInode: UInt64 = 0
+}
+
+struct AISessionDedupCandidate: Equatable, Sendable {
+    var globalID: String
+    var rawSessionID: String
+    var nodeID: String
+    var tool: String
+    var viaOrchestrator: String?
+    var projectPath: String
+    var startedAtMs: Int64
+    var updatedAtMs: Int64
+    var turnCount: Int
+    var firstUserText: String
+}
+
+struct AISessionTailAppend: Equatable, Sendable {
+    var globalID: String
+    var newTurns: [CanonicalTurn]
+    var updatedAtMs: Int64
+    var turnCount: Int
+    var models: [String]
+    var touchedFiles: [String]
+    var title: String
+    var gitBranch: String
+    var projectPath: String
+    var projectName: String
 }
 
 struct AISessionQueryFilter: Sendable {
@@ -124,7 +153,10 @@ final class AISessionStore: @unchecked Sendable {
             mtime_ms INTEGER NOT NULL,
             size_bytes INTEGER NOT NULL,
             last_offset INTEGER NOT NULL,
-            updated_at_ms INTEGER NOT NULL
+            updated_at_ms INTEGER NOT NULL,
+            wal_mtime_ms INTEGER NOT NULL DEFAULT 0,
+            wal_size_bytes INTEGER NOT NULL DEFAULT 0,
+            file_inode INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS node_cursors (
@@ -140,6 +172,24 @@ final class AISessionStore: @unchecked Sendable {
         );
         """
         try exec(sql)
+        try migrateScanCursorsSchema()
+    }
+
+    private func migrateScanCursorsSchema() throws {
+        var existingColumns = Set<String>()
+        try withStatement("PRAGMA table_info(scan_cursors);") { stmt in
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                existingColumns.insert(colString(stmt, 1).lowercased())
+            }
+        }
+        let additions: [(name: String, ddl: String)] = [
+            ("wal_mtime_ms", "ALTER TABLE scan_cursors ADD COLUMN wal_mtime_ms INTEGER NOT NULL DEFAULT 0;"),
+            ("wal_size_bytes", "ALTER TABLE scan_cursors ADD COLUMN wal_size_bytes INTEGER NOT NULL DEFAULT 0;"),
+            ("file_inode", "ALTER TABLE scan_cursors ADD COLUMN file_inode INTEGER NOT NULL DEFAULT 0;"),
+        ]
+        for add in additions where !existingColumns.contains(add.name) {
+            try exec(add.ddl)
+        }
     }
 
     // MARK: - Metadata & Reconciliation
@@ -402,10 +452,245 @@ final class AISessionStore: @unchecked Sendable {
         }
     }
 
+    func dedupCandidates(nodeID: String) -> [AISessionDedupCandidate] {
+        queue.sync {
+            var items: [AISessionDedupCandidate] = []
+            try? withStatement("""
+            SELECT s.global_id, s.raw_session_id, s.node_id, s.tool, s.via_orchestrator,
+                   s.project_path, s.started_at_ms, s.updated_at_ms, s.turn_count,
+                   COALESCE((
+                       SELECT t.user_text FROM session_turns t
+                       WHERE t.global_id = s.global_id AND TRIM(t.user_text) != ''
+                       ORDER BY t.turn_index ASC LIMIT 1
+                   ), '')
+            FROM sessions s
+            WHERE s.node_id = ?
+            ORDER BY s.updated_at_ms DESC, s.global_id ASC;
+            """) { stmt in
+                bindText(stmt, 1, nodeID)
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    items.append(AISessionDedupCandidate(
+                        globalID: colString(stmt, 0),
+                        rawSessionID: colString(stmt, 1),
+                        nodeID: colString(stmt, 2),
+                        tool: colString(stmt, 3),
+                        viaOrchestrator: colOptionalString(stmt, 4),
+                        projectPath: colString(stmt, 5),
+                        startedAtMs: sqlite3_column_int64(stmt, 6),
+                        updatedAtMs: sqlite3_column_int64(stmt, 7),
+                        turnCount: Int(sqlite3_column_int64(stmt, 8)),
+                        firstUserText: colString(stmt, 9)
+                    ))
+                }
+            }
+            return items
+        }
+    }
+
+    func updateViaOrchestrator(globalID: String, viaOrchestrator: String) throws {
+        guard !globalID.isEmpty else { return }
+        let normalized = viaOrchestrator.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        try queue.sync {
+            try exec("BEGIN IMMEDIATE TRANSACTION;")
+            do {
+                try withStatement("UPDATE sessions SET via_orchestrator = ? WHERE global_id = ?;") { stmt in
+                    bindText(stmt, 1, normalized)
+                    bindText(stmt, 2, globalID)
+                    try stepDone(stmt)
+                }
+                if sqlite3_changes(db) > 0, let row = fetchSessionRowLocked(globalID: globalID) {
+                    var existingContent: String?
+                    try? withStatement("SELECT content FROM sessions_fts WHERE global_id = ? LIMIT 1;") { stmt in
+                        bindText(stmt, 1, globalID)
+                        if sqlite3_step(stmt) == SQLITE_ROW {
+                            existingContent = colString(stmt, 0)
+                        }
+                    }
+                    let extraToken = Self.tokenizeForFTS(normalized)
+                    if let existingContent, !extraToken.isEmpty {
+                        try withStatement("DELETE FROM sessions_fts WHERE global_id = ?;") { stmt in
+                            bindText(stmt, 1, globalID)
+                            try stepDone(stmt)
+                        }
+                        let updatedContent = existingContent.isEmpty ? extraToken : existingContent + " " + extraToken
+                        try withStatement("INSERT INTO sessions_fts (global_id, title, project_name, content) VALUES (?, ?, ?, ?);") { stmt in
+                            bindText(stmt, 1, globalID)
+                            bindText(stmt, 2, Self.tokenizeForFTS(row.title))
+                            bindText(stmt, 3, Self.tokenizeForFTS(row.projectName))
+                            bindText(stmt, 4, updatedContent)
+                            try stepDone(stmt)
+                        }
+                    }
+                }
+                try exec("COMMIT;")
+            } catch {
+                try? exec("ROLLBACK;")
+                throw error
+            }
+        }
+    }
+
+    func sessionSummaryForTailAppend(globalID: String) -> CanonicalSession? {
+        queue.sync {
+            guard var session = fetchSessionRowLocked(globalID: globalID) else { return nil }
+            var maxTurnIndex = 0
+            try? withStatement("SELECT COALESCE(MAX(turn_index), 0) FROM session_turns WHERE global_id = ?;") { stmt in
+                bindText(stmt, 1, globalID)
+                if sqlite3_step(stmt) == SQLITE_ROW {
+                    maxTurnIndex = Int(sqlite3_column_int64(stmt, 0))
+                }
+            }
+            session.turnCount = max(session.turnCount, maxTurnIndex)
+            session.turns = []
+            return session
+        }
+    }
+
+    func sessionWatermarks(nodeID: String, tool: String) -> [String: Int64] {
+        queue.sync {
+            var map: [String: Int64] = [:]
+            try? withStatement("SELECT global_id, updated_at_ms FROM sessions WHERE node_id = ? AND tool = ?;") { stmt in
+                bindText(stmt, 1, nodeID)
+                bindText(stmt, 2, tool.lowercased())
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    map[colString(stmt, 0)] = sqlite3_column_int64(stmt, 1)
+                }
+            }
+            return map
+        }
+    }
+
+    func applyTailAppends(_ appends: [AISessionTailAppend]) throws {
+        guard !appends.isEmpty else { return }
+        try queue.sync {
+            let encoder = JSONEncoder()
+            try exec("BEGIN IMMEDIATE TRANSACTION;")
+            do {
+                for append in appends {
+                    guard let existing = fetchSessionRowLocked(globalID: append.globalID) else { continue }
+                    var maxTurnIndex = existing.turnCount
+                    try? withStatement("SELECT COALESCE(MAX(turn_index), 0) FROM session_turns WHERE global_id = ?;") { stmt in
+                        bindText(stmt, 1, append.globalID)
+                        if sqlite3_step(stmt) == SQLITE_ROW {
+                            maxTurnIndex = max(maxTurnIndex, Int(sqlite3_column_int64(stmt, 0)))
+                        }
+                    }
+
+                    for turn in append.newTurns {
+                        let summaryJSON = String(data: (try? encoder.encode(turn.toolSummary)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
+                        try withStatement("""
+                        INSERT OR REPLACE INTO session_turns (
+                            global_id, turn_index, timestamp_ms, user_text, assistant_text, tool_summary_json
+                        ) VALUES (?, ?, ?, ?, ?, ?);
+                        """) { stmt in
+                            bindText(stmt, 1, append.globalID)
+                            sqlite3_bind_int64(stmt, 2, Int64(turn.turnIndex))
+                            sqlite3_bind_int64(stmt, 3, turn.timestampMs)
+                            bindText(stmt, 4, turn.userText)
+                            bindText(stmt, 5, turn.assistantText)
+                            bindText(stmt, 6, summaryJSON)
+                            try stepDone(stmt)
+                        }
+                        if turn.turnIndex > maxTurnIndex { maxTurnIndex = turn.turnIndex }
+                    }
+
+                    let mergedModels = Array(Set(existing.models).union(append.models)).sorted()
+                    let existingFilesSet = Set(existing.touchedFiles)
+                    let newFiles = append.touchedFiles.filter { !existingFilesSet.contains($0) }
+                    let mergedFiles = Array(existingFilesSet.union(append.touchedFiles)).sorted()
+                    let mergedTitle = append.title.isEmpty ? existing.title : append.title
+                    let mergedBranch = existing.gitBranch.isEmpty ? append.gitBranch : existing.gitBranch
+                    let mergedProjectPath = existing.projectPath.isEmpty ? append.projectPath : existing.projectPath
+                    let mergedProjectName = !existing.projectName.isEmpty
+                        ? existing.projectName
+                        : (!append.projectName.isEmpty ? append.projectName : CanonicalSession.inferProjectName(from: mergedProjectPath))
+                    let mergedUpdatedAt = max(existing.updatedAtMs, append.updatedAtMs)
+                    let mergedTurnCount = max(maxTurnIndex, max(existing.turnCount, append.turnCount))
+
+                    let modelsJSON = String(data: (try? encoder.encode(mergedModels)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
+                    let filesJSON = String(data: (try? encoder.encode(mergedFiles)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
+
+                    try withStatement("""
+                    UPDATE sessions SET
+                        project_path = ?,
+                        project_name = ?,
+                        git_branch = ?,
+                        title = ?,
+                        models_json = ?,
+                        touched_files_json = ?,
+                        updated_at_ms = ?,
+                        turn_count = ?
+                    WHERE global_id = ?;
+                    """) { stmt in
+                        bindText(stmt, 1, mergedProjectPath)
+                        bindText(stmt, 2, mergedProjectName)
+                        bindText(stmt, 3, mergedBranch)
+                        bindText(stmt, 4, mergedTitle)
+                        bindText(stmt, 5, modelsJSON)
+                        bindText(stmt, 6, filesJSON)
+                        sqlite3_bind_int64(stmt, 7, mergedUpdatedAt)
+                        sqlite3_bind_int64(stmt, 8, Int64(mergedTurnCount))
+                        bindText(stmt, 9, append.globalID)
+                        try stepDone(stmt)
+                    }
+
+                    var existingFTSContent: String?
+                    try? withStatement("SELECT content FROM sessions_fts WHERE global_id = ? LIMIT 1;") { stmt in
+                        bindText(stmt, 1, append.globalID)
+                        if sqlite3_step(stmt) == SQLITE_ROW {
+                            existingFTSContent = colString(stmt, 0)
+                        }
+                    }
+
+                    let finalFTSContent: String
+                    if let existingFTSContent {
+                        let newTurnsRaw = append.newTurns.map { turn in
+                            [turn.userText, turn.assistantText, turn.toolSummary.joined(separator: " ")]
+                                .filter { !$0.isEmpty }
+                                .joined(separator: "\n")
+                        }.joined(separator: "\n")
+                        let extraRaw = [newTurnsRaw, newFiles.joined(separator: " ")]
+                            .filter { !$0.isEmpty }
+                            .joined(separator: "\n")
+                        let extraTokens = Self.tokenizeForFTS(extraRaw)
+                        finalFTSContent = extraTokens.isEmpty ? existingFTSContent : (existingFTSContent.isEmpty ? extraTokens : existingFTSContent + " " + extraTokens)
+                    } else {
+                        let allTurns = fetchTurnsLocked(globalID: append.globalID)
+                        let rawContent = allTurns.map { turn in
+                            [turn.userText, turn.assistantText, turn.toolSummary.joined(separator: " ")]
+                                .filter { !$0.isEmpty }
+                                .joined(separator: "\n")
+                        }.joined(separator: "\n")
+                        let fullContent = [rawContent, mergedFiles.joined(separator: " "), mergedProjectPath, existing.tool, existing.viaOrchestrator ?? ""]
+                            .filter { !$0.isEmpty }
+                            .joined(separator: "\n")
+                        finalFTSContent = Self.tokenizeForFTS(fullContent)
+                    }
+
+                    try withStatement("DELETE FROM sessions_fts WHERE global_id = ?;") { stmt in
+                        bindText(stmt, 1, append.globalID)
+                        try stepDone(stmt)
+                    }
+                    try withStatement("INSERT INTO sessions_fts (global_id, title, project_name, content) VALUES (?, ?, ?, ?);") { stmt in
+                        bindText(stmt, 1, append.globalID)
+                        bindText(stmt, 2, Self.tokenizeForFTS(mergedTitle))
+                        bindText(stmt, 3, Self.tokenizeForFTS(mergedProjectName))
+                        bindText(stmt, 4, finalFTSContent)
+                        try stepDone(stmt)
+                    }
+                }
+                try exec("COMMIT;")
+            } catch {
+                try? exec("ROLLBACK;")
+                throw error
+            }
+        }
+    }
+
     func getScanCursor(for path: String) -> AISessionScanCursor? {
         queue.sync {
             var result: AISessionScanCursor?
-            try? withStatement("SELECT path, mtime_ms, size_bytes, last_offset, updated_at_ms FROM scan_cursors WHERE path = ?;") { stmt in
+            try? withStatement("SELECT path, mtime_ms, size_bytes, last_offset, updated_at_ms, wal_mtime_ms, wal_size_bytes, file_inode FROM scan_cursors WHERE path = ?;") { stmt in
                 bindText(stmt, 1, path)
                 if sqlite3_step(stmt) == SQLITE_ROW {
                     result = AISessionScanCursor(
@@ -413,7 +698,10 @@ final class AISessionStore: @unchecked Sendable {
                         mtimeMs: sqlite3_column_int64(stmt, 1),
                         sizeBytes: sqlite3_column_int64(stmt, 2),
                         lastOffset: sqlite3_column_int64(stmt, 3),
-                        updatedAtMs: sqlite3_column_int64(stmt, 4)
+                        updatedAtMs: sqlite3_column_int64(stmt, 4),
+                        walMtimeMs: sqlite3_column_int64(stmt, 5),
+                        walSizeBytes: sqlite3_column_int64(stmt, 6),
+                        fileInode: UInt64(bitPattern: sqlite3_column_int64(stmt, 7))
                     )
                 }
             }
@@ -424,14 +712,17 @@ final class AISessionStore: @unchecked Sendable {
     func allScanCursors() -> [String: AISessionScanCursor] {
         queue.sync {
             var result: [String: AISessionScanCursor] = [:]
-            try? withStatement("SELECT path, mtime_ms, size_bytes, last_offset, updated_at_ms FROM scan_cursors;") { stmt in
+            try? withStatement("SELECT path, mtime_ms, size_bytes, last_offset, updated_at_ms, wal_mtime_ms, wal_size_bytes, file_inode FROM scan_cursors;") { stmt in
                 while sqlite3_step(stmt) == SQLITE_ROW {
                     let cursor = AISessionScanCursor(
                         path: colString(stmt, 0),
                         mtimeMs: sqlite3_column_int64(stmt, 1),
                         sizeBytes: sqlite3_column_int64(stmt, 2),
                         lastOffset: sqlite3_column_int64(stmt, 3),
-                        updatedAtMs: sqlite3_column_int64(stmt, 4)
+                        updatedAtMs: sqlite3_column_int64(stmt, 4),
+                        walMtimeMs: sqlite3_column_int64(stmt, 5),
+                        walSizeBytes: sqlite3_column_int64(stmt, 6),
+                        fileInode: UInt64(bitPattern: sqlite3_column_int64(stmt, 7))
                     )
                     result[cursor.path] = cursor
                 }
@@ -446,19 +737,25 @@ final class AISessionStore: @unchecked Sendable {
             try? exec("BEGIN IMMEDIATE TRANSACTION;")
             for cursor in cursors {
                 try? withStatement("""
-                INSERT INTO scan_cursors (path, mtime_ms, size_bytes, last_offset, updated_at_ms)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO scan_cursors (path, mtime_ms, size_bytes, last_offset, updated_at_ms, wal_mtime_ms, wal_size_bytes, file_inode)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(path) DO UPDATE SET
                     mtime_ms = excluded.mtime_ms,
                     size_bytes = excluded.size_bytes,
                     last_offset = excluded.last_offset,
-                    updated_at_ms = excluded.updated_at_ms;
+                    updated_at_ms = excluded.updated_at_ms,
+                    wal_mtime_ms = excluded.wal_mtime_ms,
+                    wal_size_bytes = excluded.wal_size_bytes,
+                    file_inode = excluded.file_inode;
                 """) { stmt in
                     bindText(stmt, 1, cursor.path)
                     sqlite3_bind_int64(stmt, 2, cursor.mtimeMs)
                     sqlite3_bind_int64(stmt, 3, cursor.sizeBytes)
                     sqlite3_bind_int64(stmt, 4, cursor.lastOffset)
                     sqlite3_bind_int64(stmt, 5, cursor.updatedAtMs)
+                    sqlite3_bind_int64(stmt, 6, cursor.walMtimeMs)
+                    sqlite3_bind_int64(stmt, 7, cursor.walSizeBytes)
+                    sqlite3_bind_int64(stmt, 8, Int64(bitPattern: cursor.fileInode))
                     try stepDone(stmt)
                 }
             }
@@ -637,6 +934,139 @@ final class AISessionStore: @unchecked Sendable {
             let nextCursor = hydrated.last?.updatedAtMs ?? sinceCursorMs
             return (hydrated, nextCursor, hasMore)
         }
+    }
+
+    func calendarEntries(fromMs: Int64, toMs: Int64) -> [AISessionCalendarEntry] {
+        guard toMs > fromMs else { return [] }
+        return queue.sync {
+            let sql = """
+            SELECT s.global_id, s.node_id, s.node_name, s.tool, s.project_name, s.title,
+                   s.started_at_ms, s.updated_at_ms, s.turn_count,
+                   (SELECT COUNT(*) FROM session_turns t WHERE t.global_id = s.global_id) AS turn_rows,
+                   (SELECT COALESCE(SUM(LENGTH(t.user_text) + LENGTH(t.assistant_text)), 0) FROM session_turns t WHERE t.global_id = s.global_id) AS total_chars
+            FROM sessions s
+            WHERE s.updated_at_ms >= ? AND s.updated_at_ms < ?
+            ORDER BY s.updated_at_ms ASC, s.global_id ASC;
+            """
+            var entries: [AISessionCalendarEntry] = []
+            try? withStatement(sql) { stmt in
+                sqlite3_bind_int64(stmt, 1, fromMs)
+                sqlite3_bind_int64(stmt, 2, toMs)
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    entries.append(decodeCalendarEntryRow(stmt))
+                }
+            }
+            return entries
+        }
+    }
+
+    func allCalendarEntries(upToMs: Int64 = Int64.max) -> [AISessionCalendarEntry] {
+        return queue.sync {
+            let sql = """
+            SELECT s.global_id, s.node_id, s.node_name, s.tool, s.project_name, s.title,
+                   s.started_at_ms, s.updated_at_ms, s.turn_count,
+                   (SELECT COUNT(*) FROM session_turns t WHERE t.global_id = s.global_id) AS turn_rows,
+                   (SELECT COALESCE(SUM(LENGTH(t.user_text) + LENGTH(t.assistant_text)), 0) FROM session_turns t WHERE t.global_id = s.global_id) AS total_chars
+            FROM sessions s
+            WHERE s.updated_at_ms >= 0 AND s.updated_at_ms <= ?
+            ORDER BY s.updated_at_ms ASC, s.global_id ASC;
+            """
+            var entries: [AISessionCalendarEntry] = []
+            try? withStatement(sql) { stmt in
+                sqlite3_bind_int64(stmt, 1, upToMs)
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    entries.append(decodeCalendarEntryRow(stmt))
+                }
+            }
+            return entries
+        }
+    }
+
+    func sessions(inRange startMs: Int64, endMs: Int64, limit: Int = 200, includeTurns: Bool = true) -> [CanonicalSession] {
+        guard endMs > startMs else { return [] }
+        let clampedLimit = max(1, min(limit, 500))
+        return queue.sync {
+            let sql = """
+            SELECT global_id, raw_session_id, node_id, node_name, platform, tool, via_orchestrator,
+                   project_path, project_name, git_branch, title, models_json, touched_files_json,
+                   started_at_ms, updated_at_ms, turn_count
+            FROM sessions
+            WHERE updated_at_ms >= ? AND updated_at_ms < ?
+            ORDER BY updated_at_ms ASC, global_id ASC
+            LIMIT ?;
+            """
+            var items: [CanonicalSession] = []
+            try? withStatement(sql) { stmt in
+                sqlite3_bind_int64(stmt, 1, startMs)
+                sqlite3_bind_int64(stmt, 2, endMs)
+                sqlite3_bind_int64(stmt, 3, Int64(clampedLimit))
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    items.append(decodeSessionRow(stmt))
+                }
+            }
+            if includeTurns {
+                for i in items.indices {
+                    items[i].turns = fetchTurnsLocked(globalID: items[i].globalID)
+                    items[i].turnCount = max(items[i].turnCount, items[i].turns.count)
+                }
+            }
+            return items
+        }
+    }
+
+    func sessionsByGlobalIDs(_ globalIDs: [String], includeTurns: Bool = true) -> [CanonicalSession] {
+        let uniqueIDs = Array(Set(globalIDs.filter { !$0.isEmpty }))
+        guard !uniqueIDs.isEmpty else { return [] }
+        return queue.sync {
+            var items: [CanonicalSession] = []
+            items.reserveCapacity(uniqueIDs.count)
+            let chunkSize = 400
+            var offset = 0
+            while offset < uniqueIDs.count {
+                let end = min(offset + chunkSize, uniqueIDs.count)
+                let chunk = Array(uniqueIDs[offset..<end])
+                offset = end
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                let sql = """
+                SELECT global_id, raw_session_id, node_id, node_name, platform, tool, via_orchestrator,
+                       project_path, project_name, git_branch, title, models_json, touched_files_json,
+                       started_at_ms, updated_at_ms, turn_count
+                FROM sessions
+                WHERE global_id IN (\(placeholders));
+                """
+                try? withStatement(sql) { stmt in
+                    for (idx, gid) in chunk.enumerated() {
+                        bindText(stmt, Int32(idx + 1), gid)
+                    }
+                    while sqlite3_step(stmt) == SQLITE_ROW {
+                        items.append(decodeSessionRow(stmt))
+                    }
+                }
+            }
+            if includeTurns {
+                for i in items.indices {
+                    items[i].turns = fetchTurnsLocked(globalID: items[i].globalID)
+                    items[i].turnCount = max(items[i].turnCount, items[i].turns.count)
+                }
+            }
+            return items
+        }
+    }
+
+    private func decodeCalendarEntryRow(_ stmt: OpaquePointer) -> AISessionCalendarEntry {
+        AISessionCalendarEntry(
+            globalID: colString(stmt, 0),
+            nodeID: colString(stmt, 1),
+            nodeName: colString(stmt, 2),
+            tool: colString(stmt, 3),
+            projectName: colString(stmt, 4),
+            title: colString(stmt, 5),
+            startedAtMs: sqlite3_column_int64(stmt, 6),
+            updatedAtMs: sqlite3_column_int64(stmt, 7),
+            turnCount: Int(sqlite3_column_int64(stmt, 8)),
+            turnRows: Int(sqlite3_column_int64(stmt, 9)),
+            totalChars: Int(sqlite3_column_int64(stmt, 10))
+        )
     }
 
     func querySessions(_ filter: AISessionQueryFilter) -> [CanonicalSession] {

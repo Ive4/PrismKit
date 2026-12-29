@@ -150,10 +150,10 @@ func TestInstallSkillAndAll(t *testing.T) {
 	}
 }
 
-func TestInstallMemoryCLIAndSkillStatuses(t *testing.T) {
+func TestInstallMemoryCLIOnlyNoGlobalWikiSkill(t *testing.T) {
 	home := t.TempDir()
 
-	// POSIX
+	// POSIX: installs prism-memory CLI wrapper without writing global ai-memory-wiki skill.
 	posixOpts := Options{HomeDir: home, GOOS: "darwin"}
 	cliPaths, skillPaths, err := InstallAllMemoryWithOptions("/usr/local/bin/prism-node", posixOpts)
 	if err != nil {
@@ -162,24 +162,19 @@ func TestInstallMemoryCLIAndSkillStatuses(t *testing.T) {
 	if len(cliPaths) != 1 || filepath.Base(cliPaths[0]) != "prism-memory" {
 		t.Fatalf("unexpected memory CLI paths: %v", cliPaths)
 	}
-	if len(skillPaths) != 2 {
-		t.Fatalf("expected 2 memory skill paths, got %v", skillPaths)
+	if len(skillPaths) != 0 {
+		t.Fatalf("expected no global ai-memory-wiki skill writes, got: %v", skillPaths)
 	}
-	if !IsMemoryCLIInstalledWithOptions(posixOpts) || !IsMemorySkillInstalled(home) {
-		t.Fatal("expected memory CLI and skill installed")
+	if !IsMemoryCLIInstalledWithOptions(posixOpts) {
+		t.Fatal("expected memory CLI installed")
 	}
-
-	statuses := MemorySkillStatuses(home)
-	if len(statuses) != 2 || !statuses[0].Installed || !statuses[0].UpToDate || !statuses[1].Installed || !statuses[1].UpToDate {
-		t.Fatalf("unexpected MemorySkillStatuses: %+v", statuses)
-	}
-	// Modify one file and confirm UpToDate turns false.
-	if err := os.WriteFile(statuses[0].Path, []byte("outdated"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	statuses2 := MemorySkillStatuses(home)
-	if !statuses2[0].Installed || statuses2[0].UpToDate || !statuses2[1].UpToDate {
-		t.Fatalf("expected outdated detection, got %+v", statuses2)
+	for _, globalPath := range []string{
+		filepath.Join(home, ".agents", "skills", "ai-memory-wiki", "SKILL.md"),
+		filepath.Join(home, ".gemini", "config", "skills", "ai-memory-wiki", "SKILL.md"),
+	} {
+		if _, err := os.Stat(globalPath); !os.IsNotExist(err) {
+			t.Fatalf("unexpected global ai-memory-wiki file: %s", globalPath)
+		}
 	}
 
 	// Windows (fresh home dir without ~/.local/bin)

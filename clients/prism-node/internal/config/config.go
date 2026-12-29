@@ -116,10 +116,12 @@ const (
 
 	MemoryRunnerClaude = "claude"
 	MemoryRunnerCodex  = "codex"
-	MemoryRunnerGemini = "gemini"
+	MemoryRunnerAGY    = "agy"
 	MemoryRunnerCustom = "custom"
 
 	DefaultMemoryHotMaxLines = 50
+	DefaultWikiSkillSource   = "ive4/skills"
+	DefaultWikiSkillName     = "llm-wiki"
 )
 
 // MemoryConfig stores AI Memory & LLM Wiki settings inside config.json.
@@ -138,9 +140,13 @@ type MemoryConfig struct {
 	DailyDistillMinute      int    `json:"daily_distill_minute"`
 	WeeklyDistillWeekday    int    `json:"weekly_distill_weekday"`
 	WeeklyDistillHour       int    `json:"weekly_distill_hour"`
+	WeeklyDistillMinute     int    `json:"weekly_distill_minute"`
 	AutoCommitOnPass        bool   `json:"auto_commit_on_pass"`
 	DefaultLandingTab       string `json:"default_landing_tab"`
 	ShowTrayBadge           bool   `json:"show_tray_badge"`
+	WikiSkillSource         string `json:"wiki_skill_source"`
+	WikiSkillName           string `json:"wiki_skill_name"`
+	WikiSkillCustomPath     string `json:"wiki_skill_custom_path"`
 }
 
 // DefaultMemoryConfig returns backward-compatible defaults for AI Memory.
@@ -161,9 +167,13 @@ func DefaultMemoryConfig() MemoryConfig {
 		DailyDistillMinute:      30,
 		WeeklyDistillWeekday:    0,
 		WeeklyDistillHour:       21,
+		WeeklyDistillMinute:     0,
 		AutoCommitOnPass:        false,
 		DefaultLandingTab:       "overview",
 		ShowTrayBadge:           true,
+		WikiSkillSource:         DefaultWikiSkillSource,
+		WikiSkillName:           DefaultWikiSkillName,
+		WikiSkillCustomPath:     "",
 	}
 }
 
@@ -172,6 +182,13 @@ func (m *MemoryConfig) Normalize() {
 	m.VaultPath = strings.TrimSpace(m.VaultPath)
 	m.DeviceID = strings.TrimSpace(m.DeviceID)
 	m.CustomRunnerCommand = strings.TrimSpace(m.CustomRunnerCommand)
+	m.WikiSkillSource = strings.TrimSpace(m.WikiSkillSource)
+	m.WikiSkillName = strings.TrimSpace(m.WikiSkillName)
+	m.WikiSkillCustomPath = strings.TrimSpace(m.WikiSkillCustomPath)
+	if (m.WikiSkillSource == "" || strings.EqualFold(m.WikiSkillSource, DefaultWikiSkillSource)) &&
+		strings.EqualFold(m.WikiSkillName, "ai-memory-wiki") {
+		m.WikiSkillName = DefaultWikiSkillName
+	}
 	switch strings.ToLower(strings.TrimSpace(m.DeviceRole)) {
 	case MemoryRolePrimary, MemoryRoleSecondary:
 		m.DeviceRole = strings.ToLower(strings.TrimSpace(m.DeviceRole))
@@ -186,8 +203,10 @@ func (m *MemoryConfig) Normalize() {
 		m.HotMaxLines = 500
 	}
 	switch strings.ToLower(strings.TrimSpace(m.AgentRunnerPreset)) {
-	case MemoryRunnerClaude, MemoryRunnerCodex, MemoryRunnerGemini, MemoryRunnerCustom:
+	case MemoryRunnerClaude, MemoryRunnerCodex, MemoryRunnerAGY, MemoryRunnerCustom:
 		m.AgentRunnerPreset = strings.ToLower(strings.TrimSpace(m.AgentRunnerPreset))
+	case "gemini":
+		m.AgentRunnerPreset = MemoryRunnerAGY
 	default:
 		m.AgentRunnerPreset = MemoryRunnerClaude
 	}
@@ -202,6 +221,9 @@ func (m *MemoryConfig) Normalize() {
 	}
 	if m.WeeklyDistillHour < 0 || m.WeeklyDistillHour > 23 {
 		m.WeeklyDistillHour = 21
+	}
+	if m.WeeklyDistillMinute < 0 || m.WeeklyDistillMinute > 59 {
+		m.WeeklyDistillMinute = 0
 	}
 	switch strings.ToLower(strings.TrimSpace(m.DefaultLandingTab)) {
 	case "overview", "sessions", "inbox", "last":

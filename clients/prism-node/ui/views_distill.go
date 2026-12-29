@@ -35,8 +35,10 @@ type distillViewState struct {
 	primaryBtn    widget.Clickable
 	stopBtn       widget.Clickable
 	runnerDropBtn widget.Clickable
-	copyPromptBtn widget.Clickable
-	bundleSessBtn widget.Clickable
+	copyPromptBtn   widget.Clickable
+	skillChipBtn    widget.Clickable
+	schedJumpBtn    widget.Clickable
+	bundleSessBtn   widget.Clickable
 	bundleInbxBtn widget.Clickable
 	bundleLintBtn widget.Clickable
 	logToggleBtn  widget.Clickable
@@ -105,11 +107,14 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 		u.openDropdown(dropdownDistillRunner)
 	}
 	if ds.copyPromptBtn.Clicked(gtx) {
-		prompt := memory.BuildCopyablePrompt(ds.weekly, cfg.Memory.VaultPath)
+		prompt := memory.BuildCopyablePrompt(ds.weekly, cfg.Memory.VaultPath, snap.WikiSkill.ActiveSkill)
 		if prompt == "" {
 			prompt = "请运行 prism-memory prepare-daily --json 并按 AGENTS.md 完成今日整理。"
 		}
 		u.copyText(gtx, app, prompt, "已复制整理指令，可粘贴到任意 Agent 中运行")
+	}
+	if ds.skillChipBtn.Clicked(gtx) || ds.schedJumpBtn.Clicked(gtx) {
+		u.openSettingsSection(setSecRunner)
 	}
 	if ds.stopBtn.Clicked(gtx) {
 		go func() {
@@ -279,6 +284,18 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 								layout.Rigid(layout.Spacer{Width: 10}.Layout),
 								layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 									return drawSingleLineMono(gtx, th, memoryRunnerCommandPreview(cfg.Memory), 11, font.Normal, p.TextTertiary)
+								}),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									if snap.WikiSkill.ActiveSkill == nil {
+										return layout.Dimensions{}
+									}
+									lbl := "Skill: " + snap.WikiSkill.ActiveSkill.Name
+									if snap.WikiSkill.ActiveSkill.IsCustom {
+										lbl += " (自定义)"
+									}
+									return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+										return drawPillButton(gtx, th, p, &ds.skillChipBtn, lbl, roleQuiet, true)
+									})
 								}),
 								layout.Rigid(layout.Spacer{Width: 10}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -785,7 +802,13 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 	sections = append(sections, func(gtx layout.Context) layout.Dimensions {
 		var kids []layout.FlexChild
 		kids = append(kids, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return drawCardHead(gtx, th, p, "整理记录", fmt.Sprintf("每日 %02d:%02d · 每周日 %02d:00（主力机）", cfg.Memory.DailyDistillHour, cfg.Memory.DailyDistillMinute, cfg.Memory.WeeklyDistillHour), nil)
+			sub := "手动整理（可在设置中开启定时）"
+			if cfg.Memory.ScheduledDistillEnabled {
+				sub = memoryScheduleSummary(cfg.Memory)
+			}
+			return drawCardHead(gtx, th, p, "整理记录", sub, func(gtx layout.Context) layout.Dimensions {
+				return drawPillButton(gtx, th, p, &ds.schedJumpBtn, "定时设置 ›", roleQuiet, true)
+			})
 		}))
 		if len(snap.Runs) == 0 {
 			kids = append(kids,

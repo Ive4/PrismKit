@@ -373,7 +373,51 @@ func (s *Service) RecentActivity(limit int) []ActivityItem {
 // CopyablePrompt returns a manual agent prompt for daily or weekly distillation.
 func (s *Service) CopyablePrompt(weekly bool) string {
 	cfg := s.Config()
-	return BuildCopyablePrompt(weekly, cfg.VaultPath)
+	var active *WikiSkillSummary
+	if VaultExists(cfg.VaultPath) {
+		active = ResolveActiveWikiSkill(cfg.VaultPath, cfg)
+	}
+	return BuildCopyablePrompt(weekly, cfg.VaultPath, active)
+}
+
+// WikiSkillStatus returns the active project-scoped Wiki Skill status for the configured Vault.
+func (s *Service) WikiSkillStatus() WikiSkillStatus {
+	cfg := s.Config()
+	return GetWikiSkillStatus(cfg.VaultPath, cfg)
+}
+
+// SyncWikiSkill clones the configured Wiki Skill repository and installs the selected skill into <vault>/.agents/skills/.
+func (s *Service) SyncWikiSkill(ctx context.Context) (WikiSkillSummary, error) {
+	cfg := s.Config()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	res, err := SyncWikiSkill(ctx, cfg.VaultPath, cfg.WikiSkillSource, cfg.WikiSkillName)
+	if err == nil {
+		s.notify()
+	}
+	return res, err
+}
+
+// DiscoverRepoSkills lists SKILL.md entries discovered in a source repository.
+func (s *Service) DiscoverRepoSkills(ctx context.Context, source string) ([]WikiSkillSummary, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if strings.TrimSpace(source) == "" {
+		source = s.Config().WikiSkillSource
+	}
+	return DiscoverRepoSkills(ctx, source)
+}
+
+// ImportCustomWikiSkill imports a local SKILL.md or skill folder into <vault>/.agents/skills/.
+func (s *Service) ImportCustomWikiSkill(localPath, preferredName string) (WikiSkillSummary, error) {
+	cfg := s.Config()
+	res, err := ImportCustomWikiSkill(cfg.VaultPath, localPath, preferredName)
+	if err == nil {
+		s.notify()
+	}
+	return res, err
 }
 
 // SessionDistillStates returns the derived distillation link map for the provided sessions.
@@ -511,10 +555,21 @@ func (s *Service) MaybeRunScheduledDistill(now time.Time) bool {
 	}
 	key := ""
 	weekly := false
-	if int(now.Weekday()) == cfg.WeeklyDistillWeekday && now.Hour() == cfg.WeeklyDistillHour && now.Minute() == 0 {
+	nowMin := now.Hour()*60 + now.Minute()
+	weeklyTarget := cfg.WeeklyDistillHour*60 + cfg.WeeklyDistillMinute
+	weeklyEnd := weeklyTarget + 5
+	if weeklyEnd > 1439 {
+		weeklyEnd = 1439
+	}
+	dailyTarget := cfg.DailyDistillHour*60 + cfg.DailyDistillMinute
+	dailyEnd := dailyTarget + 5
+	if dailyEnd > 1439 {
+		dailyEnd = 1439
+	}
+	if int(now.Weekday()) == cfg.WeeklyDistillWeekday && nowMin >= weeklyTarget && nowMin <= weeklyEnd {
 		key = now.Format("2006-01-02") + ":weekly"
 		weekly = true
-	} else if now.Hour() == cfg.DailyDistillHour && now.Minute() == cfg.DailyDistillMinute {
+	} else if nowMin >= dailyTarget && nowMin <= dailyEnd {
 		key = now.Format("2006-01-02") + ":daily"
 		weekly = false
 	}

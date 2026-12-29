@@ -218,12 +218,13 @@ func (u *uiWidgets) layoutContext(gtx layout.Context, th *material.Theme, p Pale
 		// Card 3: Consumers
 		cards = append(cards, func(gtx layout.Context) layout.Dimensions {
 			ts := snap.ToolStatus
+			wikiTitle := "Wiki 整理 Skill（项目级）"
+			wikiSub := "未同步 · 整理时回退至 Vault AGENTS.md"
 			skillOK := false
-			for _, d := range ts.MemorySkillDirs {
-				if d.Installed {
-					skillOK = true
-					break
-				}
+			if snap.WikiSkill.ActiveSkill != nil {
+				skillOK = true
+				wikiTitle = snap.WikiSkill.ActiveSkill.Name
+				wikiSub = snap.WikiSkill.ActiveSkill.RelativePath
 			}
 			consumerRow := func(ic vecIcon, title, sub string, ok bool) layout.FlexChild {
 				return layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -265,7 +266,7 @@ func (u *uiWidgets) layoutContext(gtx layout.Context, th *material.Theme, p Pale
 						return drawCardHead(gtx, th, p, "读取方", "", nil)
 					}),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
-					consumerRow(iconSparkles, "ai-memory-wiki Skill", "Claude Code · Codex · Antigravity · Gemini CLI", skillOK),
+					consumerRow(iconSparkles, wikiTitle, wikiSub, skillOK),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
 					consumerRow(iconTerminal, "prism-memory context", condStr(ts.MemoryCLIPath != "", abbreviateHomePath(ts.MemoryCLIPath), "前往「接入」页安装"), ts.MemoryCLIInstalled),
 				)

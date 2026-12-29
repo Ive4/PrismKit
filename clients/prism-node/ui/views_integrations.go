@@ -23,6 +23,8 @@ type integrationsViewState struct {
 	restartGWBtn   widget.Clickable
 	reinstallBtn   widget.Clickable
 	updateSkillBtn widget.Clickable
+	syncWikiBtn    widget.Clickable
+	cfgWikiBtn     widget.Clickable
 	cmdCopyBtns    map[string]*widget.Clickable
 }
 
@@ -313,15 +315,94 @@ func (u *uiWidgets) layoutIntegrations(gtx layout.Context, th *material.Theme, p
 				})
 			})
 		}
+		if iv.cfgWikiBtn.Clicked(gtx) {
+			u.openSettingsSection(setSecRunner)
+		}
+		if iv.syncWikiBtn.Clicked(gtx) {
+			go func() {
+				res, err := app.MemorySyncWikiSkill()
+				if err != nil {
+					msg := "同步 Wiki Skill 失败：" + err.Error()
+					u.mem.setWikiSkillError(msg)
+					app.ShowErrorToast(msg)
+					u.requestInvalidate()
+					return
+				}
+				_ = app.UpdateConfig(func(c *config.NodeConfig) {
+					if c.Memory.WikiSkillName != res.Name {
+						c.Memory.WikiSkillName = res.Name
+					}
+				})
+				u.mem.setWikiSkillStatus(app.MemoryWikiSkillStatus())
+				app.ShowToast("已同步 Wiki Skill「" + res.Name + "」到 Vault")
+				u.requestInvalidate()
+			}()
+		}
+		wikiSt := snap.WikiSkill
+		wikiTitle := "Wiki 整理 Skill（项目级）"
+		wikiSub := fmt.Sprintf("来源：%s · 写入 <vault>/.agents/skills/", wikiSt.ConfiguredSource)
+		wikiBadge := "未同步"
+		wikiBg := p.StatusCheckFill
+		wikiFg := p.StatusCheckText
+		if wikiSt.ActiveSkill != nil {
+			wikiTitle = wikiSt.ActiveSkill.Name
+			if wikiSt.ActiveSkill.IsCustom {
+				wikiSub = "自定义 · " + wikiSt.ActiveSkill.RelativePath
+				wikiBadge = "自定义"
+			} else {
+				wikiSub = "Vault 项目级 · " + wikiSt.ActiveSkill.RelativePath
+				wikiBadge = "已同步"
+			}
+			wikiBg = p.StatusSafeFill
+			wikiFg = p.StatusSafeText
+		}
+		wikiRow := layout.Inset{Left: unit.Dp(16), Right: unit.Dp(16), Top: unit.Dp(10), Bottom: unit.Dp(10)}
 		return drawCard(gtx, p, 14, func(gtx layout.Context) layout.Dimensions {
 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return drawCardHead(gtx, th, p, "Agent Skills", "渐进式披露：先摘要，再按需下钻", nil)
+					return drawCardHead(gtx, th, p, "Agent Skills", "会话 Skill 全局安装，Wiki Skill 按 Vault 项目级管理", nil)
 				}),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
 				skillRow("ai-session-digest", ts.SessionSkillDirs),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
-				skillRow("ai-memory-wiki", ts.MemorySkillDirs),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return wikiRow.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								sz := image.Pt(gtx.Dp(26), gtx.Dp(26))
+								fillRoundedRect(gtx, sz, 6, p.FillSecondary)
+								gtx.Constraints.Min = sz
+								gtx.Constraints.Max = sz
+								return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									return drawVecIcon(gtx, iconBook, 13, p.TextSecondary)
+								})
+							}),
+							layout.Rigid(layout.Spacer{Width: 10}.Layout),
+							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return drawSingleLineMono(gtx, th, wikiTitle, 12.4, font.Medium, p.TextPrimary)
+									}),
+									layout.Rigid(layout.Spacer{Height: 2}.Layout),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return drawSingleLineMono(gtx, th, wikiSub, 10.6, font.Normal, p.TextTertiary)
+									}),
+								)
+							}),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return drawBadgePill(gtx, th, p, wikiBadge, wikiBg, wikiFg)
+							}),
+							layout.Rigid(layout.Spacer{Width: 6}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return drawPillButton(gtx, th, p, &iv.syncWikiBtn, "同步", roleSecondary, true)
+							}),
+							layout.Rigid(layout.Spacer{Width: 4}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return drawPillButton(gtx, th, p, &iv.cfgWikiBtn, "配置 ›", roleQuiet, true)
+							}),
+						)
+					})
+				}),
 			)
 		})
 	})

@@ -3,6 +3,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -254,14 +255,30 @@ func executeMemoryCLI(args []string, env cliEnv, stdout, stderr io.Writer) int {
 		return 0
 
 	case "install-skill":
-		paths, err := skill.InstallMemorySkill(homeDir)
+		vaultPath := strings.TrimSpace(cfg.Memory.VaultPath)
+		if !memory.VaultExists(vaultPath) {
+			return writeErr("Vault directory not found: "+vaultPath, 1)
+		}
+		customPath := strings.TrimSpace(opts.values["custom"])
+		var summary memory.WikiSkillSummary
+		var err error
+		if customPath != "" {
+			summary, err = memory.ImportCustomWikiSkill(vaultPath, customPath, strings.TrimSpace(opts.values["skill"]))
+		} else {
+			source := firstNonEmpty(opts.values["source"], cfg.Memory.WikiSkillSource)
+			skillName := opts.values["skill"]
+			if _, ok := opts.values["skill"]; !ok {
+				skillName = cfg.Memory.WikiSkillName
+			}
+			summary, err = memory.SyncWikiSkill(context.Background(), vaultPath, source, skillName)
+		}
 		if err != nil {
-			return writeErr("Failed to install ai-memory-wiki Skill: "+err.Error(), 1)
+			return writeErr("Failed to sync Wiki Skill: "+err.Error(), 1)
 		}
 		if wantsJSON {
-			writeJSONVal(map[string]any{"ok": true, "paths": paths})
+			writeJSONVal(summary)
 		} else {
-			writeOut("Installed ai-memory-wiki Skill:\n" + strings.Join(paths, "\n"))
+			writeOut("Synced Wiki Skill to Vault: " + summary.AbsolutePath)
 		}
 		return 0
 
@@ -1122,7 +1139,7 @@ Usage:
   prism-memory commit-daily [--message msg] [--push] [--mark-inbox-applied] [--cursor ms] [--weekly] [--json]
   prism-memory runs [--limit N] [--json]
   prism-memory install-cli [--json]
-  prism-memory install-skill [--json]`
+  prism-memory install-skill [--source owner/repo] [--skill NAME] [--custom PATH] [--json]`
 }
 
 func formatMemoryStatusText(st memory.StatusSummary) string {

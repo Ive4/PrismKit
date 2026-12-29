@@ -316,11 +316,24 @@ struct AISessionToolStat: Codable, Equatable, Identifiable, Sendable {
     var id: String { tool }
 }
 
+enum AISessionNodeConnectionStatus: Equatable, Sendable {
+    case checking
+    case online
+    case offline
+}
+
 struct AISessionNodeRuntimeState: Equatable, Sendable {
     var online = false
     var syncing = false
     var lastError: String? = nil
     var lastCheckedAt: Date? = nil
+    var consecutiveFailures: Int = 0
+
+    var connectionStatus: AISessionNodeConnectionStatus {
+        if online { return .online }
+        if lastCheckedAt == nil { return .checking }
+        return .offline
+    }
 }
 
 // MARK: - Tool Catalog
@@ -654,5 +667,29 @@ struct AISessionExcerptResponse: Codable, Equatable, Sendable {
         case maxChars = "max_chars"
         case truncated
         case turns
+    }
+}
+
+struct AISessionCalendarEntry: Equatable, Identifiable, Sendable {
+    var id: String { globalID }
+    var globalID: String
+    var nodeID: String
+    var nodeName: String
+    var tool: String
+    var projectName: String
+    var title: String
+    var startedAtMs: Int64
+    var updatedAtMs: Int64
+    var turnCount: Int
+    var turnRows: Int
+    var totalChars: Int
+
+    var isMeaningful: Bool {
+        let effectiveTurns = max(turnCount, turnRows)
+        guard effectiveTurns >= 1 else { return false }
+        if turnRows > 0 && totalChars < 40 {
+            return false
+        }
+        return true
     }
 }

@@ -1474,8 +1474,8 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
             productivityItems.append(lmItem)
         }
         if config.aiSessions.enabled && config.aiSessions.showInMenuBar {
-            let aiItem = NSMenuItem(title: L("AI 中枢"), action: nil, keyEquivalent: "")
-            aiItem.image = NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: nil)
+            let aiItem = NSMenuItem(title: L("AI 记忆"), action: nil, keyEquivalent: "")
+            aiItem.image = MainActor.assumeIsolated { AIHubBrandIcon.menuBarImage(pointSize: 17) }
             if config.aiMemory.showMenuBarBadge {
                 let pendingCount = MainActor.assumeIsolated { () -> Int in
                     guard AIMemoryController.isInstantiated else { return 0 }
@@ -2129,7 +2129,7 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         submenu.addItem(statusRow)
         submenu.addItem(.separator())
         submenu.addItem(makeMenuAction(
-            L("打开 AI 中枢概览…"),
+            L("打开 AI 记忆概览…"),
             action: #selector(menuOpenAIHubOverview),
             target: target,
             symbol: "square.grid.2x2"
@@ -2176,7 +2176,7 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
             symbol: "doc.on.doc"
         ))
         submenu.addItem(makeMenuAction(
-            L("AI 中枢设置…"),
+            L("AI 记忆设置…"),
             action: #selector(menuOpenAISessionsSettings),
             target: target,
             symbol: "gearshape"

@@ -54,12 +54,16 @@ func (u *uiWidgets) layoutOverview(gtx layout.Context, th *material.Theme, p Pal
 	errs, warns, _ := countLintErrorsAndWarnings(snap.Lint)
 	totalLint := errs + warns
 	onlineCount := 0
+	offlineCount := 0
 	totalRemote := 0
 	for _, n := range paired {
 		if n.Enabled {
 			totalRemote++
-			if nodeStates[n.NodeID].Online {
+			st := nodeStates[n.NodeID]
+			if st.Online {
 				onlineCount++
+			} else if st.LastCheckedMs > 0 {
+				offlineCount++
 			}
 		}
 	}
@@ -137,15 +141,14 @@ func (u *uiWidgets) layoutOverview(gtx layout.Context, th *material.Theme, p Pal
 				})
 		})
 	}
-	if onlineCount < totalRemote {
-		offCount := totalRemote - onlineCount
+	if offlineCount > 0 {
 		banners = append(banners, func(gtx layout.Context) layout.Dimensions {
 			btn := u.getBtn(o.attnBtns, "banner-devices")
 			if btn.Clicked(gtx) {
 				u.setPage(pageDevices)
 			}
 			return drawBannerBox(gtx, th, p, "check", iconAlert,
-				fmt.Sprintf("%d 台已配对设备离线", offCount),
+				fmt.Sprintf("%d 台已配对设备离线", offlineCount),
 				"来自离线设备的会话显示为本地缓存，恢复连接后自动增量同步。",
 				func(gtx layout.Context) layout.Dimensions {
 					return drawPillButton(gtx, th, p, btn, "查看设备", roleQuiet, true)
@@ -176,7 +179,7 @@ func (u *uiWidgets) layoutOverview(gtx layout.Context, th *material.Theme, p Pal
 		leftCol := func(gtx layout.Context) layout.Dimensions {
 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return u.drawOverviewAttentionCard(gtx, th, p, app, cfg, snap, onlineCount, totalRemote, pendingInbox, errs, totalLint)
+					return u.drawOverviewAttentionCard(gtx, th, p, app, cfg, snap, offlineCount, pendingInbox, errs, totalLint)
 				}),
 				layout.Rigid(layout.Spacer{Height: 14}.Layout),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -457,7 +460,7 @@ func (u *uiWidgets) drawOverviewAttentionCard(
 	app UIController,
 	cfg config.NodeConfig,
 	snap MemorySnapshot,
-	onlineCount, totalRemote, pendingInbox, errs, totalLint int,
+	offlineCount, pendingInbox, errs, totalLint int,
 ) layout.Dimensions {
 	o := &u.overview
 	hubSnap := app.HubStatus()
@@ -481,10 +484,10 @@ func (u *uiWidgets) drawOverviewAttentionCard(
 			onAct: func() { go func() { _ = app.StartGatewayServer(); u.requestInvalidate() }() },
 		})
 	}
-	if onlineCount < totalRemote {
+	if offlineCount > 0 {
 		rows = append(rows, attnRow{
 			key: "offline", ic: iconServer, icBg: p.StatusCheckFill, icFg: p.StatusCheckText,
-			title: fmt.Sprintf("%d 台设备离线", totalRemote-onlineCount), sub: "离线设备的会话使用本地缓存",
+			title: fmt.Sprintf("%d 台设备离线", offlineCount), sub: "离线设备的会话使用本地缓存",
 			btnLbl: "查看", role: roleQuiet,
 			onAct: func() { u.setPage(pageDevices) },
 		})
@@ -744,6 +747,12 @@ func (u *uiWidgets) drawOverviewDevicesCard(gtx layout.Context, th *material.The
 		if st.Online {
 			dotC, haloC = p.StatusSafeText, p.StatusSafeFill
 			sub = fmt.Sprintf("%d 条会话 · %s同步", cnt, formatRelativeMs(n.LastSyncedAtMs))
+		} else if n.Enabled && st.LastCheckedMs == 0 {
+			dotC, haloC = p.StatusNeutralText, p.StatusNeutralFill
+			sub = "检测中…"
+		} else if !n.Enabled {
+			dotC, haloC = p.StatusNeutralText, p.StatusNeutralFill
+			sub = "已暂停"
 		}
 		kids = append(kids,
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),

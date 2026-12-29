@@ -181,19 +181,35 @@ func pathArc(p *clip.Path, cx, cy, r, startDeg, endDeg float32, steps int, s fun
 func buildVecIconPath(p *clip.Path, icon vecIcon, s func(float32, float32) f32.Point) {
 	switch icon {
 	case iconPrism:
-		p.MoveTo(s(12, 3))
-		p.LineTo(s(20, 7.5))
-		p.LineTo(s(20, 16.5))
-		p.LineTo(s(12, 21))
-		p.LineTo(s(4, 16.5))
-		p.LineTo(s(4, 7.5))
+		// 棱心聚光（Prism Core）24x24 线性几何，对齐 Resources/AIHubIcon-Mono.svg
+		// 外圆角正六边形（尖角在上下，圆弧半径 ~2.1）
+		p.MoveTo(s(10.6, 3.2))
+		p.QuadTo(s(12, 2.39), s(13.4, 3.2))
+		p.LineTo(s(18.7, 6.26))
+		p.QuadTo(s(20.1, 7.07), s(20.1, 8.68))
+		p.LineTo(s(20.1, 15.32))
+		p.QuadTo(s(20.1, 16.93), s(18.7, 17.74))
+		p.LineTo(s(13.4, 20.8))
+		p.QuadTo(s(12, 21.61), s(10.6, 20.8))
+		p.LineTo(s(5.3, 17.74))
+		p.QuadTo(s(3.9, 16.93), s(3.9, 15.32))
+		p.LineTo(s(3.9, 8.68))
+		p.QuadTo(s(3.9, 7.07), s(5.3, 6.26))
 		p.Close()
-		p.MoveTo(s(12, 12))
-		p.LineTo(s(20, 7.5))
-		p.MoveTo(s(12, 12))
-		p.LineTo(s(12, 21))
-		p.MoveTo(s(12, 12))
-		p.LineTo(s(4, 7.5))
+		// 内正三角形
+		p.MoveTo(s(12, 7.8))
+		p.LineTo(s(15.64, 14.1))
+		p.LineTo(s(8.36, 14.1))
+		p.Close()
+		// 三条切向折射射线
+		p.MoveTo(s(12, 7.8))
+		p.LineTo(s(14.34, 3.75))
+		p.MoveTo(s(15.64, 14.1))
+		p.LineTo(s(17.97, 18.15))
+		p.MoveTo(s(8.36, 14.1))
+		p.LineTo(s(3.9, 14.1))
+		// 中心棱核圆点
+		pathCircle(p, 12, 12, 0.35, s)
 
 	case iconOverview:
 		pathRoundedBox(p, 3.5, 3.5, 7, 7, 1.8, s)

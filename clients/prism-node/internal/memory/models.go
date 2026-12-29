@@ -16,7 +16,7 @@ const (
 const (
 	RunnerClaude = config.MemoryRunnerClaude
 	RunnerCodex  = config.MemoryRunnerCodex
-	RunnerGemini = config.MemoryRunnerGemini
+	RunnerAGY    = config.MemoryRunnerAGY
 	RunnerCustom = config.MemoryRunnerCustom
 )
 
@@ -422,4 +422,28 @@ type DistillSnapshot struct {
 	HasResult bool       `json:"has_result"`
 	Succeeded bool       `json:"succeeded"`
 	LastRun   *RunRecord `json:"last_run,omitempty"`
+}
+
+// WikiSkillSummary describes a discovered, synced, or custom project-scoped Wiki Skill.
+type WikiSkillSummary struct {
+	Name         string `json:"name"`
+	Description  string `json:"description"`
+	RelativePath string `json:"relative_path"`
+	AbsolutePath string `json:"absolute_path"`
+	Source       string `json:"source"`
+	CommitHash   string `json:"commit_hash"`
+	IsCustom     bool   `json:"is_custom"`
+	UpdatedAtMs  int64  `json:"updated_at_ms"`
+}
+
+// WikiSkillStatus reports the active project-scoped Wiki Skill status for a Vault.
+type WikiSkillStatus struct {
+	VaultConfigured  bool               `json:"vault_configured"`
+	Installed        bool               `json:"installed"`
+	ActiveSkill      *WikiSkillSummary  `json:"active_skill,omitempty"`
+	VaultSkills      []WikiSkillSummary `json:"vault_skills"`
+	ConfiguredSource string             `json:"configured_source"`
+	ConfiguredName   string             `json:"configured_name"`
+	CustomPath       string             `json:"custom_path"`
+	ErrorMessage     string             `json:"error_message,omitempty"`
 }

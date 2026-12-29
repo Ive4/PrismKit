@@ -267,11 +267,13 @@ final class AISessionNodeClient: @unchecked Sendable {
         return loaded
     }
 
-    func checkHealth(hostPort: String) async throws -> [String: Any] {
+    func checkHealth(hostPort: String, timeout: TimeInterval = 3.0) async throws -> [String: Any] {
         guard let url = URL(string: "http://\(hostPort)/v1/health") else {
             throw NSError(domain: "AISessionNodeClient", code: -1, userInfo: [NSLocalizedDescriptionKey: L("节点地址无效。")])
         }
-        let (data, resp) = try await session.data(from: url)
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.httpMethod = "GET"
+        let (data, resp) = try await session.data(for: req)
         guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             throw NSError(domain: "AISessionNodeClient", code: -2, userInfo: [NSLocalizedDescriptionKey: L("无法连接到节点。")])

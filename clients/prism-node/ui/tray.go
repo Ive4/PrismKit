@@ -162,7 +162,7 @@ func startSystemTray(app UIController, onShow func(), onQuit func()) (*TrayContr
 		tc.mu.Unlock()
 
 		tray.SetIcon(platformTrayIcon()).
-			SetTooltip("PrismNode · AI 会话工作台").
+			SetTooltip("PrismNode · AI 记忆").
 			SetMenu(menu).
 			OnClick(func() {
 				if tc.onShow != nil {

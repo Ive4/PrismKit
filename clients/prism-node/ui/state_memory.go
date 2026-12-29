@@ -203,6 +203,30 @@ func (a *NodeApp) MemoryInstallAllTools() error {
 	return firstErr
 }
 
+func (a *NodeApp) MemoryWikiSkillStatus() memory.WikiSkillStatus {
+	return a.hub.MemoryWikiSkillStatus()
+}
+
+func (a *NodeApp) MemorySyncWikiSkill() (*memory.WikiSkillSummary, error) {
+	res, err := a.hub.MemorySyncWikiSkill(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (a *NodeApp) MemoryDiscoverRepoSkills(source string) ([]memory.WikiSkillSummary, error) {
+	return a.hub.MemoryDiscoverRepoSkills(context.Background(), source)
+}
+
+func (a *NodeApp) MemoryImportCustomWikiSkill(localPath, preferredName string) (*memory.WikiSkillSummary, error) {
+	res, err := a.hub.MemoryImportCustomWikiSkill(localPath, preferredName)
+	if err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
 func (a *NodeApp) RestartCoreServices() error {
 	ctx := context.Background()
 	if err := a.hub.Stop(ctx); err != nil {

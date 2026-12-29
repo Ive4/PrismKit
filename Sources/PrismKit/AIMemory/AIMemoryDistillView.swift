@@ -18,6 +18,7 @@ final class AIMemoryDistillUIState: ObservableObject {
     @Published var elapsedSeconds: Int = 0
     @Published var lastRunSucceeded: Bool = false
     @Published var justCommittedHash: String? = nil
+    @Published var calendarDaySessionsExpanded: Bool = false
     var timerTask: Task<Void, Never>?
 }
 
@@ -29,6 +30,9 @@ struct AIMemoryDistillView: View {
     let onGoToPendingSessions: () -> Void
     let onGoToInbox: () -> Void
     let onGoToKnowledgeHealth: () -> Void
+    var onOpenRunnerSettings: (() -> Void)? = nil
+    var onOpenSession: ((String) -> Void)? = nil
+    var onOpenNote: ((String) -> Void)? = nil
 
     private enum Phase {
         case idle
@@ -54,6 +58,22 @@ struct AIMemoryDistillView: View {
         ui.mode == .weekly
     }
 
+    private var hasUncommittedChanges: Bool {
+        memoryController.diffReport?.changedFiles.isEmpty == false
+    }
+
+    private var selectedCalendarDay: AIMemoryCalendarDaySummary? {
+        guard let days = memoryController.calendarMonth?.days else { return nil }
+        let targetKey = memoryController.selectedCalendarDate ?? AIMemoryController.todayDateKey()
+        return days.first(where: { $0.dateKey == targetKey }) ?? days.first(where: \.isToday)
+    }
+
+    private func shortMonthDay(_ dateKey: String) -> String {
+        let parts = dateKey.split(separator: "-")
+        guard parts.count == 3, let m = Int(parts[1]), let d = Int(parts[2]) else { return dateKey }
+        return L("%ld月%ld日", m, d)
+    }
+
     private var vaultBranch: String {
         let b = memoryController.diffReport?.branch ?? ""
         return b.isEmpty ? "main" : b
@@ -70,7 +90,7 @@ struct AIMemoryDistillView: View {
             VStack(alignment: .leading, spacing: 0) {
                 AIHubPageHeader(
                     title: L("整理"),
-                    subtitle: L("把会话和收件箱编译进知识库 · 复用本机已登录 CLI，零内置 API 费用")
+                    subtitle: L("把会话和收件箱编译进知识库 · 支持 CLI 与 ACP 协议，零内置 API 费用")
                 ) {
                     HStack(spacing: PrismSpacing.xSmall) {
                         AIHubSegmentedControl(
@@ -89,14 +109,26 @@ struct AIMemoryDistillView: View {
                 ScrollView(.vertical, showsIndicators: true) {
                     VStack(alignment: .leading, spacing: 14) {
                         watermarkCard
+                        if !isWeekly {
+                            AIMemoryBackfillQueueBanner(
+                                memoryController: memoryController,
+                                hasUncommittedChanges: hasUncommittedChanges
+                            )
+                            AIMemoryDistillCalendarCard(
+                                memoryController: memoryController,
+                                ui: ui,
+                                hasUncommittedChanges: hasUncommittedChanges,
+                                onOpenSession: { onOpenSession?($0) },
+                                onOpenNote: { onOpenNote?($0) }
+                            )
+                        }
                         stepsPipeline
                         runHistoryCard
                     }
-                    .frame(maxWidth: 860, alignment: .leading)
                     .padding(.horizontal, 28)
                     .padding(.top, 2)
                     .padding(.bottom, 28)
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             .background(PrismColors.surfaceBase)
@@ -104,6 +136,7 @@ struct AIMemoryDistillView: View {
                 ui.pushAfterCommit = memoryConfig.autoPushOnCommit
                 Task {
                     await memoryController.refreshDiffAndVerify()
+                    await memoryController.refreshCalendarAndBacklog()
                     if memoryController.lintReport == nil {
                         await memoryController.runLint()
                     }
@@ -116,7 +149,10 @@ struct AIMemoryDistillView: View {
                     startTimer()
                 } else {
                     stopTimer()
-                    ui.lastRunSucceeded = (memoryController.lastRunnerExitCode == 0)
+                    ui.lastRunSucceeded = memoryController.lastRunSucceeded
+                    if !memoryController.lastRunSucceeded {
+                        ui.logExpandedWhenDone = true
+                    }
                     Task { await memoryController.refreshDiffAndVerify() }
                 }
             }
@@ -128,41 +164,73 @@ struct AIMemoryDistillView: View {
 
     @ViewBuilder
     private var primaryCTA: some View {
-        switch phase {
-        case .running:
+        if memoryController.backfillQueue.isRunning {
             Button {
-                memoryController.cancelAgentRun()
+                memoryController.cancelBatchBackfill()
             } label: {
-                Label(L("停止"), systemImage: "stop.fill")
+                Label(L("停止补齐"), systemImage: "stop.fill")
             }
             .buttonStyle(.prism(.secondary, size: .regular))
+        } else {
+            switch phase {
+            case .running:
+                Button {
+                    memoryController.cancelAgentRun()
+                } label: {
+                    Label(L("停止"), systemImage: "stop.fill")
+                }
+                .buttonStyle(.prism(.secondary, size: .regular))
 
-        case .review:
-            Button {
-                commitChanges()
-            } label: {
-                Text(L("提交并推进水位线"))
-            }
-            .buttonStyle(.prism(.primary, size: .regular))
-            .disabled(memoryController.diffReport?.verifyReport.passed != true)
+            case .review:
+                Button {
+                    commitChanges()
+                } label: {
+                    Text(L("提交并推进水位线"))
+                }
+                .buttonStyle(.prism(.primary, size: .regular))
+                .disabled(memoryController.diffReport?.verifyReport.passed != true)
 
-        case .committed:
-            Button {
-                ui.justCommittedHash = nil
-            } label: {
-                Label(L("今日已整理"), systemImage: "checkmark")
-            }
-            .buttonStyle(.prism(.secondary, size: .regular))
-            .disabled(true)
+            case .committed:
+                Button {
+                    ui.justCommittedHash = nil
+                } label: {
+                    Label(L("今日已整理"), systemImage: "checkmark")
+                }
+                .buttonStyle(.prism(.secondary, size: .regular))
+                .disabled(true)
 
-        case .idle:
-            Button {
-                ui.justCommittedHash = nil
-                Task { await memoryController.runAgentDistillation(weekly: isWeekly) }
-            } label: {
-                Label(isWeekly ? L("运行每周升维") : L("运行今日整理"), systemImage: "play.fill")
+            case .idle:
+                if !isWeekly, let day = selectedCalendarDay, day.undistilledSessions > 0, !day.isFuture {
+                    let label: String = {
+                        if day.isToday {
+                            return L("运行今日整理")
+                        }
+                        let shortDate = shortMonthDay(day.dateKey)
+                        return day.hasDailyNote ? L("增量补录 %@", shortDate) : L("整理 %@", shortDate)
+                    }()
+                    Button {
+                        ui.justCommittedHash = nil
+                        Task { await memoryController.runAgentDistillation(weekly: false, targetDate: day.dateKey) }
+                    } label: {
+                        Label(label, systemImage: "play.fill")
+                    }
+                    .buttonStyle(.prism(.primary, size: .regular))
+                } else {
+                    let totalPending = memoryController.status?.undistilledSessionCount ?? 0
+                    Button {
+                        ui.justCommittedHash = nil
+                        Task { await memoryController.runAgentDistillation(weekly: isWeekly, targetDate: nil) }
+                    } label: {
+                        Label(
+                            isWeekly
+                                ? L("运行每周升维")
+                                : (totalPending > 0 ? L("运行全部待整理") : L("运行今日整理")),
+                            systemImage: "play.fill"
+                        )
+                    }
+                    .buttonStyle(.prism(.primary, size: .regular))
+                }
             }
-            .buttonStyle(.prism(.primary, size: .regular))
         }
     }
 
@@ -227,55 +295,214 @@ struct AIMemoryDistillView: View {
 
             Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
 
-            HStack(spacing: 10) {
-                Text(L("执行器"))
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(PrismColors.textSecondary)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Text(L("执行器"))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(PrismColors.textSecondary)
 
-                Menu {
-                    ForEach(AIMemoryRunnerPreset.allCases) { preset in
+                    Menu {
+                        ForEach(AIMemoryRunnerPreset.allCases) { preset in
+                            Button {
+                                memoryConfig.agentRunnerPreset = preset
+                                memoryController.applyConfig(memoryConfig)
+                                memoryController.showToast(L("已切换整理执行器：%@", preset.title), symbol: "terminal")
+                            } label: {
+                                HStack {
+                                    Text(preset.title)
+                                    if memoryConfig.agentRunnerPreset == preset {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "terminal")
+                                .font(.system(size: 10.5))
+                            Text(memoryConfig.agentRunnerPreset.title)
+                                .font(.system(size: 12, weight: .medium))
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                        }
+                        .foregroundStyle(PrismColors.textPrimary)
+                        .padding(.horizontal, 10)
+                        .frame(height: 24)
+                        .background(Capsule(style: .continuous).fill(PrismColors.fillSecondary))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .disabled(memoryController.isRunningAgent)
+
+                    AIHubSegmentedControl(
+                        selection: Binding(
+                            get: { memoryConfig.agentRunnerTransport },
+                            set: { transport in
+                                guard memoryConfig.agentRunnerTransport != transport else { return }
+                                memoryConfig.agentRunnerTransport = transport
+                                memoryController.applyConfig(memoryConfig)
+                                memoryController.showToast(L("已切换接入协议：%@", transport.title), symbol: "bolt.horizontal")
+                            }
+                        ),
+                        options: AIMemoryRunnerTransport.allCases.map {
+                            AIHubSegmentOption(value: $0, title: $0.title)
+                        },
+                        compact: true
+                    )
+                    .disabled(memoryController.isRunningAgent)
+
+                    Menu {
                         Button {
-                            memoryConfig.agentRunnerPreset = preset
+                            memoryConfig.agentModel = ""
                             memoryController.applyConfig(memoryConfig)
+                            memoryController.showToast(L("已恢复默认模型"), symbol: "cpu")
                         } label: {
                             HStack {
-                                Text(preset.title)
-                                if memoryConfig.agentRunnerPreset == preset {
+                                Text(L("默认（跟随执行器）"))
+                                if memoryConfig.agentModel.isEmpty {
                                     Image(systemName: "checkmark")
                                 }
                             }
                         }
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "terminal")
-                            .font(.system(size: 10.5))
-                        Text(memoryConfig.agentRunnerPreset.title)
-                            .font(.system(size: 12, weight: .medium))
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8.5, weight: .semibold))
-                    }
-                    .foregroundStyle(PrismColors.textPrimary)
-                    .padding(.horizontal, 10)
-                    .frame(height: 24)
-                    .background(Capsule(style: .continuous).fill(PrismColors.fillSecondary))
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
 
-                Text(verbatim: runnerCommandPreview)
-                    .font(PrismTypography.monospaced(11))
-                    .foregroundStyle(PrismColors.textTertiary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                        if !memoryConfig.agentRunnerPreset.suggestedModels.isEmpty {
+                            Divider()
+                            ForEach(memoryConfig.agentRunnerPreset.suggestedModels) { item in
+                                Button {
+                                    memoryConfig.agentModel = item.id
+                                    memoryController.applyConfig(memoryConfig)
+                                    memoryController.showToast(L("已切换模型：%@", item.id), symbol: "cpu")
+                                } label: {
+                                    HStack {
+                                        Text("\(item.title) · \(item.note)")
+                                        if memoryConfig.agentModel == item.id {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        }
 
-                Button {
-                    memoryController.copyAgentPrompt(weekly: isWeekly)
-                } label: {
-                    Label(L("复制指令手动运行"), systemImage: "doc.on.doc")
+                        if !memoryConfig.agentModel.isEmpty
+                            && !memoryConfig.agentRunnerPreset.suggestedModels.contains(where: { $0.id == memoryConfig.agentModel }) {
+                            Divider()
+                            Button {
+                                // Current custom model already selected.
+                            } label: {
+                                HStack {
+                                    Text(verbatim: memoryConfig.agentModel)
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+
+                        if let onOpenRunnerSettings {
+                            Divider()
+                            Button {
+                                onOpenRunnerSettings()
+                            } label: {
+                                Text(L("自定义模型…"))
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "cpu")
+                                .font(.system(size: 10.5))
+                            Text(memoryConfig.agentModel.isEmpty ? L("默认模型") : memoryConfig.agentModel)
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                        }
+                        .foregroundStyle(memoryConfig.agentModel.isEmpty ? PrismColors.textSecondary : PrismColors.statusInfoText)
+                        .padding(.horizontal, 10)
+                        .frame(height: 24)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(memoryConfig.agentModel.isEmpty ? PrismColors.fillSecondary : PrismColors.statusInfoText.opacity(0.12))
+                        )
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .disabled(memoryController.isRunningAgent)
+
+                    Menu {
+                        ForEach(memoryConfig.agentRunnerPreset.supportedThinkingLevels) { level in
+                            Button {
+                                memoryConfig.agentThinkingLevel = level
+                                memoryController.applyConfig(memoryConfig)
+                                memoryController.showToast(L("已切换思考等级：%@", level.shortTitle), symbol: "sparkles")
+                            } label: {
+                                HStack {
+                                    Text(level.title)
+                                    if memoryConfig.effectiveThinkingLevel == level {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 10.5))
+                            Text(
+                                memoryConfig.effectiveThinkingLevel == .auto
+                                    ? L("思考: 默认")
+                                    : L("思考: %@", memoryConfig.effectiveThinkingLevel.shortTitle)
+                            )
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                        }
+                        .foregroundStyle(memoryConfig.effectiveThinkingLevel == .auto ? PrismColors.textSecondary : PrismColors.statusInfoText)
+                        .padding(.horizontal, 10)
+                        .frame(height: 24)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(memoryConfig.effectiveThinkingLevel == .auto ? PrismColors.fillSecondary : PrismColors.statusInfoText.opacity(0.12))
+                        )
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .disabled(memoryController.isRunningAgent)
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        memoryController.copyAgentPrompt(weekly: isWeekly)
+                    } label: {
+                        Label(L("复制指令手动运行"), systemImage: "doc.on.doc")
+                    }
+                    .buttonStyle(.prism(.quiet, size: .small))
                 }
-                .buttonStyle(.prism(.quiet, size: .small))
+
+                HStack(spacing: 8) {
+                    Image(systemName: "terminal")
+                        .font(.system(size: 10))
+                        .foregroundStyle(PrismColors.textTertiary)
+
+                    Text(verbatim: runnerCommandPreview)
+                        .font(PrismTypography.monospaced(11))
+                        .foregroundStyle(PrismColors.textTertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+
+                    if let activeSkill = memoryController.wikiSkillStatus.activeSkill {
+                        Button {
+                            onOpenRunnerSettings?()
+                        } label: {
+                            PrismBadgePill(
+                                text: activeSkill.isCustom ? L("Skill: %@ (自定义)", activeSkill.name) : "Skill: \(activeSkill.name)",
+                                textColor: PrismColors.statusSafeText,
+                                bgTint: .green,
+                                density: .compact
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 10)
@@ -284,11 +511,7 @@ struct AIMemoryDistillView: View {
     }
 
     private var runnerCommandPreview: String {
-        if memoryConfig.agentRunnerPreset == .custom, !memoryConfig.customRunnerCommand.isEmpty {
-            return memoryConfig.customRunnerCommand
-        }
-        return memoryConfig.agentRunnerPreset.defaultCommandHint
-            .replacingOccurrences(of: "<vault>", with: AIHubFormatter.abbreviatePath(memoryConfig.vaultPath))
+        memoryConfig.commandPreview(vaultDisplay: AIHubFormatter.abbreviatePath(memoryConfig.vaultPath))
     }
 
     // MARK: - 4-Step Pipeline
@@ -333,7 +556,7 @@ struct AIMemoryDistillView: View {
             pipelineStep(
                 number: 2,
                 title: L("Agent 编译"),
-                subtitle: L("%@ 在 Vault 内编辑笔记 · 零内置 API 费用", memoryConfig.agentRunnerPreset.title),
+                subtitle: L("%@ 在 Vault 内编辑笔记 · 零内置 API 费用", memoryConfig.runnerDisplayLabel),
                 badge: stepBadge(stepState(2)),
                 isLast: false
             ) {
@@ -344,14 +567,17 @@ struct AIMemoryDistillView: View {
                 number: 3,
                 title: L("红线校验"),
                 subtitle: L("prism-memory verify-vault · 任一失败则禁止提交"),
-                badge: (stepState(3) == .done || phase == .review) ? PrismBadgePill(
+                badge: (stepState(3) == .done || phase == .review || verify?.passed == false) ? PrismBadgePill(
                     text: L("%ld/5 通过", passedCount),
-                    textColor: passedCount == 5 ? PrismColors.statusSafeText : PrismColors.statusDangerText,
-                    bgTint: passedCount == 5 ? .green : .red
+                    textColor: (verify?.passed ?? (passedCount == 5)) ? PrismColors.statusSafeText : PrismColors.statusDangerText,
+                    bgTint: (verify?.passed ?? (passedCount == 5)) ? .green : .red
                 ) : nil,
                 isLast: false
             ) {
                 guardrailsGrid(verify: verify)
+                if let violations = verify?.violations, !violations.isEmpty {
+                    guardrailViolationsBox(violations: violations)
+                }
             }
 
             pipelineStep(
@@ -477,8 +703,24 @@ struct AIMemoryDistillView: View {
                     bundleRow(symbol: "sparkles", text: L("灵感种子"), trailing: L("从 Daily 的「想法」收集"), action: nil)
                     Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
                     bundleRow(symbol: "doc.text", text: L("log.md 最近 40 行"), trailing: L("用于周回顾"), action: nil)
+                } else if let day = selectedCalendarDay, !day.isToday, day.undistilledSessions > 0 {
+                    let modeHint = day.hasDailyNote
+                        ? L("增量合并到 %@.md", day.dateKey)
+                        : L("新建 %@.md", day.dateKey)
+                    bundleRow(
+                        symbol: "calendar",
+                        text: L("%@ · %ld 条未整理会话", day.dateKey, day.undistilledSessions),
+                        trailing: modeHint,
+                        action: onGoToPendingSessions
+                    )
+                    Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+                    bundleRow(symbol: "tray", text: L("%ld 条候选记忆", pendingInbox), trailing: L("整理前可编辑或忽略"), action: onGoToInbox)
+                    Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+                    bundleRow(symbol: "archivebox", text: L("%ld 份 00-Raw 原料", rawCount), trailing: L("只读摄入"), action: nil)
+                    Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+                    bundleRow(symbol: "waveform.path.ecg", text: L("体检 %ld 错误 · %ld 提醒", errCount, warnCount), trailing: L("随原料包交给 Agent 修复"), action: onGoToKnowledgeHealth)
                 } else {
-                    bundleRow(symbol: "bubble.left.and.text.bubble.right", text: L("%ld 条未整理会话", undistilled), trailing: L("自上次水位线起"), action: onGoToPendingSessions)
+                    bundleRow(symbol: "bubble.left.and.text.bubble.right", text: L("%ld 条未整理会话", undistilled), trailing: L("按会话粒度追踪"), action: onGoToPendingSessions)
                     Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
                     bundleRow(symbol: "tray", text: L("%ld 条候选记忆", pendingInbox), trailing: L("整理前可编辑或忽略"), action: onGoToInbox)
                     Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
@@ -580,10 +822,13 @@ struct AIMemoryDistillView: View {
 
     private var summaryLogLine: String {
         let exitCode = memoryController.lastRunnerExitCode ?? 0
-        if exitCode == 0 {
+        if memoryController.lastRunSucceeded {
             return L("完成 · exit 0 · 查看日志")
         }
-        return L("退出码 %ld · 查看日志", exitCode)
+        if exitCode != 0 {
+            return L("失败 · 退出码 %ld · 查看日志", exitCode)
+        }
+        return L("未通过校验 · 查看日志")
     }
 
     private var darkTerminalLog: some View {
@@ -666,6 +911,82 @@ struct AIMemoryDistillView: View {
                 )
             }
         }
+    }
+
+    private func guardrailRuleLabel(_ rule: String) -> String {
+        switch rule {
+        case "raw_readonly": return L("00-Raw/ 只读")
+        case "learning_protected": return L("Learning/ 保护")
+        case "reviewed_append_only": return L("已审校仅追加")
+        case "hot_line_limit": return L("hot.md 行数")
+        case "log_append_only": return L("log.md 仅追加")
+        default: return rule
+        }
+    }
+
+    private func guardrailViolationsBox(violations: [AIMemoryVerifyViolation]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(violations) { violation in
+                    HStack(alignment: .top, spacing: 8) {
+                        PrismBadgePill(
+                            text: guardrailRuleLabel(violation.rule),
+                            textColor: PrismColors.statusDangerText,
+                            bgTint: .red,
+                            density: .compact
+                        )
+                        VStack(alignment: .leading, spacing: 2) {
+                            if !violation.path.isEmpty {
+                                Text(verbatim: violation.path)
+                                    .font(PrismTypography.monospaced(11.5))
+                                    .foregroundStyle(PrismColors.textPrimary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .textSelection(.enabled)
+                            }
+                            Text(violation.message)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(PrismColors.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
+
+            Rectangle()
+                .fill(PrismColors.statusDangerText.opacity(0.2))
+                .frame(height: 0.5)
+
+            HStack(spacing: 8) {
+                Button {
+                    Task { await memoryController.runAgentFixGuardrails(violations: violations) }
+                } label: {
+                    Label(L("AI 一键修复红线"), systemImage: "sparkles")
+                }
+                .buttonStyle(.prism(.primary, size: .small))
+                .disabled(memoryController.isRunningAgent)
+
+                Button(L("重新校验")) {
+                    Task { await memoryController.refreshDiffAndVerify() }
+                }
+                .buttonStyle(.prism(.secondary, size: .small))
+
+                Spacer()
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(PrismColors.statusDangerFill.opacity(0.5))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(PrismColors.statusDangerText.opacity(0.35), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        )
     }
 
     @ViewBuilder
@@ -786,6 +1107,16 @@ struct AIMemoryDistillView: View {
                     .font(PrismTypography.monospaced(11))
                     .foregroundStyle(PrismColors.textTertiary)
 
+                if !diff.verifyReport.passed {
+                    Button {
+                        Task { await memoryController.runAgentFixGuardrails(violations: diff.verifyReport.violations) }
+                    } label: {
+                        Label(L("AI 一键修复红线"), systemImage: "sparkles")
+                    }
+                    .buttonStyle(.prism(.primary, size: .regular))
+                    .disabled(memoryController.isRunningAgent)
+                }
+
                 Button(L("提交并推进水位线")) {
                     commitChanges()
                 }
@@ -798,10 +1129,20 @@ struct AIMemoryDistillView: View {
     private var runHistoryCard: some View {
         let runs = memoryController.recentRuns
         let scheduleHint = memoryConfig.scheduledDistillEnabled
-            ? L("每日 %02d:%02d · 每周 %02d:00（主力机）", memoryConfig.dailyDistillHour, memoryConfig.dailyDistillMinute, memoryConfig.weeklyDistillHour)
+            ? memoryConfig.scheduleSummaryText
             : L("手动整理（可在设置中开启定时）")
         return AIHubCard {
-            AIHubCardHeader(title: L("整理记录"), subtitle: scheduleHint)
+            HStack(spacing: 8) {
+                AIHubCardHeader(title: L("整理记录"), subtitle: scheduleHint)
+                Spacer(minLength: 8)
+                if let onOpenRunnerSettings {
+                    Button(L("定时设置 ›")) {
+                        onOpenRunnerSettings()
+                    }
+                    .buttonStyle(.prism(.quiet, size: .small))
+                    .padding(.trailing, 12)
+                }
+            }
             if runs.isEmpty {
                 Text(L("暂无整理记录，点击上方「运行今日整理」开始第一次编译"))
                     .font(PrismTypography.callout)
@@ -824,7 +1165,7 @@ struct AIMemoryDistillView: View {
                             .frame(minWidth: 72, alignment: .leading)
 
                         PrismBadgePill(
-                            text: run.kind == "weekly" ? L("每周") : L("每日"),
+                            text: AIMemoryAgentTaskKind(rawValue: run.kind)?.badgeTitle ?? L("每日"),
                             textColor: PrismColors.statusNeutralText,
                             bgTint: .secondary
                         )
@@ -862,7 +1203,14 @@ struct AIMemoryDistillView: View {
     // MARK: - Helpers
 
     private func commitChanges() {
-        let fallbackMsg = isWeekly ? "weekly: distill" : "daily: distill"
+        let fallbackMsg: String
+        if isWeekly {
+            fallbackMsg = "weekly: distill"
+        } else if let targetDate = memoryController.awaitingCommitTargetDate, !targetDate.isEmpty {
+            fallbackMsg = "daily: distill \(targetDate)"
+        } else {
+            fallbackMsg = "daily: distill"
+        }
         let msg = ui.commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
         Task {
             await memoryController.commitDaily(

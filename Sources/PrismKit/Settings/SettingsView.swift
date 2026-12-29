@@ -150,6 +150,7 @@ struct SettingsView: View {
         let selected = selection.tab == tab
         return PrismSidebarRow(
             symbol: tab.symbol,
+            customIcon: tab == .aiSessions ? AnyView(AIHubBrandIconView(variant: .mono, size: 17, fallbackSymbol: tab.symbol)) : nil,
             tint: tab.tint,
             title: tab.title,
             isSelected: selected,

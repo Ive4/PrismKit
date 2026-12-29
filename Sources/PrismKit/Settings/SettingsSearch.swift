@@ -297,18 +297,18 @@ extension SettingsItem {
               keywords: "alma tool model vision model 同步 绑定 工具模型 视觉模型"),
         .init(id: .localModelsDirectory, tab: .localModels, title: "模型托管目录",
               keywords: "模型目录 扫描 镜像 hf-mirror hugging face modelscope 魔搭"),
-        .init(id: .aiSessionsEnabled, tab: .aiSessions, title: "AI 会话",
-              keywords: "ai session 会话 跨设备 记忆 菜单栏 入口 开关 工作台 tailscale codex claude t3code alma antigravity skill menu bar"),
-        .init(id: .aiSessionsShortcut, tab: .aiSessions, title: "打开 AI 会话工作台快捷键",
-              keywords: "ai 会话 工作台 快捷键 热键 session workbench shortcut hotkey"),
-        .init(id: .aiSessionsSkillGateway, tab: .aiSessions, title: "LLM Skill 与本地网关（AI 会话窗口内）",
-              keywords: "skill cli gateway 11436 prism-sessions 网关 接口 agent 设置 独立窗口 settings"),
-        .init(id: .aiSessionsNodes, tab: .aiSessions, title: "多机节点与服务发现（AI 会话窗口内）",
-              keywords: "tailscale bonjour lan 局域网 服务发现 蓝牙 节点 多机 多设备 配对 prism-node 同步 sync node pair discovery 设置 独立窗口 设备管理 settings"),
-        .init(id: .aiSessionsBindInterface, tab: .aiSessions, title: "绑定网卡（AI 会话窗口内）",
-              keywords: "ai 会话 节点 worker 网卡 接口 绑定 tailscale vpn wifi 以太网 en0 utun bind interface network adapter 设置 独立窗口 settings"),
-        .init(id: .aiSessionsToolsPrivacy, tab: .aiSessions, title: "采集工具、隐私脱敏与阅读导出（AI 会话窗口内）",
-              keywords: "codex claude t3code alma antigravity gemini opencode cursor windsurf pi amp hermes aider 去重 脱敏 排除路径 自定义目录 重建索引 markdown 接力 导出 redact secret api key handoff export reading 设置 独立窗口 settings"),
+        .init(id: .aiSessionsEnabled, tab: .aiSessions, title: "AI 记忆",
+              keywords: "ai memory hub session 记忆 知识库 wiki 中枢 会话 跨设备 菜单栏 入口 开关 工作台 tailscale codex claude t3code alma antigravity skill menu bar"),
+        .init(id: .aiSessionsShortcut, tab: .aiSessions, title: "打开 AI 记忆快捷键",
+              keywords: "ai memory hub 记忆 中枢 会话 工作台 快捷键 热键 session workbench shortcut hotkey"),
+        .init(id: .aiSessionsSkillGateway, tab: .aiSessions, title: "LLM Skill 与本地网关（AI 记忆窗口内）",
+              keywords: "skill cli gateway 11436 prism-sessions prism-memory 网关 接口 agent 记忆 中枢 知识库 wiki 设置 独立窗口 settings"),
+        .init(id: .aiSessionsNodes, tab: .aiSessions, title: "多机节点与服务发现（AI 记忆窗口内）",
+              keywords: "tailscale bonjour lan 局域网 服务发现 蓝牙 节点 多机 多设备 配对 prism-node 同步 sync node pair discovery 记忆 中枢 设置 独立窗口 设备管理 settings"),
+        .init(id: .aiSessionsBindInterface, tab: .aiSessions, title: "绑定网卡（AI 记忆窗口内）",
+              keywords: "ai memory hub 记忆 中枢 会话 节点 worker 网卡 接口 绑定 tailscale vpn wifi 以太网 en0 utun bind interface network adapter 设置 独立窗口 settings"),
+        .init(id: .aiSessionsToolsPrivacy, tab: .aiSessions, title: "采集工具、隐私脱敏与阅读导出（AI 记忆窗口内）",
+              keywords: "codex claude t3code alma antigravity gemini opencode cursor windsurf pi amp hermes aider 去重 脱敏 排除路径 自定义目录 重建索引 markdown 接力 导出 记忆 中枢 知识库 wiki redact secret api key handoff export reading 设置 独立窗口 settings"),
         .init(id: .lockMicrophone, tab: .microphone, title: "锁定默认麦克风",
               keywords: "麦克风 蓝牙 耳机 airpods 音质 变糊 hfp 音频 输入 lock microphone audio input"),
         .init(id: .toggleMicMute, tab: .microphone, title: "全局静音快捷键",
@@ -635,10 +635,16 @@ struct SettingsSearchResults: View {
                                 } label: {
                                     HoverReader { hovering in
                                         HStack(spacing: PrismSpacing.xSmall) {
-                                            Image(systemName: item.tab.symbol)
-                                                .font(.system(size: 13, weight: selected ? .semibold : .medium))
-                                                .foregroundStyle(selected ? PrismColors.textPrimary : PrismColors.textSecondary)
-                                                .frame(width: 18)
+                                            Group {
+                                                if item.tab == .aiSessions {
+                                                    AIHubBrandIconView(variant: .mono, size: 16, fallbackSymbol: item.tab.symbol)
+                                                } else {
+                                                    Image(systemName: item.tab.symbol)
+                                                        .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                                                }
+                                            }
+                                            .foregroundStyle(selected ? PrismColors.textPrimary : PrismColors.textSecondary)
+                                            .frame(width: 18)
                                             VStack(alignment: .leading, spacing: 1) {
                                                 Text(item.localizedTitle)
                                                     .font(.system(size: 12.5, weight: selected ? .semibold : .medium))

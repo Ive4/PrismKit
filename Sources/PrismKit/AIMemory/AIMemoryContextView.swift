@@ -126,7 +126,7 @@ struct AIMemoryContextView: View {
                             } else {
                                 HStack(alignment: .top, spacing: 14) {
                                     leftColumn
-                                        .frame(width: 330)
+                                        .frame(width: min(440, max(330, (geo.size.width - 56) * 0.30)))
                                     previewCard
                                         .frame(maxWidth: .infinity)
                                 }
@@ -245,8 +245,19 @@ struct AIMemoryContextView: View {
         let over = hotLines > maxLines
         return AIHubCard {
             AIHubCardHeader(title: "hot.md") {
-                AIHubCardLinkButton(title: L("打开 ›")) {
-                    onOpenNote("20-Memory/hot.md")
+                HStack(spacing: 8) {
+                    if over {
+                        Button {
+                            Task { await memoryController.runAgentFixGuardrails() }
+                        } label: {
+                            Label(L("AI 一键精简"), systemImage: "sparkles")
+                        }
+                        .buttonStyle(.prism(.primary, size: .small))
+                        .disabled(memoryController.isRunningAgent)
+                    }
+                    AIHubCardLinkButton(title: L("打开 ›")) {
+                        onOpenNote("20-Memory/hot.md")
+                    }
                 }
             }
             VStack(alignment: .leading, spacing: 8) {
@@ -284,22 +295,23 @@ struct AIMemoryContextView: View {
     private var consumersCard: some View {
         AIHubCard {
             AIHubCardHeader(title: L("读取方"))
+            let activeWiki = memoryController.wikiSkillStatus.activeSkill
             HStack(spacing: 10) {
                 AIHubOSIconBox(symbol: "sparkles", size: .small)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(verbatim: "ai-memory-wiki Skill")
+                    Text(verbatim: activeWiki?.name ?? L("Wiki 整理 Skill（项目级）"))
                         .font(.system(size: 12.5))
                         .foregroundStyle(PrismColors.textPrimary)
-                    Text(verbatim: "Claude Code · Codex · Antigravity · Gemini CLI")
+                    Text(verbatim: activeWiki?.relativePath ?? L("未同步 · 整理时回退至 Vault AGENTS.md"))
                         .font(.system(size: 11))
                         .foregroundStyle(PrismColors.textTertiary)
                         .lineLimit(1)
                 }
                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 PrismBadgePill(
-                    text: memoryController.skillInstalled ? L("已安装") : L("未安装"),
-                    textColor: memoryController.skillInstalled ? PrismColors.statusSafeText : PrismColors.statusCheckText,
-                    bgTint: memoryController.skillInstalled ? .green : .orange,
+                    text: activeWiki != nil ? (activeWiki?.isCustom == true ? L("自定义") : L("已同步")) : L("未同步"),
+                    textColor: activeWiki != nil ? PrismColors.statusSafeText : PrismColors.statusCheckText,
+                    bgTint: activeWiki != nil ? .green : .orange,
                     density: .compact
                 )
             }

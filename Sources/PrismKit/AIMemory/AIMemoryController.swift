@@ -24,25 +24,52 @@ final class AIMemoryController: ObservableObject {
     @Published var selectedNoteLinks: AIMemoryLinksResponse? = nil
     @Published var isIndexing: Bool = false
     @Published var isRunningAgent: Bool = false
+    @Published var activeAgentTask: AIMemoryAgentTaskKind? = nil
+    @Published var lastAgentTask: AIMemoryAgentTaskKind? = nil
+    @Published var isTestingACP: Bool = false
+    @Published var acpTestResult: String? = nil
     @Published var runnerLog: String = ""
     @Published var lastRunnerExitCode: Int32? = nil
+    @Published var lastRunSucceeded: Bool = false
+    @Published var lastRunErrorSummary: String = ""
     @Published var cliInstalled: Bool = false
     @Published var skillInstalled: Bool = false
     @Published var skillOverviews: [AISkillInstallOverview] = []
     @Published var cliStatuses: [AICLIInstallStatus] = []
+    @Published var wikiSkillStatus: AIWikiSkillStatus = .empty()
+    @Published var discoveredRepoSkills: [AIWikiSkillSummary] = []
+    @Published var isSyncingWikiSkill: Bool = false
     @Published var sessionMemoryLinks: [String: AISessionMemoryLink] = [:]
     @Published var recentRuns: [AIMemoryRunRecord] = []
     @Published var recentActivity: [AIMemoryActivityItem] = []
     @Published var contextPreview: AIMemoryContextResponse? = nil
     @Published var contextProject: String = ""
+    @Published var calendarMonth: AIMemoryCalendarMonthSummary? = nil
+    @Published var displayedCalendarYear: Int
+    @Published var displayedCalendarMonth: Int
+    @Published var selectedCalendarDate: String? = nil
+    @Published var selectedDayEntries: [AIMemoryCalendarDaySessionItem] = []
+    @Published var recentBacklogDays: [AIMemoryCalendarDaySummary] = []
+    @Published var backfillQueue: AIMemoryBackfillQueueState = AIMemoryBackfillQueueState()
+    @Published var activeDistillTargetDate: String? = nil
+    @Published var awaitingCommitTargetDate: String? = nil
     @Published var toast: AIMemoryToast? = nil
+
+    private struct PendingDistillCommitContext: Sendable {
+        var runID: String
+        var targetDate: String?
+        var sessionSnapshots: [(globalID: String, updatedAtMs: Int64)]
+        var scopedInboxIDs: [String]?
+    }
 
     private let configBox: Locked<AIMemoryConfig>
     private let store: AIMemoryStore?
     private let runner = AIMemoryAgentRunner()
     private var toastClearTask: Task<Void, Never>?
     private var schedulerTask: Task<Void, Never>?
+    private var batchBackfillTask: Task<Void, Never>?
     private var lastAwaitingCommitRunID: String? = nil
+    private var pendingCommitContext: PendingDistillCommitContext? = nil
     private var started = false
     private let sessionStoreProvider: @Sendable () -> AISessionStore?
 
@@ -50,6 +77,10 @@ final class AIMemoryController: ObservableObject {
     var currentConfig: AIMemoryConfig { configBox.get() }
     var databaseURL: URL { store?.databaseURL ?? AIMemoryConfigStore.defaultDatabaseURL }
     var appCLIVersion: String { AppVersion.current }
+
+    nonisolated static func todayDateKey() -> String {
+        AIMemoryStore.localDateKey(from: Date())
+    }
 
     init(
         config: AIMemoryConfig = AIMemoryConfigStore.load(),
@@ -60,6 +91,9 @@ final class AIMemoryController: ObservableObject {
             return try? AISessionStore(databaseURL: url)
         }
     ) {
+        let nowComps = Calendar.current.dateComponents([.year, .month], from: Date())
+        self.displayedCalendarYear = nowComps.year ?? 2026
+        self.displayedCalendarMonth = nowComps.month ?? 1
         self.configBox = Locked(config.normalized())
         self.store = try? AIMemoryStore(databaseURL: databaseURL)
         self.sessionStoreProvider = sessionStoreProvider
@@ -86,6 +120,7 @@ final class AIMemoryController: ObservableObject {
         let normalized = config.normalized()
         let previous = configBox.get()
         guard previous != normalized else { return }
+        objectWillChange.send()
         configBox.set(normalized)
         AIMemoryConfigStore.save(normalized)
         if started {
@@ -94,6 +129,20 @@ final class AIMemoryController: ObservableObject {
 
         let vaultChanged = previous.vaultPath != normalized.vaultPath
         let limitChanged = previous.hotMaxLines != normalized.hotMaxLines
+        let skillChanged = vaultChanged
+            || previous.wikiSkillSource != normalized.wikiSkillSource
+            || previous.wikiSkillName != normalized.wikiSkillName
+            || previous.wikiSkillCustomPath != normalized.wikiSkillCustomPath
+        if skillChanged {
+            refreshWikiSkillStatus(config: normalized)
+        }
+        if previous.agentRunnerPreset != normalized.agentRunnerPreset
+            || previous.agentRunnerTransport != normalized.agentRunnerTransport
+            || previous.customACPCommand != normalized.customACPCommand {
+            if acpTestResult != nil {
+                acpTestResult = nil
+            }
+        }
         if vaultChanged {
             selectedNote = nil
             selectedNoteLinks = nil
@@ -123,40 +172,61 @@ final class AIMemoryController: ObservableObject {
         }
     }
 
+    nonisolated static func scheduledRunMatch(
+        for date: Date,
+        config: AIMemoryConfig,
+        calendar: Calendar = .current
+    ) -> (weekly: Bool, metaKey: String, dedupValue: String)? {
+        guard config.enabled && config.scheduledDistillEnabled && config.deviceRole == .primary else {
+            return nil
+        }
+        let comps = calendar.dateComponents(
+            [.yearForWeekOfYear, .weekOfYear, .weekday, .year, .month, .day, .hour, .minute],
+            from: date
+        )
+        guard let hour = comps.hour, let minute = comps.minute, let weekday = comps.weekday else {
+            return nil
+        }
+        let nowMinutes = hour * 60 + minute
+        let weeklyTarget = config.weeklyDistillHour * 60 + config.weeklyDistillMinute
+        if weekday == config.weeklyDistillWeekday && nowMinutes >= weeklyTarget && nowMinutes <= min(1439, weeklyTarget + 5) {
+            let weekKey = "\(comps.yearForWeekOfYear ?? 0)-W\(comps.weekOfYear ?? 0)"
+            return (weekly: true, metaKey: "last_auto_weekly_key", dedupValue: weekKey)
+        }
+        let dailyTarget = config.dailyDistillHour * 60 + config.dailyDistillMinute
+        if nowMinutes >= dailyTarget && nowMinutes <= min(1439, dailyTarget + 5) {
+            let dayKey = String(format: "%04d-%02d-%02d", comps.year ?? 0, comps.month ?? 0, comps.day ?? 0)
+            return (weekly: false, metaKey: "last_auto_daily_date", dedupValue: dayKey)
+        }
+        return nil
+    }
+
     private func checkScheduledDistillation() async {
         let cfg = configBox.get()
-        guard cfg.enabled && cfg.scheduledDistillEnabled && cfg.deviceRole == .primary else { return }
         guard !isRunningAgent, let store else { return }
         guard AIMemoryVaultEngine.vaultExists(cfg.vaultPath) else { return }
 
-        let now = Date()
-        let cal = Calendar.current
-        let comps = cal.dateComponents([.yearForWeekOfYear, .weekOfYear, .weekday, .year, .month, .day, .hour, .minute], from: now)
-        guard let hour = comps.hour, let minute = comps.minute, let weekday = comps.weekday else { return }
-
-        if weekday == cfg.weeklyDistillWeekday && hour == cfg.weeklyDistillHour && minute >= 0 && minute <= 5 {
-            let weekKey = "\(comps.yearForWeekOfYear ?? 0)-W\(comps.weekOfYear ?? 0)"
-            if store.getMeta("last_auto_weekly_key") != weekKey {
-                store.setMeta("last_auto_weekly_key", value: weekKey)
-                await runAgentDistillation(weekly: true)
-                return
-            }
-        }
-
-        if hour == cfg.dailyDistillHour && minute >= cfg.dailyDistillMinute && minute <= min(59, cfg.dailyDistillMinute + 5) {
-            let dayKey = String(format: "%04d-%02d-%02d", comps.year ?? 0, comps.month ?? 0, comps.day ?? 0)
-            if store.getMeta("last_auto_daily_date") != dayKey {
-                store.setMeta("last_auto_daily_date", value: dayKey)
-                await runAgentDistillation(weekly: false)
-            }
-        }
+        guard let match = Self.scheduledRunMatch(for: Date(), config: cfg) else { return }
+        guard store.getMeta(match.metaKey) != match.dedupValue else { return }
+        store.setMeta(match.metaKey, value: match.dedupValue)
+        await runAgentDistillation(weekly: match.weekly)
     }
 
     func refreshInstallStatus() {
         cliInstalled = AIMemorySkillInstaller.isCLIInstalled()
-        skillInstalled = AIMemorySkillInstaller.isSkillInstalled()
         skillOverviews = AIMemorySkillInstaller.allSkillOverviews()
         cliStatuses = AIMemorySkillInstaller.cliStatuses()
+        refreshWikiSkillStatus()
+    }
+
+    func refreshWikiSkillStatus(config overrideConfig: AIMemoryConfig? = nil) {
+        let cfg = (overrideConfig ?? configBox.get()).normalized()
+        let vaultURL = AIMemoryVaultEngine.vaultExists(cfg.vaultPath)
+            ? URL(fileURLWithPath: cfg.vaultPath, isDirectory: true)
+            : nil
+        let status = AIMemorySkillInstaller.wikiSkillStatus(vaultURL: vaultURL, config: cfg)
+        wikiSkillStatus = status
+        skillInstalled = status.installed
     }
 
     func showToast(_ message: String, symbol: String = "checkmark.circle", isError: Bool = false) {
@@ -184,7 +254,7 @@ final class AIMemoryController: ObservableObject {
             return link
         }
         let cursor = status?.lastDailyCursorMs ?? 0
-        if cursor > 0 && session.updatedAtMs <= cursor {
+        if cursor > 0 && !(store?.hasDistilledSessionTracking() ?? false) && session.updatedAtMs <= cursor {
             return AISessionMemoryLink(status: .distilled, inboxItemIDs: [], linkedNotePaths: [], linkedNoteTitles: [])
         }
         return .emptyPending
@@ -206,6 +276,80 @@ final class AIMemoryController: ObservableObject {
             return store.sessionMemoryLinks(for: targets, lastDailyCursorMs: cursor)
         }.value
         sessionMemoryLinks = links
+    }
+
+    func refreshCalendarAndBacklog() async {
+        guard let store else { return }
+        let cfg = configBox.get()
+        let year = displayedCalendarYear
+        let month = displayedCalendarMonth
+        let activeDate = selectedCalendarDate ?? Self.todayDateKey()
+        let provider = self.sessionStoreProvider
+
+        let payload = await Task.detached(priority: .utility) { () -> (
+            monthSummary: AIMemoryCalendarMonthSummary,
+            backlog: [AIMemoryCalendarDaySummary],
+            dayEntries: [AIMemoryCalendarDaySessionItem]
+        ) in
+            let vaultURL = AIMemoryVaultEngine.vaultExists(cfg.vaultPath)
+                ? URL(fileURLWithPath: cfg.vaultPath, isDirectory: true)
+                : nil
+            let sStore = provider()
+            let monthSummary = store.buildCalendarMonth(
+                year: year,
+                month: month,
+                vaultURL: vaultURL,
+                config: cfg,
+                sessionStore: sStore
+            )
+            let backlog = store.recentBacklogDays(
+                days: 30,
+                vaultURL: vaultURL,
+                config: cfg,
+                sessionStore: sStore
+            )
+            let dayEntries = store.calendarEntriesForDate(activeDate, sessionStore: sStore)
+            return (monthSummary, backlog, dayEntries)
+        }.value
+
+        calendarMonth = payload.monthSummary
+        recentBacklogDays = payload.backlog
+        selectedDayEntries = payload.dayEntries
+    }
+
+    func shiftCalendarMonth(by delta: Int) {
+        var comps = DateComponents()
+        comps.year = displayedCalendarYear
+        comps.month = displayedCalendarMonth
+        comps.day = 1
+        let cal = Calendar.current
+        guard let base = cal.date(from: comps),
+              let target = cal.date(byAdding: .month, value: delta, to: base) else { return }
+        let next = cal.dateComponents([.year, .month], from: target)
+        displayedCalendarYear = next.year ?? displayedCalendarYear
+        displayedCalendarMonth = next.month ?? displayedCalendarMonth
+        Task { await refreshCalendarAndBacklog() }
+    }
+
+    func jumpCalendarToToday() {
+        let now = Date()
+        let comps = Calendar.current.dateComponents([.year, .month], from: now)
+        displayedCalendarYear = comps.year ?? displayedCalendarYear
+        displayedCalendarMonth = comps.month ?? displayedCalendarMonth
+        selectedCalendarDate = AIMemoryStore.localDateKey(from: now)
+        Task { await refreshCalendarAndBacklog() }
+    }
+
+    func selectCalendarDate(_ dateKey: String?) {
+        selectedCalendarDate = dateKey
+        if let dateKey {
+            let parts = dateKey.split(separator: "-")
+            if parts.count == 3, let year = Int(parts[0]), let month = Int(parts[1]) {
+                displayedCalendarYear = year
+                displayedCalendarMonth = month
+            }
+        }
+        Task { await refreshCalendarAndBacklog() }
     }
 
     func refreshContext(project: String? = nil, maxChars: Int = 6000) async {
@@ -365,6 +509,7 @@ final class AIMemoryController: ObservableObject {
         sessionMemoryLinks = payload.links
         recentRuns = payload.runs
         recentActivity = payload.activity
+        await refreshCalendarAndBacklog()
     }
 
     func runLint() async {
@@ -502,16 +647,39 @@ final class AIMemoryController: ObservableObject {
         diffReport = report
     }
 
-    func commitDaily(message: String, push: Bool, markInboxApplied: Bool = true) async {
+    @discardableResult
+    func commitDaily(message: String, push: Bool, markInboxApplied: Bool = true) async -> Bool {
         let cfg = configBox.get()
-        guard AIMemoryVaultEngine.vaultExists(cfg.vaultPath), let store else { return }
+        guard AIMemoryVaultEngine.vaultExists(cfg.vaultPath), let store else { return false }
         let vaultURL = URL(fileURLWithPath: cfg.vaultPath, isDirectory: true)
         let pendingRunID = lastAwaitingCommitRunID
+        let commitCtx = pendingCommitContext
         let res = await Task.detached(priority: .userInitiated) { () -> Result<(String, Int, String), NSError> in
             switch AIMemoryVaultEngine.commitChanges(vaultURL: vaultURL, message: message, hotMaxLines: cfg.hotMaxLines, push: push) {
             case .success(let summary):
-                store.setLastDailyCursorMs(Int64(Date().timeIntervalSince1970 * 1000))
-                let applied = markInboxApplied ? store.markPendingInboxApplied() : 0
+                let applied: Int
+                if let ctx = commitCtx {
+                    let targetDate = ctx.targetDate ?? Self.todayDateKey()
+                    if !ctx.sessionSnapshots.isEmpty {
+                        store.recordDistilledSessions(ctx.sessionSnapshots, targetDate: targetDate, runID: ctx.runID)
+                        let maxSessionTs = ctx.sessionSnapshots.map(\.updatedAtMs).max() ?? 0
+                        store.setLastDailyCursorMs(max(store.lastDailyCursorMs(), maxSessionTs))
+                    } else if ctx.targetDate == nil {
+                        store.setLastDailyCursorMs(max(store.lastDailyCursorMs(), Int64(Date().timeIntervalSince1970 * 1000)))
+                    }
+                    if markInboxApplied {
+                        if let scopedIDs = ctx.scopedInboxIDs {
+                            applied = store.markInboxApplied(ids: scopedIDs)
+                        } else {
+                            applied = store.markPendingInboxApplied()
+                        }
+                    } else {
+                        applied = 0
+                    }
+                } else {
+                    store.setLastDailyCursorMs(max(store.lastDailyCursorMs(), Int64(Date().timeIntervalSince1970 * 1000)))
+                    applied = markInboxApplied ? store.markPendingInboxApplied() : 0
+                }
                 let commitHash = AIMemoryVaultEngine.headCommitShortHash(vaultURL: vaultURL)
                 if let runID = pendingRunID,
                    var run = AIMemoryAgentRunner.loadRecentRuns(limit: 50).first(where: { $0.id == runID }) {
@@ -528,14 +696,18 @@ final class AIMemoryController: ObservableObject {
         switch res {
         case .success(let (_, applied, _)):
             lastAwaitingCommitRunID = nil
+            pendingCommitContext = nil
+            awaitingCommitTargetDate = nil
             await refreshAll()
             if applied > 0 {
-                showToast(L("已提交并推进水位线（归档 %ld 条）", applied))
+                showToast(L("已提交并记录已整理会话（归档 %ld 条）", applied))
             } else {
-                showToast(L("已提交并推进水位线"))
+                showToast(L("已提交并记录已整理会话"))
             }
+            return true
         case .failure(let err):
             showToast(err.localizedDescription, symbol: "xmark.octagon", isError: true)
+            return false
         }
     }
 
@@ -548,6 +720,9 @@ final class AIMemoryController: ObservableObject {
         }.value
         switch res {
         case .success:
+            lastAwaitingCommitRunID = nil
+            pendingCommitContext = nil
+            awaitingCommitTargetDate = nil
             await reindex(forceFull: false, quiet: true)
             showToast(L("已放弃未提交改动"))
         case .failure(let err):
@@ -557,23 +732,37 @@ final class AIMemoryController: ObservableObject {
 
     // MARK: - External Agent Runner
 
-    func runAgentDistillation(weekly: Bool) async {
-        guard !isRunningAgent else { return }
+    @discardableResult
+    private func executeAgentTask(
+        taskKind: AIMemoryAgentTaskKind,
+        autoCommitAllowed: Bool,
+        targetDate: String? = nil,
+        buildPrompt: @escaping @Sendable (URL, AIMemoryConfig, AIMemoryStore) -> (prompt: String, extraEnv: [String: String]),
+        evaluateSuccess: @escaping @MainActor (Int32, AIMemoryVerifyReport) -> (succeeded: Bool, errorSummary: String),
+        onComplete: @escaping @MainActor (Int32, AIMemoryVerifyReport, AIMemoryRunRecord) async -> Void
+    ) async -> (succeeded: Bool, exitCode: Int32, verify: AIMemoryVerifyReport, errorSummary: String, runID: String)? {
+        guard !isRunningAgent else { return nil }
         let cfg = configBox.get()
         guard AIMemoryVaultEngine.vaultExists(cfg.vaultPath), let store else {
             showToast(L("请先配置有效的 Vault 目录"), symbol: "exclamationmark.triangle", isError: true)
-            return
+            return nil
         }
+
         isRunningAgent = true
+        activeAgentTask = taskKind
+        lastAgentTask = taskKind
+        activeDistillTargetDate = targetDate
         runnerLog = ""
         lastRunnerExitCode = nil
+        lastRunSucceeded = false
+        lastRunErrorSummary = ""
+
         let runStarted = Date()
         let runStartedMs = Int64(runStarted.timeIntervalSince1970 * 1000)
-        let runID = AIMemoryAgentRunner.makeRunID(weekly: weekly, date: runStarted)
+        let runID = AIMemoryAgentRunner.makeRunID(taskKind: taskKind, date: runStarted)
         let runsDir = AIMemoryConfigStore.defaultRunsDirectory
         let logURL = runsDir.appendingPathComponent("\(runID).log")
         let vaultURL = URL(fileURLWithPath: cfg.vaultPath, isDirectory: true)
-        let provider = self.sessionStoreProvider
         let runner = self.runner
         let capturedLog = Locked<String>("")
 
@@ -595,31 +784,34 @@ final class AIMemoryController: ObservableObject {
 
         let exitCode = await Task.detached(priority: .userInitiated) { () -> Int32 in
             _ = try? store.reindexVault(vaultURL: vaultURL, forceFull: false)
-            let bundleMarkdown: String
-            if weekly {
-                bundleMarkdown = store.buildWeeklyBundle(vaultURL: vaultURL, config: cfg, days: 7).markdownBrief
-            } else {
-                bundleMarkdown = store.buildDailyBundle(
-                    vaultURL: vaultURL,
-                    config: cfg,
-                    sessionStore: provider()
-                ).markdownBrief
-            }
-            return runner.run(config: cfg, weekly: weekly, vaultURL: vaultURL, bundleMarkdown: bundleMarkdown, onOutput: onChunk)
+            let built = buildPrompt(vaultURL, cfg, store)
+            return runner.run(
+                config: cfg,
+                taskKind: taskKind,
+                vaultURL: vaultURL,
+                prompt: built.prompt,
+                extraEnv: built.extraEnv,
+                onOutput: onChunk
+            )
         }.value
+
+        await reindex(forceFull: false, quiet: true)
+        await refreshDiffAndVerify()
 
         let finishedMs = Int64(Date().timeIntervalSince1970 * 1000)
         let durationSec = max(0, Int((finishedMs - runStartedMs) / 1000))
-        let verify = AIMemoryVaultEngine.verifyVault(vaultURL: vaultURL, hotMaxLines: cfg.hotMaxLines)
-        let succeeded = (exitCode == 0) && verify.passed
-        let errorSummary: String
-        if exitCode != 0 {
-            errorSummary = "exit \(exitCode)"
-        } else if !verify.passed {
-            errorSummary = verify.violations.map { "[\($0.rule)] \($0.message)" }.joined(separator: "; ")
+        let verify: AIMemoryVerifyReport
+        if let freshVerify = diffReport?.verifyReport {
+            verify = freshVerify
         } else {
-            errorSummary = ""
+            verify = await Task.detached(priority: .utility) {
+                AIMemoryVaultEngine.verifyVault(vaultURL: vaultURL, hotMaxLines: cfg.hotMaxLines)
+            }.value
         }
+
+        let eval = evaluateSuccess(exitCode, verify)
+        lastRunSucceeded = eval.succeeded
+        lastRunErrorSummary = eval.errorSummary
 
         let logText = capturedLog.get()
         try? FileManager.default.createDirectory(at: runsDir, withIntermediateDirectories: true)
@@ -630,35 +822,627 @@ final class AIMemoryController: ObservableObject {
             startedAtMs: runStartedMs,
             finishedAtMs: finishedMs,
             durationSec: durationSec,
-            kind: weekly ? "weekly" : "daily",
-            runner: cfg.agentRunnerPreset.rawValue,
+            kind: taskKind.rawValue,
+            runner: cfg.runnerRecordName,
             exitCode: exitCode,
-            succeeded: succeeded,
+            succeeded: eval.succeeded,
             changedFileCount: verify.changedFiles.count,
             appliedInboxCount: 0,
             commitHash: "",
-            errorSummary: errorSummary,
+            errorSummary: eval.errorSummary,
             logPath: logURL.path
         )
         try? AIMemoryAgentRunner.saveRunRecord(record, runsDirectory: runsDir)
-        lastAwaitingCommitRunID = succeeded ? runID : nil
+        if autoCommitAllowed {
+            lastAwaitingCommitRunID = eval.succeeded ? runID : nil
+        }
 
         isRunningAgent = false
+        activeAgentTask = nil
+        activeDistillTargetDate = nil
         lastRunnerExitCode = exitCode
-        if cfg.autoCommitOnPass && succeeded && !verify.changedFiles.isEmpty {
-            let df = DateFormatter()
-            df.locale = Locale(identifier: "en_US_POSIX")
-            df.dateFormat = "yyyy-MM-dd"
-            let dateStr = df.string(from: Date())
-            let autoMsg = weekly ? "weekly: distill \(dateStr)" : "daily: distill \(dateStr)"
-            await commitDaily(message: autoMsg, push: cfg.autoPushOnCommit, markInboxApplied: true)
+
+        if autoCommitAllowed && cfg.autoCommitOnPass && eval.succeeded && !verify.changedFiles.isEmpty {
+            let dateStr = targetDate ?? Self.todayDateKey()
+            let autoMsg = taskKind == .weekly ? "weekly: distill \(dateStr)" : "daily: distill \(dateStr)"
+            _ = await commitDaily(message: autoMsg, push: cfg.autoPushOnCommit, markInboxApplied: true)
+            return (eval.succeeded, exitCode, verify, eval.errorSummary, runID)
+        }
+
+        await onComplete(exitCode, verify, record)
+        return (eval.succeeded, exitCode, verify, eval.errorSummary, runID)
+    }
+
+    private static func defaultGuardrailEval(exitCode: Int32, verify: AIMemoryVerifyReport) -> (succeeded: Bool, errorSummary: String) {
+        if exitCode != 0 {
+            return (false, "exit \(exitCode)")
+        }
+        if !verify.passed {
+            return (false, verify.violations.map { "[\($0.rule)] \($0.message)" }.joined(separator: "; "))
+        }
+        return (true, "")
+    }
+
+    func runAgentDistillation(weekly: Bool, targetDate: String? = nil) async {
+        let provider = self.sessionStoreProvider
+        let resolvedTarget: String? = weekly ? nil : targetDate
+        let todayKey = Self.todayDateKey()
+        let capturedCtx = Locked<PendingDistillCommitContext?>(nil)
+
+        let outcome = await executeAgentTask(
+            taskKind: weekly ? .weekly : .daily,
+            autoCommitAllowed: true,
+            targetDate: resolvedTarget,
+            buildPrompt: { vaultURL, cfg, store in
+                let bundleMarkdown: String
+                if weekly {
+                    bundleMarkdown = store.buildWeeklyBundle(vaultURL: vaultURL, config: cfg, days: 7).markdownBrief
+                } else {
+                    let bundle = store.buildDailyBundle(
+                        vaultURL: vaultURL,
+                        config: cfg,
+                        sessionStore: provider(),
+                        targetDate: resolvedTarget
+                    )
+                    let snaps = bundle.sessions.map { (globalID: $0.globalID, updatedAtMs: $0.updatedAtMs) }
+                    let scopedInbox: [String]? = (resolvedTarget != nil && resolvedTarget != todayKey)
+                        ? bundle.inboxItems.map(\.id)
+                        : nil
+                    capturedCtx.set(PendingDistillCommitContext(
+                        runID: "",
+                        targetDate: resolvedTarget,
+                        sessionSnapshots: snaps,
+                        scopedInboxIDs: scopedInbox
+                    ))
+                    bundleMarkdown = bundle.markdownBrief
+                }
+                let activeSkill = AIMemorySkillInstaller.resolveActiveWikiSkill(vaultURL: vaultURL, config: cfg)
+                let skillContent = activeSkill.map { AIMemorySkillInstaller.readSkillContent(skill: $0) } ?? ""
+                let prompt = AIMemoryAgentRunner.buildPrompt(
+                    weekly: weekly,
+                    vaultPath: vaultURL.path,
+                    bundleMarkdown: bundleMarkdown,
+                    activeSkill: activeSkill,
+                    skillContent: skillContent
+                )
+                return (
+                    prompt: prompt,
+                    extraEnv: [
+                        "PRISM_MEMORY_SKILL_PATH": activeSkill?.absolutePath ?? "",
+                        "PRISM_MEMORY_SKILL_NAME": activeSkill?.name ?? "",
+                    ]
+                )
+            },
+            evaluateSuccess: { exitCode, verify in
+                Self.defaultGuardrailEval(exitCode: exitCode, verify: verify)
+            },
+            onComplete: { [weak self] exitCode, verify, record in
+                guard let self else { return }
+                if var ctx = capturedCtx.get() {
+                    ctx.runID = record.id
+                    self.pendingCommitContext = ctx
+                    self.awaitingCommitTargetDate = resolvedTarget
+                }
+                if exitCode != 0 {
+                    self.showToast(L("外部 Agent 退出（代码 %ld）", exitCode), symbol: "exclamationmark.triangle", isError: true)
+                } else if !verify.passed {
+                    self.showToast(L("整理结束，但有 %ld 项红线违规，请修复后再提交", verify.violations.count), symbol: "exclamationmark.triangle", isError: true)
+                } else {
+                    self.showToast(L("外部 Agent 整理完成，请核对变更与红线"))
+                }
+            }
+        )
+        if outcome?.succeeded == true, !weekly {
+            if let ctx = capturedCtx.get(), self.pendingCommitContext != nil {
+                var updated = ctx
+                updated.runID = outcome?.runID ?? ""
+                self.pendingCommitContext = updated
+                self.awaitingCommitTargetDate = resolvedTarget
+            }
+        }
+    }
+
+    // MARK: - Batch Day-by-Day Backfill Queue
+
+    func startBatchBackfill(dates: [String], pushAtEnd: Bool) {
+        guard !isRunningAgent && !backfillQueue.isRunning else { return }
+        let cfg = configBox.get()
+        guard AIMemoryVaultEngine.vaultExists(cfg.vaultPath), let store else {
+            showToast(L("请先配置有效的 Vault 目录"), symbol: "exclamationmark.triangle", isError: true)
             return
         }
-        await reindex(forceFull: false, quiet: true)
-        if exitCode == 0 {
-            showToast(L("外部 Agent 整理完成，请核对变更与红线"))
+        let todayKey = Self.todayDateKey()
+        let sortedDates = Array(Set(dates.filter { !$0.isEmpty && $0 <= todayKey })).sorted()
+        guard !sortedDates.isEmpty else {
+            showToast(L("没有需要补齐的日期"), symbol: "checkmark.circle")
+            return
+        }
+
+        let vaultURL = URL(fileURLWithPath: cfg.vaultPath, isDirectory: true)
+        let provider = self.sessionStoreProvider
+        batchBackfillTask?.cancel()
+        backfillQueue = AIMemoryBackfillQueueState(
+            isRunning: true,
+            dates: sortedDates,
+            currentIndex: 0,
+            currentDate: sortedDates.first,
+            completedDates: [],
+            skippedDates: [],
+            failedDate: nil,
+            failureReason: "",
+            pushAtEnd: pushAtEnd,
+            cancelRequested: false
+        )
+
+        batchBackfillTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+
+            let dirtyCount = await Task.detached(priority: .userInitiated) {
+                AIMemoryVaultEngine.isGitRepository(vaultURL: vaultURL)
+                    ? AIMemoryVaultEngine.verifyVault(vaultURL: vaultURL, hotMaxLines: cfg.hotMaxLines).changedFiles.count
+                    : 0
+            }.value
+            if dirtyCount > 0 {
+                self.backfillQueue.isRunning = false
+                self.backfillQueue.currentDate = nil
+                self.showToast(L("请先提交或放弃当前未提交改动，再启动逐日补齐"), symbol: "exclamationmark.triangle", isError: true)
+                return
+            }
+
+            for (index, dateKey) in sortedDates.enumerated() {
+                if self.backfillQueue.cancelRequested || Task.isCancelled {
+                    break
+                }
+                self.backfillQueue.currentIndex = index
+                self.backfillQueue.currentDate = dateKey
+                self.selectedCalendarDate = dateKey
+                let parts = dateKey.split(separator: "-")
+                if parts.count == 3, let y = Int(parts[0]), let m = Int(parts[1]) {
+                    self.displayedCalendarYear = y
+                    self.displayedCalendarMonth = m
+                }
+
+                let preBundle = await Task.detached(priority: .utility) {
+                    store.buildDailyBundle(
+                        vaultURL: vaultURL,
+                        config: self.configBox.get(),
+                        sessionStore: provider(),
+                        targetDate: dateKey
+                    )
+                }.value
+
+                if preBundle.sessionCount == 0 && preBundle.inboxItems.isEmpty {
+                    self.backfillQueue.skippedDates.append(dateKey)
+                    continue
+                }
+
+                let capturedCtx = Locked<PendingDistillCommitContext?>(nil)
+                let outcome = await self.executeAgentTask(
+                    taskKind: .daily,
+                    autoCommitAllowed: false,
+                    targetDate: dateKey,
+                    buildPrompt: { vURL, currentCfg, memStore in
+                        let bundle = memStore.buildDailyBundle(
+                            vaultURL: vURL,
+                            config: currentCfg,
+                            sessionStore: provider(),
+                            targetDate: dateKey
+                        )
+                        let snaps = bundle.sessions.map { (globalID: $0.globalID, updatedAtMs: $0.updatedAtMs) }
+                        let scopedInbox: [String]? = (dateKey != todayKey)
+                            ? bundle.inboxItems.map(\.id)
+                            : nil
+                        capturedCtx.set(PendingDistillCommitContext(
+                            runID: "",
+                            targetDate: dateKey,
+                            sessionSnapshots: snaps,
+                            scopedInboxIDs: scopedInbox
+                        ))
+                        let activeSkill = AIMemorySkillInstaller.resolveActiveWikiSkill(vaultURL: vURL, config: currentCfg)
+                        let skillContent = activeSkill.map { AIMemorySkillInstaller.readSkillContent(skill: $0) } ?? ""
+                        let prompt = AIMemoryAgentRunner.buildPrompt(
+                            weekly: false,
+                            vaultPath: vURL.path,
+                            bundleMarkdown: bundle.markdownBrief,
+                            activeSkill: activeSkill,
+                            skillContent: skillContent
+                        )
+                        return (
+                            prompt: prompt,
+                            extraEnv: [
+                                "PRISM_MEMORY_SKILL_PATH": activeSkill?.absolutePath ?? "",
+                                "PRISM_MEMORY_SKILL_NAME": activeSkill?.name ?? "",
+                            ]
+                        )
+                    },
+                    evaluateSuccess: { exitCode, verify in
+                        Self.defaultGuardrailEval(exitCode: exitCode, verify: verify)
+                    },
+                    onComplete: { _, _, _ in }
+                )
+
+                guard let outcome else {
+                    if self.backfillQueue.cancelRequested || Task.isCancelled { break }
+                    self.backfillQueue.failedDate = dateKey
+                    self.backfillQueue.failureReason = L("无法启动整理执行器")
+                    self.backfillQueue.isRunning = false
+                    await self.refreshCalendarAndBacklog()
+                    return
+                }
+
+                if self.backfillQueue.cancelRequested || Task.isCancelled {
+                    break
+                }
+
+                if !outcome.succeeded {
+                    if var ctx = capturedCtx.get() {
+                        ctx.runID = outcome.runID
+                        self.pendingCommitContext = ctx
+                        self.awaitingCommitTargetDate = dateKey
+                    }
+                    self.lastAwaitingCommitRunID = nil
+                    self.backfillQueue.failedDate = dateKey
+                    self.backfillQueue.failureReason = outcome.errorSummary.isEmpty
+                        ? L("退出码 %ld", outcome.exitCode)
+                        : outcome.errorSummary
+                    self.backfillQueue.isRunning = false
+                    self.showToast(L("%@ 补齐暂停：%@", dateKey, self.backfillQueue.failureReason), symbol: "exclamationmark.triangle", isError: true)
+                    await self.refreshCalendarAndBacklog()
+                    return
+                }
+
+                if outcome.verify.changedFiles.isEmpty {
+                    self.backfillQueue.failedDate = dateKey
+                    self.backfillQueue.failureReason = L("Agent 未修改任何 Vault 文件，请检查日志后决定是否重试")
+                    self.backfillQueue.isRunning = false
+                    self.showToast(L("%@ 未产生文件改动，已暂停补齐", dateKey), symbol: "exclamationmark.triangle", isError: true)
+                    await self.refreshCalendarAndBacklog()
+                    return
+                }
+
+                if var ctx = capturedCtx.get() {
+                    ctx.runID = outcome.runID
+                    self.pendingCommitContext = ctx
+                    self.awaitingCommitTargetDate = dateKey
+                }
+                self.lastAwaitingCommitRunID = outcome.runID
+
+                let committed = await self.commitDaily(
+                    message: "daily: distill \(dateKey)",
+                    push: false,
+                    markInboxApplied: true
+                )
+                if !committed {
+                    self.backfillQueue.failedDate = dateKey
+                    self.backfillQueue.failureReason = L("Git 提交失败，请检查工作区改动")
+                    self.backfillQueue.isRunning = false
+                    await self.refreshCalendarAndBacklog()
+                    return
+                }
+
+                self.backfillQueue.completedDates.append(dateKey)
+                await self.refreshCalendarAndBacklog()
+            }
+
+            let wasCancelled = self.backfillQueue.cancelRequested || Task.isCancelled
+            let completedCount = self.backfillQueue.completedDates.count
+            let totalCount = self.backfillQueue.totalCount
+
+            if !wasCancelled && pushAtEnd && completedCount > 0 {
+                let pushRes = await Task.detached(priority: .userInitiated) {
+                    AIMemoryVaultEngine.runGit(vaultURL: vaultURL, args: ["push"])
+                }.value
+                if pushRes.exitCode != 0 {
+                    self.showToast(L("本地已补齐 %ld 天，但推送远端失败", completedCount), symbol: "exclamationmark.triangle", isError: true)
+                }
+            }
+
+            self.backfillQueue.isRunning = false
+            self.backfillQueue.currentDate = nil
+            await self.refreshAll()
+            if wasCancelled {
+                self.showToast(L("已停止逐日补齐 · 已完成 %ld/%ld 天", completedCount, totalCount), symbol: "stop.circle")
+            } else {
+                self.showToast(L("逐日补齐完成 · 共完成 %ld 天", completedCount))
+            }
+        }
+    }
+
+    func cancelBatchBackfill() {
+        backfillQueue.cancelRequested = true
+        cancelAgentRun()
+    }
+
+    func resumeBatchBackfillFromFailure() {
+        let remaining = backfillQueue.remainingDates
+        let push = backfillQueue.pushAtEnd
+        guard !remaining.isEmpty else {
+            clearBackfillQueueStatus()
+            return
+        }
+        startBatchBackfill(dates: remaining, pushAtEnd: push)
+    }
+
+    func clearBackfillQueueStatus() {
+        guard !backfillQueue.isRunning else { return }
+        backfillQueue = AIMemoryBackfillQueueState()
+    }
+
+    func runAgentFixBrokenLinks(issues: [AIMemoryLintIssue]? = nil, includeHotOverLimit: Bool = false) async {
+        guard !isRunningAgent else { return }
+        let cfg = configBox.get()
+        guard AIMemoryVaultEngine.vaultExists(cfg.vaultPath), let store else {
+            showToast(L("请先配置有效的 Vault 目录"), symbol: "exclamationmark.triangle", isError: true)
+            return
+        }
+        let vaultURL = URL(fileURLWithPath: cfg.vaultPath, isDirectory: true)
+        let cachedBroken = lintReport?.brokenLinks
+        let prepared = await Task.detached(priority: .userInitiated) { () -> (issues: [AIMemoryLintIssue], hotOverLimit: (lines: Int, max: Int)?) in
+            let targetIssues: [AIMemoryLintIssue]
+            if let issues {
+                targetIssues = issues
+            } else if let cachedBroken {
+                targetIssues = cachedBroken
+            } else {
+                targetIssues = store.runLint(vaultURL: vaultURL, hotMaxLines: cfg.hotMaxLines).brokenLinks
+            }
+            var hotOver: (lines: Int, max: Int)? = nil
+            if includeHotOverLimit {
+                let hotLines = AIMemoryVaultEngine.hotLineCount(vaultURL: vaultURL)
+                if hotLines > cfg.hotMaxLines {
+                    hotOver = (lines: hotLines, max: cfg.hotMaxLines)
+                }
+            }
+            return (targetIssues, hotOver)
+        }.value
+
+        guard !prepared.issues.isEmpty || prepared.hotOverLimit != nil else {
+            showToast(L("当前没有需要 AI 修复的问题"), symbol: "checkmark.circle")
+            return
+        }
+
+        let targetIssues = prepared.issues
+        let beforeCount = targetIssues.count
+        let hotOverLimit = prepared.hotOverLimit
+        await executeAgentTask(
+            taskKind: .fixBrokenLinks,
+            autoCommitAllowed: false,
+            buildPrompt: { vaultURL, _, store in
+                let existingNotes = store.allNotes(includeBody: false).map { (path: $0.path, title: $0.title) }
+                let prompt = AIMemoryAgentRunner.buildBrokenLinksFixPrompt(
+                    vaultPath: vaultURL.path,
+                    issues: targetIssues,
+                    existingNotes: existingNotes,
+                    hotOverLimit: hotOverLimit
+                )
+                return (prompt: prompt, extraEnv: [:])
+            },
+            evaluateSuccess: { [weak self] exitCode, verify in
+                let base = Self.defaultGuardrailEval(exitCode: exitCode, verify: verify)
+                guard base.succeeded else { return base }
+                let remaining = self?.lintReport?.brokenLinks.count ?? 0
+                if remaining > 0 {
+                    return (false, "\(remaining) broken link(s) remaining")
+                }
+                return (true, "")
+            },
+            onComplete: { [weak self] exitCode, verify, _ in
+                guard let self else { return }
+                if exitCode != 0 {
+                    self.showToast(L("AI 修复失败（代码 %ld），请查看日志", exitCode), symbol: "exclamationmark.triangle", isError: true)
+                    return
+                }
+                let remaining = self.lintReport?.brokenLinks.count ?? 0
+                if remaining == 0 && verify.passed {
+                    self.showToast(L("双向链接修复完成，体检已通过"))
+                } else if remaining > 0 && remaining < beforeCount {
+                    self.showToast(L("已修复 %ld 处失效链接，仍有 %ld 处未解决", beforeCount - remaining, remaining), symbol: "exclamationmark.triangle")
+                } else if remaining == 0 && !verify.passed {
+                    self.showToast(L("红线修复未完成，仍有 %ld 项违规，请查看日志", verify.violations.count), symbol: "exclamationmark.triangle", isError: true)
+                } else {
+                    self.showToast(L("双向链接未修复（仍有 %ld 处失效），请查看日志", remaining), symbol: "exclamationmark.triangle", isError: true)
+                }
+            }
+        )
+    }
+
+    func runAgentFixGuardrails(violations: [AIMemoryVerifyViolation]? = nil) async {
+        guard !isRunningAgent else { return }
+        let cfg = configBox.get()
+        guard AIMemoryVaultEngine.vaultExists(cfg.vaultPath) else {
+            showToast(L("请先配置有效的 Vault 目录"), symbol: "exclamationmark.triangle", isError: true)
+            return
+        }
+        let vaultURL = URL(fileURLWithPath: cfg.vaultPath, isDirectory: true)
+        let diff = await Task.detached(priority: .userInitiated) {
+            AIMemoryVaultEngine.buildDiffReport(vaultURL: vaultURL, hotMaxLines: cfg.hotMaxLines)
+        }.value
+
+        let effectiveViolations: [AIMemoryVerifyViolation]
+        if let violations, !violations.isEmpty {
+            effectiveViolations = violations
         } else {
-            showToast(L("外部 Agent 退出（代码 %ld）", exitCode), symbol: "exclamationmark.triangle", isError: true)
+            effectiveViolations = diff.verifyReport.violations
+        }
+
+        guard !effectiveViolations.isEmpty else {
+            showToast(L("当前没有需要 AI 修复的问题"), symbol: "checkmark.circle")
+            return
+        }
+
+        let beforeCount = effectiveViolations.count
+        var report = diff.verifyReport
+        report.violations = effectiveViolations
+        report.passed = false
+        let statusShort = diff.statusShort
+        let unifiedDiff = diff.unifiedDiff
+
+        await executeAgentTask(
+            taskKind: .fixGuardrails,
+            autoCommitAllowed: false,
+            buildPrompt: { vaultURL, _, _ in
+                let prompt = AIMemoryAgentRunner.buildGuardrailFixPrompt(
+                    vaultPath: vaultURL.path,
+                    verifyReport: report,
+                    statusShort: statusShort,
+                    diffExcerpt: unifiedDiff
+                )
+                return (prompt: prompt, extraEnv: [:])
+            },
+            evaluateSuccess: { exitCode, verify in
+                Self.defaultGuardrailEval(exitCode: exitCode, verify: verify)
+            },
+            onComplete: { [weak self] exitCode, verify, _ in
+                guard let self else { return }
+                if exitCode != 0 {
+                    self.showToast(L("AI 修复失败（代码 %ld），请查看日志", exitCode), symbol: "exclamationmark.triangle", isError: true)
+                } else if verify.passed {
+                    self.showToast(L("红线问题已修复，校验通过"))
+                } else if verify.violations.count < beforeCount {
+                    self.showToast(L("已修复 %ld 项红线违规，仍有 %ld 项未解决", beforeCount - verify.violations.count, verify.violations.count), symbol: "exclamationmark.triangle")
+                } else {
+                    self.showToast(L("红线修复未完成，仍有 %ld 项违规，请查看日志", verify.violations.count), symbol: "exclamationmark.triangle", isError: true)
+                }
+            }
+        )
+    }
+
+    func runAgentFixLintIssues(
+        category: AIMemoryLintFixCategory? = nil,
+        issues: [AIMemoryLintIssue]? = nil
+    ) async {
+        guard !isRunningAgent else { return }
+        let cfg = configBox.get()
+        guard AIMemoryVaultEngine.vaultExists(cfg.vaultPath), let store else {
+            showToast(L("请先配置有效的 Vault 目录"), symbol: "exclamationmark.triangle", isError: true)
+            return
+        }
+        let vaultURL = URL(fileURLWithPath: cfg.vaultPath, isDirectory: true)
+        let targetIssues = await Task.detached(priority: .userInitiated) { () -> [AIMemoryLintIssue] in
+            if let issues {
+                return issues
+            }
+            let freshLint = store.runLint(vaultURL: vaultURL, hotMaxLines: cfg.hotMaxLines)
+            if let category {
+                return freshLint.issues.filter { $0.category == category.rawValue }
+            }
+            return freshLint.issues
+        }.value
+
+        guard !targetIssues.isEmpty else {
+            showToast(L("当前没有需要 AI 修复的问题"), symbol: "checkmark.circle")
+            return
+        }
+
+        let beforeCount = targetIssues.count
+        let taskKind: AIMemoryAgentTaskKind = (category == .brokenLink) ? .fixBrokenLinks : .fixLintIssues
+        await executeAgentTask(
+            taskKind: taskKind,
+            autoCommitAllowed: false,
+            buildPrompt: { vaultURL, cfg, store in
+                let existingNotes = store.allNotes(includeBody: false).map { (path: $0.path, title: $0.title) }
+                let prompt = AIMemoryAgentRunner.buildLintIssuesFixPrompt(
+                    vaultPath: vaultURL.path,
+                    issues: targetIssues,
+                    existingNotes: existingNotes,
+                    hotMaxLines: cfg.hotMaxLines
+                )
+                return (prompt: prompt, extraEnv: [:])
+            },
+            evaluateSuccess: { [weak self] exitCode, verify in
+                let base = Self.defaultGuardrailEval(exitCode: exitCode, verify: verify)
+                guard base.succeeded else { return base }
+                let latestIssues = self?.lintReport?.issues ?? []
+                let remainingTarget = category.map { cat in
+                    latestIssues.filter { $0.category == cat.rawValue }.count
+                } ?? latestIssues.count
+                if remainingTarget > 0 {
+                    return (false, "\(remainingTarget) lint issue(s) remaining")
+                }
+                return (true, "")
+            },
+            onComplete: { [weak self] exitCode, verify, _ in
+                guard let self else { return }
+                if exitCode != 0 {
+                    self.showToast(L("AI 修复失败（代码 %ld），请查看日志", exitCode), symbol: "exclamationmark.triangle", isError: true)
+                    return
+                }
+                let latestIssues = self.lintReport?.issues ?? []
+                let remainingTotal = latestIssues.count
+                let remainingInCategory = category.map { cat in
+                    latestIssues.filter { $0.category == cat.rawValue }.count
+                } ?? remainingTotal
+                let remainingTarget = (category != nil) ? remainingInCategory : remainingTotal
+
+                if remainingTotal == 0 && verify.passed {
+                    self.showToast(L("全部体检问题已修复，知识库体检通过"))
+                } else if category != nil && remainingInCategory == 0 && verify.passed {
+                    self.showToast(L("该类体检问题已修复完成"))
+                } else if remainingTarget > 0 && remainingTarget < beforeCount {
+                    self.showToast(L("已处理 %ld 项体检问题，仍有 %ld 项未解决", beforeCount - remainingTarget, remainingTarget), symbol: "exclamationmark.triangle")
+                } else if remainingTarget == 0 && !verify.passed {
+                    self.showToast(L("红线修复未完成，仍有 %ld 项违规，请查看日志", verify.violations.count), symbol: "exclamationmark.triangle", isError: true)
+                } else {
+                    self.showToast(L("AI 未能修复体检问题（仍有 %ld 项），请查看日志", remainingTarget), symbol: "exclamationmark.triangle", isError: true)
+                }
+            }
+        )
+    }
+
+    func runAgentFixAllHealthIssues() async {
+        await runAgentFixLintIssues(category: nil, issues: nil)
+    }
+
+    func runAgentFixHealthErrors() async {
+        guard !isRunningAgent else { return }
+        let cfg = configBox.get()
+        guard AIMemoryVaultEngine.vaultExists(cfg.vaultPath), let store else {
+            showToast(L("请先配置有效的 Vault 目录"), symbol: "exclamationmark.triangle", isError: true)
+            return
+        }
+        let vaultURL = URL(fileURLWithPath: cfg.vaultPath, isDirectory: true)
+        let cachedLint = lintReport
+        let lint = await Task.detached(priority: .userInitiated) { () -> AIMemoryLintReport in
+            if let cachedLint { return cachedLint }
+            return store.runLint(vaultURL: vaultURL, hotMaxLines: cfg.hotMaxLines)
+        }.value
+
+        let broken = lint.brokenLinks
+        let hotOver = lint.hotLineCount > cfg.hotMaxLines
+        guard !broken.isEmpty || hotOver else {
+            showToast(L("当前没有需要 AI 修复的体检错误"), symbol: "checkmark.circle")
+            return
+        }
+        if !broken.isEmpty {
+            await runAgentFixBrokenLinks(issues: broken, includeHotOverLimit: hotOver)
+        } else {
+            await runAgentFixGuardrails()
+        }
+    }
+
+    func testACPConnection() async {
+        guard !isTestingACP else { return }
+        let cfg = configBox.get()
+        let vaultURL = cfg.vaultPath.isEmpty
+            ? FileManager.default.homeDirectoryForCurrentUser
+            : URL(fileURLWithPath: cfg.vaultPath, isDirectory: true)
+
+        isTestingACP = true
+        acpTestResult = nil
+        let result = await Task.detached(priority: .userInitiated) {
+            AIMemoryACPClient.testConnection(config: cfg, vaultURL: vaultURL)
+        }.value
+        isTestingACP = false
+
+        switch result {
+        case .success(let info):
+            let versionPart = info.agentVersion.isEmpty ? "" : " v\(info.agentVersion)"
+            let message = L("已连接：%@%@ (ACP v%ld)", info.agentName, versionPart, info.protocolVersion)
+            acpTestResult = message
+            showToast(message)
+        case .failure(let err):
+            acpTestResult = err.localizedDescription
+            showToast(err.localizedDescription, symbol: "exclamationmark.triangle", isError: true)
         }
     }
 
@@ -668,14 +1452,22 @@ final class AIMemoryController: ObservableObject {
 
     func copyAgentPrompt(weekly: Bool) {
         let cfg = configBox.get()
-        let prompt = AIMemoryAgentRunner.buildCopyableAgentPrompt(weekly: weekly, vaultPath: cfg.vaultPath)
+        let vaultURL = AIMemoryVaultEngine.vaultExists(cfg.vaultPath)
+            ? URL(fileURLWithPath: cfg.vaultPath, isDirectory: true)
+            : nil
+        let activeSkill = vaultURL.flatMap { AIMemorySkillInstaller.resolveActiveWikiSkill(vaultURL: $0, config: cfg) }
+        let prompt = AIMemoryAgentRunner.buildCopyableAgentPrompt(
+            weekly: weekly,
+            vaultPath: cfg.vaultPath,
+            activeSkill: activeSkill
+        )
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(prompt, forType: .string)
         showToast(L("已复制整理指令到剪贴板"), symbol: "doc.on.doc")
     }
 
-    // MARK: - CLI & Skill Installation
+    // MARK: - CLI & Project-Scoped Wiki Skill Installation
 
     func installCLI() {
         do {
@@ -687,13 +1479,128 @@ final class AIMemoryController: ObservableObject {
         }
     }
 
+    func syncWikiSkillFromRepo() async {
+        guard !isSyncingWikiSkill else { return }
+        let cfg = configBox.get()
+        guard AIMemoryVaultEngine.vaultExists(cfg.vaultPath) else {
+            showToast(L("请先配置有效的 Vault 目录"), symbol: "exclamationmark.triangle", isError: true)
+            return
+        }
+        let vaultURL = URL(fileURLWithPath: cfg.vaultPath, isDirectory: true)
+        let source = cfg.wikiSkillSource.isEmpty ? AIMemoryConfig.defaultWikiSkillSource : cfg.wikiSkillSource
+        let skillName = cfg.wikiSkillName
+
+        isSyncingWikiSkill = true
+        let result = await Task.detached(priority: .userInitiated) { () -> Result<AIWikiSkillSummary, Error> in
+            do {
+                let summary = try AIMemorySkillInstaller.syncWikiSkill(
+                    vaultURL: vaultURL,
+                    source: source,
+                    skillName: skillName
+                )
+                return .success(summary)
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        isSyncingWikiSkill = false
+
+        switch result {
+        case .success(let synced):
+            if synced.name != cfg.wikiSkillName {
+                var updated = cfg
+                updated.wikiSkillName = synced.name
+                applyConfig(updated)
+                onConfigMutated?(updated)
+                refreshWikiSkillStatus(config: updated)
+            } else {
+                refreshWikiSkillStatus()
+            }
+            showToast(L("已同步 Wiki Skill「%@」到 Vault", synced.name))
+        case .failure(let err):
+            wikiSkillStatus.errorMessage = err.localizedDescription
+            showToast(L("同步失败：%@", err.localizedDescription), symbol: "xmark.octagon", isError: true)
+        }
+    }
+
+    func discoverRepoSkills(source overrideSource: String? = nil) async {
+        guard !isSyncingWikiSkill else { return }
+        let cfg = configBox.get()
+        let raw = (overrideSource ?? cfg.wikiSkillSource).trimmingCharacters(in: .whitespacesAndNewlines)
+        let source = raw.isEmpty ? AIMemoryConfig.defaultWikiSkillSource : raw
+
+        isSyncingWikiSkill = true
+        let result = await Task.detached(priority: .userInitiated) { () -> Result<[AIWikiSkillSummary], Error> in
+            do {
+                let list = try AIMemorySkillInstaller.discoverRepoSkills(source: source)
+                return .success(list)
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        isSyncingWikiSkill = false
+
+        switch result {
+        case .success(let list):
+            discoveredRepoSkills = list
+            wikiSkillStatus.errorMessage = ""
+            if list.isEmpty {
+                showToast(L("未在仓库中发现 SKILL.md"), symbol: "exclamationmark.triangle")
+            } else {
+                showToast(L("扫描完成 · 发现 %ld 个 Skill", list.count))
+            }
+        case .failure(let err):
+            wikiSkillStatus.errorMessage = err.localizedDescription
+            showToast(L("扫描失败：%@", err.localizedDescription), symbol: "xmark.octagon", isError: true)
+        }
+    }
+
+    func importCustomWikiSkillToVault(path: String, preferredName: String = "") async {
+        guard !isSyncingWikiSkill else { return }
+        let cfg = configBox.get()
+        guard AIMemoryVaultEngine.vaultExists(cfg.vaultPath) else {
+            showToast(L("请先配置有效的 Vault 目录"), symbol: "exclamationmark.triangle", isError: true)
+            return
+        }
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            showToast(L("请先填写或选择本地 Wiki Skill 路径"), symbol: "exclamationmark.triangle", isError: true)
+            return
+        }
+        let vaultURL = URL(fileURLWithPath: cfg.vaultPath, isDirectory: true)
+        isSyncingWikiSkill = true
+        let result = await Task.detached(priority: .userInitiated) { () -> Result<AIWikiSkillSummary, Error> in
+            do {
+                let imported = try AIMemorySkillInstaller.importCustomWikiSkill(
+                    vaultURL: vaultURL,
+                    localPath: trimmed,
+                    preferredName: preferredName
+                )
+                return .success(imported)
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        isSyncingWikiSkill = false
+
+        switch result {
+        case .success(let imported):
+            var updated = cfg
+            updated.wikiSkillCustomPath = ""
+            updated.wikiSkillName = imported.name
+            applyConfig(updated)
+            onConfigMutated?(updated)
+            refreshWikiSkillStatus(config: updated)
+            showToast(L("已导入自定义 Skill「%@」到 Vault", imported.name))
+        case .failure(let err):
+            wikiSkillStatus.errorMessage = err.localizedDescription
+            showToast(L("导入失败：%@", err.localizedDescription), symbol: "xmark.octagon", isError: true)
+        }
+    }
+
     func installSkill() {
-        do {
-            _ = try AIMemorySkillInstaller.installSkill()
-            refreshInstallStatus()
-            showToast(L("已部署 ai-memory-wiki Skill"))
-        } catch {
-            showToast(L("部署失败：%@", error.localizedDescription), symbol: "xmark.octagon", isError: true)
+        Task { [weak self] in
+            await self?.syncWikiSkillFromRepo()
         }
     }
 
@@ -701,7 +1608,7 @@ final class AIMemoryController: ObservableObject {
         do {
             try AIMemorySkillInstaller.installAll()
             refreshInstallStatus()
-            showToast(L("已安装 prism-memory CLI 与 Skill"))
+            showToast(L("已安装 prism-memory CLI"))
         } catch {
             showToast(L("安装失败：%@", error.localizedDescription), symbol: "xmark.octagon", isError: true)
         }
@@ -722,7 +1629,7 @@ final class AIMemoryController: ObservableObject {
             try AISessionSkillInstaller.installAll()
             try AIMemorySkillInstaller.installAll()
             refreshInstallStatus()
-            showToast(L("已安装全部 CLI 与 Skill"))
+            showToast(L("已安装全局 CLI 与会话 Skill"))
         } catch {
             showToast(L("安装失败：%@", error.localizedDescription), symbol: "xmark.octagon", isError: true)
         }
@@ -900,7 +1807,7 @@ extension AIMemoryController: AIMemoryGatewayDelegate {
         return store.runLint(vaultURL: URL(fileURLWithPath: cfg.vaultPath, isDirectory: true), hotMaxLines: cfg.hotMaxLines)
     }
 
-    nonisolated func memoryGatewayPrepareDaily(sinceCursorMs: Int64?, days: Int?, limit: Int) -> AIMemoryDailyBundle? {
+    nonisolated func memoryGatewayPrepareDaily(sinceCursorMs: Int64?, days: Int?, targetDate: String?, limit: Int) -> AIMemoryDailyBundle? {
         let cfg = configBox.get()
         guard let store, AIMemoryVaultEngine.vaultExists(cfg.vaultPath) else { return nil }
         let url = URL(fileURLWithPath: cfg.vaultPath, isDirectory: true)
@@ -911,6 +1818,7 @@ extension AIMemoryController: AIMemoryGatewayDelegate {
             sessionStore: sessionStoreProvider(),
             sinceCursorMs: sinceCursorMs,
             days: days,
+            targetDate: targetDate,
             maxSessions: limit
         )
     }

@@ -120,10 +120,14 @@ func TestNodeAppServerPairingConfigAndIcons(t *testing.T) {
 		t.Fatalf("exported markdown missing at %q: %v", expPath, err)
 	}
 
-	// Verify PNG & ICO headers
+	// Verify PNG, ICO, and monochrome tray icon headers
 	pngBytes := buildIconPNG(32)
 	if !bytes.HasPrefix(pngBytes, []byte{0x89, 'P', 'N', 'G'}) {
 		t.Fatalf("invalid PNG header")
+	}
+	trayBytes := platformTrayIcon()
+	if !bytes.HasPrefix(trayBytes, []byte{0x89, 'P', 'N', 'G'}) || len(trayBytes) < 100 {
+		t.Fatalf("invalid tray PNG: len=%d", len(trayBytes))
 	}
 	icoBytes := buildIconICO(32)
 	if len(icoBytes) < 22 || binary.LittleEndian.Uint16(icoBytes[0:2]) != 0 || binary.LittleEndian.Uint16(icoBytes[2:4]) != 1 {

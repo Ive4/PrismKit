@@ -324,6 +324,7 @@ struct SettingsCardDivider: View {
 
 struct SettingsRow<Control: View>: View {
     let symbol: String?
+    let customIcon: AnyView?
     let symbolColor: Color
     let title: String
     let subtitle: String?
@@ -331,12 +332,14 @@ struct SettingsRow<Control: View>: View {
 
     init(
         symbol: String? = nil,
+        customIcon: AnyView? = nil,
         symbolColor: Color = PrismColors.textTertiary,
         title: String,
         subtitle: String? = nil,
         @ViewBuilder control: @escaping () -> Control
     ) {
         self.symbol = symbol
+        self.customIcon = customIcon
         self.symbolColor = symbolColor
         self.title = title
         self.subtitle = subtitle
@@ -345,7 +348,11 @@ struct SettingsRow<Control: View>: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: PrismSpacing.small) {
-            if let symbol {
+            if let customIcon {
+                customIcon
+                    .foregroundStyle(resolvedSymbolColor)
+                    .frame(width: 18)
+            } else if let symbol {
                 Image(systemName: symbol)
                     .font(.system(size: 13.5, weight: .medium))
                     .foregroundStyle(resolvedSymbolColor)

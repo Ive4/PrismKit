@@ -162,7 +162,7 @@ struct AIMemorySettingsSection: View {
             AIHubCardHeader(title: L("外部 Agent 编译执行器"))
             AIHubSettingRow(
                 title: L("默认执行器"),
-                subtitle: config.agentRunnerPreset.defaultCommandHint
+                subtitle: config.agentRunnerPreset.commandHint(transport: config.agentRunnerTransport)
             ) {
                 Picker("", selection: $config.agentRunnerPreset) {
                     ForEach(AIMemoryRunnerPreset.allCases) { preset in
@@ -170,7 +170,111 @@ struct AIMemorySettingsSection: View {
                     }
                 }
                 .labelsHidden()
-                .frame(width: 150)
+                .frame(width: 170)
+                .onChange(of: config.agentRunnerPreset) {
+                    controller.applyConfig(config)
+                }
+            }
+
+            Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+
+            AIHubSettingRow(
+                title: L("接入协议"),
+                subtitle: L("支持 CLI 与 ACP (Agent Client Protocol) 协议接入本机 Agent，零内置 API 费用")
+            ) {
+                AIHubSegmentedControl(
+                    selection: Binding(
+                        get: { config.agentRunnerTransport },
+                        set: { transport in
+                            config.agentRunnerTransport = transport
+                            controller.applyConfig(config)
+                        }
+                    ),
+                    options: AIMemoryRunnerTransport.allCases.map {
+                        AIHubSegmentOption(value: $0, title: $0.title)
+                    },
+                    compact: true
+                )
+            }
+
+            Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+
+            AIHubSettingRow(
+                title: L("模型"),
+                subtitle: L("留空使用执行器默认模型，按执行器分别记忆")
+            ) {
+                HStack(spacing: 6) {
+                    TextField(config.agentRunnerPreset.modelPlaceholder, text: Binding(
+                        get: { config.agentModel },
+                        set: { val in
+                            config.agentModel = val
+                            controller.applyConfig(config)
+                        }
+                    ))
+                    .textFieldStyle(.plain)
+                    .font(PrismTypography.monospaced(11.5))
+                    .foregroundStyle(PrismColors.textPrimary)
+                    .padding(.horizontal, 8)
+                    .frame(width: 170, height: 26)
+                    .background(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).fill(PrismColors.surfaceBase))
+                    .overlay(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).strokeBorder(PrismColors.borderStrong, lineWidth: 1))
+
+                    if !config.agentRunnerPreset.suggestedModels.isEmpty {
+                        Menu {
+                            Button {
+                                config.agentModel = ""
+                                controller.applyConfig(config)
+                            } label: {
+                                HStack {
+                                    Text(L("默认（跟随执行器）"))
+                                    if config.agentModel.isEmpty {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                            Divider()
+                            ForEach(config.agentRunnerPreset.suggestedModels) { item in
+                                Button {
+                                    config.agentModel = item.id
+                                    controller.applyConfig(config)
+                                } label: {
+                                    HStack {
+                                        Text("\(item.title) · \(item.note)")
+                                        if config.agentModel == item.id {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            Text(L("预设"))
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                    }
+                }
+            }
+
+            Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+
+            AIHubSettingRow(
+                title: L("思考等级"),
+                subtitle: config.agentRunnerPreset.thinkingHint(transport: config.agentRunnerTransport)
+            ) {
+                Picker("", selection: Binding(
+                    get: { config.agentThinkingLevel },
+                    set: { level in
+                        config.agentThinkingLevel = level
+                        controller.applyConfig(config)
+                    }
+                )) {
+                    ForEach(config.agentRunnerPreset.supportedThinkingLevels) { level in
+                        Text(level.title).tag(level)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 170)
             }
 
             Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
@@ -184,6 +288,9 @@ struct AIMemorySettingsSection: View {
                     .toggleStyle(.switch)
                     .controlSize(.small)
                     .tint(PrismColors.statusSafeText)
+                    .onChange(of: config.autoPushOnCommit) {
+                        controller.applyConfig(config)
+                    }
             }
         }
     }

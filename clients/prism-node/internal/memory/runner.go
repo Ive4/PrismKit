@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-// AgentRunner executes configured distillation CLIs (claude, codex, gemini, custom) with live streaming logs.
+// AgentRunner executes configured distillation CLIs (claude, codex, agy, custom) with live streaming logs.
 type AgentRunner struct {
 	mu        sync.Mutex
 	curCmd    *exec.Cmd
@@ -63,6 +63,8 @@ func ResolveBinary(name string) string {
 		exts = []string{".cmd", ".exe", ".bat", ""}
 		if localApp := os.Getenv("LOCALAPPDATA"); localApp != "" {
 			dirs = append(dirs,
+				filepath.Join(localApp, "Programs", "Antigravity", "bin"),
+				filepath.Join(localApp, "antigravity", "bin"),
 				filepath.Join(localApp, "Programs", "nodejs"),
 				filepath.Join(localApp, "PrismNode", "bin"),
 			)
@@ -97,48 +99,52 @@ func ResolveBinary(name string) string {
 }
 
 // BuildPrompt generates the full distillation prompt fed to the agent CLI.
-func BuildPrompt(weekly bool, vaultPath, bundleMarkdown string) string {
+// When activeSkill and skillContent are provided, the project-scoped Skill replaces any built-in SOP.
+func BuildPrompt(weekly bool, vaultPath, bundleMarkdown string, activeSkill *WikiSkillSummary, skillContent string) string {
 	mode := "daily"
-	var instructions string
 	if weekly {
 		mode = "weekly"
-		instructions = fmt.Sprintf(`Execute the `+"`weekly`"+` LLM Wiki synthesis protocol defined in `+"`%s/AGENTS.md`"+`:
-1. Read `+"`AGENTS.md`"+`, `+"`index.md`"+`, `+"`10-Wiki/overview.md`"+`, and `+"`20-Memory/profile.md`"+`.
-2. Review the weekly bundle below (past daily notes, `+"`#idea/seed`"+` items, pending Staging Inbox, recent log entries, and deterministic lint issues).
-3. Synthesize recurring themes into `+"`10-Wiki/syntheses/`"+` or `+"`10-Wiki/concepts/`"+`, promote mature ideas with `+"`#idea/promoted`"+`, update `+"`10-Wiki/overview.md`"+` and `+"`index.md`"+`, prune completed items from `+"`20-Memory/hot.md`"+` (strictly <= 50 lines), and append a `+"`weekly`"+` entry to `+"`log.md`"+`.
-4. Respect ALL red lines: NEVER modify `+"`00-Raw/`"+`, NEVER delete/rename `+"`Learning/`"+`, append-only on `+"`reviewed: true`"+` notes and `+"`log.md`"+`.
-5. Finish by running `+"`prism-memory verify-vault --json`"+` and report a concise summary. Do NOT run `+"`git push`"+` unless explicitly instructed.`, vaultPath)
+	}
+	trimmedSkill := strings.TrimSpace(skillContent)
+	var instructions string
+	if activeSkill != nil && trimmedSkill != "" {
+		instructions = fmt.Sprintf(`Execute the `+"`%s`"+` Vault distillation run using the active project Wiki Skill (`+"`%s`"+` at `+"`%s`"+`).
+1. Follow the workflow, conventions, and guardrails specified in the Active Wiki Skill below (along with `+"`%s/AGENTS.md`"+` if present).
+2. Review the %s bundle below (incremental sessions since watermark, pending Staging Inbox proposals, unprocessed inputs, and deterministic lint issues).
+3. Finish by running `+"`prism-memory verify-vault --json`"+` and report a concise summary. Do NOT run `+"`git push`"+` unless explicitly instructed.
+
+## Active Wiki Skill (%s)
+
+Path: `+"`%s`"+`
+
+%s`, mode, activeSkill.Name, activeSkill.AbsolutePath, vaultPath, mode, activeSkill.Name, activeSkill.AbsolutePath, trimmedSkill)
 	} else {
-		instructions = fmt.Sprintf(`Execute the `+"`daily`"+` LLM Wiki distillation protocol defined in `+"`%s/AGENTS.md`"+`:
-1. Read `+"`AGENTS.md`"+`, `+"`index.md`"+`, `+"`10-Wiki/overview.md`"+`, `+"`20-Memory/profile.md`"+`, and `+"`20-Memory/hot.md`"+`.
-2. Review the daily bundle below (new cross-tool sessions since watermark, pending Staging Inbox items, unprocessed `+"`00-Raw/`"+` files, and deterministic lint issues).
-3. For high-signal troubleshooting or architecture sessions, drill down selectively using `+"`prism-sessions outline <global_id> --json`"+` and `+"`prism-sessions excerpt <global_id> --from 1 --to 6 --json`"+`.
-4. Distill directly to disk:
-   - Write/update the target daily note (`+"`20-Memory/daily/YYYY-MM-DD*.md`"+`).
-   - Compile reusable knowledge/troubleshooting into `+"`10-Wiki/`"+` and update `+"`index.md`"+`.
-   - Route durable preferences/decisions into `+"`20-Memory/profile.md`"+` / `+"`20-Memory/decisions.md`"+`.
-   - Roll `+"`20-Memory/hot.md`"+` (strictly <= 50 lines).
-   - Append a `+"`daily`"+` entry to `+"`log.md`"+`.
-5. Respect ALL red lines: NEVER modify `+"`00-Raw/`"+`, NEVER delete/rename `+"`Learning/`"+`, append-only on `+"`reviewed: true`"+` notes and `+"`log.md`"+`.
-6. Finish by running `+"`prism-memory verify-vault --json`"+` and report a concise summary. Do NOT run `+"`git push`"+` unless explicitly instructed.`, vaultPath)
+		instructions = fmt.Sprintf(`Execute the `+"`%s`"+` Vault distillation run following the workflow defined in `+"`%s/AGENTS.md`"+` (no project Wiki Skill is currently synced into `+"`%s/.agents/skills/`"+`).
+1. Read `+"`%s/AGENTS.md`"+` and follow its compilation rules, directory layout, and red-line guardrails.
+2. Review the %s bundle below (incremental sessions since watermark, pending Staging Inbox proposals, unprocessed inputs, and deterministic lint issues).
+3. Finish by running `+"`prism-memory verify-vault --json`"+` and report a concise summary. Do NOT run `+"`git push`"+` unless explicitly instructed.`, mode, vaultPath, vaultPath, vaultPath, mode)
 	}
 	return fmt.Sprintf("# PrismKit AI Memory — %s Compilation Run\n\n%s\n\n---\n\n%s\n", strings.ToUpper(mode), instructions, bundleMarkdown)
 }
 
 // BuildCopyablePrompt returns a short manual agent prompt users can paste into any AI tool.
-func BuildCopyablePrompt(weekly bool, vaultPath string) string {
+func BuildCopyablePrompt(weekly bool, vaultPath string, activeSkill *WikiSkillSummary) string {
 	mode := "daily"
 	prep := "prism-memory prepare-daily --json"
 	if weekly {
 		mode = "weekly"
 		prep = "prism-memory prepare-weekly --json"
 	}
+	skillStep := fmt.Sprintf("2. Read and follow the workflow defined in `%s/AGENTS.md` (sync a project Wiki Skill into `%s/.agents/skills/` in AI Memory Settings → Runner if desired).", vaultPath, vaultPath)
+	if activeSkill != nil {
+		skillStep = fmt.Sprintf("2. Read and follow the project Wiki Skill `%s` (`%s`) and `%s/AGENTS.md` if present.", activeSkill.Name, activeSkill.AbsolutePath, vaultPath)
+	}
 	return fmt.Sprintf(`Run the PrismKit AI Memory `+"`%s`"+` distillation workflow:
-1. Run `+"`%s`"+` to fetch the deterministic incremental bundle (sessions since watermark, pending inbox proposals, unprocessed `+"`00-Raw/`"+`, and zero-token lint issues).
-2. Read `+"`%s/AGENTS.md`"+`, `+"`index.md`"+`, `+"`10-Wiki/overview.md`"+`, `+"`20-Memory/profile.md`"+`, and `+"`20-Memory/hot.md`"+`.
+1. Run `+"`%s`"+` to fetch the deterministic incremental bundle (sessions since watermark, pending inbox proposals, and lint issues).
+%s
 3. For high-signal sessions, inspect selectively with `+"`prism-sessions outline <global_id> --json`"+` and `+"`prism-sessions excerpt <global_id> --from 1 --to 6 --json`"+`.
-4. Compile updates into `+"`20-Memory/daily/`"+`, `+"`10-Wiki/`"+`, `+"`20-Memory/profile.md`"+` / `+"`decisions.md`"+` / `+"`hot.md`"+` (<= 50 lines), `+"`index.md`"+`, and append to `+"`log.md`"+`. Respect all safety red lines (`+"`00-Raw/`"+` read-only, `+"`Learning/`"+` protected, `+"`reviewed: true`"+` and `+"`log.md`"+` append-only).
-5. Verify guardrails with `+"`prism-memory verify-vault --json`"+`. Only after it passes, run `+"`prism-memory commit-daily --mark-inbox-applied --json`"+` (add `+"`--push`"+` if you want remote sync).`, mode, prep, vaultPath)
+4. Apply Vault updates directly on disk following the active skill/project rules.
+5. Verify guardrails with `+"`prism-memory verify-vault --json`"+`. Only after it passes, run `+"`prism-memory commit-daily --mark-inbox-applied --json`"+` (add `+"`--push`"+` if you want remote sync).`, mode, prep, skillStep)
 }
 
 // Run executes the configured agent runner, writes prompt & log & JSON record into runsDir,
@@ -182,7 +188,16 @@ func (r *AgentRunner) Run(
 		return rec
 	}
 
-	prompt := BuildPrompt(weekly, vaultPath, bundleMarkdown)
+	activeSkill := ResolveActiveWikiSkill(vaultPath, cfg)
+	skillContent := ""
+	skillPath := ""
+	skillName := ""
+	if activeSkill != nil {
+		skillContent = ReadSkillContent(activeSkill, maxWikiSkillContentLen)
+		skillPath = activeSkill.AbsolutePath
+		skillName = activeSkill.Name
+	}
+	prompt := BuildPrompt(weekly, vaultPath, bundleMarkdown, activeSkill, skillContent)
 	promptPath := filepath.Join(runsDir, runID+".md")
 	logPath := filepath.Join(runsDir, runID+".log")
 	rec.PromptPath = promptPath
@@ -236,13 +251,20 @@ func (r *AgentRunner) Run(
 		}
 		args = []string{"exec", "-C", vaultPath, "-"}
 		stdinData = []byte(prompt)
-	case RunnerGemini:
-		bin = ResolveBinary("gemini")
+	case RunnerAGY:
+		bin = ResolveBinary("agy")
 		if bin == "" {
-			emit("Error: `gemini` CLI not found in PATH.\n")
-			return finalize(127, "gemini CLI not found")
+			emit("Error: `agy` CLI not found in PATH.\n")
+			return finalize(127, "agy CLI not found")
 		}
-		args = []string{"-p", prompt}
+		// Flags MUST precede -p/--print (agy v1.6+ treats any token immediately after -p as the prompt).
+		// Pipe the full bundle prompt via stdin to avoid OS ARG_MAX limits.
+		args = []string{
+			"--mode", "accept-edits",
+			"--add-dir", vaultPath,
+			"-p", fmt.Sprintf("Execute the PrismKit AI Memory distillation instructions provided on stdin. The full prompt is also saved at %s.", promptPath),
+		}
+		stdinData = []byte(prompt)
 	case RunnerCustom:
 		tpl := strings.TrimSpace(cfg.CustomRunnerCommand)
 		if tpl == "" {
@@ -268,6 +290,8 @@ func (r *AgentRunner) Run(
 		"PRISM_MEMORY_PROMPT_FILE="+promptPath,
 		"PRISM_MEMORY_VAULT="+vaultPath,
 		"PRISM_MEMORY_MODE="+kind,
+		"PRISM_MEMORY_SKILL_PATH="+skillPath,
+		"PRISM_MEMORY_SKILL_NAME="+skillName,
 	)
 	cmd.Env = env
 
