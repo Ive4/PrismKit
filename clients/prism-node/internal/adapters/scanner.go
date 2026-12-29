@@ -68,6 +68,12 @@ type sessionLocator struct {
 	orchRawID   string
 }
 
+type fileParseKey struct {
+	path string
+	tool string
+	kind parserKind
+}
+
 // Scanner scans local AI coding tool session stores incrementally using an mtime+size
 // (+ companion -wal for SQLite) cache that stores compact summaries only.
 type Scanner struct {
@@ -84,6 +90,7 @@ type Scanner struct {
 	sessionIndex  map[string]sessionLocator
 	indexBuilt    bool
 	lastScanCount int
+	onParseFile   func(path string)
 }
 
 // NewScanner returns a Scanner rooted at homeDir (or os.UserHomeDir if empty).
@@ -194,13 +201,15 @@ func (s *Scanner) ScanSummaries(id *protocol.NodeIdentity) []protocol.CanonicalS
 		collected = append(collected, list...)
 	}
 
-	// Snapshot original slice before dedup mutates merged workers in place.
+	// Snapshot original slice before dedup mutates merged workers in place,
+	// then deterministically deduplicate colliding GlobalIDs (e.g., forked/archived Codex rollouts).
 	orig := make([]cachedSession, len(collected))
 	copy(orig, collected)
 	for i := range orig {
 		orig[i].summary.Models = append([]string(nil), orig[i].summary.Models...)
 		orig[i].summary.TouchedFiles = append([]string(nil), orig[i].summary.TouchedFiles...)
 	}
+	orig = deduplicateCachedByGlobalID(orig)
 
 	var mergedOrch map[int]int
 	deduped := orig
@@ -208,7 +217,7 @@ func (s *Scanner) ScanSummaries(id *protocol.NodeIdentity) []protocol.CanonicalS
 		deduped, mergedOrch = deduplicateCached(orig)
 	}
 
-	// Rebuild O(1) session locator index for LoadSessionDetail.
+	// Rebuild O(1) session locator index for LoadSessionDetail(s).
 	clear(s.sessionIndex)
 	for i := range deduped {
 		cs := &deduped[i]
@@ -219,7 +228,7 @@ func (s *Scanner) ScanSummaries(id *protocol.NodeIdentity) []protocol.CanonicalS
 			workerRawID: cs.summary.RawSessionID,
 		}
 		if oi, ok := mergedOrch[i]; ok {
-			o := &collected[oi]
+			o := &orig[oi]
 			loc.orchPath = o.sourcePath
 			loc.orchTool = o.sourceTool
 			loc.orchKind = o.kind
@@ -267,9 +276,24 @@ func (s *Scanner) ScanSummaries(id *protocol.NodeIdentity) []protocol.CanonicalS
 // LoadSessionDetail re-parses only the single backing file (plus its merged orchestrator
 // file, if any) for globalOrRawID and returns the full CanonicalSession with populated Turns.
 func (s *Scanner) LoadSessionDetail(id *protocol.NodeIdentity, globalOrRawID string) (*protocol.CanonicalSession, bool) {
-	if strings.TrimSpace(globalOrRawID) == "" {
+	req := strings.TrimSpace(globalOrRawID)
+	if req == "" {
 		return nil, false
 	}
+	res := s.LoadSessionDetails(id, []string{req})
+	det, ok := res[req]
+	return det, ok && det != nil
+}
+
+// LoadSessionDetails batch-loads full CanonicalSessions (with populated Turns) for all
+// requested global/raw IDs, grouping by backing source file so each SQLite DB or JSONL file
+// (whether referenced as workerPath or orchPath) is opened and parsed at most once per call.
+func (s *Scanner) LoadSessionDetails(id *protocol.NodeIdentity, globalIDs []string) map[string]*protocol.CanonicalSession {
+	out := make(map[string]*protocol.CanonicalSession)
+	if len(globalIDs) == 0 {
+		return out
+	}
+
 	s.mu.Lock()
 	needBuild := !s.indexBuilt
 	s.mu.Unlock()
@@ -278,52 +302,213 @@ func (s *Scanner) LoadSessionDetail(id *protocol.NodeIdentity, globalOrRawID str
 	}
 
 	s.mu.Lock()
-	loc, ok := s.sessionIndex[globalOrRawID]
+	reqLocs := make(map[string]sessionLocator, len(globalIDs))
+	uniqueKeys := make([]fileParseKey, 0)
+	seenKeys := make(map[fileParseKey]bool)
 	redact := s.RedactSecrets
 	dedupEnabled := s.DedupEnabled
-	s.mu.Unlock()
-	if !ok {
-		return nil, false
-	}
-
-	info, err := os.Stat(loc.workerPath)
-	if err != nil || info.IsDir() {
-		return nil, false
-	}
-	parsed, err := parseByKind(loc.workerPath, loc.workerTool, loc.workerKind, id, info, redact)
-	if err != nil || len(parsed) == 0 {
-		return nil, false
-	}
-
-	var worker *protocol.CanonicalSession
-	for i := range parsed {
-		if parsed[i].GlobalID == globalOrRawID || (loc.workerRawID != "" && parsed[i].RawSessionID == loc.workerRawID) {
-			worker = &parsed[i]
-			break
+	parseHook := s.onParseFile
+	for _, rawReq := range globalIDs {
+		req := strings.TrimSpace(rawReq)
+		if req == "" {
+			continue
 		}
-	}
-	if worker == nil && len(parsed) == 1 {
-		worker = &parsed[0]
-	}
-	if worker == nil {
-		return nil, false
-	}
-
-	if dedupEnabled && loc.orchPath != "" {
-		if oi, oerr := os.Stat(loc.orchPath); oerr == nil && !oi.IsDir() {
-			if oparsed, perr := parseByKind(loc.orchPath, loc.orchTool, loc.orchKind, id, oi, redact); perr == nil {
-				for i := range oparsed {
-					if oparsed[i].RawSessionID == loc.orchRawID {
-						mergeIntoWorker(worker, &oparsed[i])
-						break
-					}
-				}
+		if _, dup := reqLocs[req]; dup {
+			continue
+		}
+		loc, ok := s.sessionIndex[req]
+		if !ok {
+			continue
+		}
+		reqLocs[req] = loc
+		wk := fileParseKey{path: loc.workerPath, tool: loc.workerTool, kind: loc.workerKind}
+		if wk.path != "" && !seenKeys[wk] {
+			seenKeys[wk] = true
+			uniqueKeys = append(uniqueKeys, wk)
+		}
+		if dedupEnabled && loc.orchPath != "" {
+			okKey := fileParseKey{path: loc.orchPath, tool: loc.orchTool, kind: loc.orchKind}
+			if !seenKeys[okKey] {
+				seenKeys[okKey] = true
+				uniqueKeys = append(uniqueKeys, okKey)
 			}
 		}
 	}
+	s.mu.Unlock()
 
-	worker.NormalizeSlices()
-	return worker, true
+	if len(reqLocs) == 0 || len(uniqueKeys) == 0 {
+		return out
+	}
+
+	parsedList := make([][]protocol.CanonicalSession, len(uniqueKeys))
+	runParallel(len(uniqueKeys), func(i int) {
+		key := uniqueKeys[i]
+		info, err := os.Stat(key.path)
+		if err != nil || info.IsDir() {
+			return
+		}
+		if parseHook != nil {
+			parseHook(key.path)
+		}
+		parsed, err := parseByKind(key.path, key.tool, key.kind, id, info, redact)
+		if err != nil || len(parsed) == 0 {
+			return
+		}
+		parsedList[i] = parsed
+	})
+
+	byFile := make(map[fileParseKey][]protocol.CanonicalSession, len(uniqueKeys))
+	byFileGlobal := make(map[fileParseKey]map[string]int, len(uniqueKeys))
+	byFileRaw := make(map[fileParseKey]map[string]int, len(uniqueKeys))
+	for i, key := range uniqueKeys {
+		parsed := parsedList[i]
+		if len(parsed) == 0 {
+			continue
+		}
+		byFile[key] = parsed
+		gIdx := make(map[string]int, len(parsed))
+		rIdx := make(map[string]int, len(parsed))
+		for j := range parsed {
+			if parsed[j].GlobalID != "" {
+				if _, exists := gIdx[parsed[j].GlobalID]; !exists {
+					gIdx[parsed[j].GlobalID] = j
+				}
+			}
+			if parsed[j].RawSessionID != "" {
+				if _, exists := rIdx[parsed[j].RawSessionID]; !exists {
+					rIdx[parsed[j].RawSessionID] = j
+				}
+			}
+		}
+		byFileGlobal[key] = gIdx
+		byFileRaw[key] = rIdx
+	}
+
+	for req, loc := range reqLocs {
+		wk := fileParseKey{path: loc.workerPath, tool: loc.workerTool, kind: loc.workerKind}
+		parsed := byFile[wk]
+		if len(parsed) == 0 {
+			continue
+		}
+		wIdx := -1
+		if idx, ok := byFileGlobal[wk][req]; ok {
+			wIdx = idx
+		} else if loc.workerRawID != "" {
+			if idx, ok := byFileRaw[wk][loc.workerRawID]; ok {
+				wIdx = idx
+			}
+		}
+		if wIdx < 0 && len(parsed) == 1 {
+			wIdx = 0
+		}
+		if wIdx < 0 {
+			continue
+		}
+		worker := cloneCanonicalSession(parsed[wIdx])
+
+		if dedupEnabled && loc.orchPath != "" {
+			okKey := fileParseKey{path: loc.orchPath, tool: loc.orchTool, kind: loc.orchKind}
+			if oparsed := byFile[okKey]; len(oparsed) > 0 {
+				if oIdx, ok := byFileRaw[okKey][loc.orchRawID]; ok {
+					orch := cloneCanonicalSession(oparsed[oIdx])
+					mergeIntoWorker(&worker, &orch)
+				}
+			}
+		}
+
+		worker.NormalizeSlices()
+		out[req] = &worker
+	}
+	return out
+}
+
+func cloneCanonicalSession(s protocol.CanonicalSession) protocol.CanonicalSession {
+	cp := s
+	if s.Models != nil {
+		cp.Models = append([]string(nil), s.Models...)
+	}
+	if s.TouchedFiles != nil {
+		cp.TouchedFiles = append([]string(nil), s.TouchedFiles...)
+	}
+	if s.Turns != nil {
+		turns := make([]protocol.CanonicalTurn, len(s.Turns))
+		for i, t := range s.Turns {
+			if t.ToolSummary != nil {
+				t.ToolSummary = append([]string(nil), t.ToolSummary...)
+			}
+			turns[i] = t
+		}
+		cp.Turns = turns
+	}
+	return cp
+}
+
+func betterCanonicalSession(cand, cur protocol.CanonicalSession, candChars, curChars int, candPath, curPath string) bool {
+	if cand.UpdatedAtMs != cur.UpdatedAtMs {
+		return cand.UpdatedAtMs > cur.UpdatedAtMs
+	}
+	if cand.TurnCount != cur.TurnCount {
+		return cand.TurnCount > cur.TurnCount
+	}
+	if candChars != curChars {
+		return candChars > curChars
+	}
+	if candPath != curPath {
+		return candPath < curPath
+	}
+	return cand.Title < cur.Title
+}
+
+func deduplicateCachedByGlobalID(items []cachedSession) []cachedSession {
+	if len(items) <= 1 {
+		return items
+	}
+	bestIdx := make(map[string]int, len(items))
+	out := make([]cachedSession, 0, len(items))
+	for _, it := range items {
+		gid := it.summary.GlobalID
+		if gid == "" {
+			out = append(out, it)
+			continue
+		}
+		if idx, exists := bestIdx[gid]; exists {
+			if betterCanonicalSession(it.summary, out[idx].summary, it.turnChars, out[idx].turnChars, it.sourcePath, out[idx].sourcePath) {
+				out[idx] = it
+			}
+			continue
+		}
+		bestIdx[gid] = len(out)
+		out = append(out, it)
+	}
+	return out
+}
+
+func deduplicateFullByGlobalID(sessions []protocol.CanonicalSession, metas []cachedSession) ([]protocol.CanonicalSession, []cachedSession) {
+	if len(sessions) <= 1 {
+		return sessions, metas
+	}
+	bestIdx := make(map[string]int, len(sessions))
+	outSess := make([]protocol.CanonicalSession, 0, len(sessions))
+	outMeta := make([]cachedSession, 0, len(metas))
+	for i := range sessions {
+		gid := sessions[i].GlobalID
+		if gid == "" {
+			outSess = append(outSess, sessions[i])
+			outMeta = append(outMeta, metas[i])
+			continue
+		}
+		if idx, exists := bestIdx[gid]; exists {
+			if betterCanonicalSession(sessions[i], outSess[idx], metas[i].turnChars, outMeta[idx].turnChars, metas[i].sourcePath, outMeta[idx].sourcePath) {
+				outSess[idx] = sessions[i]
+				outMeta[idx] = metas[i]
+			}
+			continue
+		}
+		bestIdx[gid] = len(outSess)
+		outSess = append(outSess, sessions[i])
+		outMeta = append(outMeta, metas[i])
+	}
+	return outSess, outMeta
 }
 
 // Scan scans all enabled tool directories and returns full deduplicated canonical sessions
@@ -348,6 +533,9 @@ func (s *Scanner) Scan(id *protocol.NodeIdentity) []protocol.CanonicalSession {
 
 	runParallel(len(jobs), func(i int) {
 		job := jobs[i]
+		if s.onParseFile != nil {
+			s.onParseFile(job.path)
+		}
 		parsed, err := parseByKind(job.path, job.tool, job.kind, id, job.info, redact)
 		if err != nil {
 			return
@@ -381,9 +569,16 @@ func (s *Scanner) Scan(id *protocol.NodeIdentity) []protocol.CanonicalSession {
 		}
 	}
 
-	// Also refresh sessionIndex from compact summaries so LoadSessionDetail works immediately after Scan.
+	// Deterministically deduplicate colliding GlobalIDs before orchestrator merging & indexing.
+	collected, collectedMeta = deduplicateFullByGlobalID(collected, collectedMeta)
+
+	// Also refresh sessionIndex from compact summaries so LoadSessionDetail(s) works immediately after Scan.
 	orig := make([]cachedSession, len(collectedMeta))
 	copy(orig, collectedMeta)
+	for i := range orig {
+		orig[i].summary.Models = append([]string(nil), orig[i].summary.Models...)
+		orig[i].summary.TouchedFiles = append([]string(nil), orig[i].summary.TouchedFiles...)
+	}
 	var mergedOrch map[int]int
 	dedupedMeta := orig
 	if s.DedupEnabled {
@@ -399,7 +594,7 @@ func (s *Scanner) Scan(id *protocol.NodeIdentity) []protocol.CanonicalSession {
 			workerRawID: cs.summary.RawSessionID,
 		}
 		if oi, ok := mergedOrch[i]; ok {
-			o := &collectedMeta[oi]
+			o := &orig[oi]
 			loc.orchPath = o.sourcePath
 			loc.orchTool = o.sourceTool
 			loc.orchKind = o.kind

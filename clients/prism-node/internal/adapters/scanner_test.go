@@ -2,13 +2,17 @@
 package adapters
 
 import (
+	"database/sql"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
 
 	"github.com/lingcore/prismkit/clients/prism-node/internal/protocol"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/sqlitelite"
@@ -559,5 +563,170 @@ func TestFastSkipJSONLLineParity(t *testing.T) {
 	}
 	if fastSkipJSONLLine([]byte(`{"type":"USER_INPUT","content":"hi"}`), protocol.ToolAntigravity, false, false) {
 		t.Errorf("expected AG USER_INPUT to be KEPT")
+	}
+}
+
+func setupSQLiteDB(t *testing.T, dbPath string, stmts ...string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite %s: %v", dbPath, err)
+	}
+	defer db.Close()
+	for _, stmt := range stmts {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("exec sqlite stmt failed: %v\nSQL: %s", err, stmt)
+		}
+	}
+}
+
+func TestLoadSessionDetailsParsesSharedSQLiteOnce(t *testing.T) {
+	home := t.TempDir()
+	tsMs := time.Now().Truncate(time.Second).UnixMilli()
+	tsISO := func(ms int64) string { return time.UnixMilli(ms).UTC().Format(time.RFC3339) }
+
+	// 2 Codex worker sessions that will merge with T3 orchestrator threads.
+	for i := 1; i <= 2; i++ {
+		prompt := fmt.Sprintf("Merged worker prompt %d", i)
+		proj := fmt.Sprintf("/repo/merged-%d", i)
+		codexPath := filepath.Join(home, ".codex", "sessions", "2026", fmt.Sprintf("merged-%d.jsonl", i))
+		writeFile(t, codexPath, strings.Join([]string{
+			fmt.Sprintf(`{"timestamp":"%s","type":"session_meta","payload":{"id":"cdx-m-%d","cwd":"%s","model":"gpt-5.3-codex"}}`, tsISO(tsMs+int64(i*10000)), i, proj),
+			fmt.Sprintf(`{"timestamp":"%s","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"%s"}]}}`, tsISO(tsMs+int64(i*10000)+500), prompt),
+			fmt.Sprintf(`{"timestamp":"%s","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Codex reply %d"}]}}`, tsISO(tsMs+int64(i*10000)+2000), i),
+		}, "\n")+"\n")
+	}
+
+	// Single shared T3 SQLite DB containing 3 standalone + 2 matching orchestrator threads.
+	t3Path := filepath.Join(home, ".t3", "userdata", "statev2.sqlite")
+	setupSQLiteDB(t, t3Path,
+		`CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, project_path TEXT, created_at_ms INTEGER, updated_at_ms INTEGER);`,
+		`CREATE TABLE messages (id INTEGER PRIMARY KEY, thread_id TEXT, role TEXT, content TEXT, created_at_ms INTEGER);`,
+		fmt.Sprintf(`INSERT INTO threads VALUES ('t3-m-1', 'T3 Merged 1', '/repo/merged-1', %d, %d);`, tsMs+10000, tsMs+13000),
+		fmt.Sprintf(`INSERT INTO messages VALUES (1, 't3-m-1', 'user', 'Merged worker prompt 1', %d);`, tsMs+10000),
+		fmt.Sprintf(`INSERT INTO messages VALUES (2, 't3-m-1', 'assistant', 'T3 short 1', %d);`, tsMs+13000),
+		fmt.Sprintf(`INSERT INTO threads VALUES ('t3-m-2', 'T3 Merged 2', '/repo/merged-2', %d, %d);`, tsMs+20000, tsMs+23000),
+		fmt.Sprintf(`INSERT INTO messages VALUES (3, 't3-m-2', 'user', 'Merged worker prompt 2', %d);`, tsMs+20000),
+		fmt.Sprintf(`INSERT INTO messages VALUES (4, 't3-m-2', 'assistant', 'T3 short 2', %d);`, tsMs+23000),
+		fmt.Sprintf(`INSERT INTO threads VALUES ('t3-s-1', 'T3 Standalone 1', '/repo/s1', %d, %d);`, tsMs+30000, tsMs+31000),
+		fmt.Sprintf(`INSERT INTO messages VALUES (5, 't3-s-1', 'user', 'Standalone Q1', %d);`, tsMs+30000),
+		fmt.Sprintf(`INSERT INTO messages VALUES (6, 't3-s-1', 'assistant', 'Standalone A1', %d);`, tsMs+31000),
+		fmt.Sprintf(`INSERT INTO threads VALUES ('t3-s-2', 'T3 Standalone 2', '/repo/s2', %d, %d);`, tsMs+40000, tsMs+41000),
+		fmt.Sprintf(`INSERT INTO messages VALUES (7, 't3-s-2', 'user', 'Standalone Q2', %d);`, tsMs+40000),
+		fmt.Sprintf(`INSERT INTO messages VALUES (8, 't3-s-2', 'assistant', 'Standalone A2', %d);`, tsMs+41000),
+		fmt.Sprintf(`INSERT INTO threads VALUES ('t3-s-3', 'T3 Standalone 3', '/repo/s3', %d, %d);`, tsMs+50000, tsMs+51000),
+		fmt.Sprintf(`INSERT INTO messages VALUES (9, 't3-s-3', 'user', 'Standalone Q3', %d);`, tsMs+50000),
+		fmt.Sprintf(`INSERT INTO messages VALUES (10, 't3-s-3', 'assistant', 'Standalone A3', %d);`, tsMs+51000),
+	)
+
+	scanner := NewScanner(home)
+	id := testIdentity()
+	summaries := scanner.ScanSummaries(id)
+	if len(summaries) != 5 {
+		t.Fatalf("expected 5 summaries (2 merged codex + 3 standalone t3code), got %d: %+v", len(summaries), summaries)
+	}
+
+	var countMu sync.Mutex
+	parseCounts := make(map[string]int)
+	scanner.onParseFile = func(path string) {
+		countMu.Lock()
+		parseCounts[filepath.Clean(path)]++
+		countMu.Unlock()
+	}
+
+	reqIDs := make([]string, 0, len(summaries))
+	for _, s := range summaries {
+		reqIDs = append(reqIDs, s.GlobalID)
+	}
+	// Include a duplicate request ID to ensure request deduplication works too.
+	reqIDs = append(reqIDs, reqIDs[0])
+
+	details := scanner.LoadSessionDetails(id, reqIDs)
+	if len(details) != 5 {
+		t.Fatalf("expected 5 loaded details, got %d", len(details))
+	}
+	if got := parseCounts[filepath.Clean(t3Path)]; got != 1 {
+		t.Fatalf("expected shared SQLite DB %s to be parsed exactly 1 time, got %d (all counts: %v)", t3Path, got, parseCounts)
+	}
+
+	var mergedCount, standaloneCount int
+	for _, s := range summaries {
+		det, ok := details[s.GlobalID]
+		if !ok || det == nil {
+			t.Fatalf("missing detail for %s", s.GlobalID)
+		}
+		if len(det.Turns) == 0 {
+			t.Fatalf("expected non-empty turns for %s", s.GlobalID)
+		}
+		switch det.Tool {
+		case protocol.ToolCodex:
+			if det.ViaOrchestrator != protocol.ToolT3Code {
+				t.Fatalf("expected merged codex via_orchestrator=t3code, got %+v", det)
+			}
+			mergedCount++
+		case protocol.ToolT3Code:
+			standaloneCount++
+		}
+	}
+	if mergedCount != 2 || standaloneCount != 3 {
+		t.Fatalf("unexpected tool breakdown: merged=%d standalone=%d", mergedCount, standaloneCount)
+	}
+}
+
+func TestDuplicateGlobalIDDeterministicResolution(t *testing.T) {
+	home := t.TempDir()
+	baseMs := int64(1798444800000)
+	tsISO := func(ms int64) string { return time.UnixMilli(ms).UTC().Format(time.RFC3339) }
+
+	// 3 Codex rollout files sharing session_meta.id = "dup-uuid-1":
+	// 1. Older (should lose)
+	writeFile(t, filepath.Join(home, ".codex", "sessions", "2026", "a-older.jsonl"), strings.Join([]string{
+		fmt.Sprintf(`{"timestamp":"%s","type":"session_meta","payload":{"id":"dup-uuid-1","cwd":"/repo/dup"}}`, tsISO(baseMs)),
+		fmt.Sprintf(`{"timestamp":"%s","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"old prompt"}]}}`, tsISO(baseMs+1000)),
+		fmt.Sprintf(`{"timestamp":"%s","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"old answer"}]}}`, tsISO(baseMs+2000)),
+	}, "\n")+"\n")
+
+	// 2. Newer timestamp, 1 turn (should lose tie-break on TurnCount)
+	writeFile(t, filepath.Join(home, ".codex", "sessions", "2026", "b-newer-fewer.jsonl"), strings.Join([]string{
+		fmt.Sprintf(`{"timestamp":"%s","type":"session_meta","payload":{"id":"dup-uuid-1","cwd":"/repo/dup"}}`, tsISO(baseMs)),
+		fmt.Sprintf(`{"timestamp":"%s","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"fewer turns"}]}}`, tsISO(baseMs+1000)),
+		fmt.Sprintf(`{"timestamp":"%s","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}}`, tsISO(baseMs+10000)),
+	}, "\n")+"\n")
+
+	// 3. Same newest timestamp, 2 turns (should WIN deterministically)
+	writeFile(t, filepath.Join(home, ".codex", "archived_sessions", "c-newer-richer.jsonl"), strings.Join([]string{
+		fmt.Sprintf(`{"timestamp":"%s","type":"session_meta","payload":{"id":"dup-uuid-1","cwd":"/repo/dup"}}`, tsISO(baseMs)),
+		fmt.Sprintf(`{"timestamp":"%s","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"richer winner"}]}}`, tsISO(baseMs+1000)),
+		fmt.Sprintf(`{"timestamp":"%s","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"turn 1"}]}}`, tsISO(baseMs+3000)),
+		fmt.Sprintf(`{"timestamp":"%s","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"follow up"}]}}`, tsISO(baseMs+5000)),
+		fmt.Sprintf(`{"timestamp":"%s","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"turn 2"}]}}`, tsISO(baseMs+10000)),
+	}, "\n")+"\n")
+
+	id := testIdentity()
+	scanner := NewScanner(home)
+
+	summaries := scanner.ScanSummaries(id)
+	if len(summaries) != 1 {
+		t.Fatalf("ScanSummaries expected 1 deduped session, got %d: %+v", len(summaries), summaries)
+	}
+	if summaries[0].Title != "richer winner" || summaries[0].TurnCount != 2 {
+		t.Fatalf("ScanSummaries picked wrong winner: %+v", summaries[0])
+	}
+
+	full := scanner.Scan(id)
+	if len(full) != 1 {
+		t.Fatalf("Scan expected 1 deduped session, got %d: %+v", len(full), full)
+	}
+	if full[0].Title != "richer winner" || full[0].TurnCount != 2 || len(full[0].Turns) != 2 {
+		t.Fatalf("Scan picked wrong winner: %+v", full[0])
+	}
+
+	// Verify LoadSessionDetail resolves to the winning file as well.
+	det, ok := scanner.LoadSessionDetail(id, full[0].GlobalID)
+	if !ok || det == nil || det.Title != "richer winner" || len(det.Turns) != 2 {
+		t.Fatalf("LoadSessionDetail picked wrong session: ok=%v det=%+v", ok, det)
 	}
 }

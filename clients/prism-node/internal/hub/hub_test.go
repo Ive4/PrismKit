@@ -3,14 +3,18 @@ package hub
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
 
 	"github.com/lingcore/prismkit/clients/prism-node/internal/config"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/gateway"
@@ -458,5 +462,158 @@ func TestRelayUpgradeCursorResetAndDetailIsolation(t *testing.T) {
 	// And /v1/sessions/detail on peerB now serves sessC while relay is enabled.
 	if det, err := masterA.client.FetchDetail(ctx, fmt.Sprintf("127.0.0.1:%d", peerB.WorkerPort()), sessC.GlobalID); err != nil || det == nil {
 		t.Fatalf("expected peerB /v1/sessions/detail to serve sessC when relay is enabled, err=%v", err)
+	}
+}
+
+func TestSyncLocalRoleNodeChunkedCommitsAndIncrementalBatch(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHub(t, "node-chunked", config.RoleNode, false, config.SyncIncrementalMirror, pickFreePort(t), pickFreePort(t))
+
+	var versions atomic.Uint64
+	h.SetOnChange(func() {
+		v := h.SessionsVersion()
+		for {
+			cur := versions.Load()
+			if v <= cur {
+				break
+			}
+			if versions.CompareAndSwap(cur, v) {
+				break
+			}
+		}
+	})
+
+	tsMs := time.Now().Truncate(time.Second).UnixMilli()
+	tsISO := func(ms int64) string { return time.UnixMilli(ms).UTC().Format(time.RFC3339) }
+
+	// Seed 55 Antigravity transcripts (> syncUpsertChunkSize=50 to exercise multi-chunk commit).
+	for i := 1; i <= 55; i++ {
+		agPath := filepath.Join(h.HomeDir(), ".gemini", "antigravity", "brain", fmt.Sprintf("ag-chunk-%02d", i), ".system_generated", "logs", "transcript.jsonl")
+		if err := os.MkdirAll(filepath.Dir(agPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		content := fmt.Sprintf(`{"type":"USER_INPUT","created_at":"%s","content":"<USER_REQUEST>\nChunk session %d\n</USER_REQUEST>"}
+{"type":"PLANNER_RESPONSE","created_at":"%s","content":"Reply %d"}
+`, tsISO(tsMs+int64(i*1000)), i, tsISO(tsMs+int64(i*1000)+500), i)
+		if err := os.WriteFile(agPath, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Seed 1 Codex session + 1 T3 Code SQLite DB with 3 threads (1 merged + 2 standalone).
+	codexPath := filepath.Join(h.HomeDir(), ".codex", "sessions", "2026", "cdx-node.jsonl")
+	if err := os.MkdirAll(filepath.Dir(codexPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	codexContent := strings.Join([]string{
+		fmt.Sprintf(`{"timestamp":"%s","type":"session_meta","payload":{"id":"cdx-node-1","cwd":"/repo/nodeproj"}}`, tsISO(tsMs)),
+		fmt.Sprintf(`{"timestamp":"%s","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Node mode merged task"}]}}`, tsISO(tsMs+500)),
+		fmt.Sprintf(`{"timestamp":"%s","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Merged worker reply"}]}}`, tsISO(tsMs+1500)),
+	}, "\n") + "\n"
+	if err := os.WriteFile(codexPath, []byte(codexContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t3Path := filepath.Join(h.HomeDir(), ".t3", "userdata", "statev2.sqlite")
+	if err := os.MkdirAll(filepath.Dir(t3Path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", t3Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmts := []string{
+		`CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, project_path TEXT, created_at_ms INTEGER, updated_at_ms INTEGER);`,
+		`CREATE TABLE messages (id INTEGER PRIMARY KEY, thread_id TEXT, role TEXT, content TEXT, created_at_ms INTEGER);`,
+		fmt.Sprintf(`INSERT INTO threads VALUES ('t3-n-m1', 'T3 Merged Node', '/repo/nodeproj', %d, %d);`, tsMs, tsMs+2000),
+		fmt.Sprintf(`INSERT INTO messages VALUES (1, 't3-n-m1', 'user', 'Node mode merged task', %d);`, tsMs),
+		fmt.Sprintf(`INSERT INTO messages VALUES (2, 't3-n-m1', 'assistant', 'Short', %d);`, tsMs+2000),
+		fmt.Sprintf(`INSERT INTO threads VALUES ('t3-n-s1', 'T3 Standalone 1', '/repo/s1', %d, %d);`, tsMs+1000, tsMs+2000),
+		fmt.Sprintf(`INSERT INTO messages VALUES (3, 't3-n-s1', 'user', 'T3 S1 prompt', %d);`, tsMs+1000),
+		fmt.Sprintf(`INSERT INTO messages VALUES (4, 't3-n-s1', 'assistant', 'T3 S1 reply', %d);`, tsMs+2000),
+		fmt.Sprintf(`INSERT INTO threads VALUES ('t3-n-s2', 'T3 Standalone 2', '/repo/s2', %d, %d);`, tsMs+2000, tsMs+3000),
+		fmt.Sprintf(`INSERT INTO messages VALUES (5, 't3-n-s2', 'user', 'T3 S2 prompt', %d);`, tsMs+2000),
+		fmt.Sprintf(`INSERT INTO messages VALUES (6, 't3-n-s2', 'assistant', 'T3 S2 reply', %d);`, tsMs+3000),
+	}
+	for _, st := range stmts {
+		if _, err := db.Exec(st); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+	}
+	_ = db.Close()
+
+	// Cold-start SyncLocal in default RoleNode mode: 55 AG + 1 merged Codex + 2 standalone T3 = 58 sessions.
+	changed, err := h.SyncLocal(ctx, false)
+	if err != nil {
+		t.Fatalf("cold-start SyncLocal: %v", err)
+	}
+	if changed != 58 {
+		t.Fatalf("expected 58 synced sessions, got %d", changed)
+	}
+	if v := h.SessionsVersion(); v < 2 {
+		t.Fatalf("expected at least 2 version bumps from chunked upsert of 58 sessions, got %d", v)
+	}
+	if notified := versions.Load(); notified < 2 {
+		t.Fatalf("expected OnChange to observe sessionsVersion >= 2, got %d", notified)
+	}
+	st := h.StatusSnapshot()
+	if st.TotalSessionCount != 58 || st.LocalSessionCount != 58 || st.LastScanErr != "" {
+		t.Fatalf("unexpected status snapshot after cold-start sync: %+v", st)
+	}
+
+	// Unchanged incremental sync returns 0 changes.
+	changedAgain, err := h.SyncLocal(ctx, false)
+	if err != nil || changedAgain != 0 {
+		t.Fatalf("expected 0 changes on unchanged rescan, got changed=%d err=%v", changedAgain, err)
+	}
+
+	// Incremental sync adding 2 new T3 threads (non-empty DB uses LoadSessionDetails batch path).
+	db2, err := sql.Open("sqlite", t3Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	incStmts := []string{
+		fmt.Sprintf(`INSERT INTO threads VALUES ('t3-n-s3', 'T3 Standalone 3', '/repo/s3', %d, %d);`, tsMs+4000, tsMs+5000),
+		fmt.Sprintf(`INSERT INTO messages VALUES (7, 't3-n-s3', 'user', 'T3 S3 prompt', %d);`, tsMs+4000),
+		fmt.Sprintf(`INSERT INTO messages VALUES (8, 't3-n-s3', 'assistant', 'T3 S3 reply', %d);`, tsMs+5000),
+		fmt.Sprintf(`INSERT INTO threads VALUES ('t3-n-s4', 'T3 Standalone 4', '/repo/s4', %d, %d);`, tsMs+5000, tsMs+6000),
+		fmt.Sprintf(`INSERT INTO messages VALUES (9, 't3-n-s4', 'user', 'T3 S4 prompt', %d);`, tsMs+5000),
+		fmt.Sprintf(`INSERT INTO messages VALUES (10, 't3-n-s4', 'assistant', 'T3 S4 reply', %d);`, tsMs+6000),
+	}
+	for _, st := range incStmts {
+		if _, err := db2.Exec(st); err != nil {
+			_ = db2.Close()
+			t.Fatal(err)
+		}
+	}
+	_ = db2.Close()
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(t3Path, future, future)
+
+	changedInc, err := h.SyncLocal(ctx, false)
+	if err != nil {
+		t.Fatalf("incremental SyncLocal: %v", err)
+	}
+	if changedInc != 2 {
+		t.Fatalf("expected 2 incrementally synced sessions, got %d", changedInc)
+	}
+	if total := h.StatusSnapshot().TotalSessionCount; total != 60 {
+		t.Fatalf("expected total 60 sessions after incremental sync, got %d", total)
+	}
+}
+
+func TestSyncLocalRecordsLastScanErr(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHub(t, "node-err", config.RoleNode, false, config.SyncIncrementalMirror, pickFreePort(t), pickFreePort(t))
+
+	if err := h.Store().Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+	if _, err := h.SyncLocal(ctx, false); err == nil {
+		t.Fatalf("expected SyncLocal error when store is closed")
+	}
+	if got := h.StatusSnapshot().LastScanErr; got == "" {
+		t.Fatalf("expected LastScanErr to be populated after failed SyncLocal")
 	}
 }
