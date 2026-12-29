@@ -8,15 +8,43 @@ UI_DIR="$NODE_DIR/ui"
 DIST_DIR="$NODE_DIR/dist"
 
 resolve_go() {
+  local cmd_go=""
   if command -v go >/dev/null 2>&1; then
-    command -v go
-    return 0
+    cmd_go="$(command -v go)"
+    if "$cmd_go" version >/dev/null 2>&1; then
+      echo "$cmd_go"
+      return 0
+    fi
+  fi
+  local mise_data="${MISE_DATA_DIR:-}"
+  if [ -n "$mise_data" ] && command -v cygpath >/dev/null 2>&1; then
+    mise_data="$(cygpath -u "$mise_data")"
+  fi
+  local shim_root=""
+  if [ -n "$cmd_go" ]; then
+    shim_root="$(cd "$(dirname "$cmd_go")/.." 2>/dev/null && pwd || true)"
+  fi
+  local win_local="${LOCALAPPDATA:-}"
+  if [ -n "$win_local" ] && command -v cygpath >/dev/null 2>&1; then
+    win_local="$(cygpath -u "$win_local")"
   fi
   for candidate in \
+    "${mise_data:-/nonexistent}"/installs/go/latest/bin/go \
+    "${mise_data:-/nonexistent}"/installs/go/latest/bin/go.exe \
+    "${mise_data:-/nonexistent}"/installs/go/*/bin/go \
+    "${mise_data:-/nonexistent}"/installs/go/*/bin/go.exe \
+    "${shim_root:-/nonexistent}"/installs/go/latest/bin/go \
+    "${shim_root:-/nonexistent}"/installs/go/latest/bin/go.exe \
+    "${shim_root:-/nonexistent}"/installs/go/*/bin/go \
+    "${shim_root:-/nonexistent}"/installs/go/*/bin/go.exe \
+    "$HOME"/.local/share/mise/installs/go/latest/bin/go \
     "$HOME"/.local/share/mise/installs/go/*/bin/go \
+    "${win_local:-$HOME/AppData/Local}"/mise/installs/go/latest/bin/go.exe \
+    "${win_local:-$HOME/AppData/Local}"/mise/installs/go/*/bin/go.exe \
     /opt/homebrew/bin/go \
-    /usr/local/go/bin/go; do
-    if [ -x "$candidate" ]; then
+    /usr/local/go/bin/go \
+    "/c/Program Files/Go/bin/go.exe"; do
+    if [ -x "$candidate" ] && "$candidate" version >/dev/null 2>&1; then
       echo "$candidate"
       return 0
     fi
