@@ -718,6 +718,7 @@ func drawSearchField(gtx layout.Context, th *material.Theme, p Palette, ed *widg
 		gtx.Constraints.Min.Y = hPx
 		gtx.Constraints.Max.Y = hPx
 		return layout.W.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			gtx.Constraints.Min.Y = 0
 			return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -736,6 +737,7 @@ func drawSearchField(gtx layout.Context, th *material.Theme, p Palette, ed *widg
 						e.HintColor = p.TextTertiary
 						e.SelectionColor = p.SelectionColor
 						e.TextSize = 12.5
+						e.LineHeightScale = 1.0
 						return e.Layout(gtx)
 					}),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -882,13 +884,16 @@ func drawTextInputStyled(gtx layout.Context, th *material.Theme, p Palette, ed *
 			gtx.Constraints.Min.Y = hPx
 			gtx.Constraints.Max.Y = hPx
 			return layout.W.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				gtx.Constraints.Min.Y = 0
 				return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					gtx.Constraints.Min.X = gtx.Constraints.Max.X
 					e := material.Editor(th, ed, hint)
 					e.Font.Typeface = face
 					e.Color = p.TextPrimary
 					e.HintColor = p.TextTertiary
 					e.SelectionColor = p.SelectionColor
 					e.TextSize = 12
+					e.LineHeightScale = 1.0
 					return e.Layout(gtx)
 				})
 			})
