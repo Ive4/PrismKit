@@ -3,11 +3,13 @@ package adapters
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -75,12 +77,18 @@ func parseJSONLFile(path, tool string, id *protocol.NodeIdentity, info os.FileIn
 	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
 
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || !strings.HasPrefix(line, "{") {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		if fastSkipJSONLLine(line, tool, sawResponseItemMsg, sess.ProjectPath != "") {
+			if ts := fastExtractTimestampMs(line); ts > 0 {
+				updateSessionBounds(sess, ts)
+			}
 			continue
 		}
 		var obj map[string]any
-		if err := json.Unmarshal([]byte(line), &obj); err != nil {
+		if err := json.Unmarshal(line, &obj); err != nil {
 			continue
 		}
 
@@ -845,4 +853,169 @@ func stripCodexBoilerplateFromObj(obj map[string]any) string {
 		return ""
 	}
 	return txt
+}
+
+var (
+	tokPayloadKey       = []byte(`"payload"`)
+	tokTypeKey          = []byte(`"type"`)
+	tokMsgVal           = []byte(`"message"`)
+	tokResponseItem     = []byte(`"response_item"`)
+	tokEventMsg         = []byte(`"event_msg"`)
+	tokFnCallOutput     = []byte(`"function_call_output"`)
+	tokCustomCallOutput = []byte(`"custom_tool_call_output"`)
+	tokReasoning        = []byte(`"reasoning"`)
+	tokGhostSnapshot    = []byte(`"ghost_snapshot"`)
+	tokTokenCount       = []byte(`"token_count"`)
+	tokAgentReasoning   = []byte(`"agent_reasoning"`)
+	tokUserMsg          = []byte(`"user_message"`)
+	tokAgentMsg         = []byte(`"agent_message"`)
+	tokGeneric          = []byte(`"GENERIC"`)
+	tokSystemMsg        = []byte(`"SYSTEM_MESSAGE"`)
+	tokActiveWorkspaces = []byte(`Active Workspaces:`)
+	tokUserInput        = []byte(`"USER_INPUT"`)
+	tokPlannerResp      = []byte(`"PLANNER_RESPONSE"`)
+	tokToolCall         = []byte(`"TOOL_CALL"`)
+	tokSessionID        = []byte(`"session_id"`)
+	tokSessionIDCamel   = []byte(`"sessionId"`)
+	tokCwd              = []byte(`"cwd"`)
+	tokGitBranch        = []byte(`"gitBranch"`)
+	tokModel            = []byte(`"model"`)
+	tokTimestampMs      = []byte(`"timestamp_ms"`)
+	tokTimestampMsCamel = []byte(`"timestampMs"`)
+	tokTimestamp        = []byte(`"timestamp"`)
+	tokCreatedAt        = []byte(`"created_at"`)
+)
+
+func fastSkipJSONLLine(line []byte, tool string, sawResponseItemMsg, hasProjectPath bool) bool {
+	switch tool {
+	case protocol.ToolCodex:
+		// Never skip lines that might contain a chat message or session_meta.
+		if bytes.Contains(line, tokMsgVal) {
+			return false
+		}
+		if bytes.Contains(line, tokResponseItem) {
+			if matchJSONPayloadType(line, tokFnCallOutput, tokCustomCallOutput, tokReasoning, tokGhostSnapshot) {
+				return true
+			}
+		} else if bytes.Contains(line, tokEventMsg) {
+			if matchJSONPayloadType(line, tokTokenCount, tokAgentReasoning) {
+				return true
+			}
+			if sawResponseItemMsg && matchJSONPayloadType(line, tokUserMsg, tokAgentMsg) {
+				if !bytes.Contains(line, tokSessionID) && !bytes.Contains(line, tokSessionIDCamel) &&
+					!bytes.Contains(line, tokCwd) && !bytes.Contains(line, tokGitBranch) && !bytes.Contains(line, tokModel) {
+					return true
+				}
+			}
+		}
+	case protocol.ToolAntigravity:
+		if bytes.Contains(line, tokUserInput) || bytes.Contains(line, tokPlannerResp) || bytes.Contains(line, tokToolCall) {
+			return false
+		}
+		if matchTopLevelType(line, tokGeneric) {
+			return true
+		}
+		if matchTopLevelType(line, tokSystemMsg) && (hasProjectPath || !bytes.Contains(line, tokActiveWorkspaces)) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchTopLevelType checks whether the top-level `"type"` field near the start
+// of line equals want (quoted JSON string token).
+func matchTopLevelType(line []byte, want []byte) bool {
+	limit := len(line)
+	if limit > 256 {
+		limit = 256
+	}
+	prefix := line[:limit]
+	idx := bytes.Index(prefix, tokTypeKey)
+	if idx < 0 {
+		return false
+	}
+	rest := skipJSONWS(prefix[idx+len(tokTypeKey):])
+	if len(rest) == 0 || rest[0] != ':' {
+		return false
+	}
+	rest = skipJSONWS(rest[1:])
+	return bytes.HasPrefix(rest, want)
+}
+
+// matchJSONPayloadType checks whether `"payload":{"type":<val>...}` matches any want token.
+func matchJSONPayloadType(line []byte, wants ...[]byte) bool {
+	idx := bytes.Index(line, tokPayloadKey)
+	if idx < 0 {
+		return false
+	}
+	rest := skipJSONWS(line[idx+len(tokPayloadKey):])
+	if len(rest) == 0 || rest[0] != ':' {
+		return false
+	}
+	rest = skipJSONWS(rest[1:])
+	if len(rest) == 0 || rest[0] != '{' {
+		return false
+	}
+	rest = skipJSONWS(rest[1:])
+	if !bytes.HasPrefix(rest, tokTypeKey) {
+		return false
+	}
+	rest = skipJSONWS(rest[len(tokTypeKey):])
+	if len(rest) == 0 || rest[0] != ':' {
+		return false
+	}
+	rest = skipJSONWS(rest[1:])
+	for _, w := range wants {
+		if bytes.HasPrefix(rest, w) {
+			return true
+		}
+	}
+	return false
+}
+
+func skipJSONWS(b []byte) []byte {
+	i := 0
+	for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') {
+		i++
+	}
+	return b[i:]
+}
+
+func fastExtractTimestampMs(line []byte) int64 {
+	limit := len(line)
+	if limit > 256 {
+		limit = 256
+	}
+	prefix := line[:limit]
+	for _, key := range [][]byte{tokTimestampMs, tokTimestampMsCamel, tokTimestamp, tokCreatedAt} {
+		idx := bytes.Index(prefix, key)
+		if idx < 0 {
+			continue
+		}
+		rest := skipJSONWS(prefix[idx+len(key):])
+		if len(rest) == 0 || rest[0] != ':' {
+			continue
+		}
+		rest = skipJSONWS(rest[1:])
+		if len(rest) == 0 {
+			continue
+		}
+		if rest[0] == '"' {
+			end := bytes.IndexByte(rest[1:], '"')
+			if end > 0 {
+				return parseAnyTimestampMs(string(rest[1 : 1+end]))
+			}
+			continue
+		}
+		j := 0
+		for j < len(rest) && ((rest[j] >= '0' && rest[j] <= '9') || rest[j] == '.') {
+			j++
+		}
+		if j > 0 {
+			if f, err := strconv.ParseFloat(string(rest[:j]), 64); err == nil {
+				return parseAnyTimestampMs(f)
+			}
+		}
+	}
+	return 0
 }

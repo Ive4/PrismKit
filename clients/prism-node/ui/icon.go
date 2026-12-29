@@ -18,8 +18,8 @@ func buildPrismIconImage(size int) *image.NRGBA {
 
 	cx := float64(size) / 2.0
 	cy := float64(size) / 2.0
-	radius := float64(size) * 0.44
-	cornerR := float64(size) * 0.22
+	radius := float64(size) * 0.45
+	cornerR := float64(size) * 0.24
 
 	// Rounded square background
 	for y := 0; y < size; y++ {

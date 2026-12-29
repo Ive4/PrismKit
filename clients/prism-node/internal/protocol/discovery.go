@@ -3,8 +3,9 @@ package protocol
 
 import (
 	"encoding/json"
-	"fmt"
 	"net"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -40,14 +41,15 @@ type DiscoveryProbePacket struct {
 
 // DiscoveryResponder listens on UDP for probes and periodically broadcasts beacons.
 type DiscoveryResponder struct {
-	mu        sync.Mutex
-	conn      net.PacketConn
-	provider  func() DiscoveryBeaconPacket
-	udpPort   int
-	running   bool
-	stopCh    chan struct{}
-	triggerCh chan struct{}
-	wg        sync.WaitGroup
+	mu            sync.Mutex
+	conn          net.PacketConn
+	provider      func() DiscoveryBeaconPacket
+	udpPort       int
+	bindInterface string
+	running       bool
+	stopCh        chan struct{}
+	triggerCh     chan struct{}
+	wg            sync.WaitGroup
 }
 
 // NewDiscoveryResponder creates a stopped responder.
@@ -55,9 +57,15 @@ func NewDiscoveryResponder() *DiscoveryResponder {
 	return &DiscoveryResponder{}
 }
 
-// Start binds the UDP port and begins replying to probes and broadcasting beacons.
+// Start binds the UDP port on all interfaces and begins replying to probes and broadcasting beacons.
 // Passing udpPort == 0 binds an ephemeral port (useful in tests).
 func (d *DiscoveryResponder) Start(udpPort int, provider func() DiscoveryBeaconPacket) error {
+	return d.StartOnInterface(udpPort, "", provider)
+}
+
+// StartOnInterface binds the UDP port on the specified interface (or 0.0.0.0 when
+// bindInterface is empty) and scopes periodic broadcasts to that interface.
+func (d *DiscoveryResponder) StartOnInterface(udpPort int, bindInterface string, provider func() DiscoveryBeaconPacket) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.running {
@@ -67,13 +75,23 @@ func (d *DiscoveryResponder) Start(udpPort int, provider func() DiscoveryBeaconP
 	if udpPort < 0 {
 		udpPort = DiscoveryUDPPort
 	}
-	conn, err := net.ListenPacket("udp4", fmt.Sprintf("0.0.0.0:%d", udpPort))
+	bindInterface = strings.TrimSpace(bindInterface)
+	listenAddr := net.JoinHostPort("0.0.0.0", strconv.Itoa(udpPort))
+	if bindInterface != "" {
+		ip, _, err := ResolveInterfaceIPv4(bindInterface)
+		if err != nil {
+			return err
+		}
+		listenAddr = net.JoinHostPort(ip, strconv.Itoa(udpPort))
+	}
+	conn, err := net.ListenPacket("udp4", listenAddr)
 	if err != nil {
 		return err
 	}
 	d.conn = conn
 	d.provider = provider
 	d.udpPort = udpPort
+	d.bindInterface = bindInterface
 	d.stopCh = make(chan struct{})
 	d.triggerCh = make(chan struct{}, 1)
 	d.running = true
@@ -181,6 +199,7 @@ func (d *DiscoveryResponder) broadcastLoop(conn net.PacketConn, stopCh <-chan st
 	defer d.wg.Done()
 	d.mu.Lock()
 	targetPort := d.udpPort
+	bindInterface := d.bindInterface
 	d.mu.Unlock()
 	if targetPort <= 0 {
 		// Ephemeral port mode (tests): skip LAN broadcasts, only respond to probes.
@@ -193,7 +212,7 @@ func (d *DiscoveryResponder) broadcastLoop(conn net.PacketConn, stopCh <-chan st
 		if raw == nil {
 			return false
 		}
-		for _, target := range ipv4BroadcastTargets(targetPort) {
+		for _, target := range ipv4BroadcastTargetsFor(targetPort, bindInterface) {
 			_, _ = conn.WriteTo(raw, target)
 		}
 		return pairingOpen
@@ -219,7 +238,47 @@ func (d *DiscoveryResponder) broadcastLoop(conn net.PacketConn, stopCh <-chan st
 	}
 }
 
+type broadcastIface struct {
+	Name       string
+	IsUp       bool
+	IsLoopback bool
+	Nets       []*net.IPNet
+}
+
 func ipv4BroadcastTargets(port int) []*net.UDPAddr {
+	return ipv4BroadcastTargetsFor(port, "")
+}
+
+func ipv4BroadcastTargetsFor(port int, bindInterface string) []*net.UDPAddr {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		if strings.TrimSpace(bindInterface) == "" {
+			return []*net.UDPAddr{{IP: net.IPv4bcast, Port: port}}
+		}
+		return nil
+	}
+	items := make([]broadcastIface, 0, len(ifaces))
+	for _, iface := range ifaces {
+		var nets []*net.IPNet
+		if addrs, err := iface.Addrs(); err == nil {
+			for _, a := range addrs {
+				if ipNet, ok := a.(*net.IPNet); ok {
+					nets = append(nets, ipNet)
+				}
+			}
+		}
+		items = append(items, broadcastIface{
+			Name:       iface.Name,
+			IsUp:       iface.Flags&net.FlagUp != 0,
+			IsLoopback: iface.Flags&net.FlagLoopback != 0,
+			Nets:       nets,
+		})
+	}
+	return ipv4BroadcastTargetsFrom(port, items, bindInterface)
+}
+
+func ipv4BroadcastTargetsFrom(port int, ifaces []broadcastIface, bindInterface string) []*net.UDPAddr {
+	bindInterface = strings.TrimSpace(bindInterface)
 	seen := make(map[string]bool)
 	var targets []*net.UDPAddr
 	add := func(ip net.IP) {
@@ -235,34 +294,56 @@ func ipv4BroadcastTargets(port int) []*net.UDPAddr {
 		targets = append(targets, &net.UDPAddr{IP: v4, Port: port})
 	}
 
-	ifaces, err := net.Interfaces()
-	if err == nil {
-		for _, iface := range ifaces {
-			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+	addIfaceNets := func(bi broadcastIface, skipLinkLocal bool) {
+		for _, ipNet := range bi.Nets {
+			ip := ipNet.IP.To4()
+			if ip == nil || len(ipNet.Mask) != 4 {
 				continue
 			}
-			addrs, err := iface.Addrs()
-			if err != nil {
+			if skipLinkLocal && ip[0] == 169 && ip[1] == 254 {
 				continue
 			}
-			for _, a := range addrs {
-				ipNet, ok := a.(*net.IPNet)
-				if !ok {
-					continue
-				}
-				ip := ipNet.IP.To4()
-				if ip == nil || len(ipNet.Mask) != 4 {
-					continue
-				}
-				bcast := net.IPv4(
-					ip[0]|^ipNet.Mask[0],
-					ip[1]|^ipNet.Mask[1],
-					ip[2]|^ipNet.Mask[2],
-					ip[3]|^ipNet.Mask[3],
-				)
-				add(bcast)
+			bcast := net.IPv4(
+				ip[0]|^ipNet.Mask[0],
+				ip[1]|^ipNet.Mask[1],
+				ip[2]|^ipNet.Mask[2],
+				ip[3]|^ipNet.Mask[3],
+			)
+			if bcast.Equal(ip) {
+				continue
+			}
+			add(bcast)
+		}
+	}
+
+	if bindInterface != "" {
+		var matched *broadcastIface
+		for i := range ifaces {
+			if ifaces[i].Name == bindInterface {
+				matched = &ifaces[i]
+				break
 			}
 		}
+		if matched == nil {
+			for i := range ifaces {
+				if strings.EqualFold(ifaces[i].Name, bindInterface) {
+					matched = &ifaces[i]
+					break
+				}
+			}
+		}
+		if matched == nil || !matched.IsUp || matched.IsLoopback {
+			return nil
+		}
+		addIfaceNets(*matched, true)
+		return targets
+	}
+
+	for _, bi := range ifaces {
+		if !bi.IsUp || bi.IsLoopback {
+			continue
+		}
+		addIfaceNets(bi, false)
 	}
 	add(net.IPv4bcast)
 	return targets

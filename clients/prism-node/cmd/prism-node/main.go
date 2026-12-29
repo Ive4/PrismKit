@@ -40,6 +40,8 @@ func main() {
 		err = cmdScan(args)
 	case "masters":
 		err = cmdMasters(args)
+	case "ifaces":
+		err = cmdIfaces(args)
 	case "service":
 		err = cmdService(args)
 	case "version", "-v", "--version":
@@ -61,19 +63,21 @@ func printUsage() {
 	fmt.Print(`prism-node - PrismKit AI Session Node Worker (PrismSessionSync v1)
 
 Usage:
-  prism-node serve [--listen <addr:port>] [--port 37225] [--allow-lan] [--data-dir <dir>] [--home-dir <dir>]
-  prism-node pair  [--port 37225] [--ttl 300] [--host <override-ip>] [--serve] [--data-dir <dir>]
-  prism-node scan  [--tool <csv>] [--days <N>] [--json] [--home-dir <dir>]
+  prism-node serve   [--listen <addr:port>] [--port 37225] [--interface <name>] [--allow-lan] [--data-dir <dir>] [--home-dir <dir>]
+  prism-node pair    [--port 37225] [--interface <name>] [--ttl 300] [--host <override-ip>] [--serve] [--data-dir <dir>]
+  prism-node scan    [--tool <csv>] [--days <N>] [--json] [--home-dir <dir>]
   prism-node masters [ls|revoke <master_id|--all>] [--json] [--data-dir <dir>]
-  prism-node service [install|uninstall|status]
+  prism-node ifaces  [--json]
+  prism-node service [install|uninstall|status] [--port 37225] [--interface <name>] [--allow-lan] [--data-dir <dir>]
   prism-node version
 `)
 }
 
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	listen := fs.String("listen", "", "listen address:port (overrides --port)")
+	listen := fs.String("listen", "", "listen address:port (overrides --port and --interface)")
 	port := fs.Int("port", protocol.DefaultPort, "listen port")
+	bindIface := fs.String("interface", "", "network interface name to bind (empty = auto / all interfaces)")
 	allowLAN := fs.Bool("allow-lan", false, "allow RFC1918 LAN clients in addition to Tailscale/loopback")
 	dataDir := fs.String("data-dir", protocol.DefaultDataDir(), "state directory for keys/tickets/masters")
 	homeDir := fs.String("home-dir", "", "override home directory for session scanning")
@@ -81,14 +85,43 @@ func cmdServe(args []string) error {
 		return err
 	}
 
+	iface := strings.TrimSpace(*bindIface)
 	addr := strings.TrimSpace(*listen)
 	if addr == "" {
-		addr = fmt.Sprintf("0.0.0.0:%d", *port)
+		if iface != "" {
+			ip, info, err := protocol.ResolveInterfaceIPv4(iface)
+			if err != nil {
+				return err
+			}
+			iface = info.Name
+			addr = net.JoinHostPort(ip, strconv.Itoa(*port))
+		} else {
+			addr = fmt.Sprintf("0.0.0.0:%d", *port)
+		}
+	} else if iface != "" {
+		_, info, err := protocol.ResolveInterfaceIPv4(iface)
+		if err != nil {
+			return err
+		}
+		iface = info.Name
 	}
-	return runServer(addr, *allowLAN, *dataDir, *homeDir)
+	return runServer(addr, iface, *allowLAN, *dataDir, *homeDir)
 }
 
-func runServer(addr string, allowLAN bool, dataDir, homeDir string) error {
+func beaconTailscaleIP(bindIface, boundIP string, detect func() string) string {
+	if strings.TrimSpace(bindIface) != "" {
+		if protocol.IsTailscaleIPv4(boundIP) {
+			return boundIP
+		}
+		return ""
+	}
+	if detect != nil {
+		return detect()
+	}
+	return ""
+}
+
+func runServer(addr, bindIface string, allowLAN bool, dataDir, homeDir string) error {
 	id, err := protocol.LoadOrCreateIdentity(dataDir)
 	if err != nil {
 		return err
@@ -113,13 +146,18 @@ func runServer(addr string, allowLAN bool, dataDir, homeDir string) error {
 	if err != nil {
 		return err
 	}
-	actualPort := ln.Addr().(*net.TCPAddr).Port
+	tcpAddr := ln.Addr().(*net.TCPAddr)
+	actualPort := tcpAddr.Port
+	boundIP := ""
+	if tcpAddr.IP != nil {
+		boundIP = tcpAddr.IP.String()
+	}
 	pub, _ := id.PublicKey()
 	fp := protocol.Fingerprint(pub)
-	tsIP := protocol.DetectTailscaleIPv4()
+	tsIP := beaconTailscaleIP(bindIface, boundIP, protocol.DetectTailscaleIPv4)
 
 	responder := protocol.NewDiscoveryResponder()
-	if derr := responder.Start(protocol.DiscoveryUDPPort, func() protocol.DiscoveryBeaconPacket {
+	if derr := responder.StartOnInterface(protocol.DiscoveryUDPPort, bindIface, func() protocol.DiscoveryBeaconPacket {
 		stats := srvHandler.Stats()
 		return protocol.DiscoveryBeaconPacket{
 			NodeID:      id.NodeID,
@@ -127,7 +165,7 @@ func runServer(addr string, allowLAN bool, dataDir, homeDir string) error {
 			Platform:    id.Platform,
 			Port:        actualPort,
 			Fingerprint: fp,
-			TailscaleIP: protocol.DetectTailscaleIPv4(),
+			TailscaleIP: beaconTailscaleIP(bindIface, boundIP, protocol.DetectTailscaleIPv4),
 			AllowLAN:    srvHandler.AllowLAN(),
 			PairingOpen: stats.PairingOpen,
 		}
@@ -137,7 +175,11 @@ func runServer(addr string, allowLAN bool, dataDir, homeDir string) error {
 	defer responder.Stop()
 
 	fmt.Printf("prism-node listening on %s\n", ln.Addr().String())
-	fmt.Printf("node_id=%s node_name=%s platform=%s allow_lan=%v\n", id.NodeID, id.NodeName, id.Platform, allowLAN)
+	if bindIface != "" {
+		fmt.Printf("node_id=%s node_name=%s platform=%s interface=%s allow_lan=%v\n", id.NodeID, id.NodeName, id.Platform, bindIface, allowLAN)
+	} else {
+		fmt.Printf("node_id=%s node_name=%s platform=%s allow_lan=%v\n", id.NodeID, id.NodeName, id.Platform, allowLAN)
+	}
 	if tsIP != "" {
 		fmt.Printf("tailscale_ip=%s\n", tsIP)
 	}
@@ -161,6 +203,7 @@ func runServer(addr string, allowLAN bool, dataDir, homeDir string) error {
 func cmdPair(args []string) error {
 	fs := flag.NewFlagSet("pair", flag.ContinueOnError)
 	port := fs.Int("port", protocol.DefaultPort, "worker port")
+	bindIface := fs.String("interface", "", "network interface name to bind and advertise")
 	ttl := fs.Int("ttl", protocol.DefaultPairTTL, "pairing ticket TTL in seconds")
 	hostOverride := fs.String("host", "", "override host/IP in pairing URI")
 	serveNow := fs.Bool("serve", false, "also start serving immediately after generating ticket")
@@ -169,6 +212,17 @@ func cmdPair(args []string) error {
 	homeDir := fs.String("home-dir", "", "override home directory when --serve is set")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	iface := strings.TrimSpace(*bindIface)
+	boundIP := ""
+	if iface != "" {
+		ip, info, err := protocol.ResolveInterfaceIPv4(iface)
+		if err != nil {
+			return err
+		}
+		iface = info.Name
+		boundIP = ip
 	}
 
 	id, err := protocol.LoadOrCreateIdentity(*dataDir)
@@ -183,7 +237,9 @@ func cmdPair(args []string) error {
 
 	host := strings.TrimSpace(*hostOverride)
 	if host == "" {
-		if tsIP := protocol.DetectTailscaleIPv4(); tsIP != "" {
+		if boundIP != "" {
+			host = boundIP
+		} else if tsIP := protocol.DetectTailscaleIPv4(); tsIP != "" {
 			host = tsIP
 		} else {
 			host = "127.0.0.1"
@@ -206,7 +262,11 @@ func cmdPair(args []string) error {
 	fmt.Printf("URI:  %s\n", uri)
 
 	if *serveNow {
-		return runServer(fmt.Sprintf("0.0.0.0:%d", *port), *allowLAN, *dataDir, *homeDir)
+		listenAddr := fmt.Sprintf("0.0.0.0:%d", *port)
+		if boundIP != "" {
+			listenAddr = net.JoinHostPort(boundIP, strconv.Itoa(*port))
+		}
+		return runServer(listenAddr, iface, *allowLAN, *dataDir, *homeDir)
 	}
 	return nil
 }
@@ -325,6 +385,35 @@ func cmdMasters(args []string) error {
 	}
 }
 
+func cmdIfaces(args []string) error {
+	fs := flag.NewFlagSet("ifaces", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	ifaces := protocol.ListNetworkInterfaces()
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(ifaces)
+	}
+	if len(ifaces) == 0 {
+		fmt.Println("No non-loopback IPv4 network interfaces detected.")
+		return nil
+	}
+	for _, info := range ifaces {
+		state := "up"
+		if !info.IsUp {
+			state = "down"
+		}
+		if info.IsLinkLocal {
+			state += ",link-local"
+		}
+		fmt.Printf("%-24s %-15s %-9s %s\n", info.Name, info.IPv4, info.Kind, state)
+	}
+	return nil
+}
+
 func cmdService(args []string) error {
 	if len(args) < 1 {
 		return fmt.Errorf("usage: prism-node service [install|uninstall|status]")
@@ -332,6 +421,7 @@ func cmdService(args []string) error {
 	action := args[0]
 	fs := flag.NewFlagSet("service "+action, flag.ContinueOnError)
 	port := fs.Int("port", protocol.DefaultPort, "listen port")
+	bindIface := fs.String("interface", "", "network interface name to bind (for install)")
 	allowLAN := fs.Bool("allow-lan", false, "allow RFC1918 LAN clients")
 	dataDir := fs.String("data-dir", protocol.DefaultDataDir(), "state directory")
 	if err := fs.Parse(args[1:]); err != nil {
@@ -342,7 +432,19 @@ func cmdService(args []string) error {
 	var err error
 	switch action {
 	case "install":
-		msg, err = service.Install("", *dataDir, *port, *allowLAN)
+		iface := strings.TrimSpace(*bindIface)
+		if iface == "" {
+			msg, err = service.Install("", *dataDir, *port, *allowLAN)
+		} else {
+			svcArgs := []string{"serve", "--port", strconv.Itoa(*port), "--interface", iface}
+			if *dataDir != "" {
+				svcArgs = append(svcArgs, "--data-dir", *dataDir)
+			}
+			if *allowLAN {
+				svcArgs = append(svcArgs, "--allow-lan")
+			}
+			msg, err = service.InstallWithArgs("", svcArgs)
+		}
 	case "uninstall":
 		msg, err = service.Uninstall()
 	case "status":

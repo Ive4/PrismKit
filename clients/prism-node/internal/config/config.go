@@ -37,6 +37,7 @@ type NodeConfig struct {
 	NodeName        string   `json:"node_name"`
 	Port            int      `json:"port"`
 	AllowLAN        bool     `json:"allow_lan"`
+	BindInterface   string   `json:"bind_interface"`
 	HostOverride    string   `json:"host_override"`
 	PairTTLSeconds  int      `json:"pair_ttl_seconds"`
 	AutoStartServer bool     `json:"auto_start_server"`
@@ -55,6 +56,7 @@ func DefaultConfig() *NodeConfig {
 		NodeName:        "",
 		Port:            protocol.DefaultPort,
 		AllowLAN:        false,
+		BindInterface:   "",
 		HostOverride:    "",
 		PairTTLSeconds:  protocol.DefaultPairTTL,
 		AutoStartServer: true,
@@ -71,6 +73,7 @@ func DefaultConfig() *NodeConfig {
 // Normalize clamps invalid ports/TTLs/themes and deduplicates slice entries.
 func (c *NodeConfig) Normalize() {
 	c.NodeName = strings.TrimSpace(c.NodeName)
+	c.BindInterface = strings.TrimSpace(c.BindInterface)
 	c.HostOverride = strings.TrimSpace(c.HostOverride)
 	if c.Port < 1024 || c.Port > 65535 {
 		c.Port = protocol.DefaultPort

@@ -14,55 +14,135 @@ import (
 	"gioui.org/text"
 )
 
-// loadShaper builds a text shaper prioritizing local CJK sans-serif fonts (up to
-// two weight files for regular + semibold/bold) so headings and body copy render
-// crisply without bloating the binary.
+var (
+	uiTypeface   font.Typeface
+	monoTypeface font.Typeface
+)
+
+func init() {
+	switch runtime.GOOS {
+	case "windows":
+		uiTypeface = "Segoe UI, Microsoft YaHei UI, Go"
+		monoTypeface = "Cascadia Mono, Go Mono, Microsoft YaHei UI"
+	case "darwin":
+		uiTypeface = "Hiragino Sans GB, Go"
+		monoTypeface = "Go Mono, Hiragino Sans GB"
+	default:
+		uiTypeface = "Go, Noto Sans CJK SC, WenQuanYi Micro Hei"
+		monoTypeface = "Go Mono, Noto Sans CJK SC, WenQuanYi Micro Hei"
+	}
+}
+
+func appendFaceFile(collection []font.FontFace, path string, weightOverride *font.Weight, filterTypeface string) ([]font.FontFace, bool) {
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) == 0 {
+		return collection, false
+	}
+	faces, err := opentype.ParseCollection(data)
+	if err != nil || len(faces) == 0 {
+		return collection, false
+	}
+	var kept []font.FontFace
+	for _, fc := range faces {
+		if filterTypeface != "" && string(fc.Font.Typeface) != filterTypeface {
+			continue
+		}
+		if weightOverride != nil {
+			fc.Font.Weight = *weightOverride
+		}
+		kept = append(kept, fc)
+	}
+	if len(kept) == 0 && filterTypeface != "" {
+		// Fallback to all faces if expected UI face name was not present.
+		for _, fc := range faces {
+			if weightOverride != nil {
+				fc.Font.Weight = *weightOverride
+			}
+			kept = append(kept, fc)
+		}
+	}
+	if len(kept) == 0 {
+		return collection, false
+	}
+	return append(collection, kept...), true
+}
+
+// loadShaper builds a text shaper tuned for crisp mixed Latin + CJK rendering
+// without scanning all system fonts (via text.NoSystemFonts()).
 func loadShaper() (*text.Shaper, string) {
 	var collection []font.FontFace
 	loadedPath := ""
-	loadedCount := 0
 
-	for _, candidate := range candidateCJKFontPaths() {
-		if candidate == "" {
-			continue
-		}
-		data, err := os.ReadFile(candidate)
-		if err != nil || len(data) == 0 {
-			continue
-		}
-		faces, err := opentype.ParseCollection(data)
-		if err != nil || len(faces) == 0 {
-			continue
-		}
-		collection = append(collection, faces...)
-		if loadedPath == "" {
-			loadedPath = candidate
-		}
-		loadedCount++
-		if loadedCount >= 2 {
-			break
-		}
-	}
-
-	// Always include bundled Go fonts as clean Latin/digit/mono ("Go Mono") fallback.
-	collection = append(collection, gofont.Collection()...)
-	return text.NewShaper(text.WithCollection(collection)), loadedPath
-}
-
-func candidateCJKFontPaths() []string {
-	switch runtime.GOOS {
-	case "windows":
+	if runtime.GOOS == "windows" {
 		winDir := os.Getenv("WINDIR")
 		if winDir == "" {
 			winDir = `C:\Windows`
 		}
-		fonts := filepath.Join(winDir, "Fonts")
-		return []string{
-			filepath.Join(fonts, "msyh.ttc"),
-			filepath.Join(fonts, "msyhbd.ttc"),
-			filepath.Join(fonts, "simhei.ttf"),
-			filepath.Join(fonts, "simsun.ttc"),
+		fontsDir := filepath.Join(winDir, "Fonts")
+
+		wNorm := font.Normal
+		wSemi := font.SemiBold
+		wBold := font.Bold
+
+		// 1. Segoe UI with native Regular / SemiBold / Bold weights for crisp Latin & tabular numerals.
+		collection, _ = appendFaceFile(collection, filepath.Join(fontsDir, "segoeui.ttf"), &wNorm, "")
+		collection, _ = appendFaceFile(collection, filepath.Join(fontsDir, "seguisb.ttf"), &wSemi, "")
+		collection, _ = appendFaceFile(collection, filepath.Join(fontsDir, "segoeuib.ttf"), &wBold, "")
+
+		// 2. Microsoft YaHei UI only (baseline matches Segoe UI & Cascadia Mono cleanly).
+		loadedCJK := 0
+		for _, cjk := range []struct {
+			name   string
+			filter string
+			weight *font.Weight
+		}{
+			{"msyh.ttc", "Microsoft YaHei UI", &wNorm},
+			{"msyhbd.ttc", "Microsoft YaHei UI", &wBold},
+			{"simhei.ttf", "", &wNorm},
+		} {
+			p := filepath.Join(fontsDir, cjk.name)
+			var ok bool
+			collection, ok = appendFaceFile(collection, p, cjk.weight, cjk.filter)
+			if ok {
+				if loadedPath == "" {
+					loadedPath = p
+				}
+				loadedCJK++
+				if loadedCJK >= 2 {
+					break
+				}
+			}
 		}
+
+		// 3. Cascadia Mono (baseline ratio 0.80, matches Segoe UI & YaHei UI cleanly).
+		collection, _ = appendFaceFile(collection, filepath.Join(fontsDir, "CascadiaMono.ttf"), &wNorm, "")
+	} else {
+		loadedCount := 0
+		for _, candidate := range candidateCJKFontPaths() {
+			if candidate == "" {
+				continue
+			}
+			var ok bool
+			collection, ok = appendFaceFile(collection, candidate, nil, "")
+			if ok {
+				if loadedPath == "" {
+					loadedPath = candidate
+				}
+				loadedCount++
+				if loadedCount >= 2 {
+					break
+				}
+			}
+		}
+	}
+
+	// Always include bundled Go fonts as guaranteed Latin/digit/mono fallback.
+	collection = append(collection, gofont.Collection()...)
+	return text.NewShaper(text.NoSystemFonts(), text.WithCollection(collection)), loadedPath
+}
+
+func candidateCJKFontPaths() []string {
+	switch runtime.GOOS {
 	case "darwin":
 		return []string{
 			"/System/Library/Fonts/Hiragino Sans GB.ttc",

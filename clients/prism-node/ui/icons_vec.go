@@ -5,9 +5,11 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"sync"
 
 	"gioui.org/f32"
 	"gioui.org/layout"
+	"gioui.org/op"
 	"gioui.org/op/clip"
 	"gioui.org/op/paint"
 	"gioui.org/unit"
@@ -30,17 +32,52 @@ const (
 	iconCheck
 	iconClose
 	iconShield
+	iconBranch
+	iconChevronRight
+	iconChevronDown
+	iconWrench
+	iconUser
+	iconSparkles
 )
 
-func strokePath(gtx layout.Context, col color.NRGBA, strokeWidthDp float32, build func(p *clip.Path)) {
-	var path clip.Path
-	path.Begin(gtx.Ops)
-	build(&path)
-	w := float32(gtx.Dp(unit.Dp(strokeWidthDp)))
-	if w < 1 {
-		w = 1
+type iconCacheKey struct {
+	icon vecIcon
+	px   int
+}
+
+type cachedIconPath struct {
+	ops  op.Ops
+	spec clip.PathSpec
+}
+
+var (
+	iconCacheMu sync.Mutex
+	iconCache   = make(map[iconCacheKey]*cachedIconPath)
+)
+
+func getCachedIconPath(icon vecIcon, px int) clip.PathSpec {
+	key := iconCacheKey{icon: icon, px: px}
+	iconCacheMu.Lock()
+	if entry, ok := iconCache[key]; ok {
+		spec := entry.spec
+		iconCacheMu.Unlock()
+		return spec
 	}
-	paint.FillShape(gtx.Ops, col, clip.Stroke{Path: path.End(), Width: w}.Op())
+	if len(iconCache) > 256 {
+		clear(iconCache)
+	}
+	entry := &cachedIconPath{}
+	scale := float32(px) / 24.0
+	s := func(x, y float32) f32.Point {
+		return f32.Pt(x*scale, y*scale)
+	}
+	var path clip.Path
+	path.Begin(&entry.ops)
+	buildVecIconPath(&path, icon, s)
+	entry.spec = path.End()
+	iconCache[key] = entry
+	iconCacheMu.Unlock()
+	return entry.spec
 }
 
 func pathRoundedBox(p *clip.Path, x, y, w, h, r float32, s func(float32, float32) f32.Point) {
@@ -86,151 +123,198 @@ func pathArc(p *clip.Path, cx, cy, r, startDeg, endDeg float32, steps int, s fun
 	}
 }
 
-// drawVecIcon draws a crisp monochrome stroke icon scaled from a 24x24 viewBox.
+func buildVecIconPath(p *clip.Path, icon vecIcon, s func(float32, float32) f32.Point) {
+	switch icon {
+	case iconPrism:
+		p.MoveTo(s(12, 3))
+		p.LineTo(s(20, 7.5))
+		p.LineTo(s(20, 16.5))
+		p.LineTo(s(12, 21))
+		p.LineTo(s(4, 16.5))
+		p.LineTo(s(4, 7.5))
+		p.Close()
+		p.MoveTo(s(12, 12))
+		p.LineTo(s(20, 7.5))
+		p.MoveTo(s(12, 12))
+		p.LineTo(s(12, 21))
+		p.MoveTo(s(12, 12))
+		p.LineTo(s(4, 7.5))
+
+	case iconOverview:
+		pathRoundedBox(p, 3.5, 3.5, 7, 7, 1.8, s)
+		pathRoundedBox(p, 13.5, 3.5, 7, 7, 1.8, s)
+		pathRoundedBox(p, 3.5, 13.5, 7, 7, 1.8, s)
+		pathRoundedBox(p, 13.5, 13.5, 7, 7, 1.8, s)
+
+	case iconSessions:
+		pathRoundedBox(p, 4, 4, 16, 16, 2.5, s)
+		p.MoveTo(s(8, 9))
+		p.LineTo(s(16, 9))
+		p.MoveTo(s(8, 12.5))
+		p.LineTo(s(16, 12.5))
+		p.MoveTo(s(8, 16))
+		p.LineTo(s(12.5, 16))
+
+	case iconMasters, iconShield:
+		p.MoveTo(s(12, 3))
+		p.LineTo(s(19.5, 6.2))
+		p.LineTo(s(19.5, 11.8))
+		p.CubeTo(s(19.5, 16.2), s(16.4, 19.6), s(12, 21))
+		p.CubeTo(s(7.6, 19.6), s(4.5, 16.2), s(4.5, 11.8))
+		p.LineTo(s(4.5, 6.2))
+		p.Close()
+		p.MoveTo(s(8.8, 12.1))
+		p.LineTo(s(11, 14.3))
+		p.LineTo(s(15.4, 9.8))
+
+	case iconSettings:
+		p.MoveTo(s(4, 7))
+		p.LineTo(s(8, 7))
+		p.MoveTo(s(13, 7))
+		p.LineTo(s(20, 7))
+		pathCircle(p, 10.5, 7, 2.1, s)
+
+		p.MoveTo(s(4, 12))
+		p.LineTo(s(12.5, 12))
+		p.MoveTo(s(17.5, 12))
+		p.LineTo(s(20, 12))
+		pathCircle(p, 15, 12, 2.1, s)
+
+		p.MoveTo(s(4, 17))
+		p.LineTo(s(7, 17))
+		p.MoveTo(s(12, 17))
+		p.LineTo(s(20, 17))
+		pathCircle(p, 9.5, 17, 2.1, s)
+
+	case iconSearch:
+		pathCircle(p, 10.8, 10.8, 6.2, s)
+		p.MoveTo(s(15.4, 15.4))
+		p.LineTo(s(20, 20))
+
+	case iconRefresh:
+		// Crisp single open arc with clean top-right arrowhead (matches Mac / prototype icon).
+		pathArc(p, 12, 12, 7.2, -30, 285, 22, s)
+		p.MoveTo(s(13.8, 4.2))
+		p.LineTo(s(18.5, 5.2))
+		p.LineTo(s(17.5, 9.8))
+
+	case iconCopy:
+		pathRoundedBox(p, 9, 9, 11, 11, 2.2, s)
+		p.MoveTo(s(6.5, 15))
+		p.LineTo(s(5.8, 15))
+		p.CubeTo(s(4.8, 15), s(4, 14.2), s(4, 13.2))
+		p.LineTo(s(4, 5.8))
+		p.CubeTo(s(4, 4.8), s(4.8, 4), s(5.8, 4))
+		p.LineTo(s(13.2, 4))
+		p.CubeTo(s(14.2, 4), s(15, 4.8), s(15, 5.8))
+		p.LineTo(s(15, 6.5))
+
+	case iconKey:
+		pathCircle(p, 8.5, 12, 4.2, s)
+		p.MoveTo(s(12.7, 12))
+		p.LineTo(s(20.5, 12))
+		p.MoveTo(s(17.5, 12))
+		p.LineTo(s(17.5, 15.5))
+		p.MoveTo(s(20.5, 12))
+		p.LineTo(s(20.5, 15))
+
+	case iconFolder:
+		p.MoveTo(s(3.5, 7.2))
+		p.CubeTo(s(3.5, 6.0), s(4.4, 5.2), s(5.6, 5.2))
+		p.LineTo(s(9.5, 5.2))
+		p.LineTo(s(11.6, 7.8))
+		p.LineTo(s(18.4, 7.8))
+		p.CubeTo(s(19.6, 7.8), s(20.5, 8.7), s(20.5, 9.9))
+		p.LineTo(s(20.5, 17.0))
+		p.CubeTo(s(20.5, 18.2), s(19.6, 19.0), s(18.4, 19.0))
+		p.LineTo(s(5.6, 19.0))
+		p.CubeTo(s(4.4, 19.0), s(3.5, 18.2), s(3.5, 17.0))
+		p.Close()
+
+	case iconCheck:
+		p.MoveTo(s(5, 12.6))
+		p.LineTo(s(9.8, 17.4))
+		p.LineTo(s(19.2, 7.2))
+
+	case iconClose:
+		p.MoveTo(s(6.5, 6.5))
+		p.LineTo(s(17.5, 17.5))
+		p.MoveTo(s(17.5, 6.5))
+		p.LineTo(s(6.5, 17.5))
+
+	case iconBranch:
+		pathCircle(p, 7, 6.5, 2.2, s)
+		pathCircle(p, 7, 17.5, 2.2, s)
+		pathCircle(p, 17, 9, 2.2, s)
+		p.MoveTo(s(7, 8.7))
+		p.LineTo(s(7, 15.3))
+		p.MoveTo(s(17, 11.2))
+		p.CubeTo(s(17, 14.2), s(11, 14.2), s(7, 15.3))
+
+	case iconChevronRight:
+		p.MoveTo(s(9.2, 6.5))
+		p.LineTo(s(15.2, 12))
+		p.LineTo(s(9.2, 17.5))
+
+	case iconChevronDown:
+		p.MoveTo(s(6.5, 9.2))
+		p.LineTo(s(12, 15.2))
+		p.LineTo(s(17.5, 9.2))
+
+	case iconWrench:
+		p.MoveTo(s(14.7, 6.3))
+		p.CubeTo(s(13.8, 8.5), s(14.6, 10.7), s(16.6, 11.5))
+		p.LineTo(s(19.6, 8.5))
+		p.CubeTo(s(20.1, 10.7), s(19.4, 13.0), s(17.6, 14.5))
+		p.CubeTo(s(15.8, 16.0), s(13.4, 16.3), s(11.4, 15.3))
+		p.LineTo(s(6.6, 20.1))
+		p.CubeTo(s(5.8, 20.9), s(4.5, 20.9), s(3.8, 20.1))
+		p.CubeTo(s(3.0, 19.3), s(3.0, 18.0), s(3.8, 17.2))
+		p.LineTo(s(8.6, 12.4))
+		p.CubeTo(s(7.7, 10.4), s(8.0, 8.0), s(9.5, 6.2))
+		p.CubeTo(s(11.0, 4.4), s(13.4, 3.8), s(15.5, 4.4))
+		p.LineTo(s(14.7, 6.3))
+		p.Close()
+
+	case iconUser:
+		pathCircle(p, 12, 8.2, 3.7, s)
+		p.MoveTo(s(5.0, 19.6))
+		p.CubeTo(s(5.5, 15.8), s(8.3, 14.0), s(12, 14.0))
+		p.CubeTo(s(15.7, 14.0), s(18.5, 15.8), s(19.0, 19.6))
+
+	case iconSparkles:
+		// Four-point star sparkle
+		p.MoveTo(s(12, 3.5))
+		p.CubeTo(s(12.6, 8.8), s(15.2, 11.4), s(20.5, 12))
+		p.CubeTo(s(15.2, 12.6), s(12.6, 15.2), s(12, 20.5))
+		p.CubeTo(s(11.4, 15.2), s(8.8, 12.6), s(3.5, 12))
+		p.CubeTo(s(8.8, 11.4), s(11.4, 8.8), s(12, 3.5))
+		p.Close()
+	}
+}
+
+// drawVecIcon draws a crisp monochrome stroke icon scaled from a 24x24 viewBox,
+// backed by a persistent clip.PathSpec cache so Gio's GPU path cache hits every frame.
 func drawVecIcon(gtx layout.Context, icon vecIcon, sizeDp unit.Dp, col color.NRGBA) layout.Dimensions {
 	if icon == iconNone {
 		return layout.Dimensions{}
 	}
 	px := gtx.Dp(sizeDp)
-	scale := float32(px) / 24.0
-	s := func(x, y float32) f32.Point {
-		return f32.Pt(x*scale, y*scale)
+	if px <= 0 {
+		return layout.Dimensions{}
 	}
-	strokeW := float32(1.5)
-	if sizeDp <= 13 {
-		strokeW = 1.65
+	strokeDp := float32(1.35)
+	if sizeDp >= 18 {
+		strokeDp = 1.5
 	}
-	if icon == iconPrism {
-		strokeW = 1.85
+	if icon == iconPrism || icon == iconCheck {
+		strokeDp = 1.75
 	}
-	if icon == iconCheck {
-		strokeW = 2.0
+	w := strokeDp * gtx.Metric.PxPerDp
+	if w < 1.0 {
+		w = 1.0
 	}
-
-	strokePath(gtx, col, strokeW, func(p *clip.Path) {
-		switch icon {
-		case iconPrism:
-			p.MoveTo(s(12, 3))
-			p.LineTo(s(20, 7.5))
-			p.LineTo(s(20, 16.5))
-			p.LineTo(s(12, 21))
-			p.LineTo(s(4, 16.5))
-			p.LineTo(s(4, 7.5))
-			p.Close()
-			p.MoveTo(s(12, 12))
-			p.LineTo(s(20, 7.5))
-			p.MoveTo(s(12, 12))
-			p.LineTo(s(12, 21))
-			p.MoveTo(s(12, 12))
-			p.LineTo(s(4, 7.5))
-
-		case iconOverview:
-			pathRoundedBox(p, 3.5, 3.5, 7, 7, 1.8, s)
-			pathRoundedBox(p, 13.5, 3.5, 7, 7, 1.8, s)
-			pathRoundedBox(p, 3.5, 13.5, 7, 7, 1.8, s)
-			pathRoundedBox(p, 13.5, 13.5, 7, 7, 1.8, s)
-
-		case iconSessions:
-			pathRoundedBox(p, 4, 4, 16, 16, 2.5, s)
-			p.MoveTo(s(8, 9))
-			p.LineTo(s(16, 9))
-			p.MoveTo(s(8, 12.5))
-			p.LineTo(s(16, 12.5))
-			p.MoveTo(s(8, 16))
-			p.LineTo(s(12.5, 16))
-
-		case iconMasters, iconShield:
-			p.MoveTo(s(12, 3))
-			p.LineTo(s(19.5, 6.2))
-			p.LineTo(s(19.5, 11.8))
-			p.CubeTo(s(19.5, 16.2), s(16.4, 19.6), s(12, 21))
-			p.CubeTo(s(7.6, 19.6), s(4.5, 16.2), s(4.5, 11.8))
-			p.LineTo(s(4.5, 6.2))
-			p.Close()
-			p.MoveTo(s(8.8, 12.1))
-			p.LineTo(s(11, 14.3))
-			p.LineTo(s(15.4, 9.8))
-
-		case iconSettings:
-			// Three clean horizontal sliders
-			p.MoveTo(s(4, 7))
-			p.LineTo(s(8, 7))
-			p.MoveTo(s(13, 7))
-			p.LineTo(s(20, 7))
-			pathCircle(p, 10.5, 7, 2.1, s)
-
-			p.MoveTo(s(4, 12))
-			p.LineTo(s(12.5, 12))
-			p.MoveTo(s(17.5, 12))
-			p.LineTo(s(20, 12))
-			pathCircle(p, 15, 12, 2.1, s)
-
-			p.MoveTo(s(4, 17))
-			p.LineTo(s(7, 17))
-			p.MoveTo(s(12, 17))
-			p.LineTo(s(20, 17))
-			pathCircle(p, 9.5, 17, 2.1, s)
-
-		case iconSearch:
-			pathCircle(p, 10.8, 10.8, 6.2, s)
-			p.MoveTo(s(15.4, 15.4))
-			p.LineTo(s(20, 20))
-
-		case iconRefresh:
-			pathArc(p, 12, 12, 7.2, -38, 142, 14, s)
-			p.MoveTo(s(18.8, 4.2))
-			p.LineTo(s(17.8, 8.2))
-			p.LineTo(s(14.1, 7.3))
-			pathArc(p, 12, 12, 7.2, 142, 322, 14, s)
-			p.MoveTo(s(5.2, 19.8))
-			p.LineTo(s(6.2, 15.8))
-			p.LineTo(s(9.9, 16.7))
-
-		case iconCopy:
-			pathRoundedBox(p, 9, 9, 11, 11, 2.2, s)
-			p.MoveTo(s(6.5, 15))
-			p.LineTo(s(5.8, 15))
-			p.CubeTo(s(4.8, 15), s(4, 14.2), s(4, 13.2))
-			p.LineTo(s(4, 5.8))
-			p.CubeTo(s(4, 4.8), s(4.8, 4), s(5.8, 4))
-			p.LineTo(s(13.2, 4))
-			p.CubeTo(s(14.2, 4), s(15, 4.8), s(15, 5.8))
-			p.LineTo(s(15, 6.5))
-
-		case iconKey:
-			pathCircle(p, 8.5, 12, 4.2, s)
-			p.MoveTo(s(12.7, 12))
-			p.LineTo(s(20.5, 12))
-			p.MoveTo(s(17.5, 12))
-			p.LineTo(s(17.5, 15.5))
-			p.MoveTo(s(20.5, 12))
-			p.LineTo(s(20.5, 15))
-
-		case iconFolder:
-			p.MoveTo(s(3.5, 7.2))
-			p.CubeTo(s(3.5, 6.0), s(4.4, 5.2), s(5.6, 5.2))
-			p.LineTo(s(9.5, 5.2))
-			p.LineTo(s(11.6, 7.8))
-			p.LineTo(s(18.4, 7.8))
-			p.CubeTo(s(19.6, 7.8), s(20.5, 8.7), s(20.5, 9.9))
-			p.LineTo(s(20.5, 17.0))
-			p.CubeTo(s(20.5, 18.2), s(19.6, 19.0), s(18.4, 19.0))
-			p.LineTo(s(5.6, 19.0))
-			p.CubeTo(s(4.4, 19.0), s(3.5, 18.2), s(3.5, 17.0))
-			p.Close()
-
-		case iconCheck:
-			p.MoveTo(s(5, 12.6))
-			p.LineTo(s(9.8, 17.4))
-			p.LineTo(s(19.2, 7.2))
-
-		case iconClose:
-			p.MoveTo(s(6.5, 6.5))
-			p.LineTo(s(17.5, 17.5))
-			p.MoveTo(s(17.5, 6.5))
-			p.LineTo(s(6.5, 17.5))
-		}
-	})
-
+	spec := getCachedIconPath(icon, px)
+	paint.FillShape(gtx.Ops, col, clip.Stroke{Path: spec, Width: w}.Op())
 	return layout.Dimensions{Size: image.Pt(px, px)}
 }

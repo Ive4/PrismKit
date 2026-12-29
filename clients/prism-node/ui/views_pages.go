@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"gioui.org/font"
+	"gioui.org/io/pointer"
 	"gioui.org/layout"
+	"gioui.org/op"
 	"gioui.org/unit"
 	"gioui.org/widget"
 	"gioui.org/widget/material"
@@ -44,9 +46,33 @@ func formatGroupedFP(fp string) string {
 	return strings.Join(parts, " ")
 }
 
-// MARK: - Sessions Preview Page
+func editorSubmitted(gtx layout.Context, ed *widget.Editor) bool {
+	submitted := false
+	for {
+		ev, ok := ed.Update(gtx)
+		if !ok {
+			break
+		}
+		if _, isSubmit := ev.(widget.SubmitEvent); isSubmit {
+			submitted = true
+		}
+	}
+	return submitted
+}
 
-func (u *uiWidgets) layoutSessions(gtx layout.Context, th *material.Theme, p Palette, app *NodeApp) layout.Dimensions {
+func sessionToolLabel(s protocol.CanonicalSession) (string, bool) {
+	if s.ViaOrchestrator != "" && !strings.EqualFold(s.ViaOrchestrator, s.Tool) {
+		return s.ViaOrchestrator + " → " + s.Tool, true
+	}
+	if name, ok := toolDisplayNames[s.Tool]; ok {
+		return name, false
+	}
+	return s.Tool, false
+}
+
+// MARK: - Sessions Workbench Page (Mac AISessionWorkbenchView parity)
+
+func (u *uiWidgets) layoutSessions(gtx layout.Context, th *material.Theme, p Palette, app UIController) layout.Dimensions {
 	if u.sessScanBtn.Clicked(gtx) {
 		app.ScanAsync(false)
 		app.ShowToast("正在刷新本地会话…")
@@ -88,320 +114,606 @@ func (u *uiWidgets) layoutSessions(gtx layout.Context, th *material.Theme, p Pal
 		activeRenderIdx = 1
 	}
 
-	filtered := app.FilterSessions(u.searchEd.Text(), u.toolFilter, u.daysFilter)
-	var active *protocol.CanonicalSession
+	filtered := u.filterCache.Filter(app.SessionsVersion(), app.SessionSummaries, u.searchEd.Text(), u.toolFilter, u.daysFilter, time.Now())
+	var activeSummary *protocol.CanonicalSession
 	for i := range filtered {
-		if u.getBtn(u.sessionBtns, filtered[i].GlobalID).Clicked(gtx) {
-			u.selectedSessID = filtered[i].GlobalID
-		}
 		if filtered[i].GlobalID == u.selectedSessID {
-			active = &filtered[i]
+			activeSummary = &filtered[i]
+			break
 		}
 	}
-	if active == nil && len(filtered) > 0 {
-		active = &filtered[0]
-		u.selectedSessID = active.GlobalID
+	if activeSummary == nil && len(filtered) > 0 {
+		activeSummary = &filtered[0]
+		if u.selectedSessID != activeSummary.GlobalID {
+			u.selectedSessID = activeSummary.GlobalID
+			u.detailList.Position = layout.Position{}
+			clear(u.codeCopyBtns)
+			clear(u.codeScrollLists)
+			clear(u.toolExpandBtns)
+			clear(u.toolExpanded)
+		}
 	}
 
-	if active != nil {
+	var activeDetail *protocol.CanonicalSession
+	if activeSummary != nil {
+		if det, ok := app.LoadSessionDetail(activeSummary.GlobalID); ok {
+			activeDetail = det
+		}
+	}
+
+	if activeDetail != nil {
 		if u.copyMdBtn.Clicked(gtx) {
-			u.copyText(gtx, app, formatSessionMarkdown(*active), "已复制整理版 Markdown")
+			u.copyText(gtx, app, formatSessionMarkdown(*activeDetail), "已复制整理版 Markdown")
 		}
 		if u.copyHandoffBtn.Clicked(gtx) {
-			u.copyText(gtx, app, formatHandoffMarkdown(*active, 5), "已复制跨机接力 Prompt")
+			u.copyText(gtx, app, formatHandoffMarkdown(*activeDetail, 5), "已复制跨机接力 Prompt")
+		}
+	}
+	if activeSummary != nil && activeSummary.ProjectPath != "" {
+		if u.openProjDirBtn.Clicked(gtx) {
+			if err := openOSPath(activeSummary.ProjectPath); err != nil {
+				app.ShowToast("无法打开目录: " + err.Error())
+			}
 		}
 	}
 
-	return layout.Inset{Left: 24, Right: 24, Top: 20, Bottom: 20}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-			// Header
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return layout.Inset{Bottom: 12}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return drawLabel(gtx, th, "本地会话预览", 20, font.SemiBold, p.TextPrimary)
-								}),
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return layout.Inset{Top: 3}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-										return drawLabel(gtx, th, fmt.Sprintf("匹配 %d 条脱敏会话 · 支持 Markdown 渲染与代码块复制", len(filtered)), 12, font.Normal, p.TextSecondary)
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		// Edge-to-edge Top Filter Bar
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Left: 20, Right: 20, Top: 16, Bottom: 10}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return drawBodyLabel(gtx, th, "本地会话", 20, font.SemiBold, p.TextPrimary, 1.25, 1)
+							}),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return layout.Inset{Left: 10}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									return drawSurfaceBoxStroke(gtx, p.FillSecondary, p.BorderSubtle, 0.5, 999, func(gtx layout.Context) layout.Dimensions {
+										return layout.Inset{Left: 8, Right: 8, Top: 2, Bottom: 2}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+											return drawLabel(gtx, th, fmt.Sprintf("%d 条", len(filtered)), 11, font.Medium, p.TextSecondary)
+										})
 									})
+								})
+							}),
+							layout.Flexed(1, drawFlexSpacer),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return drawIconPillButton(gtx, th, p, &u.sessScanBtn, iconRefresh, "立即刷新", roleSecondary, true)
+							}),
+						)
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Top: 10}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+								layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+									return drawSearchField(gtx, th, p, &u.searchEd, &u.searchClearBtn, "搜索标题、项目或工具…")
+								}),
+								layout.Rigid(layout.Spacer{Width: 10}.Layout),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return drawSegmentedControl(gtx, th, p, daysBtnsPtr, daysLabels, activeDayIdx)
 								}),
 							)
-						}),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return drawIconPillButton(gtx, th, p, &u.sessScanBtn, iconRefresh, "立即刷新", roleSecondary, true)
-						}),
-					)
-				})
-			}),
-			// Search + Time segmented
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return layout.Inset{Bottom: 8}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-							return drawSearchField(gtx, th, p, &u.searchEd, &u.searchClearBtn, "搜索标题、项目或对话正文…")
-						}),
-						layout.Rigid(layout.Spacer{Width: 10}.Layout),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return drawSegmentedControl(gtx, th, p, daysBtnsPtr, daysLabels, activeDayIdx)
-						}),
-					)
-				})
-			}),
-			// Horizontally scrollable tool filter chips
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return layout.Inset{Bottom: 12}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return u.toolFilterList.Layout(gtx, len(toolChips), func(gtx layout.Context, i int) layout.Dimensions {
-						tc := toolChips[i]
-						label := tc
-						if tc == "all" {
-							label = "全部工具"
-						}
-						role := roleQuiet
-						if u.toolFilter == tc {
-							role = rolePrimary
-						}
-						return layout.Inset{Right: 4}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return drawPillButton(gtx, th, p, u.getBtn(u.toolChipBtns, tc), label, role, true)
 						})
-					})
-				})
-			}),
-			// Split list & detail
-			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-				return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
+					}),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						lw := gtx.Dp(280)
-						gtx.Constraints.Min.X = lw
-						gtx.Constraints.Max.X = lw
-						return drawCard(gtx, p, 14, func(gtx layout.Context) layout.Dimensions {
-							if len(filtered) == 0 {
-								return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-									return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx,
-										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-											return layout.Inset{Bottom: 8}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-												return drawVecIcon(gtx, iconSessions, 24, p.TextTertiary)
-											})
-										}),
-										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-											return drawLabel(gtx, th, "未找到匹配的本地会话", 12, font.Normal, p.TextTertiary)
-										}),
-									)
-								})
-							}
-							return layout.UniformInset(8).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-								return material.List(th, &u.sessionList).Layout(gtx, len(filtered), func(gtx layout.Context, i int) layout.Dimensions {
-									s := filtered[i]
-									btn := u.getBtn(u.sessionBtns, s.GlobalID)
-									selected := active != nil && active.GlobalID == s.GlobalID
-									return layout.Inset{Bottom: 4}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-										return btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-											bg := color.NRGBA{}
-											border := color.NRGBA{}
-											if selected {
-												bg = p.FillSecondary
-												border = p.BorderSubtle
-											} else if btn.Hovered() {
-												bg = p.SurfaceCardHover
-											}
-											return drawSurfaceBox(gtx, bg, border, 9, func(gtx layout.Context) layout.Dimensions {
-												return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-													layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-														if !selected {
-															return layout.Dimensions{Size: image.Pt(gtx.Dp(3), 0)}
-														}
-														bar := image.Pt(gtx.Dp(3), gtx.Dp(34))
-														return layout.Inset{Left: 3}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-															fillRoundedRect(gtx, bar, 1.5, p.ActionPrimary)
-															return layout.Dimensions{Size: bar}
-														})
-													}),
-													layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-														return layout.Inset{Left: 8, Right: 10, Top: 9, Bottom: 9}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-															toolLabel := s.Tool
-															if s.ViaOrchestrator != "" && s.ViaOrchestrator != s.Tool {
-																toolLabel = s.ViaOrchestrator + " → " + s.Tool
-															}
-															return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-																layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-																	return drawBodyLabel(gtx, th, s.Title, 12.5, font.SemiBold, p.TextPrimary, 1.3, 2)
-																}),
-																layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-																	return layout.Inset{Top: 6}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-																		return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-																			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-																				return drawBadgePill(gtx, th, toolLabel, p.StatusInfoFill, p.StatusInfoText)
-																			}),
-																			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-																				return layout.Inset{Left: 6}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-																					return drawBodyLabel(gtx, th, s.ProjectName, 11, font.Normal, p.TextTertiary, 1.2, 1)
-																				})
-																			}),
-																			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-																				return drawMonoLabel(gtx, th, formatRelativeMs(s.UpdatedAtMs), 10, font.Normal, p.TextTertiary)
-																			}),
-																		)
-																	})
-																}),
-															)
-														})
-													}),
-												)
+						return layout.Inset{Top: 8}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return u.toolFilterList.Layout(gtx, len(toolChips), func(gtx layout.Context, i int) layout.Dimensions {
+								tc := toolChips[i]
+								label := tc
+								if tc == "all" {
+									label = "全部工具"
+								} else if dn, ok := toolDisplayNames[tc]; ok {
+									label = dn
+								}
+								activeChip := u.toolFilter == tc
+								btn := u.getBtn(u.toolChipBtns, tc)
+								return layout.Inset{Right: 4}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									return btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+										if btn.Hovered() {
+											pointer.CursorPointer.Add(gtx.Ops)
+										}
+										bg, fg, border := p.FillSecondary, p.TextSecondary, p.BorderSubtle
+										borderDp := float32(0.5)
+										if activeChip {
+											bg, fg, borderDp = p.ActionPrimary, p.OnActionPrimary, 0
+										} else if btn.Hovered() {
+											bg, fg = p.FillSecondaryHov, p.TextPrimary
+										}
+										return drawSurfaceBoxStroke(gtx, bg, border, borderDp, 12, func(gtx layout.Context) layout.Dimensions {
+											hPx := gtx.Dp(24)
+											gtx.Constraints.Min.Y = hPx
+											return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+												return layout.Inset{Left: 10, Right: 10}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+													return drawLabel(gtx, th, label, 11.5, font.Medium, fg)
+												})
 											})
 										})
 									})
 								})
-							})
-						})
-					}),
-					layout.Rigid(layout.Spacer{Width: 12}.Layout),
-					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-						return drawCard(gtx, p, 14, func(gtx layout.Context) layout.Dimensions {
-							if active == nil {
-								return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-									return drawLabel(gtx, th, "选择左侧会话查看对话内容", 12.5, font.Normal, p.TextTertiary)
-								})
-							}
-							s := *active
-							return layout.UniformInset(16).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-								return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-									// Detail Header
-									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										return layout.Flex{Alignment: layout.Start}.Layout(gtx,
-											layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-												return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-													layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-														return drawBodyLabel(gtx, th, s.Title, 15.5, font.SemiBold, p.TextPrimary, 1.3, 2)
-													}),
-													layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-														meta := fmt.Sprintf("%s · %d 轮", s.Tool, len(s.Turns))
-														if s.ProjectPath != "" {
-															meta = s.ProjectPath + " · " + meta
-														}
-														return layout.Inset{Top: 4}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-															return drawMonoLabel(gtx, th, meta, 10.5, font.Normal, p.TextSecondary)
-														})
-													}),
-												)
-											}),
-											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-												return layout.Inset{Left: 8}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-													return drawSegmentedControl(gtx, th, p, renderBtnsPtr, renderLabels, activeRenderIdx)
-												})
-											}),
-										)
-									}),
-									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										return layout.Inset{Top: 10}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-											return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-												layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-													return layout.Inset{Right: 6}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-														return drawIconPillButton(gtx, th, p, &u.copyMdBtn, iconCopy, "复制 Markdown", rolePrimary, true)
-													})
-												}),
-												layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-													return drawPillButton(gtx, th, p, &u.copyHandoffBtn, "接力 Prompt", roleSecondary, true)
-												}),
-											)
-										})
-									}),
-									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										return layout.Inset{Top: 12, Bottom: 10}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-											return drawDivider(gtx, p)
-										})
-									}),
-									// Turn Stream
-									layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-										return material.List(th, &u.detailList).Layout(gtx, len(s.Turns), func(gtx layout.Context, i int) layout.Dimensions {
-											t := s.Turns[i]
-											prefix := fmt.Sprintf("%s:%d", s.GlobalID, t.TurnIndex)
-											return layout.Inset{Bottom: 12}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-												var parts []layout.FlexChild
-												parts = append(parts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-													return layout.Inset{Bottom: 6}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-														return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-															layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-																return drawBadgePillMono(gtx, th, fmt.Sprintf("#%d", t.TurnIndex), p.FillSecondary, p.TextSecondary, true)
-															}),
-															layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-																return layout.Dimensions{}
-															}),
-															layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-																if t.TimestampMs <= 0 {
-																	return layout.Dimensions{}
-																}
-																return drawMonoLabel(gtx, th, time.UnixMilli(t.TimestampMs).Format("01-02 15:04"), 10, font.Normal, p.TextTertiary)
-															}),
-														)
-													})
-												}))
-												if strings.TrimSpace(t.UserText) != "" {
-													parts = append(parts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-														return layout.Inset{Bottom: 6}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-															return drawSurfaceBox(gtx, p.FillSecondary, color.NRGBA{}, 10, func(gtx layout.Context) layout.Dimensions {
-																return layout.UniformInset(12).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-																	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-																		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-																			return layout.Inset{Bottom: 5}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-																				return drawLabel(gtx, th, "用户", 10.5, font.SemiBold, p.TextSecondary)
-																			})
-																		}),
-																		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-																			if u.renderMarkdown {
-																				return drawMarkdown(gtx, th, p, prefix+":u", t.UserText, p.TextPrimary, u.codeCopyBtns, func(code string) {
-																					u.copyText(gtx, app, code, "已复制代码块")
-																				})
-																			}
-																			return drawBodyLabel(gtx, th, t.UserText, 12.2, font.Normal, p.TextPrimary, 1.48, 0)
-																		}),
-																	)
-																})
-															})
-														})
-													}))
-												}
-												if strings.TrimSpace(t.AssistantText) != "" {
-													parts = append(parts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-														return drawSurfaceBox(gtx, p.SurfaceBase, p.BorderSubtle, 10, func(gtx layout.Context) layout.Dimensions {
-															return layout.UniformInset(12).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-																return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-																	layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-																		return layout.Inset{Bottom: 5}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-																			return drawLabel(gtx, th, "助手", 10.5, font.SemiBold, p.StatusInfoText)
-																		})
-																	}),
-																	layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-																		if u.renderMarkdown {
-																			return drawMarkdown(gtx, th, p, prefix+":a", t.AssistantText, p.TextPrimary, u.codeCopyBtns, func(code string) {
-																				u.copyText(gtx, app, code, "已复制代码块")
-																			})
-																		}
-																		return drawBodyLabel(gtx, th, t.AssistantText, 12.2, font.Normal, p.TextSecondary, 1.48, 0)
-																	}),
-																)
-															})
-														})
-													}))
-												}
-												return layout.Flex{Axis: layout.Vertical}.Layout(gtx, parts...)
-											})
-										})
-									}),
-								)
 							})
 						})
 					}),
 				)
-			}),
-		)
-	})
+			})
+		}),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+		// Edge-to-edge Workbench Split Body (no nested card box bloat!)
+		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
+				// Left Session List (300dp, SurfaceCard)
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					lw := gtx.Dp(300)
+					gtx.Constraints.Min.X = lw
+					gtx.Constraints.Max.X = lw
+					fillRoundedRect(gtx, image.Pt(lw, gtx.Constraints.Max.Y), 0, p.SurfaceCard)
+					if len(filtered) == 0 {
+						return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return layout.Inset{Bottom: 8}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+										return drawVecIcon(gtx, iconSessions, 24, p.TextTertiary)
+									})
+								}),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return drawLabel(gtx, th, "未找到匹配的本地会话", 12, font.Normal, p.TextTertiary)
+								}),
+							)
+						})
+					}
+					return layout.UniformInset(8).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return drawScrollList(gtx, th, p, &u.sessionList, len(filtered), func(gtx layout.Context, i int) layout.Dimensions {
+							s := filtered[i]
+							btn := u.getBtn(u.sessionBtns, s.GlobalID)
+							if btn.Clicked(gtx) && u.selectedSessID != s.GlobalID {
+								u.selectedSessID = s.GlobalID
+								u.detailList.Position = layout.Position{}
+								clear(u.codeCopyBtns)
+								clear(u.codeScrollLists)
+								clear(u.toolExpandBtns)
+								clear(u.toolExpanded)
+								gtx.Execute(op.InvalidateCmd{})
+							}
+							selected := activeSummary != nil && activeSummary.GlobalID == s.GlobalID
+							turnCount := s.TurnCount
+							if turnCount == 0 {
+								turnCount = len(s.Turns)
+							}
+							toolLabel, isOrch := sessionToolLabel(s)
+							badgeBg, badgeFg := p.StatusNeutralFill, p.StatusNeutralText
+							if isOrch {
+								badgeBg, badgeFg = p.StatusInfoFill, p.StatusInfoText
+							}
+							return layout.Inset{Bottom: 4}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									if btn.Hovered() {
+										pointer.CursorPointer.Add(gtx.Ops)
+									}
+									bg := color.NRGBA{}
+									border := color.NRGBA{}
+									borderDp := float32(0)
+									if selected {
+										bg = p.FillSecondary
+										border = p.BorderStrong
+										borderDp = 0.75
+									} else if btn.Hovered() {
+										bg = p.SurfaceCardHover
+									}
+									return drawSurfaceBoxStroke(gtx, bg, border, borderDp, 8, func(gtx layout.Context) layout.Dimensions {
+										return layout.Inset{Left: 10, Right: 10, Top: 9, Bottom: 9}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+											return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+												// Line 1: Title + top-aligned relative time
+												layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+													return layout.Flex{Alignment: layout.Start}.Layout(gtx,
+														layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+															return drawBodyLabel(gtx, th, s.Title, 13, font.Medium, p.TextPrimary, 1.28, 2)
+														}),
+														layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+															return layout.Inset{Left: 8, Top: 1}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+																return drawLabel(gtx, th, formatRelativeMs(s.UpdatedAtMs), 10.5, font.Normal, p.TextTertiary)
+															})
+														}),
+													)
+												}),
+												// Line 2: Tool / orchestrator badge
+												layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+													return layout.Inset{Top: 6}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+														return drawBadgePill(gtx, th, p, toolLabel, badgeBg, badgeFg)
+													})
+												}),
+												// Line 3: Project + optional branch + turn count
+												layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+													return layout.Inset{Top: 5}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+														return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+															layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+																var metaParts []layout.FlexChild
+																if s.ProjectName != "" {
+																	metaParts = append(metaParts,
+																		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+																			return layout.Inset{Right: 4}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+																				return drawVecIcon(gtx, iconFolder, 10, p.TextTertiary)
+																			})
+																		}),
+																		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+																			return drawSingleLineLabel(gtx, th, s.ProjectName, 11, font.Normal, p.TextSecondary)
+																		}),
+																	)
+																}
+																if s.GitBranch != "" {
+																	if len(metaParts) > 0 {
+																		metaParts = append(metaParts, layout.Rigid(layout.Spacer{Width: 7}.Layout))
+																	}
+																	metaParts = append(metaParts,
+																		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+																			return layout.Inset{Right: 3}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+																				return drawVecIcon(gtx, iconBranch, 10, p.TextTertiary)
+																			})
+																		}),
+																		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+																			return drawSingleLineMono(gtx, th, s.GitBranch, 10.5, font.Normal, p.TextTertiary)
+																		}),
+																	)
+																}
+																if len(metaParts) == 0 {
+																	return drawFlexSpacer(gtx)
+																}
+																if s.GitBranch == "" {
+																	metaParts = append(metaParts, layout.Flexed(1, drawFlexSpacer))
+																}
+																return layout.Flex{Alignment: layout.Middle}.Layout(gtx, metaParts...)
+															}),
+															layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+																return layout.Inset{Left: 6}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+																	return drawLabel(gtx, th, fmt.Sprintf("%d 轮", turnCount), 10.5, font.Medium, p.TextTertiary)
+																})
+															}),
+														)
+													})
+												}),
+											)
+										})
+									})
+								})
+							})
+						})
+					})
+				}),
+				// Vertical pane separator
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					sz := image.Pt(1, gtx.Constraints.Max.Y)
+					fillRoundedRect(gtx, sz, 0, p.BorderSubtle)
+					return layout.Dimensions{Size: sz}
+				}),
+				// Right Detail Pane (SurfaceBase canvas + pinned SurfaceCard header)
+				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+					if activeSummary == nil {
+						return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return drawLabel(gtx, th, "选择左侧会话查看对话内容", 12.5, font.Normal, p.TextTertiary)
+						})
+					}
+					s := *activeSummary
+					if activeDetail != nil {
+						s = *activeDetail
+					}
+					turnCount := s.TurnCount
+					if turnCount == 0 {
+						turnCount = len(s.Turns)
+					}
+					toolLabel, isOrch := sessionToolLabel(s)
+					badgeBg, badgeFg := p.StatusNeutralFill, p.StatusNeutralText
+					if isOrch {
+						badgeBg, badgeFg = p.StatusInfoFill, p.StatusInfoText
+					}
+					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+						// Pinned Detail Header
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return layout.Background{}.Layout(gtx,
+								func(gtx layout.Context) layout.Dimensions {
+									sz := gtx.Constraints.Min
+									fillRoundedRect(gtx, sz, 0, p.SurfaceCard)
+									return layout.Dimensions{Size: sz}
+								},
+								func(gtx layout.Context) layout.Dimensions {
+									return layout.Inset{Left: 20, Right: 20, Top: 16, Bottom: 12}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+										return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+												return drawBodyLabel(gtx, th, s.Title, 17.5, font.SemiBold, p.TextPrimary, 1.28, 2)
+											}),
+											// Badge Row
+											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+												return layout.Inset{Top: 6}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+													var badges []layout.FlexChild
+													badges = append(badges, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+														return drawBadgePill(gtx, th, p, toolLabel, badgeBg, badgeFg)
+													}))
+													if s.GitBranch != "" {
+														badges = append(badges, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+															return layout.Inset{Left: 6}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+																return drawBadgePillIcon(gtx, th, p, iconBranch, s.GitBranch, p.StatusSafeFill, p.StatusSafeText, true)
+															})
+														}))
+													}
+													badges = append(badges, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+														return layout.Inset{Left: 8}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+															return drawLabel(gtx, th, fmt.Sprintf("%d 轮对话 · %s", turnCount, formatRelativeMs(s.UpdatedAtMs)), 11, font.Normal, p.TextTertiary)
+														})
+													}))
+													return layout.Flex{Alignment: layout.Middle}.Layout(gtx, badges...)
+												})
+											}),
+											// Path & Models Row
+											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+												if s.ProjectPath == "" && len(s.Models) == 0 {
+													return layout.Dimensions{}
+												}
+												return layout.Inset{Top: 6}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+													return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+														layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+															if s.ProjectPath == "" {
+																return drawFlexSpacer(gtx)
+															}
+															return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+																layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+																	return layout.Inset{Right: 5}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+																		return drawVecIcon(gtx, iconFolder, 11, p.TextTertiary)
+																	})
+																}),
+																layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+																	return drawSingleLineMono(gtx, th, s.ProjectPath, 11, font.Normal, p.TextSecondary)
+																}),
+															)
+														}),
+														layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+															if len(s.Models) == 0 {
+																return layout.Dimensions{}
+															}
+															return layout.Inset{Left: 10}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+																return drawSingleLineMono(gtx, th, strings.Join(s.Models, ", "), 10.5, font.Normal, p.TextTertiary)
+															})
+														}),
+													)
+												})
+											}),
+											// Action Row (uniform 26dp)
+											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+												return layout.Inset{Top: 10}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+													var actions []layout.FlexChild
+													actions = append(actions,
+														layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+															return drawIconPillButton(gtx, th, p, &u.copyMdBtn, iconCopy, "复制 Markdown", rolePrimary, true)
+														}),
+														layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+															return layout.Inset{Left: 6}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+																return drawPillButton(gtx, th, p, &u.copyHandoffBtn, "接力 Prompt", roleSecondary, true)
+															})
+														}),
+													)
+													if s.ProjectPath != "" {
+														actions = append(actions, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+															return layout.Inset{Left: 6}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+																return drawIconPillButton(gtx, th, p, &u.openProjDirBtn, iconFolder, "打开目录", roleSecondary, true)
+															})
+														}))
+													}
+													actions = append(actions,
+														layout.Flexed(1, drawFlexSpacer),
+														layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+															return drawSegmentedControlH(gtx, th, p, renderBtnsPtr, renderLabels, activeRenderIdx, 26)
+														}),
+													)
+													return layout.Flex{Alignment: layout.Middle}.Layout(gtx, actions...)
+												})
+											}),
+										)
+									})
+								},
+							)
+						}),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+						// Turn Stream (on SurfaceBase canvas, Turn Cards)
+						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+							if activeDetail == nil {
+								return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									return drawLabel(gtx, th, "正在加载会话正文…", 12, font.Normal, p.TextTertiary)
+								})
+							}
+							if len(s.Turns) == 0 {
+								return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									return drawLabel(gtx, th, "该会话暂无可显示的对话轮次", 12, font.Normal, p.TextTertiary)
+								})
+							}
+							return drawScrollList(gtx, th, p, &u.detailList, len(s.Turns), func(gtx layout.Context, i int) layout.Dimensions {
+								t := s.Turns[i]
+								topPad := unit.Dp(0)
+								if i == 0 {
+									topPad = unit.Dp(14)
+								}
+								bottomPad := unit.Dp(12)
+								if i == len(s.Turns)-1 {
+									bottomPad = unit.Dp(20)
+								}
+								toolKey := fmt.Sprintf("%s:%d", s.GlobalID, t.TurnIndex)
+								return layout.Inset{Left: 20, Right: 20, Top: topPad, Bottom: bottomPad}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									return drawCard(gtx, p, 14, func(gtx layout.Context) layout.Dimensions {
+										return layout.UniformInset(14).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+											var parts []layout.FlexChild
+											// Turn Header
+											parts = append(parts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+												return layout.Inset{Bottom: 8}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+													return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+														layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+															return drawLabel(gtx, th, fmt.Sprintf("第 %d 轮", t.TurnIndex), 11, font.SemiBold, p.TextSecondary)
+														}),
+														layout.Flexed(1, drawFlexSpacer),
+														layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+															if t.TimestampMs <= 0 {
+																return layout.Dimensions{}
+															}
+															return drawLabel(gtx, th, time.UnixMilli(t.TimestampMs).Format("01-02 15:04"), 10.5, font.Normal, p.TextTertiary)
+														}),
+													)
+												})
+											}))
+
+											hasUser := strings.TrimSpace(t.UserText) != ""
+											hasAssistant := strings.TrimSpace(t.AssistantText) != ""
+
+											// User Prompt Box (FillSecondary, 8dp radius, NO border)
+											if hasUser {
+												userBottom := unit.Dp(0)
+												if hasAssistant {
+													userBottom = unit.Dp(10)
+												}
+												parts = append(parts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+													return layout.Inset{Bottom: userBottom}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+														return drawSurfaceBoxStroke(gtx, p.FillSecondary, color.NRGBA{}, 0, 8, func(gtx layout.Context) layout.Dimensions {
+															return layout.UniformInset(11).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+																return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+																	layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+																		return layout.Inset{Bottom: 5}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+																			return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+																				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+																					return layout.Inset{Right: 5}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+																						return drawVecIcon(gtx, iconUser, 11, p.TextSecondary)
+																					})
+																				}),
+																				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+																					return drawLabel(gtx, th, "用户", 11, font.SemiBold, p.TextSecondary)
+																				}),
+																			)
+																		})
+																	}),
+																	layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+																		if u.renderMarkdown {
+																			return drawMarkdown(gtx, th, p, u.mdCache, u.codeScrollLists, s.GlobalID, t.TurnIndex, "u", t.UserText, p.TextPrimary, u.codeCopyBtns, func(code string) {
+																				u.copyText(gtx, app, code, "已复制代码块")
+																			})
+																		}
+																		return drawBodyLabel(gtx, th, t.UserText, 13, font.Normal, p.TextPrimary, 1.48, 0)
+																	}),
+																)
+															})
+														})
+													})
+												}))
+											}
+
+											// Assistant Response directly on SurfaceCard (NO nested box!)
+											if hasAssistant {
+												parts = append(parts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+													return layout.Inset{Left: 2, Right: 2}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+														return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+															layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+																return layout.Inset{Bottom: 5}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+																	return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+																		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+																			return layout.Inset{Right: 5}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+																				return drawVecIcon(gtx, iconSparkles, 11, p.StatusInfoText)
+																			})
+																		}),
+																		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+																			return drawLabel(gtx, th, "助手", 11, font.SemiBold, p.StatusInfoText)
+																		}),
+																	)
+																})
+															}),
+															layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+																if u.renderMarkdown {
+																	return drawMarkdown(gtx, th, p, u.mdCache, u.codeScrollLists, s.GlobalID, t.TurnIndex, "a", t.AssistantText, p.TextPrimary, u.codeCopyBtns, func(code string) {
+																		u.copyText(gtx, app, code, "已复制代码块")
+																	})
+																}
+																return drawBodyLabel(gtx, th, t.AssistantText, 13, font.Normal, p.TextPrimary, 1.48, 0)
+															}),
+														)
+													})
+												}))
+											}
+
+											// Collapsible Tool Calls (t.ToolSummary)
+											if len(t.ToolSummary) > 0 {
+												expBtn := u.getBtn(u.toolExpandBtns, toolKey)
+												if expBtn.Clicked(gtx) {
+													u.toolExpanded[toolKey] = !u.toolExpanded[toolKey]
+												}
+												expanded := u.toolExpanded[toolKey]
+												chev := iconChevronRight
+												if expanded {
+													chev = iconChevronDown
+												}
+												parts = append(parts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+													return layout.Inset{Top: 10}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+														var tcChildren []layout.FlexChild
+														tcChildren = append(tcChildren, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+															// Reset Min.X so capsule hugs label instead of stretching across the Turn card.
+															gtx.Constraints.Min.X = 0
+															return expBtn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+																if expBtn.Hovered() {
+																	pointer.CursorPointer.Add(gtx.Ops)
+																}
+																bg := p.FillSecondary
+																if expBtn.Hovered() {
+																	bg = p.FillSecondaryHov
+																}
+																return drawSurfaceBoxStroke(gtx, bg, color.NRGBA{}, 0, 999, func(gtx layout.Context) layout.Dimensions {
+																	return layout.Inset{Left: 8, Right: 10, Top: 4, Bottom: 4}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+																		return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+																			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+																				return layout.Inset{Right: 4}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+																					return drawVecIcon(gtx, chev, 9, p.TextSecondary)
+																				})
+																			}),
+																			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+																				return layout.Inset{Right: 5}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+																					return drawVecIcon(gtx, iconWrench, 10.5, p.TextSecondary)
+																				})
+																			}),
+																			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+																				return drawLabel(gtx, th, fmt.Sprintf("工具调用摘要（%d 项）", len(t.ToolSummary)), 11, font.Medium, p.TextSecondary)
+																			}),
+																		)
+																	})
+																})
+															})
+														}))
+														if expanded {
+															for ri, item := range t.ToolSummary {
+																item := item
+																topGap := unit.Dp(3)
+																if ri == 0 {
+																	topGap = unit.Dp(6)
+																}
+																tcChildren = append(tcChildren, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+																	return layout.Inset{Top: topGap}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+																		return drawSurfaceBoxStroke(gtx, p.SurfaceBase, color.NRGBA{}, 0, 6, func(gtx layout.Context) layout.Dimensions {
+																			return layout.Inset{Left: 8, Right: 8, Top: 4, Bottom: 4}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+																				return drawMonoLabel(gtx, th, item, 10.5, font.Normal, p.TextSecondary)
+																			})
+																		})
+																	})
+																}))
+															}
+														}
+														return layout.Flex{Axis: layout.Vertical}.Layout(gtx, tcChildren...)
+													})
+												}))
+											}
+
+											return layout.Flex{Axis: layout.Vertical}.Layout(gtx, parts...)
+										})
+									})
+								})
+							})
+						}),
+					)
+				}),
+			)
+		}),
+	)
 }
 
 // MARK: - Authorized Masters Page
 
-func (u *uiWidgets) layoutMasters(gtx layout.Context, th *material.Theme, p Palette, app *NodeApp) layout.Dimensions {
+func (u *uiWidgets) layoutMasters(gtx layout.Context, th *material.Theme, p Palette, app UIController) layout.Dimensions {
 	masters := app.Masters()
 	if u.revokeAllBtn.Clicked(gtx) {
 		_ = app.RevokeAllMasters()
@@ -423,143 +735,152 @@ func (u *uiWidgets) layoutMasters(gtx layout.Context, th *material.Theme, p Pale
 		}
 	}
 
-	return layout.Inset{Left: 24, Right: 24, Top: 20, Bottom: 20}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return layout.Inset{Bottom: 20}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return drawLabel(gtx, th, "已授权主机", 20, font.SemiBold, p.TextPrimary)
-								}),
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return layout.Inset{Top: 4}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-										return drawLabel(gtx, th, "仅列表内的 Mac 主控端可通过 Ed25519 签名读取本机会话", 12.5, font.Normal, p.TextSecondary)
-									})
-								}),
-							)
-						}),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							if len(masters) == 0 {
-								return layout.Dimensions{}
-							}
-							return drawPillButton(gtx, th, p, &u.revokeAllBtn, "吊销全部", roleDestructive, true)
-						}),
-					)
-				})
-			}),
-			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-				return drawCard(gtx, p, 14, func(gtx layout.Context) layout.Dimensions {
-					if len(masters) == 0 {
-						return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx,
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return drawSurfaceBox(gtx, p.FillSecondary, p.BorderSubtle, 12, func(gtx layout.Context) layout.Dimensions {
-										return layout.UniformInset(14).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-											return drawVecIcon(gtx, iconShield, 22, p.TextTertiary)
-										})
-									})
-								}),
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return layout.Inset{Top: 12, Bottom: 4}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-										return drawLabel(gtx, th, "暂无已授权主机", 14, font.SemiBold, p.TextPrimary)
-									})
-								}),
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return layout.Inset{Bottom: 14}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-										return drawLabel(gtx, th, "在 Mac 端开启「服务发现」并完成一次配对码验证后，主控端会显示在此处", 12, font.Normal, p.TextSecondary)
-									})
-								}),
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return drawIconPillButton(gtx, th, p, &u.emptyPairBtn, iconKey, "前往生成配对码", rolePrimary, false)
-								}),
-							)
-						})
-					}
-					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return layout.Inset{Left: 16, Right: 16, Top: 12, Bottom: 12}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-								return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-									layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-										return drawLabel(gtx, th, fmt.Sprintf("授权列表（%d 台）", len(masters)), 12.5, font.SemiBold, p.TextSecondary)
-									}),
-									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										return drawBadgePillMono(gtx, th, "authorized_masters.json · 0600", p.StatusSafeFill, p.StatusSafeText, true)
-									}),
-								)
-							})
-						}),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
-						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-							return material.List(th, &u.mastersList).Layout(gtx, len(masters), func(gtx layout.Context, i int) layout.Dimensions {
-								m := masters[i]
-								ts := time.UnixMilli(m.PairedAtMs).Format("2006-01-02 15:04")
+	return layout.Inset{Left: 24, Right: 24, Top: 22, Bottom: 24}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return drawCenteredMaxWidth(gtx, 780, func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Inset{Bottom: 20}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 								return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										return layout.Inset{Left: 16, Right: 16, Top: 14, Bottom: 14}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-											return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-												layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-													return layout.Inset{Right: 12}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-														return drawSurfaceBox(gtx, p.FillSecondary, p.BorderSubtle, 10, func(gtx layout.Context) layout.Dimensions {
-															return layout.UniformInset(10).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-																return drawVecIcon(gtx, iconShield, 16, p.TextPrimary)
-															})
-														})
-													})
-												}),
-												layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-													return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-														layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-															return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-																layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-																	return layout.Inset{Right: 8}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-																		return drawLabel(gtx, th, m.MasterName, 13.5, font.SemiBold, p.TextPrimary)
-																	})
-																}),
-																layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-																	return drawBadgePillMono(gtx, th, "Ed25519", p.StatusSafeFill, p.StatusSafeText, true)
-																}),
-															)
-														}),
-														layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-															return layout.Inset{Top: 4}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-																return drawMonoLabel(gtx, th, fmt.Sprintf("%s  ·  %s", formatGroupedFP(m.Fingerprint), ts), 10.5, font.Normal, p.TextSecondary)
-															})
-														}),
-													)
-												}),
-												layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-													return layout.Inset{Right: 6}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-														return drawIconPillButton(gtx, th, p, u.getBtn(u.copyFPBtns, m.MasterID), iconCopy, "复制指纹", roleQuiet, true)
-													})
-												}),
-												layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-													return drawPillButton(gtx, th, p, u.getBtn(u.revokeBtns, m.MasterID), "吊销权限", roleSecondary, true)
-												}),
-											)
+										return drawBodyLabel(gtx, th, "已授权主机", 20, font.SemiBold, p.TextPrimary, 1.25, 1)
+									}),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return layout.Inset{Top: 4}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+											return drawLabel(gtx, th, "仅列表内的 Mac 主控端可通过 Ed25519 签名读取本机会话", 12, font.Normal, p.TextSecondary)
+										})
+									}),
+								)
+							}),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								if len(masters) == 0 {
+									return layout.Dimensions{}
+								}
+								return drawPillButton(gtx, th, p, &u.revokeAllBtn, "吊销全部", roleDestructive, true)
+							}),
+						)
+					})
+				}),
+				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+					return drawCard(gtx, p, 14, func(gtx layout.Context) layout.Dimensions {
+						if len(masters) == 0 {
+							return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return drawSurfaceBoxStroke(gtx, p.FillSecondary, p.BorderSubtle, 0.5, 12, func(gtx layout.Context) layout.Dimensions {
+											return layout.UniformInset(14).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+												return drawVecIcon(gtx, iconShield, 22, p.TextTertiary)
+											})
 										})
 									}),
 									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										if i == len(masters)-1 {
-											return layout.Dimensions{}
-										}
-										return drawDivider(gtx, p)
+										return layout.Inset{Top: 12, Bottom: 4}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+											return drawLabel(gtx, th, "暂无已授权主机", 14, font.SemiBold, p.TextPrimary)
+										})
+									}),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return layout.Inset{Bottom: 14}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+											return drawLabel(gtx, th, "在 Mac 端开启「服务发现」并完成一次配对码验证后，主控端会显示在此处", 12, font.Normal, p.TextSecondary)
+										})
+									}),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return drawIconPillButton(gtx, th, p, &u.emptyPairBtn, iconKey, "前往生成配对码", rolePrimary, false)
 									}),
 								)
 							})
-						}),
-					)
-				})
-			}),
-		)
+						}
+						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return layout.Inset{Left: 16, Right: 16, Top: 11, Bottom: 11}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+										layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+											return drawLabel(gtx, th, fmt.Sprintf("授权列表（%d 台）", len(masters)), 13, font.SemiBold, p.TextPrimary)
+										}),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return drawBadgePillMono(gtx, th, p, "authorized_masters.json · 0600", p.StatusSafeFill, p.StatusSafeText, true)
+										}),
+									)
+								})
+							}),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+								return drawScrollList(gtx, th, p, &u.mastersList, len(masters), func(gtx layout.Context, i int) layout.Dimensions {
+									m := masters[i]
+									ts := time.UnixMilli(m.PairedAtMs).Format("2006-01-02 15:04")
+									return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return layout.Inset{Left: 16, Right: 16, Top: 12, Bottom: 12}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+												return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+													layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+														boxSz := gtx.Dp(34)
+														return layout.Inset{Right: 12}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+															gtx.Constraints.Min = image.Pt(boxSz, boxSz)
+															gtx.Constraints.Max = image.Pt(boxSz, boxSz)
+															return drawSurfaceBoxStroke(gtx, p.FillSecondary, p.BorderSubtle, 0.5, 8, func(gtx layout.Context) layout.Dimensions {
+																return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+																	return drawVecIcon(gtx, iconShield, 15, p.TextPrimary)
+																})
+															})
+														})
+													}),
+													layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+														return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+															layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+																return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+																	layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+																		return layout.Inset{Right: 8}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+																			return drawSingleLineLabel(gtx, th, m.MasterName, 13, font.SemiBold, p.TextPrimary)
+																		})
+																	}),
+																	layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+																		return drawBadgePill(gtx, th, p, "Ed25519", p.StatusSafeFill, p.StatusSafeText)
+																	}),
+																)
+															}),
+															layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+																return layout.Inset{Top: 4}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+																	return drawSingleLineMono(gtx, th, fmt.Sprintf("%s  ·  %s", formatGroupedFP(m.Fingerprint), ts), 10.5, font.Normal, p.TextSecondary)
+																})
+															}),
+														)
+													}),
+													layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+														return layout.Inset{Left: 8, Right: 6}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+															return drawIconPillButton(gtx, th, p, u.getBtn(u.copyFPBtns, m.MasterID), iconCopy, "复制指纹", roleQuiet, true)
+														})
+													}),
+													layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+														return drawPillButton(gtx, th, p, u.getBtn(u.revokeBtns, m.MasterID), "吊销权限", roleQuietDestructive, true)
+													}),
+												)
+											})
+										}),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											if i == len(masters)-1 {
+												return layout.Dimensions{}
+											}
+											return drawInsetDivider(gtx, p, 16)
+										}),
+									)
+								})
+							}),
+						)
+					})
+				}),
+			)
+		})
 	})
 }
 
 // MARK: - Full Settings Page
 
 func (u *uiWidgets) settingsRow(gtx layout.Context, th *material.Theme, p Palette, title, sub string, control layout.Widget) layout.Dimensions {
-	return layout.Inset{Left: 16, Right: 16, Top: 12, Bottom: 12}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+	minH := gtx.Dp(48)
+	// Clear Min.Y before laying out children so fixed-height controls (inputs, buttons,
+	// segmented controls, switches) are NEVER stretched vertically to 48dp.
+	gtx.Constraints.Min.Y = 0
+	dims := layout.Inset{Left: 16, Right: 16, Top: 10, Bottom: 10}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
@@ -571,7 +892,7 @@ func (u *uiWidgets) settingsRow(gtx layout.Context, th *material.Theme, p Palett
 							return layout.Dimensions{}
 						}
 						return layout.Inset{Top: 2}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return drawLabel(gtx, th, sub, 11.5, font.Normal, p.TextSecondary)
+							return drawBodyLabel(gtx, th, sub, 11.5, font.Normal, p.TextSecondary, 1.35, 0)
 						})
 					}),
 				)
@@ -580,18 +901,28 @@ func (u *uiWidgets) settingsRow(gtx layout.Context, th *material.Theme, p Palett
 			layout.Rigid(control),
 		)
 	})
+	if dims.Size.Y < minH {
+		dims.Size.Y = minH
+	}
+	return dims
 }
 
-func (u *uiWidgets) layoutSettings(gtx layout.Context, th *material.Theme, p Palette, app *NodeApp) layout.Dimensions {
+func (u *uiWidgets) layoutSettings(gtx layout.Context, th *material.Theme, p Palette, app UIController) layout.Dimensions {
 	cfg := app.Config()
 	_, _, _, _, autoStartOn, _ := app.StatusSnapshot()
 
-	if u.saveNameBtn.Clicked(gtx) {
+	nameSubmit := editorSubmitted(gtx, &u.nodeNameEd)
+	portSubmit := editorSubmitted(gtx, &u.portEd)
+	hostSubmit := editorSubmitted(gtx, &u.hostOverrideEd)
+	customDirSubmit := editorSubmitted(gtx, &u.newCustomDirEd)
+	exclPathSubmit := editorSubmitted(gtx, &u.newExclPathEd)
+
+	if u.saveNameBtn.Clicked(gtx) || nameSubmit {
 		val := strings.TrimSpace(u.nodeNameEd.Text())
 		_ = app.UpdateConfig(func(c *config.NodeConfig) { c.NodeName = val })
 		app.ShowToast("已保存节点名称")
 	}
-	if u.savePortBtn.Clicked(gtx) {
+	if u.savePortBtn.Clicked(gtx) || portSubmit {
 		if n, err := strconv.Atoi(strings.TrimSpace(u.portEd.Text())); err == nil && n >= 1024 && n <= 65535 {
 			if err := app.UpdateConfig(func(c *config.NodeConfig) { c.Port = n }); err == nil {
 				app.ShowToast(fmt.Sprintf("监听端口已更新为 %d", n))
@@ -600,7 +931,31 @@ func (u *uiWidgets) layoutSettings(gtx layout.Context, th *material.Theme, p Pal
 			app.ShowToast("端口范围需在 1024–65535 之间")
 		}
 	}
-	if u.saveHostBtn.Clicked(gtx) {
+	if u.refreshIfacesBtn.Clicked(gtx) {
+		app.RefreshNetworkInterfaces()
+		app.ShowToast("已刷新本机网卡列表")
+	}
+	ifaces := app.NetworkInterfaces()
+	if u.getBtn(u.ifaceBtns, "auto").Clicked(gtx) && cfg.BindInterface != "" {
+		if err := app.UpdateConfig(func(c *config.NodeConfig) { c.BindInterface = "" }); err != nil {
+			app.ShowToast("切换网卡失败: " + err.Error())
+		} else {
+			app.ShowToast("已切换为自动监听全部网卡 (0.0.0.0)")
+		}
+	}
+	for _, info := range ifaces {
+		info := info
+		if u.getBtn(u.ifaceBtns, "iface:"+info.Name).Clicked(gtx) && !strings.EqualFold(cfg.BindInterface, info.Name) {
+			if err := app.UpdateConfig(func(c *config.NodeConfig) { c.BindInterface = info.Name }); err != nil {
+				app.ShowToast("绑定网卡失败: " + err.Error())
+			} else if info.IPv4 != "" && !info.IsLinkLocal {
+				app.ShowToast(fmt.Sprintf("已绑定网卡 %s (%s)", info.Name, info.IPv4))
+			} else {
+				app.ShowToast("已绑定网卡 " + info.Name)
+			}
+		}
+	}
+	if u.saveHostBtn.Clicked(gtx) || hostSubmit {
 		val := strings.TrimSpace(u.hostOverrideEd.Text())
 		_ = app.UpdateConfig(func(c *config.NodeConfig) { c.HostOverride = val })
 		app.ShowToast("已保存配对地址覆盖")
@@ -666,7 +1021,7 @@ func (u *uiWidgets) layoutSettings(gtx layout.Context, th *material.Theme, p Pal
 		app.ScanAsync(true)
 		app.ShowToast("已清空扫描缓存并重建索引")
 	}
-	if u.addCustomDirBtn.Clicked(gtx) {
+	if u.addCustomDirBtn.Clicked(gtx) || customDirSubmit {
 		dir := strings.TrimSpace(u.newCustomDirEd.Text())
 		if dir != "" {
 			_ = app.UpdateConfig(func(c *config.NodeConfig) { c.CustomDirs = append(c.CustomDirs, dir) })
@@ -690,7 +1045,7 @@ func (u *uiWidgets) layoutSettings(gtx layout.Context, th *material.Theme, p Pal
 			app.ScanAsync(true)
 		}
 	}
-	if u.addExclPathBtn.Clicked(gtx) {
+	if u.addExclPathBtn.Clicked(gtx) || exclPathSubmit {
 		dir := strings.TrimSpace(u.newExclPathEd.Text())
 		if dir != "" {
 			_ = app.UpdateConfig(func(c *config.NodeConfig) { c.ExcludedPaths = append(c.ExcludedPaths, dir) })
@@ -749,11 +1104,11 @@ func (u *uiWidgets) layoutSettings(gtx layout.Context, th *material.Theme, p Pal
 					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return drawLabel(gtx, th, "常规设置", 20, font.SemiBold, p.TextPrimary)
+								return drawBodyLabel(gtx, th, "常规设置", 20, font.SemiBold, p.TextPrimary, 1.25, 1)
 							}),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 								return layout.Inset{Top: 4}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-									return drawLabel(gtx, th, "所有配置自动保存至 config.json（0600 权限），无需使用命令行", 12.5, font.Normal, p.TextSecondary)
+									return drawLabel(gtx, th, "所有配置自动保存至 config.json（0600 权限），无需使用命令行", 12, font.Normal, p.TextSecondary)
 								})
 							}),
 						)
@@ -770,13 +1125,13 @@ func (u *uiWidgets) layoutSettings(gtx layout.Context, th *material.Theme, p Pal
 				return drawCard(gtx, p, 14, func(gtx layout.Context) layout.Dimensions {
 					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return layout.Inset{Left: 16, Right: 16, Top: 12, Bottom: 12}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Left: 16, Right: 16, Top: 11, Bottom: 11}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 								return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 									layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 										return drawLabel(gtx, th, "通用与托盘行为", 13, font.SemiBold, p.TextPrimary)
 									}),
 									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										return drawMonoLabel(gtx, th, "config.json · 0600", 10, font.Normal, p.TextTertiary)
+										return drawMonoLabel(gtx, th, "config.json · 0600", 10.5, font.Normal, p.TextTertiary)
 									}),
 								)
 							})
@@ -797,25 +1152,25 @@ func (u *uiWidgets) layoutSettings(gtx layout.Context, th *material.Theme, p Pal
 								)
 							})
 						}),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawInsetDivider(gtx, p, 16) }),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							return u.settingsRow(gtx, th, p, "开机自启动", "注册登录时自动以托盘模式启动（--minimized）", func(gtx layout.Context) layout.Dimensions {
 								return drawSwitch(gtx, p, &u.autoStartBtn, autoStartOn)
 							})
 						}),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawInsetDivider(gtx, p, 16) }),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							return u.settingsRow(gtx, th, p, "启动时自动开启同步服务", "打开客户端即监听节点端口与局域网发现信标", func(gtx layout.Context) layout.Dimensions {
 								return drawSwitch(gtx, p, &u.autoServeBtn, cfg.AutoStartServer)
 							})
 						}),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawInsetDivider(gtx, p, 16) }),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return u.settingsRow(gtx, th, p, "关闭窗口时最小化到托盘", "保持后台只读同步服务运行", func(gtx layout.Context) layout.Dimensions {
+							return u.settingsRow(gtx, th, p, "关闭窗口时最小化到托盘", "关闭窗口后立即释放窗口资源，保持后台同步运行", func(gtx layout.Context) layout.Dimensions {
 								return drawSwitch(gtx, p, &u.minimizeTrayBtn, cfg.MinimizeToTray)
 							})
 						}),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawInsetDivider(gtx, p, 16) }),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							return u.settingsRow(gtx, th, p, "外观主题", "Warm Graphite 浅色 / 深色 / 跟随系统", func(gtx layout.Context) layout.Dimensions {
 								return drawSegmentedControl(gtx, th, p, themeBtnsPtr, []string{"跟随系统", "浅色", "深色"}, activeThemeIdx)
@@ -831,13 +1186,13 @@ func (u *uiWidgets) layoutSettings(gtx layout.Context, th *material.Theme, p Pal
 				return drawCard(gtx, p, 14, func(gtx layout.Context) layout.Dimensions {
 					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return layout.Inset{Left: 16, Right: 16, Top: 12, Bottom: 12}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Left: 16, Right: 16, Top: 11, Bottom: 11}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 								return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 									layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 										return drawLabel(gtx, th, "网络与配对安全", 13, font.SemiBold, p.TextPrimary)
 									}),
 									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										return drawMonoLabel(gtx, th, "UDP :37226 信标", 10, font.Normal, p.TextTertiary)
+										return drawMonoLabel(gtx, th, "UDP :37226 信标", 10.5, font.Normal, p.TextTertiary)
 									}),
 								)
 							})
@@ -849,7 +1204,7 @@ func (u *uiWidgets) layoutSettings(gtx layout.Context, th *material.Theme, p Pal
 									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 										gtx.Constraints.Min.X = gtx.Dp(88)
 										gtx.Constraints.Max.X = gtx.Dp(88)
-										return drawTextInput(gtx, th, p, &u.portEd, "37225")
+										return drawMonoTextInput(gtx, th, p, &u.portEd, "37225")
 									}),
 									layout.Rigid(layout.Spacer{Width: 6}.Layout),
 									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -858,20 +1213,24 @@ func (u *uiWidgets) layoutSettings(gtx layout.Context, th *material.Theme, p Pal
 								)
 							})
 						}),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawInsetDivider(gtx, p, 16) }),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return u.bindInterfaceSection(gtx, th, p, cfg, ifaces)
+						}),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawInsetDivider(gtx, p, 16) }),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							return u.settingsRow(gtx, th, p, "允许局域网 (RFC1918) 访问", "关闭时仅放行本机回环与 Tailscale 网段", func(gtx layout.Context) layout.Dimensions {
 								return drawSwitch(gtx, p, &u.allowLANBtn, cfg.AllowLAN)
 							})
 						}),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawInsetDivider(gtx, p, 16) }),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							return u.settingsRow(gtx, th, p, "配对地址覆盖（可选）", "留空自动检测 Tailscale 100.64.x.x", func(gtx layout.Context) layout.Dimensions {
 								return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 										gtx.Constraints.Min.X = gtx.Dp(176)
 										gtx.Constraints.Max.X = gtx.Dp(176)
-										return drawTextInput(gtx, th, p, &u.hostOverrideEd, "100.x.y.z")
+										return drawMonoTextInput(gtx, th, p, &u.hostOverrideEd, "100.x.y.z")
 									}),
 									layout.Rigid(layout.Spacer{Width: 6}.Layout),
 									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -880,7 +1239,7 @@ func (u *uiWidgets) layoutSettings(gtx layout.Context, th *material.Theme, p Pal
 								)
 							})
 						}),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawInsetDivider(gtx, p, 16) }),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							return u.settingsRow(gtx, th, p, "配对码有效期", "单次有效，连续错 5 次自动作废", func(gtx layout.Context) layout.Dimensions {
 								return drawSegmentedControl(gtx, th, p, ttlBtnsPtr, []string{"3 分钟", "5 分钟", "10 分钟"}, activeTTLIdx)
@@ -912,16 +1271,16 @@ func (u *uiWidgets) layoutSettings(gtx layout.Context, th *material.Theme, p Pal
 							return drawSwitch(gtx, p, &u.dedupBtn, cfg.DedupEnabled)
 						})
 					}),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawInsetDivider(gtx, p, 16) }),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						return u.settingsRow(gtx, th, p, "自动脱敏 API Key 与私钥", "遮蔽 sk-、ghp_、AIza、Bearer Token 与 PEM 私钥", func(gtx layout.Context) layout.Dimensions {
 							return drawSwitch(gtx, p, &u.redactBtn, cfg.RedactSecrets)
 						})
 					}),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
-					// Tool Checkbox Grid (replaces heavy black pill wall)
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawInsetDivider(gtx, p, 16) }),
+					// Tool Checkbox Grid
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return layout.Inset{Left: 16, Right: 16, Top: 14, Bottom: 14}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Left: 16, Right: 16, Top: 13, Bottom: 13}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 							var rows []layout.FlexChild
 							rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 								return layout.Inset{Bottom: 10}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -955,7 +1314,7 @@ func (u *uiWidgets) layoutSettings(gtx layout.Context, th *material.Theme, p Pal
 												return drawCheckboxTile(gtx, th, p, u.getBtn(u.toolCheckBtns, ts.ID), ts.Name, cntText, ts.Enabled)
 											}))
 										} else {
-											cells = append(cells, layout.Flexed(1, func(gtx layout.Context) layout.Dimensions { return layout.Dimensions{} }))
+											cells = append(cells, layout.Flexed(1, drawFlexSpacer))
 										}
 									}
 									return layout.Inset{Bottom: bottomPad}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -966,11 +1325,11 @@ func (u *uiWidgets) layoutSettings(gtx layout.Context, th *material.Theme, p Pal
 							return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
 						})
 					}),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawInsetDivider(gtx, p, 16) }),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						return u.pathListSection(gtx, th, p, "自定义日志目录（Aider 等）", &u.newCustomDirEd, "输入绝对目录路径…", &u.addCustomDirBtn, cfg.CustomDirs, u.rmCustomBtns)
 					}),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawInsetDivider(gtx, p, 16) }),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						return u.pathListSection(gtx, th, p, "排除路径前缀", &u.newExclPathEd, "例如 D:\\Private", &u.addExclPathBtn, cfg.ExcludedPaths, u.rmExclBtns)
 					}),
@@ -979,10 +1338,200 @@ func (u *uiWidgets) layoutSettings(gtx layout.Context, th *material.Theme, p Pal
 		},
 	}
 
-	return layout.Inset{Left: 24, Right: 24, Top: 20, Bottom: 24}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return material.List(th, &u.settingsList).Layout(gtx, len(sections), func(gtx layout.Context, i int) layout.Dimensions {
-			return sections[i](gtx)
+	return drawScrollList(gtx, th, p, &u.settingsList, len(sections), func(gtx layout.Context, i int) layout.Dimensions {
+		return layout.Inset{Left: 24, Right: 24, Top: func() unit.Dp {
+			if i == 0 {
+				return 22
+			}
+			return 0
+		}(), Bottom: func() unit.Dp {
+			if i == len(sections)-1 {
+				return 28
+			}
+			return 0
+		}()}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return drawCenteredMaxWidth(gtx, 740, sections[i])
 		})
+	})
+}
+
+func drawRadioIndicator(gtx layout.Context, p Palette, selected bool) layout.Dimensions {
+	d := gtx.Dp(16)
+	sz := image.Pt(d, d)
+	if selected {
+		dotD := unit.Dp(6)
+		return layout.Stack{Alignment: layout.Center}.Layout(gtx,
+			layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+				fillRoundedRect(gtx, sz, 8, p.ActionPrimary)
+				return layout.Dimensions{Size: sz}
+			}),
+			layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+				return drawDot(gtx, dotD, p.OnActionPrimary)
+			}),
+		)
+	}
+	fillRoundedRect(gtx, sz, 8, p.SurfaceCard)
+	strokeRoundedRect(gtx, sz, 8, p.BorderStrong, 1.0)
+	return layout.Dimensions{Size: sz}
+}
+
+func (u *uiWidgets) bindInterfaceOptionRow(gtx layout.Context, th *material.Theme, p Palette, btn *widget.Clickable, selected bool, title, badgeText string, badgeBg, badgeFg color.NRGBA, badgeMono bool, rightText string, rightMono bool) layout.Dimensions {
+	minH := gtx.Dp(40)
+	gtx.Constraints.Min.Y = 0
+	return btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		if btn.Hovered() {
+			pointer.CursorPointer.Add(gtx.Ops)
+		}
+		bg := p.SurfaceBase
+		border := p.BorderSubtle
+		titleWt := font.Medium
+		rightCol := p.TextTertiary
+		if selected {
+			bg = p.FillSecondary
+			border = p.BorderStrong
+			titleWt = font.SemiBold
+			rightCol = p.TextPrimary
+		} else if btn.Hovered() {
+			bg = p.SurfaceCardHover
+		}
+		return drawSurfaceBoxStroke(gtx, bg, border, 0.5, 10, func(gtx layout.Context) layout.Dimensions {
+			gtx.Constraints.Min.Y = minH
+			return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				gtx.Constraints.Min = image.Point{}
+				return layout.Inset{Left: 12, Right: 12, Top: 8, Bottom: 8}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Right: 10}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return drawRadioIndicator(gtx, p, selected)
+							})
+						}),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return drawSingleLineLabel(gtx, th, title, 12.5, titleWt, p.TextPrimary)
+						}),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							if badgeText == "" {
+								return layout.Dimensions{}
+							}
+							return layout.Inset{Left: 8}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return drawBadgePillMono(gtx, th, p, badgeText, badgeBg, badgeFg, badgeMono)
+							})
+						}),
+						layout.Flexed(1, drawFlexSpacer),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							if rightText == "" {
+								return layout.Dimensions{}
+							}
+							return layout.Inset{Left: 10}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								if rightMono {
+									return drawSingleLineMono(gtx, th, rightText, 11, font.Normal, rightCol)
+								}
+								return drawSingleLineLabel(gtx, th, rightText, 11, font.Normal, p.TextTertiary)
+							})
+						}),
+					)
+				})
+			})
+		})
+	})
+}
+
+func (u *uiWidgets) bindInterfaceSection(gtx layout.Context, th *material.Theme, p Palette, cfg config.NodeConfig, ifaces []protocol.NetworkInterfaceInfo) layout.Dimensions {
+	foundConfigured := cfg.BindInterface == ""
+	var selectedInfo *protocol.NetworkInterfaceInfo
+	for i := range ifaces {
+		if strings.EqualFold(ifaces[i].Name, cfg.BindInterface) {
+			foundConfigured = true
+			selectedInfo = &ifaces[i]
+			break
+		}
+	}
+	showLANHint := cfg.BindInterface != "" && !cfg.AllowLAN && selectedInfo != nil && !selectedInfo.IsLinkLocal && protocol.IsLANIPv4(selectedInfo.IPv4)
+
+	return layout.Inset{Left: 16, Right: 16, Top: 12, Bottom: 12}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		var rows []layout.FlexChild
+		// Header row
+		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Bottom: 10}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return drawLabel(gtx, th, "绑定网卡", 13, font.Medium, p.TextPrimary)
+							}),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return layout.Inset{Top: 2}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									return drawBodyLabel(gtx, th, "指定监听与配对使用的网卡（支持在多张 Tailscale / 局域网网卡间手动选择）", 11.5, font.Normal, p.TextSecondary, 1.35, 0)
+								})
+							}),
+						)
+					}),
+					layout.Rigid(layout.Spacer{Width: 12}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return drawIconPillButton(gtx, th, p, &u.refreshIfacesBtn, iconRefresh, "刷新网卡", roleQuiet, true)
+					}),
+				)
+			})
+		}))
+
+		// Option 0: Auto (all interfaces)
+		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Bottom: 6}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return u.bindInterfaceOptionRow(gtx, th, p, u.getBtn(u.ifaceBtns, "auto"), cfg.BindInterface == "", "自动（全部网卡）", "0.0.0.0", p.StatusNeutralFill, p.StatusNeutralText, true, "优先 Tailscale", false)
+			})
+		}))
+
+		// Detected network interfaces
+		for idx, info := range ifaces {
+			info := info
+			badgeText, badgeBg, badgeFg := "其他", p.StatusNeutralFill, p.StatusNeutralText
+			switch {
+			case info.IsTailscale && !info.IsLinkLocal:
+				badgeText, badgeBg, badgeFg = "Tailscale", p.StatusSafeFill, p.StatusSafeText
+			case info.IsTailscale && info.IsLinkLocal:
+				badgeText, badgeBg, badgeFg = "Tailscale · 未连接", p.StatusCheckFill, p.StatusCheckText
+			case info.Kind == "lan":
+				badgeText, badgeBg, badgeFg = "局域网", p.StatusInfoFill, p.StatusInfoText
+			case info.Kind == "vpn":
+				badgeText, badgeBg, badgeFg = "VPN", p.StatusNeutralFill, p.StatusNeutralText
+			}
+			bottomGap := unit.Dp(6)
+			if idx == len(ifaces)-1 && foundConfigured && !showLANHint {
+				bottomGap = 0
+			}
+			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Bottom: bottomGap}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return u.bindInterfaceOptionRow(gtx, th, p, u.getBtn(u.ifaceBtns, "iface:"+info.Name), strings.EqualFold(cfg.BindInterface, info.Name), info.Name, badgeText, badgeBg, badgeFg, false, info.IPv4, true)
+				})
+			}))
+		}
+
+		// Configured interface not present in live list -> show offline row
+		if !foundConfigured {
+			bottomGap := unit.Dp(0)
+			if showLANHint {
+				bottomGap = 8
+			}
+			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Bottom: bottomGap}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return u.bindInterfaceOptionRow(gtx, th, p, u.getBtn(u.ifaceBtns, "iface:"+cfg.BindInterface), true, cfg.BindInterface, "当前离线", p.StatusCheckFill, p.StatusCheckText, false, "未检测到", false)
+				})
+			}))
+		}
+
+		// Smart UX Hint for LAN binding without AllowLAN
+		if showLANHint {
+			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Top: 2}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return drawSurfaceBoxStroke(gtx, p.StatusCheckFill, withAlpha(p.StatusCheckText, 0x38), 0.5, 8, func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Left: 10, Right: 10, Top: 7, Bottom: 7}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return drawBodyLabel(gtx, th, "当前绑定了局域网网卡，如需同网段 Mac 连接请开启下方「允许局域网 (RFC1918) 访问」。", 11, font.Medium, p.StatusCheckText, 1.35, 0)
+						})
+					})
+				})
+			}))
+		}
+
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
 	})
 }
 
@@ -1007,18 +1556,25 @@ func (u *uiWidgets) pathListSection(gtx layout.Context, th *material.Theme, p Pa
 				)
 			})
 		}))
+		if len(items) == 0 {
+			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Left: 2, Top: 2}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return drawLabel(gtx, th, "尚未添加路径", 11.5, font.Normal, p.TextTertiary)
+				})
+			}))
+		}
 		for _, item := range items {
 			item := item
 			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Bottom: 4}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return drawSurfaceBox(gtx, p.FillSecondary, p.BorderSubtle, 8, func(gtx layout.Context) layout.Dimensions {
+					return drawSurfaceBoxStroke(gtx, p.SurfaceBase, p.BorderSubtle, 0.5, 8, func(gtx layout.Context) layout.Dimensions {
 						return layout.Inset{Left: 10, Right: 6, Top: 4, Bottom: 4}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 							return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 								layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-									return drawMonoLabel(gtx, th, item, 11, font.Normal, p.TextPrimary)
+									return drawSingleLineMono(gtx, th, item, 11, font.Normal, p.TextPrimary)
 								}),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return drawPillButton(gtx, th, p, u.getBtn(rmBtns, item), "移除", roleQuiet, true)
+									return drawIconPillButtonH(gtx, th, p, u.getBtn(rmBtns, item), iconNone, "移除", roleQuietDestructive, true, 24)
 								}),
 							)
 						})

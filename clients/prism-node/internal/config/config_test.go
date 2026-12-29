@@ -4,6 +4,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -15,12 +16,13 @@ func TestConfigLoadSaveAndNormalize(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load default failed: %v", err)
 	}
-	if cfg.Port != 37225 || !cfg.RedactSecrets || !cfg.DedupEnabled || !cfg.AutoStartServer || !cfg.MinimizeToTray {
+	if cfg.Port != 37225 || !cfg.RedactSecrets || !cfg.DedupEnabled || !cfg.AutoStartServer || !cfg.MinimizeToTray || cfg.BindInterface != "" {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
 
 	// Out-of-range values normalized on save
 	cfg.NodeName = "  my-pc  "
+	cfg.BindInterface = "  Tailscale 2  "
 	cfg.Port = 80
 	cfg.PairTTLSeconds = 10
 	cfg.Theme = "INVALID"
@@ -35,7 +37,7 @@ func TestConfigLoadSaveAndNormalize(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load saved failed: %v", err)
 	}
-	if loaded.NodeName != "my-pc" || loaded.Port != 37225 || loaded.PairTTLSeconds != 300 || loaded.Theme != "system" || !loaded.AllowLAN {
+	if loaded.NodeName != "my-pc" || loaded.BindInterface != "Tailscale 2" || loaded.Port != 37225 || loaded.PairTTLSeconds != 300 || loaded.Theme != "system" || !loaded.AllowLAN {
 		t.Fatalf("unexpected normalized config: %+v", loaded)
 	}
 	if len(loaded.CustomDirs) != 1 || loaded.CustomDirs[0] != "/a" {
@@ -48,7 +50,7 @@ func TestConfigLoadSaveAndNormalize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("expected 0600 perms, got %o", info.Mode().Perm())
 	}
 }
