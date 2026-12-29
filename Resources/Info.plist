@@ -50,7 +50,13 @@
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_shunsync._tcp</string>
+		<string>_prism-node._tcp</string>
 	</array>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+	</dict>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
