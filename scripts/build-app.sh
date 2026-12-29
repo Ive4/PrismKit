@@ -16,7 +16,7 @@ APP_NAME="PrismKit"
 APP="$ROOT/build/$APP_NAME.app"
 INSTALLED="/Applications/$APP_NAME.app"
 # 证书名和钥匙串沿用改名前（Win顺）的：换一张证书签名就变了，所有人都要重新授权
-IDENTITY="WinShun Development"
+IDENTITY="${PRISMKIT_SIGN_IDENTITY:-WinShun Development}"
 KEYCHAIN="$HOME/Library/Keychains/winshun-dev.keychain-db"
 KEYCHAIN_PASSWORD="winshun-dev"
 
@@ -107,9 +107,13 @@ fi
 IDENTITIES="$(security find-identity -p codesigning "$KEYCHAIN" 2>/dev/null || true)"
 if [[ -f "$KEYCHAIN" ]] && grep -qF "$IDENTITY" <<< "$IDENTITIES"; then
     security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+    SIGN_FLAGS=(--timestamp=none)
+    if [[ "$IDENTITY" == "Developer ID Application:"* ]]; then
+        SIGN_FLAGS=(--options runtime --timestamp)
+    fi
     # Inside-Out 逐层签名：PlugIns -> 主 .app
-    codesign --force --sign "$IDENTITY" --keychain "$KEYCHAIN" --timestamp=none --entitlements "$EXT_ENT" "$EXT_APP"
-    codesign --force --sign "$IDENTITY" --keychain "$KEYCHAIN" --timestamp=none "$APP"
+    codesign --force --sign "$IDENTITY" --keychain "$KEYCHAIN" "${SIGN_FLAGS[@]}" --entitlements "$EXT_ENT" "$EXT_APP"
+    codesign --force --sign "$IDENTITY" --keychain "$KEYCHAIN" "${SIGN_FLAGS[@]}" "$APP"
 else
     echo "警告：没有找到开发证书，改用临时签名。这样每次重新编译后都要重新授权。" >&2
     echo "      运行一次 scripts/dev-cert.sh 可以解决。" >&2

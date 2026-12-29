@@ -1,0 +1,454 @@
+name: Release PrismKit
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.2); leave empty to read from Resources/Info.plist'
+        required: false
+        default: ''
+        type: string
+      skip_tests:
+        description: 'Skip macOS Swift unit tests'
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: 'Create release as draft'
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: 'Mark release as prerelease'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    name: Validate Metadata & L10n
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.info.outputs.tag }}
+      version: ${{ steps.info.outputs.version }}
+      has_notes: ${{ steps.info.outputs.has_notes }}
+      notes_path: ${{ steps.info.outputs.notes_path }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve and validate version & tag
+        id: info
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import plistlib
+          import sys
+          from pathlib import Path
+
+          def read_version(path: Path) -> str:
+              with path.open("rb") as f:
+                  data = plistlib.load(f)
+              version = str(data.get("CFBundleShortVersionString", "")).strip()
+              if not version:
+                  raise SystemExit(f"Error: CFBundleShortVersionString missing in {path}")
+              return version
+
+          app_ver = read_version(Path("Resources/Info.plist"))
+          ext_ver = read_version(Path("Sources/PrismKitFinderSync/Info.plist"))
+          if app_ver != ext_ver:
+              raise SystemExit(
+                  f"Error: Version mismatch between Resources/Info.plist ({app_ver}) "
+                  f"and Sources/PrismKitFinderSync/Info.plist ({ext_ver})."
+              )
+
+          ref_type = os.environ.get("REF_TYPE", "")
+          ref_name = os.environ.get("REF_NAME", "")
+          input_tag = os.environ.get("INPUT_TAG", "").strip()
+
+          if ref_type == "tag":
+              tag = ref_name
+          elif input_tag:
+              tag = input_tag
+          else:
+              tag = f"v{app_ver}"
+
+          if not tag.startswith("v"):
+              raise SystemExit(f"Error: Release tag '{tag}' must start with 'v' (e.g. v{app_ver}).")
+
+          tag_ver = tag[1:]
+          if tag_ver != app_ver:
+              raise SystemExit(
+                  f"Error: Tag '{tag}' does not match CFBundleShortVersionString '{app_ver}'. "
+                  f"Updater.swift enforces expectedVersion == CFBundleShortVersionString. "
+                  f"Please bump Resources/Info.plist and Sources/PrismKitFinderSync/Info.plist to '{tag_ver}' "
+                  f"or use tag 'v{app_ver}'."
+              )
+
+          notes_path = Path(f"docs/release-notes/{tag}.md")
+          has_notes = notes_path.is_file()
+
+          output_file = Path(os.environ["GITHUB_OUTPUT"])
+          with output_file.open("a", encoding="utf-8") as out:
+              out.write(f"tag={tag}\n")
+              out.write(f"version={app_ver}\n")
+              out.write(f"has_notes={'true' if has_notes else 'false'}\n")
+              out.write(f"notes_path={notes_path.as_posix()}\n")
+
+          print(f"Resolved tag={tag}, version={app_ver}, has_notes={has_notes}, notes_path={notes_path.as_posix()}")
+          if not has_notes:
+              print(f"::warning::Release notes file {notes_path.as_posix()} not found; release will use auto-generated notes.")
+          PY
+
+      - name: Check localization alignment
+        run: python3 scripts/check-l10n.py
+
+  build-macos:
+    name: Build macOS Universal DMG
+    needs: meta
+    runs-on: macos-15
+    outputs:
+      sign_mode: ${{ steps.signing.outputs.sign_mode }}
+      sign_identity: ${{ steps.signing.outputs.sign_identity }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Print toolchain info
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+
+      - name: Run macOS Swift unit tests
+        if: ${{ !inputs.skip_tests }}
+        run: bash scripts/test.sh
+
+      - name: Configure macOS signing keychain
+        id: signing
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$HOME/Library/Keychains/winshun-dev.keychain-db"
+          KEYCHAIN_PASSWORD="winshun-dev"
+          SIGN_IDENTITY="${MACOS_SIGN_IDENTITY:-WinShun Development}"
+
+          HAS_CERT=0
+          HAS_PASS=0
+          [[ -n "${MACOS_CERT_P12_BASE64:-}" ]] && HAS_CERT=1
+          [[ -n "${MACOS_CERT_PASSWORD:-}" ]] && HAS_PASS=1
+
+          if [[ "$HAS_CERT" -eq 1 && "$HAS_PASS" -eq 1 ]]; then
+            CERT_FILE="$(mktemp)"
+            trap 'rm -f "$CERT_FILE"' EXIT
+            printf '%s' "$MACOS_CERT_P12_BASE64" | tr -d '[:space:]' | base64 --decode > "$CERT_FILE"
+
+            mkdir -p "$HOME/Library/Keychains"
+            if [[ -f "$KEYCHAIN" ]]; then
+              security delete-keychain "$KEYCHAIN" >/dev/null 2>&1 || rm -f "$KEYCHAIN"
+            fi
+            security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+            security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+            security set-keychain-settings "$KEYCHAIN"
+            security import "$CERT_FILE" -k "$KEYCHAIN" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security >/dev/null
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+
+            EXISTING_KEYCHAINS=()
+            while IFS= read -r line; do
+              line="${line#"${line%%[![:space:]]*}"}"
+              line="${line%"${line##*[![:space:]]}"}"
+              line="${line#\"}"
+              line="${line%\"}"
+              if [[ -n "$line" && "$line" != "$KEYCHAIN" ]]; then
+                EXISTING_KEYCHAINS+=("$line")
+              fi
+            done < <(security list-keychains -d user)
+            security list-keychains -d user -s "$KEYCHAIN" ${EXISTING_KEYCHAINS[@]+"${EXISTING_KEYCHAINS[@]}"}
+
+            IDENTITIES="$(security find-identity -p codesigning "$KEYCHAIN" 2>/dev/null || true)"
+            if ! grep -qF "$SIGN_IDENTITY" <<< "$IDENTITIES"; then
+              echo "::error::Imported certificate in secret MACOS_CERT_P12_BASE64 does not contain codesigning identity '$SIGN_IDENTITY'."
+              echo "$IDENTITIES" >&2
+              exit 1
+            fi
+
+            echo "sign_mode=secret" >> "$GITHUB_OUTPUT"
+            echo "sign_identity=$SIGN_IDENTITY" >> "$GITHUB_OUTPUT"
+            echo "Configured signing keychain from GitHub Secrets with identity: $SIGN_IDENTITY"
+          elif [[ "$HAS_CERT" -ne "$HAS_PASS" ]]; then
+            echo "::error::Both MACOS_CERT_P12_BASE64 and MACOS_CERT_PASSWORD must be configured together."
+            exit 1
+          else
+            echo "::warning::Signing secrets (MACOS_CERT_P12_BASE64 / MACOS_CERT_PASSWORD) are not set; generating an ephemeral self-signed 'WinShun Development' certificate. Existing installations will require manual drag-and-drop update until fixed certificate secrets are configured."
+            bash scripts/dev-cert.sh
+            echo "sign_mode=ephemeral" >> "$GITHUB_OUTPUT"
+            echo "sign_identity=WinShun Development" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Universal app and package DMG
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          SIGN_IDENTITY: ${{ steps.signing.outputs.sign_identity }}
+          PRISMKIT_UPDATE_FEED_URL: ${{ vars.PRISMKIT_UPDATE_FEED_URL }}
+        run: |
+          set -euo pipefail
+          UNIVERSAL=1 PRISMKIT_SIGN_IDENTITY="$SIGN_IDENTITY" bash scripts/build-app.sh
+
+          APP="build/PrismKit.app"
+          for bin in "$APP/Contents/MacOS/PrismKit" "$APP/Contents/PlugIns/PrismKitFinderSync.appex/Contents/MacOS/PrismKitFinderSync"; do
+            ARCHS="$(lipo -archs "$bin")"
+            echo "Architectures for $bin: $ARCHS"
+            if [[ "$ARCHS" != *arm64* || "$ARCHS" != *x86_64* ]]; then
+              echo "::error::$bin is not a universal binary ($ARCHS)."
+              exit 1
+            fi
+          done
+
+          codesign --verify --deep --strict "$APP"
+          SIGNING="$(codesign -dvv "$APP" 2>&1)"
+          echo "$SIGNING"
+          if ! grep -qxF "Authority=$SIGN_IDENTITY" <<< "$SIGNING"; then
+            echo "::error::Expected signing authority 'Authority=$SIGN_IDENTITY' not found on $APP."
+            exit 1
+          fi
+
+          mkdir -p dist
+          DMG="dist/PrismKit-${VERSION}.dmg"
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "$STAGE"' EXIT
+          ditto "$APP" "$STAGE/PrismKit.app"
+          ln -s /Applications "$STAGE/Applications"
+          rm -f "$DMG"
+
+          for attempt in 1 2 3; do
+            if hdiutil create -quiet -volname "PrismKit ${VERSION}" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMG"; then
+              break
+            fi
+            if [[ "$attempt" -eq 3 ]]; then
+              echo "::error::hdiutil create failed after 3 attempts."
+              exit 1
+            fi
+            echo "hdiutil create failed (attempt $attempt); retrying in 3s..."
+            sleep 3
+          done
+
+          (cd dist && shasum -a 256 "PrismKit-${VERSION}.dmg" > "PrismKit-${VERSION}.dmg.sha256")
+          ls -lh dist/
+          cat "dist/PrismKit-${VERSION}.dmg.sha256"
+
+      - name: Cleanup temporary signing keychain
+        if: always()
+        run: |
+          KEYCHAIN="$HOME/Library/Keychains/winshun-dev.keychain-db"
+          if [[ -f "$KEYCHAIN" ]]; then
+            security delete-keychain "$KEYCHAIN" >/dev/null 2>&1 || rm -f "$KEYCHAIN"
+            echo "Removed temporary keychain: $KEYCHAIN"
+          fi
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-dist
+          path: |
+            dist/PrismKit-${{ needs.meta.outputs.version }}.dmg
+            dist/PrismKit-${{ needs.meta.outputs.version }}.dmg.sha256
+          if-no-files-found: error
+
+  build-prism-node:
+    name: Build prism-node & UI (Cross-Platform)
+    needs: meta
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache: true
+          cache-dependency-path: |
+            clients/prism-node/go.sum
+            clients/prism-node/ui/go.sum
+
+      - name: Install Linux GUI build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            libwayland-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libegl1-mesa-dev \
+            libgles2-mesa-dev \
+            libxcursor-dev \
+            libxfixes-dev \
+            libvulkan-dev \
+            pkg-config
+
+      - name: Run Go unit tests
+        run: |
+          set -euo pipefail
+          (cd clients/prism-node && CGO_ENABLED=0 go test -count=1 ./...)
+          (cd clients/prism-node/ui && CGO_ENABLED=1 go test -count=1 ./...)
+
+      - name: Build prism-node CLI/engine (5 platforms)
+        run: bash scripts/build-prism-node.sh
+
+      - name: Build prism-node-ui desktop workbench (Windows & Linux)
+        run: bash scripts/build-prism-node-ui.sh
+
+      - name: Generate unified checksums
+        run: |
+          set -euo pipefail
+          cd clients/prism-node/dist
+          rm -f SHA256SUMS.txt UI-SHA256SUMS.txt prism-node-SHA256SUMS.txt
+          sha256sum prism-node-* > /tmp/prism-node-SHA256SUMS.txt
+          mv /tmp/prism-node-SHA256SUMS.txt prism-node-SHA256SUMS.txt
+          ls -lh
+          cat prism-node-SHA256SUMS.txt
+
+      - name: Upload prism-node artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: prism-node-dist
+          path: clients/prism-node/dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [meta, build-macos, build-prism-node]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify release assets
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          EXPECTED=(
+            "PrismKit-${VERSION}.dmg"
+            "PrismKit-${VERSION}.dmg.sha256"
+            "prism-node-darwin-arm64"
+            "prism-node-darwin-amd64"
+            "prism-node-windows-amd64.exe"
+            "prism-node-linux-amd64"
+            "prism-node-linux-arm64"
+            "prism-node-ui-windows-amd64.exe"
+            "prism-node-ui-linux-amd64"
+            "prism-node-SHA256SUMS.txt"
+          )
+          for file in "${EXPECTED[@]}"; do
+            if [[ ! -s "release-assets/$file" ]]; then
+              echo "::error::Missing or empty release asset: release-assets/$file"
+              exit 1
+            fi
+          done
+          ls -lh release-assets/
+
+      - name: Create or update GitHub Release
+        id: publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          HAS_NOTES: ${{ needs.meta.outputs.has_notes }}
+          NOTES_PATH: ${{ needs.meta.outputs.notes_path }}
+          DRAFT: ${{ inputs.draft }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          NOTES_ARGS=(--generate-notes)
+          if [[ "$HAS_NOTES" == "true" ]]; then
+            NOTES_ARGS=(--notes-file "$NOTES_PATH")
+          fi
+
+          EXTRA_ARGS=()
+          if [[ "$DRAFT" == "true" ]]; then
+            EXTRA_ARGS+=(--draft)
+          fi
+          if [[ "$PRERELEASE" == "true" ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading assets and updating metadata..."
+            gh release upload "$TAG" release-assets/* --clobber
+            EDIT_ARGS=(--title "PrismKit ${VERSION}")
+            if [[ "$HAS_NOTES" == "true" ]]; then
+              EDIT_ARGS+=(--notes-file "$NOTES_PATH")
+            fi
+            if [[ "$DRAFT" == "true" ]]; then
+              EDIT_ARGS+=(--draft)
+            fi
+            if [[ "$PRERELEASE" == "true" ]]; then
+              EDIT_ARGS+=(--prerelease)
+            fi
+            gh release edit "$TAG" "${EDIT_ARGS[@]}"
+          else
+            gh release create "$TAG" release-assets/* \
+              --target "$GITHUB_SHA" \
+              --title "PrismKit ${VERSION}" \
+              "${NOTES_ARGS[@]}" \
+              ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+          fi
+
+          RELEASE_URL="$(gh release view "$TAG" --json url --jq '.url')"
+          echo "release_url=$RELEASE_URL" >> "$GITHUB_OUTPUT"
+          echo "Published: $RELEASE_URL"
+
+      - name: Write job summary
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          RELEASE_URL: ${{ steps.publish.outputs.release_url }}
+          SIGN_MODE: ${{ needs.build-macos.outputs.sign_mode }}
+          SIGN_IDENTITY: ${{ needs.build-macos.outputs.sign_identity }}
+        run: |
+          {
+            echo "## PrismKit ${VERSION} Release Summary"
+            echo ""
+            echo "- **Tag**: \`${TAG}\`"
+            echo "- **Release URL**: ${RELEASE_URL}"
+            echo "- **macOS Signing**: \`${SIGN_MODE}\` (\`${SIGN_IDENTITY}\`)"
+            if [[ "$SIGN_MODE" == "ephemeral" ]]; then
+              echo ""
+              echo "> **Note**: Ephemeral self-signed certificate was used because \`MACOS_CERT_P12_BASE64\` / \`MACOS_CERT_PASSWORD\` secrets were not configured. Existing installations will need a manual drag-and-drop replacement until fixed certificate secrets are added."
+            fi
+            echo ""
+            echo "### Uploaded Assets"
+            echo ""
+            echo "| File | Size |"
+            echo "| --- | --- |"
+            for f in release-assets/*; do
+              name="$(basename "$f")"
+              size="$(du -h "$f" | cut -f1)"
+              echo "| \`${name}\` | ${size} |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
