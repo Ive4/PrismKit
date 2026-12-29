@@ -15,6 +15,8 @@ private final class AISessionInWindowSettingsUIState: ObservableObject {
 struct AISessionInWindowSettingsView: View {
     @ObservedObject var controller: AISessionController
     @Binding var config: AISessionConfig
+    @ObservedObject var memoryController: AIMemoryController
+    @Binding var memoryConfig: AIMemoryConfig
     @Binding var selectedTab: AISessionInWindowSettingsTab
     let onBackToSessions: () -> Void
     let onOpenDevices: () -> Void
@@ -58,6 +60,11 @@ struct AISessionInWindowSettingsView: View {
                     networkTabContent
                 case .reading:
                     readingTabContent
+                case .memory:
+                    AIMemorySettingsSection(
+                        controller: memoryController,
+                        config: $memoryConfig
+                    )
                 }
             }
             .frame(maxWidth: 720, alignment: .leading)

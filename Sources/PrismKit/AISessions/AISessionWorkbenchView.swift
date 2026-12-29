@@ -7,6 +7,7 @@ import SwiftUI
 private final class AISessionWorkbenchUIState: ObservableObject {
     enum MainMode {
         case sessions
+        case memory
         case devices
         case settings
     }
@@ -86,6 +87,8 @@ private final class AISessionPairSheetState: ObservableObject {
 struct AISessionWorkbenchView: View {
     @ObservedObject var controller: AISessionController
     @Binding var config: AISessionConfig
+    @ObservedObject var memoryController: AIMemoryController
+    @Binding var memoryConfig: AIMemoryConfig
     let onOpenSettings: (SettingsItem.ID?) -> Void
 
     @StateObject private var ui = AISessionWorkbenchUIState()
@@ -246,9 +249,19 @@ struct AISessionWorkbenchView: View {
                 ui.activeMode = .settings
                 ui.activeSettingsTab = tab
                 controller.pendingOpenSettingsTab = nil
+            } else if controller.pendingOpenMemory {
+                ui.activeMode = .memory
+                controller.pendingOpenMemory = false
             } else if controller.pendingOpenDeviceManager {
                 ui.activeMode = .devices
                 controller.pendingOpenDeviceManager = false
+            }
+        }
+        .onChange(of: controller.pendingOpenMemory) {
+            if controller.pendingOpenMemory {
+                ui.dismissStatusPopover()
+                ui.activeMode = .memory
+                controller.pendingOpenMemory = false
             }
         }
         .onChange(of: controller.pendingOpenDeviceManager) {
@@ -278,6 +291,14 @@ struct AISessionWorkbenchView: View {
         .onReceive(NotificationCenter.default.publisher(for: AISessionWindowController.focusSearchNotification)) { _ in
             ui.activeMode = .sessions
             searchFocused = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AISessionWindowController.openSessionsNotification)) { _ in
+            ui.dismissStatusPopover()
+            ui.activeMode = .sessions
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AISessionWindowController.openMemoryNotification)) { _ in
+            ui.dismissStatusPopover()
+            ui.activeMode = .memory
         }
         .onChange(of: controller.selectedSessionID) {
             ui.expandedTurnIndices = []
@@ -319,6 +340,23 @@ struct AISessionWorkbenchView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
+        case .memory:
+            AIMemoryWorkbenchView(
+                controller: memoryController,
+                config: $memoryConfig,
+                onBackToSessions: { ui.activeMode = .sessions },
+                onOpenMemorySettings: {
+                    ui.activeSettingsTab = .memory
+                    ui.activeMode = .settings
+                },
+                onOpenSession: { globalID in
+                    ui.activeMode = .sessions
+                    controller.selectSession(globalID)
+                }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(PrismColors.surfaceBase)
+
         case .devices:
             AISessionDeviceManagerView(
                 controller: controller,
@@ -336,6 +374,8 @@ struct AISessionWorkbenchView: View {
             AISessionInWindowSettingsView(
                 controller: controller,
                 config: $config,
+                memoryController: memoryController,
+                memoryConfig: $memoryConfig,
                 selectedTab: $ui.activeSettingsTab,
                 onBackToSessions: { ui.activeMode = .sessions },
                 onOpenDevices: { ui.activeMode = .devices },
@@ -379,6 +419,8 @@ struct AISessionWorkbenchView: View {
                 statusDotButton
 
                 Spacer()
+
+                memoryToolbarButton
 
                 deviceManagerToolbarButton
 
@@ -426,6 +468,48 @@ struct AISessionWorkbenchView: View {
             ui.setStatusButtonHovered(hovering)
         }
         .accessibilityLabel(L("系统与网关状态"))
+    }
+
+    private var memoryToolbarButton: some View {
+        let isActive = ui.activeMode == .memory
+        let shape = RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+        let pendingCount = memoryController.status?.pendingInboxCount ?? 0
+        let hasError = memoryController.status?.lintHealth == "error"
+        return Button {
+            ui.dismissStatusPopover()
+            ui.activeMode = isActive ? .sessions : .memory
+        } label: {
+            HoverReader { hovering in
+                ZStack(alignment: .topTrailing) {
+                    ZStack {
+                        shape.fill(isActive || hovering ? PrismColors.fillSecondary : Color.clear)
+                        shape.strokeBorder(isActive ? PrismColors.borderStrong : Color.clear, lineWidth: 1)
+                            .allowsHitTesting(false)
+                        Image(systemName: "brain.head.profile")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(isActive || hovering ? PrismColors.textPrimary : PrismColors.textSecondary)
+                    }
+                    .frame(width: 28, height: 28)
+
+                    if hasError || pendingCount > 0 {
+                        Circle()
+                            .fill(hasError ? PrismColors.statusDangerText : PrismColors.statusCheckText)
+                            .frame(width: 6, height: 6)
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(PrismColors.surfaceCard, lineWidth: 1.5)
+                            )
+                            .offset(x: -3, y: 3)
+                    }
+                }
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+            }
+        }
+        .buttonStyle(.plain)
+        .help(L("AI 记忆 (⌘2)"))
+        .accessibilityLabel(L("AI 记忆 (⌘2)"))
+        .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 
     private var deviceManagerToolbarButton: some View {

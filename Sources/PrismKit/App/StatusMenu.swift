@@ -2122,6 +2122,12 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
             symbol: "bubble.left.and.text.bubble.right"
         ))
         submenu.addItem(makeMenuAction(
+            L("打开 AI 记忆工作台…"),
+            action: #selector(menuOpenAIMemoryWorkbench),
+            target: target,
+            symbol: "brain.head.profile"
+        ))
+        submenu.addItem(makeMenuAction(
             L("立即同步所有节点"),
             action: #selector(menuSyncAISessions),
             target: target,
@@ -2144,6 +2150,10 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
     @objc private func menuOpenAISessionsWorkbench() {
         guard configStore.config.aiSessions.enabled else { return }
         MainActor.assumeIsolated { AISessionWindowController.shared.show() }
+    }
+    @objc private func menuOpenAIMemoryWorkbench() {
+        guard configStore.config.aiSessions.enabled else { return }
+        MainActor.assumeIsolated { AISessionWindowController.shared.showMemory() }
     }
     @objc private func menuSyncAISessions() {
         guard configStore.config.aiSessions.enabled else { return }

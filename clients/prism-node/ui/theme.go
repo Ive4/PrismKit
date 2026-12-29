@@ -14,6 +14,7 @@ import (
 	"gioui.org/layout"
 	"gioui.org/op/clip"
 	"gioui.org/op/paint"
+	"gioui.org/text"
 	"gioui.org/unit"
 	"gioui.org/widget"
 	"gioui.org/widget/material"
@@ -889,6 +890,572 @@ func drawTextInputStyled(gtx layout.Context, th *material.Theme, p Palette, ed *
 					gtx.Constraints.Min.X = gtx.Constraints.Max.X
 					e := material.Editor(th, ed, hint)
 					e.Font.Typeface = face
+					e.Color = p.TextPrimary
+					e.HintColor = p.TextTertiary
+					e.SelectionColor = p.SelectionColor
+					e.TextSize = 12
+					e.LineHeightScale = 1.0
+					return e.Layout(gtx)
+				})
+			})
+		},
+	)
+}
+
+// drawIconSquareButton renders a 28x28dp square icon button matching Mac toolbar icon buttons.
+func drawIconSquareButton(gtx layout.Context, p Palette, btn *widget.Clickable, icon vecIcon, active bool, showGreenBadge bool) layout.Dimensions {
+	szPx := gtx.Dp(28)
+	gtx.Constraints.Min = image.Point{}
+	return btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		if btn.Hovered() {
+			pointer.CursorPointer.Add(gtx.Ops)
+		}
+		bg := color.NRGBA{}
+		border := color.NRGBA{}
+		borderDp := float32(0)
+		fg := p.TextSecondary
+		if active {
+			bg = p.FillSecondary
+			border = p.BorderStrong
+			borderDp = 1.0
+			fg = p.TextPrimary
+		} else if btn.Pressed() {
+			bg = p.FillSecondaryPressed
+			fg = p.TextPrimary
+		} else if btn.Hovered() {
+			bg = p.FillSecondary
+			fg = p.TextPrimary
+		}
+		sz := image.Pt(szPx, szPx)
+		return layout.Stack{Alignment: layout.NE}.Layout(gtx,
+			layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+				if bg.A > 0 {
+					fillRoundedRect(gtx, sz, 8, bg)
+				}
+				if border.A > 0 && borderDp > 0 {
+					strokeRoundedRect(gtx, sz, 8, border, borderDp)
+				}
+				gtx.Constraints.Min = sz
+				gtx.Constraints.Max = sz
+				return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return drawVecIcon(gtx, icon, 14, fg)
+				})
+			}),
+			layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+				if !showGreenBadge {
+					return layout.Dimensions{}
+				}
+				return layout.Inset{Top: unit.Dp(4), Right: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					ringPx := gtx.Dp(8)
+					ringSz := image.Pt(ringPx, ringPx)
+					return layout.Stack{Alignment: layout.Center}.Layout(gtx,
+						layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+							fillRoundedRect(gtx, ringSz, 4, p.SurfaceCard)
+							return layout.Dimensions{Size: ringSz}
+						}),
+						layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+							return drawDot(gtx, 6, p.StatusSafeText)
+						}),
+					)
+				})
+			}),
+		)
+	})
+}
+
+// drawSidebarFilterRow renders a 32dp sidebar navigation/filter row with optional trailing widget.
+func drawSidebarFilterRow(gtx layout.Context, th *material.Theme, p Palette, btn *widget.Clickable, icon vecIcon, title string, selected bool, trailing layout.Widget) layout.Dimensions {
+	hPx := gtx.Dp(32)
+	gtx.Constraints.Min.Y = 0
+	return btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		if btn.Hovered() {
+			pointer.CursorPointer.Add(gtx.Ops)
+		}
+		bg := color.NRGBA{}
+		fg := p.TextSecondary
+		iconCol := p.TextTertiary
+		wt := font.Medium
+		if selected {
+			bg = p.FillSecondary
+			fg = p.TextPrimary
+			iconCol = p.TextPrimary
+			wt = font.SemiBold
+		} else if btn.Pressed() {
+			bg = p.FillSecondaryPressed
+			fg = p.TextPrimary
+			iconCol = p.TextPrimary
+		} else if btn.Hovered() {
+			bg = p.SurfaceCardHover
+			fg = p.TextPrimary
+			iconCol = p.TextSecondary
+		}
+		gtx.Constraints.Min.X = gtx.Constraints.Max.X
+		gtx.Constraints.Min.Y = hPx
+		return drawSurfaceBoxStroke(gtx, bg, color.NRGBA{}, 0, 8, func(gtx layout.Context) layout.Dimensions {
+			gtx.Constraints.Min.Y = hPx
+			return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						if icon == iconNone {
+							return layout.Dimensions{}
+						}
+						return layout.Inset{Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return drawVecIcon(gtx, icon, 14, iconCol)
+						})
+					}),
+					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+						return drawSingleLineLabel(gtx, th, title, 12.5, wt, fg)
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						if trailing == nil {
+							return layout.Dimensions{}
+						}
+						return layout.Inset{Left: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							gtx.Constraints.Min = image.Point{}
+							return trailing(gtx)
+						})
+					}),
+				)
+			})
+		})
+	})
+}
+
+// drawCountPill renders a compact capsule counter badge (FillSecondary, 10.5sp semibold TextSecondary).
+func drawCountPill(gtx layout.Context, th *material.Theme, p Palette, countText string) layout.Dimensions {
+	gtx.Constraints.Min = image.Point{}
+	return drawSurfaceBoxStroke(gtx, p.FillSecondary, p.BorderSubtle, 0.5, 999, func(gtx layout.Context) layout.Dimensions {
+		return layout.Inset{Left: unit.Dp(6.5), Right: unit.Dp(6.5), Top: unit.Dp(1.5), Bottom: unit.Dp(1.5)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return drawSingleLineLabel(gtx, th, countText, 10.5, font.SemiBold, p.TextSecondary)
+		})
+	})
+}
+
+// drawCapsuleSegmented renders a capsule-shaped segmented control with a raised active thumb.
+func drawCapsuleSegmented(gtx layout.Context, th *material.Theme, p Palette, btns []*widget.Clickable, labels []string, activeIdx int, heightDp unit.Dp) layout.Dimensions {
+	if heightDp <= 0 {
+		heightDp = 28
+	}
+	hPx := gtx.Dp(heightDp)
+	innerH := gtx.Dp(heightDp - 6)
+	gtx.Constraints.Min = image.Point{}
+	gtx.Constraints.Max.Y = hPx
+	return drawSurfaceBoxStroke(gtx, p.FillSecondary, p.BorderSubtle, 0.5, heightDp/2, func(gtx layout.Context) layout.Dimensions {
+		gtx.Constraints.Min.Y = hPx
+		gtx.Constraints.Max.Y = hPx
+		return layout.UniformInset(unit.Dp(3)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			children := make([]layout.FlexChild, 0, len(labels)*2)
+			for i, lbl := range labels {
+				if i > 0 {
+					children = append(children, layout.Rigid(layout.Spacer{Width: 2}.Layout))
+				}
+				i, lbl := i, lbl
+				selected := i == activeIdx
+				b := btns[i]
+				children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return b.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						if b.Hovered() {
+							pointer.CursorPointer.Add(gtx.Ops)
+						}
+						bg, border, fg, wt := color.NRGBA{}, color.NRGBA{}, p.TextSecondary, font.Medium
+						borderDp := float32(0)
+						if selected {
+							bg = p.SurfaceRaised
+							border = p.BorderSubtle
+							borderDp = 0.5
+							fg = p.TextPrimary
+							wt = font.SemiBold
+						} else if b.Hovered() {
+							fg = p.TextPrimary
+						}
+						return drawSurfaceBoxStroke(gtx, bg, border, borderDp, (heightDp-6)/2, func(gtx layout.Context) layout.Dimensions {
+							gtx.Constraints.Min.Y = innerH
+							return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return layout.Inset{Left: unit.Dp(11), Right: unit.Dp(11)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									return drawSingleLineLabel(gtx, th, lbl, 11.5, wt, fg)
+								})
+							})
+						})
+					})
+				}))
+			}
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, children...)
+		})
+	})
+}
+
+// drawDeviceIconBox renders a 34x34dp device icon container matching Mac AISessionDeviceManagerView.
+func drawDeviceIconBox(gtx layout.Context, p Palette, icon vecIcon, tint color.NRGBA) layout.Dimensions {
+	if tint.A == 0 {
+		tint = p.TextPrimary
+	}
+	px := gtx.Dp(34)
+	sz := image.Pt(px, px)
+	fillRoundedRect(gtx, sz, 8, p.FillSecondary)
+	strokeRoundedRect(gtx, sz, 8, p.BorderSubtle, 0.5)
+	gtx.Constraints.Min = sz
+	gtx.Constraints.Max = sz
+	return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return drawVecIcon(gtx, icon, 14, tint)
+	})
+}
+
+// drawWarningBanner renders a 10dp-radius amber warning callout with optional dismiss button.
+func drawWarningBanner(gtx layout.Context, th *material.Theme, p Palette, title, detail string, closeBtn *widget.Clickable) layout.Dimensions {
+	return drawSurfaceBoxStroke(gtx, p.StatusCheckFill, withAlpha(p.StatusCheckText, 0x45), 0.75, 10, func(gtx layout.Context) layout.Dimensions {
+		return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(10), Top: unit.Dp(10), Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Alignment: layout.Start}.Layout(gtx,
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Inset{Top: unit.Dp(1), Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return drawVecIcon(gtx, iconWarning, 15, p.StatusCheckText)
+					})
+				}),
+				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							if title == "" {
+								return layout.Dimensions{}
+							}
+							return drawBodyLabel(gtx, th, title, 12.2, font.SemiBold, p.StatusCheckText, 1.3, 0)
+						}),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							if detail == "" {
+								return layout.Dimensions{}
+							}
+							top := unit.Dp(0)
+							if title != "" {
+								top = unit.Dp(2)
+							}
+							return layout.Inset{Top: top}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return drawBodyLabel(gtx, th, detail, 11.4, font.Normal, p.TextSecondary, 1.35, 0)
+							})
+						}),
+					)
+				}),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					if closeBtn == nil {
+						return layout.Dimensions{}
+					}
+					return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return closeBtn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							if closeBtn.Hovered() {
+								pointer.CursorPointer.Add(gtx.Ops)
+							}
+							bg := color.NRGBA{}
+							if closeBtn.Hovered() {
+								bg = withAlpha(p.StatusCheckText, 0x24)
+							}
+							return drawSurfaceBoxStroke(gtx, bg, color.NRGBA{}, 0, 6, func(gtx layout.Context) layout.Dimensions {
+								return layout.UniformInset(unit.Dp(4)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									return drawVecIcon(gtx, iconClose, 11, p.StatusCheckText)
+								})
+							})
+						})
+					})
+				}),
+			)
+		})
+	})
+}
+
+// drawRadioDot renders a 16dp circular radio indicator without colliding with views_pages.go's drawRadioIndicator.
+func drawRadioDot(gtx layout.Context, p Palette, selected bool) layout.Dimensions {
+	d := gtx.Dp(16)
+	sz := image.Pt(d, d)
+	if selected {
+		return layout.Stack{Alignment: layout.Center}.Layout(gtx,
+			layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+				fillRoundedRect(gtx, sz, 8, p.ActionPrimary)
+				return layout.Dimensions{Size: sz}
+			}),
+			layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+				return drawDot(gtx, 6, p.OnActionPrimary)
+			}),
+		)
+	}
+	fillRoundedRect(gtx, sz, 8, p.SurfaceCard)
+	strokeRoundedRect(gtx, sz, 8, p.BorderStrong, 1.0)
+	return layout.Dimensions{Size: sz}
+}
+
+// drawRadioCard renders a 10dp-radius selectable role card matching Mac roleRadioCard.
+func drawRadioCard(gtx layout.Context, th *material.Theme, p Palette, btn *widget.Clickable, selected bool, title, subtitle string) layout.Dimensions {
+	return btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		if btn.Hovered() {
+			pointer.CursorPointer.Add(gtx.Ops)
+		}
+		bg := p.SurfaceBase
+		border := p.BorderSubtle
+		borderDp := float32(0.75)
+		if selected {
+			bg = p.FillSecondary
+			border = p.ActionPrimary
+			borderDp = 1.0
+		} else if btn.Hovered() {
+			bg = p.SurfaceCardHover
+			border = p.BorderStrong
+		}
+		return drawSurfaceBoxStroke(gtx, bg, border, borderDp, 10, func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Left: unit.Dp(13), Right: unit.Dp(13), Top: unit.Dp(11), Bottom: unit.Dp(11)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Alignment: layout.Start}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Top: unit.Dp(1), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return drawRadioDot(gtx, p, selected)
+						})
+					}),
+					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return drawSingleLineLabel(gtx, th, title, 12.8, font.SemiBold, p.TextPrimary)
+							}),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								if subtitle == "" {
+									return layout.Dimensions{}
+								}
+								return layout.Inset{Top: unit.Dp(3)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									return drawBodyLabel(gtx, th, subtitle, 11.2, font.Normal, p.TextSecondary, 1.32, 0)
+								})
+							}),
+						)
+					}),
+				)
+			})
+		})
+	})
+}
+
+// drawToolChip renders a tool source toggle chip matching Mac AISessionInWindowSettingsView.toolChip.
+func drawToolChip(gtx layout.Context, th *material.Theme, p Palette, btn *widget.Clickable, name string, detected bool, count int, checked bool) layout.Dimensions {
+	return btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		if btn.Hovered() {
+			pointer.CursorPointer.Add(gtx.Ops)
+		}
+		bg := p.SurfaceBase
+		border := p.BorderSubtle
+		if checked {
+			bg = p.FillSecondary
+			border = p.BorderStrong
+		} else if btn.Hovered() {
+			bg = p.SurfaceCardHover
+			border = p.BorderStrong
+		}
+		return drawSurfaceBoxStroke(gtx, bg, border, 0.75, 8, func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(10), Top: unit.Dp(8), Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							boxSz := gtx.Dp(15)
+							sz := image.Pt(boxSz, boxSz)
+							if checked {
+								return layout.Stack{Alignment: layout.Center}.Layout(gtx,
+									layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+										fillRoundedRect(gtx, sz, 4, p.ActionPrimary)
+										return layout.Dimensions{Size: sz}
+									}),
+									layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+										return drawVecIcon(gtx, iconCheck, 9.5, p.OnActionPrimary)
+									}),
+								)
+							}
+							fillRoundedRect(gtx, sz, 4, p.SurfaceCard)
+							strokeRoundedRect(gtx, sz, 4, p.BorderStrong, 1.0)
+							return layout.Dimensions{Size: sz}
+						})
+					}),
+					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+						return drawSingleLineLabel(gtx, th, name, 12.2, font.Medium, p.TextPrimary)
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						if !detected && count <= 0 {
+							return layout.Dimensions{}
+						}
+						return layout.Inset{Left: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									if !detected {
+										return layout.Dimensions{}
+									}
+									return drawBadgePill(gtx, th, p, "已检测", p.StatusSafeFill, p.StatusSafeText)
+								}),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									if count <= 0 {
+										return layout.Dimensions{}
+									}
+									left := unit.Dp(0)
+									if detected {
+										left = unit.Dp(5)
+									}
+									return layout.Inset{Left: left}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+										return drawSingleLineMono(gtx, th, formatIntCompact(count), 10.5, font.Medium, p.TextTertiary)
+									})
+								}),
+							)
+						})
+					}),
+				)
+			})
+		})
+	})
+}
+
+func formatIntCompact(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
+}
+
+// drawDropdownTrigger renders a compact FillSecondary 6dp-radius dropdown trigger button.
+func drawDropdownTrigger(gtx layout.Context, th *material.Theme, p Palette, btn *widget.Clickable, leadingIcon vecIcon, label string) layout.Dimensions {
+	gtx.Constraints.Min = image.Point{}
+	hPx := gtx.Dp(28)
+	return btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		if btn.Hovered() {
+			pointer.CursorPointer.Add(gtx.Ops)
+		}
+		bg := p.FillSecondary
+		border := p.BorderSubtle
+		if btn.Pressed() {
+			bg = p.FillSecondaryPressed
+			border = p.BorderStrong
+		} else if btn.Hovered() {
+			bg = p.FillSecondaryHov
+			border = p.BorderStrong
+		}
+		return drawSurfaceBoxStroke(gtx, bg, border, 0.5, 6, func(gtx layout.Context) layout.Dimensions {
+			gtx.Constraints.Min.Y = hPx
+			return layout.Inset{Left: unit.Dp(9), Right: unit.Dp(7)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						if leadingIcon == iconNone {
+							return layout.Dimensions{}
+						}
+						return layout.Inset{Right: unit.Dp(5)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return drawVecIcon(gtx, leadingIcon, 12.5, p.TextSecondary)
+						})
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return drawSingleLineLabel(gtx, th, label, 11.8, font.Medium, p.TextPrimary)
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Left: unit.Dp(5)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return drawVecIcon(gtx, iconChevronDown, 11, p.TextTertiary)
+						})
+					}),
+				)
+			})
+		})
+	})
+}
+
+// drawDropdownPopup renders a floating SurfaceRaised dropdown menu with active checkmark.
+func drawDropdownPopup(gtx layout.Context, th *material.Theme, p Palette, items []string, selectedIdx int, itemBtns []*widget.Clickable) layout.Dimensions {
+	gtx.Constraints.Min = image.Point{}
+	minW := gtx.Dp(160)
+	return drawSurfaceBoxStroke(gtx, p.SurfaceRaised, p.BorderStrong, 1.0, 10, func(gtx layout.Context) layout.Dimensions {
+		return layout.UniformInset(unit.Dp(5)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			rows := make([]layout.FlexChild, 0, len(items))
+			for i, item := range items {
+				if i >= len(itemBtns) {
+					break
+				}
+				i, item := i, item
+				b := itemBtns[i]
+				selected := i == selectedIdx
+				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return b.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						if b.Hovered() {
+							pointer.CursorPointer.Add(gtx.Ops)
+						}
+						bg := color.NRGBA{}
+						fg := p.TextPrimary
+						wt := font.Normal
+						if b.Hovered() {
+							bg = p.FillSecondary
+						}
+						if selected {
+							wt = font.SemiBold
+						}
+						gtx.Constraints.Min.X = minW
+						hPx := gtx.Dp(28)
+						return drawSurfaceBoxStroke(gtx, bg, color.NRGBA{}, 0, 6, func(gtx layout.Context) layout.Dimensions {
+							gtx.Constraints.Min.Y = hPx
+							return layout.Inset{Left: unit.Dp(8), Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										checkSlot := gtx.Dp(16)
+										return layout.Inset{Right: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+											gtx.Constraints.Min = image.Pt(checkSlot, checkSlot)
+											gtx.Constraints.Max = image.Pt(checkSlot, checkSlot)
+											if !selected {
+												return layout.Dimensions{Size: image.Pt(checkSlot, checkSlot)}
+											}
+											return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+												return drawVecIcon(gtx, iconCheck, 11.5, p.TextPrimary)
+											})
+										})
+									}),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return drawSingleLineLabel(gtx, th, item, 12, wt, fg)
+									}),
+								)
+							})
+						})
+					})
+				}))
+			}
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
+		})
+	})
+}
+
+// drawPortInput renders a 90x30dp right-aligned monospace numeric input box.
+func drawPortInput(gtx layout.Context, th *material.Theme, p Palette, ed *widget.Editor, placeholder string) layout.Dimensions {
+	ed.SingleLine = true
+	ed.Submit = true
+	ed.Alignment = text.End
+	wPx := gtx.Dp(90)
+	hPx := gtx.Dp(30)
+	focused := gtx.Focused(ed)
+	gtx.Constraints.Min = image.Pt(wPx, hPx)
+	gtx.Constraints.Max = image.Pt(wPx, hPx)
+	return layout.Background{}.Layout(gtx,
+		func(gtx layout.Context) layout.Dimensions {
+			sz := image.Pt(wPx, hPx)
+			fillRoundedRect(gtx, sz, 8, p.SurfaceBase)
+			border := p.BorderStrong
+			widthDp := float32(1.0)
+			if focused {
+				border = p.ActionPrimary
+				widthDp = 1.5
+			}
+			strokeRoundedRect(gtx, sz, 8, border, widthDp)
+			return layout.Dimensions{Size: sz}
+		},
+		func(gtx layout.Context) layout.Dimensions {
+			gtx.Constraints.Min = image.Pt(wPx, hPx)
+			gtx.Constraints.Max = image.Pt(wPx, hPx)
+			return layout.E.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				gtx.Constraints.Min.Y = 0
+				return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					gtx.Constraints.Min.X = gtx.Constraints.Max.X
+					e := material.Editor(th, ed, placeholder)
+					e.Font.Typeface = monoTypeface
 					e.Color = p.TextPrimary
 					e.HintColor = p.TextTertiary
 					e.SelectionColor = p.SelectionColor

@@ -12,7 +12,26 @@ protocol AISessionGatewayDelegate: AnyObject, Sendable {
     func sessionsGatewayHandoff(globalID: String, lastTurns: Int) async -> String?
 }
 
-/// Loopback-only HTTP gateway (`127.0.0.1:11436`) for PrismKit AI Sessions Hub.
+protocol AIMemoryGatewayDelegate: AnyObject, Sendable {
+    func memoryGatewayStatus() -> AIMemoryStatusSummary
+    func memoryGatewayReindex(forceFull: Bool) -> [String: Any]
+    func memoryGatewayContext(project: String?, maxChars: Int) -> AIMemoryContextResponse?
+    func memoryGatewaySearch(query: String, layer: String?, noteType: String?, tag: String?, reviewed: Bool?, limit: Int) -> AIMemorySearchResponse
+    func memoryGatewayGetNote(ref: String, maxChars: Int) -> AIMemoryNoteRecord?
+    func memoryGatewayGetLinks(ref: String) -> AIMemoryLinksResponse?
+    func memoryGatewayPropose(body: Data) -> Result<AIMemoryInboxItem, NSError>
+    func memoryGatewayListInbox(status: String, limit: Int) -> [AIMemoryInboxItem]
+    func memoryGatewayUpdateInboxStatus(body: Data) -> Result<[String: Any], NSError>
+    func memoryGatewayMarkPendingInboxApplied() -> Int
+    func memoryGatewayLint() -> AIMemoryLintReport?
+    func memoryGatewayPrepareDaily(sinceCursorMs: Int64?, days: Int?, limit: Int) -> AIMemoryDailyBundle?
+    func memoryGatewayPrepareWeekly(days: Int) -> AIMemoryWeeklyBundle?
+    func memoryGatewayVerify() -> AIMemoryVerifyReport?
+    func memoryGatewayDiff() -> AIMemoryDiffReport?
+    func memoryGatewayCommitDaily(body: Data) -> Result<[String: Any], NSError>
+}
+
+/// Loopback-only HTTP gateway (`127.0.0.1:11436`) for PrismKit AI Sessions & Memory Hub.
 final class AISessionGatewayServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "io.github.lingcore.winshun.aisessions.gateway", qos: .userInitiated)
     private let queueKey = DispatchSpecificKey<Bool>()
@@ -24,6 +43,7 @@ final class AISessionGatewayServer: @unchecked Sendable {
     private(set) var lastError: String?
 
     weak var delegate: AISessionGatewayDelegate?
+    weak var memoryDelegate: AIMemoryGatewayDelegate?
     var onStateChanged: (@Sendable (_ running: Bool, _ port: Int, _ error: String?) -> Void)?
 
     init() {
@@ -175,8 +195,9 @@ final class AISessionGatewayServer: @unchecked Sendable {
                 }
                 let bodyStart = headerEnd.upperBound
                 if acc.count - bodyStart >= contentLength {
+                    let bodyData = acc.subdata(in: bodyStart..<(bodyStart + contentLength))
                     Task {
-                        await self.route(method: method, rawTarget: rawTarget, headers: headers, conn: conn)
+                        await self.route(method: method, rawTarget: rawTarget, headers: headers, body: bodyData, conn: conn)
                     }
                     return
                 }
@@ -186,11 +207,7 @@ final class AISessionGatewayServer: @unchecked Sendable {
         }
     }
 
-    private func route(method: String, rawTarget: String, headers: [String: String], conn: NWConnection) async {
-        guard let delegate else {
-            sendError(conn: conn, status: 503, message: "Sessions gateway delegate unavailable")
-            return
-        }
+    private func route(method: String, rawTarget: String, headers: [String: String], body: Data, conn: NWConnection) async {
         // Block cross-origin browser mutation
         if method == "POST", let origin = headers["origin"]?.lowercased(),
            origin.hasPrefix("http://") || origin.hasPrefix("https://") {
@@ -204,6 +221,16 @@ final class AISessionGatewayServer: @unchecked Sendable {
             guard let v = item.value else { return nil }
             return (item.name, v)
         })
+
+        if path.hasPrefix("/v1/memory/") {
+            routeMemory(method: method, path: path, query: query, body: body, conn: conn)
+            return
+        }
+
+        guard let delegate else {
+            sendError(conn: conn, status: 503, message: "Sessions gateway delegate unavailable")
+            return
+        }
 
         switch (method, path) {
         case ("GET", "/v1/sessions/status"), ("GET", "/health"):
@@ -278,8 +305,153 @@ final class AISessionGatewayServer: @unchecked Sendable {
         }
     }
 
+    private func routeMemory(method: String, path: String, query: [String: String], body: Data, conn: NWConnection) {
+        guard let memoryDelegate else {
+            sendError(conn: conn, status: 503, message: "Memory gateway delegate unavailable")
+            return
+        }
+
+        switch (method, path) {
+        case ("GET", "/v1/memory/status"):
+            sendEncodable(conn: conn, status: 200, value: memoryDelegate.memoryGatewayStatus())
+
+        case ("POST", "/v1/memory/reindex"):
+            let full = query["full"] == "1" || query["full"]?.lowercased() == "true"
+            sendJSONObject(conn: conn, status: 200, object: memoryDelegate.memoryGatewayReindex(forceFull: full))
+
+        case ("GET", "/v1/memory/context"):
+            let maxChars = Int(query["max_chars"] ?? "8000") ?? 8000
+            guard let resp = memoryDelegate.memoryGatewayContext(project: query["project"], maxChars: maxChars) else {
+                sendError(conn: conn, status: 404, message: "Vault directory not found")
+                return
+            }
+            sendEncodable(conn: conn, status: 200, value: resp)
+
+        case ("GET", "/v1/memory/search"):
+            let limit = Int(query["limit"] ?? "20") ?? 20
+            let reviewed: Bool? = query["reviewed"].flatMap { v in
+                switch v.lowercased() {
+                case "true", "1", "yes": return true
+                case "false", "0", "no": return false
+                default: return nil
+                }
+            }
+            let resp = memoryDelegate.memoryGatewaySearch(
+                query: query["q"] ?? "",
+                layer: query["layer"],
+                noteType: query["type"],
+                tag: query["tag"],
+                reviewed: reviewed,
+                limit: limit
+            )
+            sendEncodable(conn: conn, status: 200, value: resp)
+
+        case ("GET", "/v1/memory/get"):
+            guard let ref = query["ref"], !ref.isEmpty else {
+                sendError(conn: conn, status: 400, message: "Missing required query parameter: ref")
+                return
+            }
+            let maxChars = Int(query["max_chars"] ?? "20000") ?? 20_000
+            guard let note = memoryDelegate.memoryGatewayGetNote(ref: ref, maxChars: maxChars) else {
+                sendError(conn: conn, status: 404, message: "Note not found: \(ref)")
+                return
+            }
+            sendEncodable(conn: conn, status: 200, value: note)
+
+        case ("GET", "/v1/memory/links"):
+            guard let ref = query["ref"], !ref.isEmpty else {
+                sendError(conn: conn, status: 400, message: "Missing required query parameter: ref")
+                return
+            }
+            guard let links = memoryDelegate.memoryGatewayGetLinks(ref: ref) else {
+                sendError(conn: conn, status: 404, message: "Note not found: \(ref)")
+                return
+            }
+            sendEncodable(conn: conn, status: 200, value: links)
+
+        case ("POST", "/v1/memory/propose"):
+            switch memoryDelegate.memoryGatewayPropose(body: body) {
+            case .success(let item):
+                sendEncodable(conn: conn, status: 200, value: item)
+            case .failure(let err):
+                sendError(conn: conn, status: 400, message: err.localizedDescription)
+            }
+
+        case ("GET", "/v1/memory/inbox"):
+            let statusFilter = query["status"] ?? "pending"
+            let limit = Int(query["limit"] ?? "100") ?? 100
+            let items = memoryDelegate.memoryGatewayListInbox(status: statusFilter, limit: limit)
+            struct InboxWrap: Encodable { var ok: Bool; var items: [AIMemoryInboxItem] }
+            sendEncodable(conn: conn, status: 200, value: InboxWrap(ok: true, items: items))
+
+        case ("POST", "/v1/memory/inbox/status"):
+            switch memoryDelegate.memoryGatewayUpdateInboxStatus(body: body) {
+            case .success(let payload):
+                sendJSONObject(conn: conn, status: 200, object: payload)
+            case .failure(let err):
+                sendError(conn: conn, status: 400, message: err.localizedDescription)
+            }
+
+        case ("POST", "/v1/memory/inbox/mark-applied"):
+            let count = memoryDelegate.memoryGatewayMarkPendingInboxApplied()
+            sendJSONObject(conn: conn, status: 200, object: ["ok": true, "count": count])
+
+        case ("GET", "/v1/memory/lint"):
+            guard let report = memoryDelegate.memoryGatewayLint() else {
+                sendError(conn: conn, status: 404, message: "Vault directory not found")
+                return
+            }
+            sendEncodable(conn: conn, status: 200, value: report)
+
+        case ("GET", "/v1/memory/prepare-daily"):
+            let since = query["since"].flatMap(Int64.init)
+            let days = query["days"].flatMap(Int.init)
+            let limit = Int(query["limit"] ?? "50") ?? 50
+            guard let bundle = memoryDelegate.memoryGatewayPrepareDaily(sinceCursorMs: since, days: days, limit: limit) else {
+                sendError(conn: conn, status: 404, message: "Vault directory not found")
+                return
+            }
+            sendEncodable(conn: conn, status: 200, value: bundle)
+
+        case ("GET", "/v1/memory/prepare-weekly"):
+            let days = Int(query["days"] ?? "7") ?? 7
+            guard let bundle = memoryDelegate.memoryGatewayPrepareWeekly(days: days) else {
+                sendError(conn: conn, status: 404, message: "Vault directory not found")
+                return
+            }
+            sendEncodable(conn: conn, status: 200, value: bundle)
+
+        case ("GET", "/v1/memory/verify"):
+            guard let report = memoryDelegate.memoryGatewayVerify() else {
+                sendError(conn: conn, status: 404, message: "Vault directory not found")
+                return
+            }
+            sendEncodable(conn: conn, status: 200, value: report)
+
+        case ("GET", "/v1/memory/diff"):
+            guard let report = memoryDelegate.memoryGatewayDiff() else {
+                sendError(conn: conn, status: 404, message: "Vault directory not found")
+                return
+            }
+            sendEncodable(conn: conn, status: 200, value: report)
+
+        case ("POST", "/v1/memory/commit-daily"):
+            switch memoryDelegate.memoryGatewayCommitDaily(body: body) {
+            case .success(let payload):
+                sendJSONObject(conn: conn, status: 200, object: payload)
+            case .failure(let err):
+                sendError(conn: conn, status: 409, message: err.localizedDescription)
+            }
+
+        default:
+            sendError(conn: conn, status: 404, message: "Endpoint not found: \(path)")
+        }
+    }
+
     private func sendEncodable<T: Encodable>(conn: NWConnection, status: Int, value: T) {
-        let body = (try? JSONEncoder().encode(value)) ?? Data("{}".utf8)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        let body = (try? encoder.encode(value)) ?? Data("{}".utf8)
         sendRaw(conn: conn, status: status, contentType: "application/json; charset=utf-8", body: body)
     }
 

@@ -3,6 +3,7 @@ package main
 
 import (
 	"image"
+	"sort"
 	"strings"
 	"time"
 
@@ -97,6 +98,8 @@ type UIController interface {
 	ExportSessionMarkdown(sess *protocol.CanonicalSession) (string, error)
 	OpenDataDir() error
 	ShowToast(msg string)
+	ShowErrorToast(msg string)
+	ToastIsError() bool
 	CurrentToast() string
 	RequestQuit()
 }
@@ -111,14 +114,17 @@ type indexedSession struct {
 }
 
 type sessionFilterKey struct {
-	version    uint64
-	nodeFilter string
-	selfNodeID string
-	query      string
-	tool       string
-	days       int
-	dayBucket  int64
-	hasEntries bool
+	version          uint64
+	nodeFilter       string
+	selfNodeID       string
+	query            string
+	tool             string
+	hasEnabledFilter bool
+	enabledToolsKey  string
+	project          string
+	days             int
+	dayBucket        int64
+	hasEntries       bool
 }
 
 // SessionFilterCache memoizes filtered session summaries and pre-lowercased fields
@@ -157,6 +163,12 @@ func (c *SessionFilterCache) Filter(version uint64, getSummaries func() []protoc
 
 // FilterWithNode filters summaries by node ("all", "local", or specific nodeID), tool, query, and relative days.
 func (c *SessionFilterCache) FilterWithNode(version uint64, getSummaries func() []protocol.CanonicalSession, nodeFilter, selfNodeID, query, tool string, days int, now time.Time) []protocol.CanonicalSession {
+	return c.FilterFull(version, getSummaries, nodeFilter, selfNodeID, query, tool, nil, "", days, now)
+}
+
+// FilterFull filters summaries by node ("all", "local", or specific nodeID), tool, enabledTools (when non-nil),
+// project (when non-empty and not "all"), query, and relative days.
+func (c *SessionFilterCache) FilterFull(version uint64, getSummaries func() []protocol.CanonicalSession, nodeFilter, selfNodeID, query, tool string, enabledTools []string, project string, days int, now time.Time) []protocol.CanonicalSession {
 	nf := strings.TrimSpace(nodeFilter)
 	if nf == "" {
 		nf = "all"
@@ -166,20 +178,44 @@ func (c *SessionFilterCache) FilterWithNode(version uint64, getSummaries func() 
 	if t == "" {
 		t = "all"
 	}
+	proj := strings.ToLower(strings.TrimSpace(project))
+	if proj == "all" {
+		proj = ""
+	}
+	hasEnabledFilter := enabledTools != nil
+	var enabledSet map[string]bool
+	var enabledKey string
+	if hasEnabledFilter {
+		norm := make([]string, 0, len(enabledTools))
+		enabledSet = make(map[string]bool, len(enabledTools))
+		for _, id := range enabledTools {
+			k := strings.ToLower(strings.TrimSpace(id))
+			if k == "" || enabledSet[k] {
+				continue
+			}
+			enabledSet[k] = true
+			norm = append(norm, k)
+		}
+		sort.Strings(norm)
+		enabledKey = strings.Join(norm, ",")
+	}
 	var dayBucket int64
 	if days > 0 {
 		// Bucket to 5-minute windows so relative cutoffs refresh without invalidating every frame.
 		dayBucket = now.Unix() / 300
 	}
 	key := sessionFilterKey{
-		version:    version,
-		nodeFilter: nf,
-		selfNodeID: selfNodeID,
-		query:      q,
-		tool:       t,
-		days:       days,
-		dayBucket:  dayBucket,
-		hasEntries: true,
+		version:          version,
+		nodeFilter:       nf,
+		selfNodeID:       selfNodeID,
+		query:            q,
+		tool:             t,
+		hasEnabledFilter: hasEnabledFilter,
+		enabledToolsKey:  enabledKey,
+		project:          proj,
+		days:             days,
+		dayBucket:        dayBucket,
+		hasEntries:       true,
 	}
 	emptyAtZero := version == 0 && len(c.indexed) == 0
 	if c.lastKey == key && c.hasIndex && c.indexedVersion == version && !emptyAtZero {
@@ -218,7 +254,15 @@ func (c *SessionFilterCache) FilterWithNode(version uint64, getSummaries func() 
 		if cutoff > 0 && s.UpdatedAtMs < cutoff {
 			continue
 		}
+		if hasEnabledFilter && item.toolLower != protocol.ToolCustom {
+			if !enabledSet[item.toolLower] && (item.orchLower == "" || !enabledSet[item.orchLower]) {
+				continue
+			}
+		}
 		if t != "all" && item.toolLower != t && item.orchLower != t {
+			continue
+		}
+		if proj != "" && item.projectLower != proj {
 			continue
 		}
 		if q != "" {

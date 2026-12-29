@@ -137,3 +137,111 @@ func TestConfigBackwardCompatibilityAndRoleHelpers(t *testing.T) {
 		t.Fatalf("expected AutoSyncIntervalMinutes clamped to 1440, got %d", reloaded.AutoSyncIntervalMinutes)
 	}
 }
+
+func TestConfigMacParityFieldsAndCustomSources(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Legacy JSON without the 6 new fields decodes with Mac parity defaults.
+	legacyJSON := `{
+  "node_name": "legacy-mac-parity",
+  "port": 37225
+}`
+	if err := os.WriteFile(filepath.Join(dir, configFileName), []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load legacy failed: %v", err)
+	}
+	if cfg.CustomSources == nil || len(cfg.CustomSources) != 0 {
+		t.Fatalf("expected empty non-nil CustomSources, got %#v", cfg.CustomSources)
+	}
+	if !cfg.DefaultRenderMarkdown || cfg.DefaultExpandToolSummary || cfg.HandoffDefaultTurns != 5 || !cfg.ExportIncludeMetadataHeader || !cfg.ExportIncludeToolSummary {
+		t.Fatalf("unexpected Mac parity defaults: %+v", cfg)
+	}
+
+	// 2. Round-trip preserves non-defaults.
+	cfg.DefaultRenderMarkdown = false
+	cfg.DefaultExpandToolSummary = true
+	cfg.HandoffDefaultTurns = 12
+	cfg.ExportIncludeMetadataHeader = false
+	cfg.ExportIncludeToolSummary = false
+	cfg.CustomDirs = []string{filepath.Join("legacy", "dir")}
+	cfg.CustomSources = []CustomSource{
+		{ID: "  s1  ", Name: "  Notes  ", DirectoryPath: "  /tmp/notes/  ", Enabled: true},
+		{ID: "", Name: "", DirectoryPath: "  /tmp/disabled-dir  ", Enabled: false},
+		{ID: "", Name: "", DirectoryPath: "   ", Enabled: true},
+		{ID: "dup-id", Name: "Notes Updated", DirectoryPath: "/tmp/notes", Enabled: true},
+		{ID: "", Name: "", DirectoryPath: "  /tmp/extra-logs/  ", Enabled: true},
+	}
+	if err := Save(dir, cfg); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	reloaded, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load reloaded failed: %v", err)
+	}
+	if reloaded.DefaultRenderMarkdown || !reloaded.DefaultExpandToolSummary || reloaded.HandoffDefaultTurns != 12 || reloaded.ExportIncludeMetadataHeader || reloaded.ExportIncludeToolSummary {
+		t.Fatalf("non-default Mac parity fields not preserved: %+v", reloaded)
+	}
+	if len(reloaded.CustomSources) != 3 {
+		t.Fatalf("expected 3 normalized CustomSources, got %+v", reloaded.CustomSources)
+	}
+	if reloaded.CustomSources[0].ID != "dup-id" || reloaded.CustomSources[0].Name != "Notes Updated" || reloaded.CustomSources[0].DirectoryPath != filepath.Clean("/tmp/notes") {
+		t.Fatalf("unexpected deduped CustomSources[0]: %+v", reloaded.CustomSources[0])
+	}
+	if reloaded.CustomSources[1].ID == "" || reloaded.CustomSources[1].Name != "disabled-dir" || reloaded.CustomSources[1].Enabled {
+		t.Fatalf("unexpected normalized CustomSources[1]: %+v", reloaded.CustomSources[1])
+	}
+	if reloaded.CustomSources[2].ID == "" || reloaded.CustomSources[2].Name != "extra-logs" || !reloaded.CustomSources[2].Enabled {
+		t.Fatalf("unexpected normalized CustomSources[2]: %+v", reloaded.CustomSources[2])
+	}
+
+	// EffectiveCustomDirs merges legacy CustomDirs and enabled CustomSources (deduped).
+	reloaded.CustomDirs = append(reloaded.CustomDirs, "/tmp/notes/")
+	effective := reloaded.EffectiveCustomDirs()
+	want := []string{
+		filepath.Clean(filepath.Join("legacy", "dir")),
+		filepath.Clean("/tmp/notes"),
+		filepath.Clean("/tmp/extra-logs"),
+	}
+	if len(effective) != len(want) {
+		t.Fatalf("expected EffectiveCustomDirs=%v, got %v", want, effective)
+	}
+	for i := range want {
+		if effective[i] != want[i] {
+			t.Fatalf("EffectiveCustomDirs[%d]: want %q, got %q", i, want[i], effective[i])
+		}
+	}
+
+	// 3. HandoffDefaultTurns == 0 ("all turns") preserved across Save/Load and Normalize.
+	reloaded.HandoffDefaultTurns = 0
+	if err := Save(dir, reloaded); err != nil {
+		t.Fatalf("Save zero handoff failed: %v", err)
+	}
+	zeroLoaded, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load zero handoff failed: %v", err)
+	}
+	if zeroLoaded.HandoffDefaultTurns != 0 {
+		t.Fatalf("expected HandoffDefaultTurns=0 preserved, got %d", zeroLoaded.HandoffDefaultTurns)
+	}
+
+	// 4. Negative HandoffDefaultTurns clamps to 0 (not 5).
+	zeroLoaded.HandoffDefaultTurns = -7
+	zeroLoaded.Normalize()
+	if zeroLoaded.HandoffDefaultTurns != 0 {
+		t.Fatalf("expected negative HandoffDefaultTurns clamped to 0, got %d", zeroLoaded.HandoffDefaultTurns)
+	}
+	negJSON := `{"handoff_default_turns":-12}`
+	if err := os.WriteFile(filepath.Join(dir, configFileName), []byte(negJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	negLoaded, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load negative handoff failed: %v", err)
+	}
+	if negLoaded.HandoffDefaultTurns != 0 {
+		t.Fatalf("expected decoded negative HandoffDefaultTurns=0, got %d", negLoaded.HandoffDefaultTurns)
+	}
+}

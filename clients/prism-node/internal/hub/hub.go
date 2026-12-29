@@ -89,6 +89,8 @@ type StatusSnapshot struct {
 	LastScanErr       string               `json:"last_scan_err,omitempty"`
 	CLIInstalled      bool                           `json:"cli_installed"`
 	SkillInstalled    bool                           `json:"skill_installed"`
+	DatabasePath      string                         `json:"database_path,omitempty"`
+	DatabaseSizeBytes int64                          `json:"database_size_bytes,omitempty"`
 	FlClashInbound    *protocol.FlClashInboundStatus `json:"flclash_inbound,omitempty"`
 }
 
@@ -329,6 +331,7 @@ func (h *Hub) Config() config.NodeConfig {
 	cp := *h.cfg
 	cp.EnabledTools = append([]string{}, h.cfg.EnabledTools...)
 	cp.CustomDirs = append([]string{}, h.cfg.CustomDirs...)
+	cp.CustomSources = append([]config.CustomSource{}, h.cfg.CustomSources...)
 	cp.ExcludedPaths = append([]string{}, h.cfg.ExcludedPaths...)
 	cp.PairedNodes = append([]config.PairedNode{}, h.cfg.PairedNodes...)
 	return cp
@@ -691,6 +694,7 @@ func (h *Hub) UpdateConfig(fn func(*config.NodeConfig)) error {
 	newCfg := *h.cfg
 	newCfg.EnabledTools = append([]string{}, h.cfg.EnabledTools...)
 	newCfg.CustomDirs = append([]string{}, h.cfg.CustomDirs...)
+	newCfg.CustomSources = append([]config.CustomSource{}, h.cfg.CustomSources...)
 	newCfg.ExcludedPaths = append([]string{}, h.cfg.ExcludedPaths...)
 	newCfg.PairedNodes = append([]config.PairedNode{}, h.cfg.PairedNodes...)
 	h.mu.Unlock()
@@ -987,6 +991,12 @@ func (h *Hub) StatusSnapshot() StatusSnapshot {
 		gwPort = h.gatewayServer.BoundPort()
 	}
 
+	dbPath := filepath.Join(h.dataDir, dbFileName)
+	var dbSize int64
+	if info, err := os.Stat(dbPath); err == nil {
+		dbSize = info.Size()
+	}
+
 	return StatusSnapshot{
 		RoleMode:          cfg.RoleMode,
 		SyncMode:          cfg.SyncMode,
@@ -1010,6 +1020,8 @@ func (h *Hub) StatusSnapshot() StatusSnapshot {
 		LastScanErr:       lastScanErr,
 		CLIInstalled:      h.IsCLIInstalled(),
 		SkillInstalled:    h.IsSkillInstalled(),
+		DatabasePath:      dbPath,
+		DatabaseSizeBytes: dbSize,
 		FlClashInbound:    flClash,
 	}
 }
@@ -2051,13 +2063,14 @@ func (h *Hub) LoadSessionDetail(ctx context.Context, globalID string) (*protocol
 	return nil, false
 }
 
-// ToolStats returns per-tool session counts and enabled states.
+// ToolStats returns per-tool session counts, detection, and enabled states.
 func (h *Hub) ToolStats() []ToolStat {
 	cfg := h.Config()
 	enabled := make(map[string]bool, len(cfg.EnabledTools))
 	for _, t := range cfg.EnabledTools {
 		enabled[strings.ToLower(t)] = true
 	}
+	detectedMap := h.scanner.DetectAvailableTools(&cfg)
 	counts, _ := h.store.CountsByTool("")
 	out := make([]ToolStat, 0, len(protocol.AllTools))
 	for _, id := range protocol.AllTools {
@@ -2066,7 +2079,7 @@ func (h *Hub) ToolStats() []ToolStat {
 			ID:       id,
 			Name:     ToolDisplayName(id),
 			Count:    c,
-			Detected: c > 0,
+			Detected: detectedMap[id] || c > 0,
 			Enabled:  enabled[id],
 		})
 	}

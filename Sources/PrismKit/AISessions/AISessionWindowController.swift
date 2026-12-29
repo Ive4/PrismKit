@@ -10,12 +10,16 @@ final class AISessionWindowController: NSObject, NSWindowDelegate {
     static let focusSearchNotification = Notification.Name("PrismKitAISessionFocusSearch")
     static let syncNowNotification = Notification.Name("PrismKitAISessionSyncNow")
     static let toggleSettingsNotification = Notification.Name("PrismKitAISessionToggleSettings")
+    static let openMemoryNotification = Notification.Name("PrismKitAISessionOpenMemory")
+    static let openSessionsNotification = Notification.Name("PrismKitAISessionOpenSessions")
 
     private var window: NSWindow?
     private var keyMonitor: Any?
     private var fallbackConfig = AISessionConfigStore.load()
+    private var fallbackMemoryConfig = AIMemoryConfigStore.load()
     var onOpenSettings: ((SettingsItem.ID?) -> Void)?
     var configBindingProvider: (() -> Binding<AISessionConfig>)?
+    var memoryConfigBindingProvider: (() -> Binding<AIMemoryConfig>)?
     var isVisible: Bool { window?.isVisible == true }
 
     deinit {
@@ -43,11 +47,29 @@ final class AISessionWindowController: NSObject, NSWindowDelegate {
             )
         }
 
+        let memoryController = AIMemoryController.shared
+        memoryController.startIfNeeded()
+        memoryController.refreshInstallStatus()
+        let memoryConfigBinding: Binding<AIMemoryConfig>
+        if let providedMem = memoryConfigBindingProvider?() {
+            memoryConfigBinding = providedMem
+        } else {
+            memoryConfigBinding = Binding(
+                get: { [weak self] in self?.fallbackMemoryConfig ?? AIMemoryConfig() },
+                set: { [weak self] newValue in
+                    self?.fallbackMemoryConfig = newValue
+                    memoryController.applyConfig(newValue)
+                }
+            )
+        }
+
         var center = false
         if window == nil {
             let root = AISessionWorkbenchView(
                 controller: controller,
                 config: configBinding,
+                memoryController: memoryController,
+                memoryConfig: memoryConfigBinding,
                 onOpenSettings: { [weak self] item in self?.onOpenSettings?(item) }
             )
             let host = NSHostingController(rootView: root)
@@ -89,6 +111,11 @@ final class AISessionWindowController: NSObject, NSWindowDelegate {
         show(at: pointer)
     }
 
+    func showMemory(at pointer: CGPoint = NSEvent.mouseLocation) {
+        AISessionController.shared.pendingOpenMemory = true
+        show(at: pointer)
+    }
+
     func showSettings(tab: AISessionInWindowSettingsTab = .sources, at pointer: CGPoint = NSEvent.mouseLocation) {
         AISessionController.shared.pendingOpenSettingsTab = tab
         show(at: pointer)
@@ -124,6 +151,12 @@ final class AISessionWindowController: NSObject, NSWindowDelegate {
                 return nil
             case ",":
                 NotificationCenter.default.post(name: Self.toggleSettingsNotification, object: nil)
+                return nil
+            case "1":
+                NotificationCenter.default.post(name: Self.openSessionsNotification, object: nil)
+                return nil
+            case "2":
+                NotificationCenter.default.post(name: Self.openMemoryNotification, object: nil)
                 return nil
             default:
                 return event

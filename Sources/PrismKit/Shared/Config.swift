@@ -1349,6 +1349,7 @@ struct AppConfig: Codable, Equatable {
     var downloads = DownloadConfig()
     var localModels = LocalModelConfig()
     var aiSessions = AISessionConfig()
+    var aiMemory = AIMemoryConfig()
 
     init() {}
 
@@ -1374,6 +1375,7 @@ struct AppConfig: Codable, Equatable {
         downloads = c.value(.downloads, default: DownloadConfig())
         localModels = c.value(.localModels, default: LocalModelConfig())
         aiSessions = c.value(.aiSessions, default: AISessionConfig())
+        aiMemory = c.value(.aiMemory, default: AIMemoryConfig())
     }
 }
 

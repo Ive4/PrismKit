@@ -61,6 +61,7 @@ type ipcStateDTO struct {
 	CLIInstalled      bool                            `json:"cli_installed"`
 	SkillInstalled    bool                            `json:"skill_installed"`
 	Toast             string                          `json:"toast"`
+	ToastIsError      bool                            `json:"toast_is_error"`
 	ToastUntilMs      int64                           `json:"toast_until_ms"`
 }
 
@@ -256,7 +257,7 @@ func (s *uiIPCServer) buildStateDTO() ipcStateDTO {
 	boundIP, bindIface := s.app.BoundStatus()
 	code, uri, rem, _ := s.app.PairingSnapshot()
 	_, _, expiryMs := s.app.pairingExpiry()
-	toastMsg, toastUntil := s.app.toastState()
+	toastMsg, toastIsError, toastUntil := s.app.toastState()
 	toastUntilMs := int64(0)
 	if toastMsg != "" {
 		toastUntilMs = toastUntil.UnixMilli()
@@ -308,6 +309,7 @@ func (s *uiIPCServer) buildStateDTO() ipcStateDTO {
 		CLIInstalled:      hubSnap.CLIInstalled,
 		SkillInstalled:    hubSnap.SkillInstalled,
 		Toast:             toastMsg,
+		ToastIsError:      toastIsError,
 		ToastUntilMs:      toastUntilMs,
 	}
 }
@@ -849,12 +851,17 @@ func (s *uiIPCServer) handleToast(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Message string `json:"message"`
+		IsError bool   `json:"is_error"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	s.app.ShowToast(req.Message)
+	if req.IsError {
+		s.app.ShowErrorToast(req.Message)
+	} else {
+		s.app.ShowToast(req.Message)
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -916,6 +923,7 @@ type RemoteNodeClient struct {
 	cliInstalled      bool
 	skillInstalled    bool
 	toastMsg          string
+	toastIsError      bool
 	toastUntil        time.Time
 
 	detailCache   map[string]*protocol.CanonicalSession
@@ -1022,6 +1030,10 @@ func (c *RemoteNodeClient) fetchState(asyncSessions bool) error {
 
 	c.mu.Lock()
 	needSessions := !c.sessionsLoaded || dto.SessionsVersion != c.loadedVersion
+	if c.sessionsLoaded && dto.SessionsVersion > c.loadedVersion {
+		clear(c.detailCache)
+		c.detailOrder = nil
+	}
 	c.cfg = dto.Config
 	c.identity = dto.Identity
 	c.status = dto.Status
@@ -1055,9 +1067,11 @@ func (c *RemoteNodeClient) fetchState(asyncSessions bool) error {
 	c.skillInstalled = dto.SkillInstalled
 	if dto.Toast != "" && dto.ToastUntilMs > 0 {
 		c.toastMsg = dto.Toast
+		c.toastIsError = dto.ToastIsError
 		c.toastUntil = time.UnixMilli(dto.ToastUntilMs)
-	} else {
+	} else if c.toastMsg == "" || time.Now().After(c.toastUntil) {
 		c.toastMsg = ""
+		c.toastIsError = false
 		c.toastUntil = time.Time{}
 	}
 	c.mu.Unlock()
@@ -1242,6 +1256,7 @@ func (c *RemoteNodeClient) Config() config.NodeConfig {
 	cp := c.cfg
 	cp.EnabledTools = append([]string{}, c.cfg.EnabledTools...)
 	cp.CustomDirs = append([]string{}, c.cfg.CustomDirs...)
+	cp.CustomSources = append([]config.CustomSource{}, c.cfg.CustomSources...)
 	cp.ExcludedPaths = append([]string{}, c.cfg.ExcludedPaths...)
 	cp.PairedNodes = append([]config.PairedNode{}, c.cfg.PairedNodes...)
 	return cp
@@ -1742,11 +1757,32 @@ func (c *RemoteNodeClient) OpenDataDir() error {
 func (c *RemoteNodeClient) ShowToast(msg string) {
 	c.mu.Lock()
 	c.toastMsg = msg
+	c.toastIsError = false
 	c.toastUntil = time.Now().Add(3 * time.Second)
 	c.mu.Unlock()
 	if c.onChange != nil {
 		c.onChange()
 	}
+}
+
+func (c *RemoteNodeClient) ShowErrorToast(msg string) {
+	c.mu.Lock()
+	c.toastMsg = msg
+	c.toastIsError = true
+	c.toastUntil = time.Now().Add(3 * time.Second)
+	c.mu.Unlock()
+	if c.onChange != nil {
+		c.onChange()
+	}
+}
+
+func (c *RemoteNodeClient) ToastIsError() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.toastMsg == "" || time.Now().After(c.toastUntil) {
+		return false
+	}
+	return c.toastIsError
 }
 
 func (c *RemoteNodeClient) CurrentToast() string {

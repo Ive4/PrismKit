@@ -29,6 +29,7 @@ final class AISessionController: ObservableObject {
     @Published var discoveredNodes: [DiscoveredSessionNode] = []
     @Published var availableInterfaces: [AISessionNetworkInterface] = []
     @Published var pendingOpenDeviceManager: Bool = false
+    @Published var pendingOpenMemory: Bool = false
     @Published var pendingOpenSettingsTab: AISessionInWindowSettingsTab? = nil
     @Published var isRebuildingIndex: Bool = false
     @Published var gatewayRunning: Bool = false
@@ -69,6 +70,11 @@ final class AISessionController: ObservableObject {
 
     var currentConfig: AISessionConfig { configBox.get() }
     var localNodeID: String { adapters.nodeID }
+    nonisolated var sessionStore: AISessionStore? { store }
+
+    func attachMemoryGatewayDelegate(_ delegate: AIMemoryGatewayDelegate?) {
+        gatewayServer.memoryDelegate = delegate
+    }
     var databaseURL: URL { store?.databaseURL ?? AISessionConfigStore.defaultDatabaseURL }
     var databaseFileSizeBytes: Int64 {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: databaseURL.path),

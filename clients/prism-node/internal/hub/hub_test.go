@@ -697,3 +697,195 @@ func TestPairingAutoClosesOnCompletionAndLockout(t *testing.T) {
 		t.Fatalf("expected onPairingCompleted count to stay 1 after lockout, got %d", completedCount.Load())
 	}
 }
+
+func makeSampleMarkdownSession(turnCount int) *protocol.CanonicalSession {
+	turns := make([]protocol.CanonicalTurn, 0, turnCount)
+	for idx := 1; idx <= turnCount; idx++ {
+		var tools []string
+		if idx == 1 {
+			tools = []string{"read_file(config.go)", "go test ./..."}
+		}
+		turns = append(turns, protocol.CanonicalTurn{
+			TurnIndex:     idx,
+			TimestampMs:   int64(1_700_000_000_000 + idx*1000),
+			UserText:      fmt.Sprintf("User prompt %d", idx),
+			AssistantText: fmt.Sprintf("Assistant reply %d", idx),
+			ToolSummary:   tools,
+		})
+	}
+	return &protocol.CanonicalSession{
+		GlobalID:     "win-local:codex:sess-42",
+		RawSessionID: "sess-42",
+		NodeID:       "win-local",
+		NodeName:     "Desk-PC",
+		Platform:     "windows",
+		Tool:         protocol.ToolCodex,
+		ProjectPath:  "/work/PrismKit",
+		ProjectName:  "PrismKit",
+		GitBranch:    "main",
+		Title:        "Settings Parity",
+		Models:       []string{"gpt-5"},
+		TouchedFiles: []string{"internal/config/config.go"},
+		StartedAtMs:  1_700_000_000_000,
+		UpdatedAtMs:  1_700_000_010_000,
+		TurnCount:    turnCount,
+		Turns:        turns,
+	}
+}
+
+func TestFormatMarkdownWithOptionsAllCombos(t *testing.T) {
+	sess := makeSampleMarkdownSession(2)
+
+	// (true, true) matches FormatMarkdown
+	bothOn := FormatMarkdownWithOptions(sess, true, true)
+	if bothOn != FormatMarkdown(sess) {
+		t.Fatalf("FormatMarkdownWithOptions(true, true) != FormatMarkdown")
+	}
+	for _, want := range []string{
+		"# Settings Parity",
+		"- **Global ID**: `win-local:codex:sess-42`",
+		"- **Node**:",
+		"- **Tool**:",
+		"- **Project**: `/work/PrismKit`",
+		"- **Branch**: `main`",
+		"- **Models**: gpt-5",
+		"- **Touched Files**:",
+		"### Tools",
+		"`read_file(config.go)`",
+		"User prompt 1",
+		"Assistant reply 2",
+	} {
+		if !strings.Contains(bothOn, want) {
+			t.Fatalf("bothOn missing %q:\n%s", want, bothOn)
+		}
+	}
+
+	// (false, true) omits metadata header, keeps tool summary
+	noHeaderKeepTools := FormatMarkdownWithOptions(sess, false, true)
+	if !strings.Contains(noHeaderKeepTools, "# Settings Parity") {
+		t.Fatalf("noHeaderKeepTools missing title")
+	}
+	for _, forbid := range []string{"- **Global ID**:", "- **Node**:", "- **Tool**:", "- **Project**:", "- **Branch**:", "- **Models**:", "- **Touched Files**:"} {
+		if strings.Contains(noHeaderKeepTools, forbid) {
+			t.Fatalf("noHeaderKeepTools unexpectedly contains %q", forbid)
+		}
+	}
+	if !strings.Contains(noHeaderKeepTools, "### Tools") || !strings.Contains(noHeaderKeepTools, "`read_file(config.go)`") {
+		t.Fatalf("noHeaderKeepTools missing tools block")
+	}
+
+	// (true, false) keeps metadata header, omits tool summary
+	keepHeaderNoTools := FormatMarkdownWithOptions(sess, true, false)
+	if !strings.Contains(keepHeaderNoTools, "- **Global ID**: `win-local:codex:sess-42`") || !strings.Contains(keepHeaderNoTools, "- **Touched Files**:") {
+		t.Fatalf("keepHeaderNoTools missing metadata header")
+	}
+	if strings.Contains(keepHeaderNoTools, "### Tools") || strings.Contains(keepHeaderNoTools, "read_file(config.go)") {
+		t.Fatalf("keepHeaderNoTools unexpectedly contains tools block")
+	}
+	if !strings.Contains(keepHeaderNoTools, "User prompt 1") || !strings.Contains(keepHeaderNoTools, "Assistant reply 1") {
+		t.Fatalf("keepHeaderNoTools missing turn body")
+	}
+
+	// (false, false) omits both metadata header and tool summary
+	bothOff := FormatMarkdownWithOptions(sess, false, false)
+	if !strings.Contains(bothOff, "# Settings Parity") || !strings.Contains(bothOff, "## Turn 1") || !strings.Contains(bothOff, "## Turn 2") {
+		t.Fatalf("bothOff missing title or turn headings")
+	}
+	for _, forbid := range []string{"- **Global ID**:", "- **Touched Files**:", "### Tools", "read_file(config.go)"} {
+		if strings.Contains(bothOff, forbid) {
+			t.Fatalf("bothOff unexpectedly contains %q", forbid)
+		}
+	}
+}
+
+func TestFormatHandoffMarkdownAllVsLastTurns(t *testing.T) {
+	sess := makeSampleMarkdownSession(4)
+
+	allTurns := FormatHandoffMarkdown(sess, 0)
+	for _, want := range []string{"- **Total Turns**: 4 (showing all 4)", "### Turn 1", "### Turn 2", "### Turn 3", "### Turn 4"} {
+		if !strings.Contains(allTurns, want) {
+			t.Fatalf("allTurns missing %q:\n%s", want, allTurns)
+		}
+	}
+
+	lastTwo := FormatHandoffMarkdown(sess, 2)
+	if !strings.Contains(lastTwo, "- **Total Turns**: 4 (showing last 2)") {
+		t.Fatalf("lastTwo missing total line:\n%s", lastTwo)
+	}
+	if strings.Contains(lastTwo, "### Turn 1") || strings.Contains(lastTwo, "### Turn 2") {
+		t.Fatalf("lastTwo unexpectedly included older turns:\n%s", lastTwo)
+	}
+	if !strings.Contains(lastTwo, "### Turn 3") || !strings.Contains(lastTwo, "### Turn 4") {
+		t.Fatalf("lastTwo missing recent turns:\n%s", lastTwo)
+	}
+}
+
+func TestStatusSnapshotDatabaseAndToolStatsDetection(t *testing.T) {
+	h := newTestHub(t, "stats-box", config.RoleMaster, false, config.SyncIncrementalMirror, pickFreePort(t), pickFreePort(t))
+
+	wantDBPath := filepath.Join(h.DataDir(), "hub.sqlite")
+	info, err := os.Stat(wantDBPath)
+	if err != nil {
+		t.Fatalf("expected hub.sqlite on disk: %v", err)
+	}
+	st := h.StatusSnapshot()
+	if st.DatabasePath != wantDBPath {
+		t.Fatalf("expected DatabasePath=%q, got %q", wantDBPath, st.DatabasePath)
+	}
+	if st.DatabaseSizeBytes != info.Size() || st.DatabaseSizeBytes <= 0 {
+		t.Fatalf("expected DatabaseSizeBytes=%d (>0), got %d", info.Size(), st.DatabaseSizeBytes)
+	}
+
+	// Create a tool dir on disk with zero sessions and an enabled custom source containing Aider history.
+	claudeDir := filepath.Join(h.HomeDir(), ".claude", "projects")
+	customDir := filepath.Join(t.TempDir(), "custom-aider")
+	if err := os.MkdirAll(claudeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(customDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(customDir, ".aider.chat.history.md"), []byte("# aider"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.UpdateConfig(func(c *config.NodeConfig) {
+		c.CustomSources = []config.CustomSource{
+			{ID: "cs1", Name: "Custom Aider", DirectoryPath: customDir, Enabled: true},
+		}
+	}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+
+	// Verify Hub.Config() deep-copies CustomSources.
+	cfgCopy := h.Config()
+	cfgCopy.CustomSources[0].Name = "Mutated"
+	if got := h.Config().CustomSources[0].Name; got != "Custom Aider" {
+		t.Fatalf("Config() did not deep-copy CustomSources: got %q", got)
+	}
+
+	statsMap := make(map[string]ToolStat)
+	for _, ts := range h.ToolStats() {
+		statsMap[ts.ID] = ts
+	}
+	if !statsMap[protocol.ToolClaude].Detected || statsMap[protocol.ToolClaude].Count != 0 {
+		t.Fatalf("expected claude detected with 0 sessions, got %+v", statsMap[protocol.ToolClaude])
+	}
+	if !statsMap[protocol.ToolAider].Detected || !statsMap[protocol.ToolCustom].Detected {
+		t.Fatalf("expected aider and custom detected from enabled CustomSource, got aider=%+v custom=%+v", statsMap[protocol.ToolAider], statsMap[protocol.ToolCustom])
+	}
+
+	// Disabling the custom source clears detection for aider and custom.
+	if err := h.UpdateConfig(func(c *config.NodeConfig) {
+		c.CustomSources[0].Enabled = false
+	}); err != nil {
+		t.Fatalf("UpdateConfig disable: %v", err)
+	}
+	statsMap = make(map[string]ToolStat)
+	for _, ts := range h.ToolStats() {
+		statsMap[ts.ID] = ts
+	}
+	if statsMap[protocol.ToolAider].Detected || statsMap[protocol.ToolCustom].Detected {
+		t.Fatalf("expected aider and custom undetected after disabling CustomSource, got aider=%+v custom=%+v", statsMap[protocol.ToolAider], statsMap[protocol.ToolCustom])
+	}
+}

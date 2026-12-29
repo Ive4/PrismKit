@@ -227,6 +227,11 @@ func BuildExcerptResponse(detail *protocol.CanonicalSession, fromTurn, toTurn, m
 
 // FormatMarkdown formats a full CanonicalSession as Markdown (matching Mac AISessionStore.formatMarkdown).
 func FormatMarkdown(session *protocol.CanonicalSession) string {
+	return FormatMarkdownWithOptions(session, true, true)
+}
+
+// FormatMarkdownWithOptions formats a CanonicalSession as Markdown with optional metadata header and tool summaries.
+func FormatMarkdownWithOptions(session *protocol.CanonicalSession, includeMetadataHeader, includeToolSummary bool) string {
 	if session == nil {
 		return ""
 	}
@@ -236,34 +241,36 @@ func FormatMarkdown(session *protocol.CanonicalSession) string {
 	}
 	var lines []string
 	lines = append(lines, "# "+title, "")
-	lines = append(lines, fmt.Sprintf("- **Global ID**: `%s`", session.GlobalID))
-	lines = append(lines, fmt.Sprintf("- **Node**: %s (`%s`, %s)", session.NodeName, session.NodeID, session.Platform))
-	if strings.TrimSpace(session.ViaOrchestrator) != "" {
-		lines = append(lines, fmt.Sprintf("- **Tool**: %s via %s", ToolDisplayName(session.Tool), ToolDisplayName(session.ViaOrchestrator)))
-	} else {
-		lines = append(lines, fmt.Sprintf("- **Tool**: %s", ToolDisplayName(session.Tool)))
-	}
-	if session.ProjectPath != "" {
-		lines = append(lines, fmt.Sprintf("- **Project**: `%s`", session.ProjectPath))
-	}
-	if session.GitBranch != "" {
-		lines = append(lines, fmt.Sprintf("- **Branch**: `%s`", session.GitBranch))
-	}
-	if len(session.Models) > 0 {
-		lines = append(lines, "- **Models**: "+strings.Join(session.Models, ", "))
-	}
-	if len(session.TouchedFiles) > 0 {
-		limit := len(session.TouchedFiles)
-		if limit > 30 {
-			limit = 30
+	if includeMetadataHeader {
+		lines = append(lines, fmt.Sprintf("- **Global ID**: `%s`", session.GlobalID))
+		lines = append(lines, fmt.Sprintf("- **Node**: %s (`%s`, %s)", session.NodeName, session.NodeID, session.Platform))
+		if strings.TrimSpace(session.ViaOrchestrator) != "" {
+			lines = append(lines, fmt.Sprintf("- **Tool**: %s via %s", ToolDisplayName(session.Tool), ToolDisplayName(session.ViaOrchestrator)))
+		} else {
+			lines = append(lines, fmt.Sprintf("- **Tool**: %s", ToolDisplayName(session.Tool)))
 		}
-		formatted := make([]string, limit)
-		for i := 0; i < limit; i++ {
-			formatted[i] = "`" + session.TouchedFiles[i] + "`"
+		if session.ProjectPath != "" {
+			lines = append(lines, fmt.Sprintf("- **Project**: `%s`", session.ProjectPath))
 		}
-		lines = append(lines, "- **Touched Files**: "+strings.Join(formatted, ", "))
+		if session.GitBranch != "" {
+			lines = append(lines, fmt.Sprintf("- **Branch**: `%s`", session.GitBranch))
+		}
+		if len(session.Models) > 0 {
+			lines = append(lines, "- **Models**: "+strings.Join(session.Models, ", "))
+		}
+		if len(session.TouchedFiles) > 0 {
+			limit := len(session.TouchedFiles)
+			if limit > 30 {
+				limit = 30
+			}
+			formatted := make([]string, limit)
+			for i := 0; i < limit; i++ {
+				formatted[i] = "`" + session.TouchedFiles[i] + "`"
+			}
+			lines = append(lines, "- **Touched Files**: "+strings.Join(formatted, ", "))
+		}
+		lines = append(lines, "")
 	}
-	lines = append(lines, "")
 
 	for _, turn := range session.Turns {
 		lines = append(lines, fmt.Sprintf("## Turn %d", turn.TurnIndex))
@@ -273,7 +280,7 @@ func FormatMarkdown(session *protocol.CanonicalSession) string {
 		if turn.AssistantText != "" {
 			lines = append(lines, "### Assistant", turn.AssistantText, "")
 		}
-		if len(turn.ToolSummary) > 0 {
+		if includeToolSummary && len(turn.ToolSummary) > 0 {
 			lines = append(lines, "### Tools")
 			for _, summary := range turn.ToolSummary {
 				lines = append(lines, fmt.Sprintf("- `%s`", summary))
@@ -289,13 +296,13 @@ func FormatHandoffMarkdown(session *protocol.CanonicalSession, lastTurns int) st
 	if session == nil {
 		return ""
 	}
-	count := lastTurns
-	if count < 1 {
-		count = 1
-	}
 	tail := session.Turns
-	if len(tail) > count {
-		tail = tail[len(tail)-count:]
+	showingLabel := "showing all"
+	if lastTurns > 0 {
+		showingLabel = "showing last"
+		if len(tail) > lastTurns {
+			tail = tail[len(tail)-lastTurns:]
+		}
 	}
 	title := strings.TrimSpace(session.Title)
 	if title == "" {
@@ -315,7 +322,7 @@ func FormatHandoffMarkdown(session *protocol.CanonicalSession, lastTurns int) st
 	if session.GitBranch != "" {
 		lines = append(lines, fmt.Sprintf("- **Branch**: `%s`", session.GitBranch))
 	}
-	lines = append(lines, fmt.Sprintf("- **Total Turns**: %d (showing last %d)", totalTurns, len(tail)))
+	lines = append(lines, fmt.Sprintf("- **Total Turns**: %d (%s %d)", totalTurns, showingLabel, len(tail)))
 
 	if len(session.TouchedFiles) > 0 {
 		lines = append(lines, "", "## Touched Files")

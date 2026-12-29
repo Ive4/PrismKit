@@ -16,6 +16,8 @@ import (
 	"time"
 
 	qrcode "github.com/skip2/go-qrcode"
+	"gioui.org/layout"
+	"gioui.org/widget"
 
 	"github.com/lingcore/prismkit/clients/prism-node/internal/config"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/hub"
@@ -57,6 +59,7 @@ type NodeApp struct {
 	pairCode       string
 	pairExpiryMs   int64
 	toastMsg       string
+	toastIsError   bool
 	toastUntil     time.Time
 	toastWasActive bool
 
@@ -180,10 +183,30 @@ func (a *NodeApp) isHubStarted() bool {
 func (a *NodeApp) ShowToast(msg string) {
 	a.mu.Lock()
 	a.toastMsg = msg
+	a.toastIsError = false
 	a.toastUntil = time.Now().Add(3 * time.Second)
 	a.toastWasActive = msg != ""
 	a.mu.Unlock()
 	a.notify()
+}
+
+func (a *NodeApp) ShowErrorToast(msg string) {
+	a.mu.Lock()
+	a.toastMsg = msg
+	a.toastIsError = true
+	a.toastUntil = time.Now().Add(3 * time.Second)
+	a.toastWasActive = msg != ""
+	a.mu.Unlock()
+	a.notify()
+}
+
+func (a *NodeApp) ToastIsError() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.toastMsg == "" || time.Now().After(a.toastUntil) {
+		return false
+	}
+	return a.toastIsError
 }
 
 func (a *NodeApp) CurrentToast() string {
@@ -195,13 +218,13 @@ func (a *NodeApp) CurrentToast() string {
 	return a.toastMsg
 }
 
-func (a *NodeApp) toastState() (string, time.Time) {
+func (a *NodeApp) toastState() (string, bool, time.Time) {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	if a.toastMsg == "" || time.Now().After(a.toastUntil) {
-		return "", time.Time{}
+		return "", false, time.Time{}
 	}
-	return a.toastMsg, a.toastUntil
+	return a.toastMsg, a.toastIsError, a.toastUntil
 }
 
 // ConsumeExpiredToast returns true exactly once when a visible toast expires.
@@ -211,6 +234,7 @@ func (a *NodeApp) ConsumeExpiredToast() bool {
 	if a.toastWasActive && (a.toastMsg == "" || time.Now().After(a.toastUntil)) {
 		a.toastWasActive = false
 		a.toastMsg = ""
+		a.toastIsError = false
 		return true
 	}
 	return false
@@ -381,6 +405,7 @@ func (a *NodeApp) handlePairingCompleted(masterName string) {
 	}
 	a.mu.Lock()
 	a.toastMsg = msg
+	a.toastIsError = false
 	a.toastUntil = time.Now().Add(3 * time.Second)
 	a.toastWasActive = true
 	a.mu.Unlock()
@@ -650,7 +675,8 @@ func (a *NodeApp) ExportSessionMarkdown(sess *protocol.CanonicalSession) (string
 	if sess == nil {
 		return "", fmt.Errorf("empty session")
 	}
-	md := hub.FormatMarkdown(sess)
+	cfg := a.hub.Config()
+	md := hub.FormatMarkdownWithOptions(sess, cfg.ExportIncludeMetadataHeader, cfg.ExportIncludeToolSummary)
 	dir := filepath.Join(a.hub.DataDir(), "exports")
 	if home := a.hub.HomeDir(); home != "" {
 		dl := filepath.Join(home, "Downloads")
@@ -715,8 +741,131 @@ func formatSessionMarkdown(s protocol.CanonicalSession) string {
 	return hub.FormatMarkdown(&s)
 }
 
+func formatSessionMarkdownWithConfig(s protocol.CanonicalSession, cfg config.NodeConfig) string {
+	return hub.FormatMarkdownWithOptions(&s, cfg.ExportIncludeMetadataHeader, cfg.ExportIncludeToolSummary)
+}
+
 func formatHandoffMarkdown(s protocol.CanonicalSession, lastTurns int) string {
 	return hub.FormatHandoffMarkdown(&s, lastTurns)
+}
+
+func formatHandoffMarkdownWithConfig(s protocol.CanonicalSession, cfg config.NodeConfig) string {
+	return hub.FormatHandoffMarkdown(&s, cfg.HandoffDefaultTurns)
+}
+
+func formatFullMs(ms int64) string {
+	if ms <= 0 {
+		return "—"
+	}
+	return time.UnixMilli(ms).Local().Format("2006-01-02 15:04")
+}
+
+func formatByteSize(bytes int64) string {
+	if bytes < 0 {
+		bytes = 0
+	}
+	const (
+		kb = 1024
+		mb = 1024 * kb
+		gb = 1024 * mb
+	)
+	switch {
+	case bytes >= gb:
+		return fmt.Sprintf("%.2f GB", float64(bytes)/float64(gb))
+	case bytes >= mb:
+		return fmt.Sprintf("%.1f MB", float64(bytes)/float64(mb))
+	case bytes >= kb:
+		return fmt.Sprintf("%.1f KB", float64(bytes)/float64(kb))
+	default:
+		return fmt.Sprintf("%d B", bytes)
+	}
+}
+
+func uiPlatformDisplayLabel(platform string) string {
+	switch strings.ToLower(strings.TrimSpace(platform)) {
+	case "macos", "darwin":
+		return "macOS"
+	case "windows":
+		return "Windows"
+	case "linux":
+		return "Linux"
+	default:
+		if strings.TrimSpace(platform) == "" {
+			return "Unknown"
+		}
+		return platform
+	}
+}
+
+func uiFormatGroupedFP(fp string) string {
+	fp = strings.TrimSpace(fp)
+	if len(fp) <= 12 {
+		return fp
+	}
+	parts := make([]string, 0, (len(fp)+3)/4)
+	for i := 0; i < len(fp); i += 4 {
+		end := i + 4
+		if end > len(fp) {
+			end = len(fp)
+		}
+		parts = append(parts, fp[i:end])
+	}
+	return strings.Join(parts, " ")
+}
+
+func uiEditorSubmitted(gtx layout.Context, ed *widget.Editor) bool {
+	submitted := false
+	for {
+		ev, ok := ed.Update(gtx)
+		if !ok {
+			break
+		}
+		if _, isSubmit := ev.(widget.SubmitEvent); isSubmit {
+			submitted = true
+		}
+	}
+	return submitted
+}
+
+func uiSessionToolLabel(s protocol.CanonicalSession) (string, bool) {
+	if s.ViaOrchestrator != "" && !strings.EqualFold(s.ViaOrchestrator, s.Tool) {
+		return s.ViaOrchestrator + " → " + s.Tool, true
+	}
+	if name, ok := toolDisplayNames[s.Tool]; ok {
+		return name, false
+	}
+	return s.Tool, false
+}
+
+func roleDisplayTitle(role string) string {
+	switch config.NormalizeRoleMode(role) {
+	case config.RoleMaster:
+		return "主控中心"
+	case config.RoleMultiMaster:
+		return "多 Master"
+	default:
+		return "工作节点"
+	}
+}
+
+func syncIntervalShortLabel(mins int) string {
+	switch mins {
+	case 0:
+		return "仅手动"
+	case 5:
+		return "5 分钟"
+	case 15:
+		return "15 分钟"
+	case 30:
+		return "30 分钟"
+	case 60:
+		return "60 分钟"
+	default:
+		if mins < 0 {
+			return "仅手动"
+		}
+		return fmt.Sprintf("%d 分钟", mins)
+	}
 }
 
 func preview(s string, maxRunes int) string {

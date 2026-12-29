@@ -131,6 +131,11 @@ struct AISessionSettingsView: View {
                 subtitle: L("独立窗口检索跨设备会话、管理节点与配置全部 AI 会话参数")
             ) {
                 HStack(spacing: PrismSpacing.xSmall) {
+                    Button(L("AI 记忆")) {
+                        AISessionWindowController.shared.showMemory()
+                    }
+                    .buttonStyle(.prism(.secondary, size: .small))
+
                     Button(L("设备管理")) {
                         AISessionWindowController.shared.showDeviceManager()
                     }

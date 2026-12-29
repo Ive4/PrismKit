@@ -180,9 +180,9 @@ func runWindowProcess() {
 	go func() {
 		w := &app.Window{}
 		w.Option(
-			app.Title("PrismNode · AI 会话工作台"),
-			app.Size(unit.Dp(1140), unit.Dp(740)),
-			app.MinSize(unit.Dp(900), unit.Dp(580)),
+			app.Title("PrismNode · AI 会话"),
+			app.Size(unit.Dp(1120), unit.Dp(720)),
+			app.MinSize(unit.Dp(940), unit.Dp(580)),
 		)
 		mu.Lock()
 		activeW = w
@@ -431,9 +431,9 @@ func runSingleProcessFallback(nodeApp *NodeApp, minimized bool) {
 	go func() {
 		w := &app.Window{}
 		w.Option(
-			app.Title("PrismNode · AI 会话工作台"),
-			app.Size(unit.Dp(1140), unit.Dp(740)),
-			app.MinSize(unit.Dp(900), unit.Dp(580)),
+			app.Title("PrismNode · AI 会话"),
+			app.Size(unit.Dp(1120), unit.Dp(720)),
+			app.MinSize(unit.Dp(940), unit.Dp(580)),
 		)
 		mu.Lock()
 		activeW = w

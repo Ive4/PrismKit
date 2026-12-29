@@ -133,11 +133,72 @@ func (s *Scanner) ApplyConfig(cfg *config.NodeConfig) {
 	s.Tools = tools
 	s.DedupEnabled = cfg.DedupEnabled
 	s.RedactSecrets = cfg.RedactSecrets
-	s.CustomDirs = append([]string{}, cfg.CustomDirs...)
+	s.CustomDirs = cfg.EffectiveCustomDirs()
 	s.ExcludedPaths = append([]string{}, cfg.ExcludedPaths...)
 	clear(s.fileCache)
 	clear(s.sessionIndex)
 	s.indexBuilt = false
+}
+
+// DetectAvailableTools checks filesystem existence of each supported tool's session store.
+func (s *Scanner) DetectAvailableTools(cfg *config.NodeConfig) map[string]bool {
+	s.mu.Lock()
+	homeDir := s.HomeDir
+	customAider := append([]string(nil), s.CustomAider...)
+	customDirs := append([]string(nil), s.CustomDirs...)
+	s.mu.Unlock()
+
+	if cfg != nil {
+		customDirs = cfg.EffectiveCustomDirs()
+	}
+
+	out := make(map[string]bool, len(protocol.AllTools))
+	out[protocol.ToolAntigravity] = pathExists(filepath.Join(homeDir, ".gemini", "antigravity", "brain"))
+	out[protocol.ToolClaude] = pathExists(filepath.Join(homeDir, ".claude", "projects"))
+	out[protocol.ToolCodex] = anyPathExists([]string{
+		filepath.Join(homeDir, ".codex", "sessions"),
+		filepath.Join(homeDir, ".codex", "archived_sessions"),
+	})
+	out[protocol.ToolT3Code] = len(s.t3CodeDBs()) > 0
+	out[protocol.ToolAlma] = anyPathExists(s.almaRoots())
+	out[protocol.ToolGemini] = pathExists(filepath.Join(homeDir, ".gemini", "tmp"))
+	out[protocol.ToolOpenCode] = anyPathExists(s.openCodeRoots())
+	out[protocol.ToolCursor] = len(s.vsCodeStateDBs("Cursor")) > 0
+	out[protocol.ToolWindsurf] = len(s.vsCodeStateDBs("Windsurf")) > 0
+	out[protocol.ToolPi] = pathExists(filepath.Join(homeDir, ".pi", "agent", "sessions"))
+	out[protocol.ToolAmp] = anyPathExists(s.ampRoots())
+	out[protocol.ToolHermes] = pathExists(filepath.Join(homeDir, ".hermes", "sessions"))
+
+	aiderRoots := append([]string{homeDir}, customAider...)
+	aiderRoots = append(aiderRoots, customDirs...)
+	aiderDetected := false
+	for _, root := range uniquePaths(aiderRoots...) {
+		if pathExists(filepath.Join(root, ".aider.chat.history.md")) ||
+			pathExists(filepath.Join(root, ".aider.chat.history.jsonl")) {
+			aiderDetected = true
+			break
+		}
+	}
+	out[protocol.ToolAider] = aiderDetected
+	out[protocol.ToolCustom] = anyPathExists(uniquePaths(customDirs...))
+	return out
+}
+
+func pathExists(p string) bool {
+	if strings.TrimSpace(p) == "" {
+		return false
+	}
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+func anyPathExists(paths []string) bool {
+	for _, p := range paths {
+		if pathExists(p) {
+			return true
+		}
+	}
+	return false
 }
 
 // ListSessions implements protocol.SessionProvider.

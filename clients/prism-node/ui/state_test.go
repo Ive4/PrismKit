@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -622,4 +624,146 @@ func TestNodeAppIPCPairingAutoClosesViaSSE(t *testing.T) {
 	}
 	gotCode, gotURI, gotRem, _ := client.PairingSnapshot()
 	t.Fatalf("expected remote client pairing to auto-close via SSE, got code=%q uri=%q rem=%d toast=%q", gotCode, gotURI, gotRem, client.CurrentToast())
+}
+
+func TestFilterFullErrorToastAndConfigFormatting(t *testing.T) {
+	now := time.Now()
+	sessions := []protocol.CanonicalSession{
+		{GlobalID: "g-codex", Title: "Codex Task", ProjectName: "PrismKit", Tool: protocol.ToolCodex, UpdatedAtMs: now.UnixMilli()},
+		{GlobalID: "g-claude", Title: "Claude Task", ProjectName: "Other", Tool: protocol.ToolClaude, UpdatedAtMs: now.UnixMilli()},
+		{GlobalID: "g-custom", Title: "Custom Source Task", ProjectName: "PrismKit", Tool: protocol.ToolCustom, UpdatedAtMs: now.UnixMilli()},
+	}
+	get := func() []protocol.CanonicalSession { return sessions }
+
+	var fc SessionFilterCache
+	// nil enabledTools allows everything; project filter is case-insensitive.
+	allProj := fc.FilterFull(1, get, "all", "", "", "all", nil, "prismkit", 0, now)
+	if len(allProj) != 2 {
+		t.Fatalf("expected 2 PrismKit sessions, got %d (%+v)", len(allProj), allProj)
+	}
+	// Empty non-nil enabledTools hides built-in tools but keeps ToolCustom.
+	onlyCustom := fc.FilterFull(1, get, "all", "", "", "all", []string{}, "all", 0, now)
+	if len(onlyCustom) != 1 || onlyCustom[0].GlobalID != "g-custom" {
+		t.Fatalf("expected only custom session with empty enabledTools, got %+v", onlyCustom)
+	}
+	// Specific enabledTools keeps matching built-in tool plus ToolCustom.
+	codexAndCustom := fc.FilterFull(1, get, "all", "", "", "all", []string{protocol.ToolCodex}, "", 0, now)
+	if len(codexAndCustom) != 2 {
+		t.Fatalf("expected codex + custom sessions, got %+v", codexAndCustom)
+	}
+
+	// Config-driven Markdown & Handoff formatting.
+	sess := protocol.CanonicalSession{
+		GlobalID:    "n1:codex:1",
+		Title:       "Parity Session",
+		Tool:        protocol.ToolCodex,
+		NodeName:    "Mac",
+		ProjectName: "PrismKit",
+		Turns: []protocol.CanonicalTurn{
+			{TurnIndex: 0, UserText: "first q", AssistantText: "first a", ToolSummary: []string{"bash: ls"}},
+			{TurnIndex: 1, UserText: "second q", AssistantText: "second a", ToolSummary: []string{"edit: a.go"}},
+		},
+	}
+	cfg := config.DefaultConfig()
+	cfg.ExportIncludeMetadataHeader = false
+	cfg.ExportIncludeToolSummary = false
+	md := formatSessionMarkdownWithConfig(sess, *cfg)
+	if strings.Contains(md, "Global ID") || strings.Contains(md, "### Tools") {
+		t.Fatalf("expected metadata header and tool summary omitted, got:\n%s", md)
+	}
+	cfg.HandoffDefaultTurns = 0
+	hfAll := formatHandoffMarkdownWithConfig(sess, *cfg)
+	if !strings.Contains(hfAll, "showing all 2") || !strings.Contains(hfAll, "first q") {
+		t.Fatalf("expected all turns in handoff with HandoffDefaultTurns=0, got:\n%s", hfAll)
+	}
+	cfg.HandoffDefaultTurns = 1
+	hfLast := formatHandoffMarkdownWithConfig(sess, *cfg)
+	if !strings.Contains(hfLast, "showing last 1") || strings.Contains(hfLast, "first q") {
+		t.Fatalf("expected only last 1 turn in handoff, got:\n%s", hfLast)
+	}
+
+	// Local & IPC error toast + SSE empty-toast preservation.
+	app, err := NewNodeAppWithOptions(hub.Options{
+		DataDir:         t.TempDir(),
+		HomeDir:         t.TempDir(),
+		DisableUDP:      true,
+		DisableAutoSync: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+
+	app.ShowErrorToast("本地错误")
+	if app.CurrentToast() != "本地错误" || !app.ToastIsError() {
+		t.Fatalf("expected local error toast, got msg=%q isErr=%v", app.CurrentToast(), app.ToastIsError())
+	}
+	app.ShowToast("已复制")
+	if app.CurrentToast() != "已复制" || app.ToastIsError() {
+		t.Fatalf("expected normal toast after ShowToast, got msg=%q isErr=%v", app.CurrentToast(), app.ToastIsError())
+	}
+
+	ipc, err := startUIIPCServer(app, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ipc.Close()
+
+	client, err := NewRemoteNodeClient(ipc.Addr(), ipc.Token(), nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	// Clear daemon toast so dto.Toast == "".
+	app.ShowToast("")
+	client.ShowErrorToast("路径不存在")
+	if err := client.fetchState(false); err != nil {
+		t.Fatal(err)
+	}
+	if client.CurrentToast() != "路径不存在" || !client.ToastIsError() {
+		t.Fatalf("expected fetchState with empty dto.Toast to preserve active local error toast, got msg=%q isErr=%v", client.CurrentToast(), client.ToastIsError())
+	}
+
+	// Expired local toast should be cleared by fetchState.
+	client.mu.Lock()
+	client.toastUntil = time.Now().Add(-time.Second)
+	client.mu.Unlock()
+	if err := client.fetchState(false); err != nil {
+		t.Fatal(err)
+	}
+	if client.CurrentToast() != "" || client.ToastIsError() {
+		t.Fatalf("expected expired local toast cleared, got msg=%q isErr=%v", client.CurrentToast(), client.ToastIsError())
+	}
+
+	// IPC /ui/toast with is_error=true, then backward-compatible payload without is_error.
+	postToast := func(body any) {
+		t.Helper()
+		raw, _ := json.Marshal(body)
+		req, _ := http.NewRequest(http.MethodPost, "http://"+ipc.Addr()+"/ui/toast", bytes.NewReader(raw))
+		req.Header.Set(headerUIToken, ipc.Token())
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 from /ui/toast, got %d", resp.StatusCode)
+		}
+	}
+	postToast(map[string]any{"message": "远程错误", "is_error": true})
+	if err := client.fetchState(false); err != nil {
+		t.Fatal(err)
+	}
+	if client.CurrentToast() != "远程错误" || !client.ToastIsError() {
+		t.Fatalf("expected daemon error toast via IPC, got msg=%q isErr=%v", client.CurrentToast(), client.ToastIsError())
+	}
+	postToast(map[string]any{"message": "普通提示"})
+	if err := client.fetchState(false); err != nil {
+		t.Fatal(err)
+	}
+	if client.CurrentToast() != "普通提示" || client.ToastIsError() {
+		t.Fatalf("expected backward-compatible normal toast via IPC, got msg=%q isErr=%v", client.CurrentToast(), client.ToastIsError())
+	}
 }

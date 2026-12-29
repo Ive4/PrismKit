@@ -37,6 +37,7 @@ enum AISessionInWindowSettingsTab: String, CaseIterable, Identifiable, Sendable 
     case gateway
     case network
     case reading
+    case memory
 
     var id: String { rawValue }
 
@@ -46,6 +47,7 @@ enum AISessionInWindowSettingsTab: String, CaseIterable, Identifiable, Sendable 
         case .gateway: L("网关与 CLI")
         case .network: L("同步与网络")
         case .reading: L("阅读与导出")
+        case .memory: L("记忆与知识库")
         }
     }
 }

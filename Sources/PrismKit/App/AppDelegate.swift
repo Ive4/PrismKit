@@ -503,10 +503,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.configStore.config.aiSessions = updated
             }
         }
+        AISessionWindowController.shared.memoryConfigBindingProvider = { [weak self] in
+            Binding(
+                get: { self?.configStore.config.aiMemory ?? AIMemoryConfig() },
+                set: { newValue in
+                    guard let self else { return }
+                    self.configStore.config.aiMemory = newValue
+                }
+            )
+        }
+        AIMemoryController.shared.onConfigMutated = { [weak self] updated in
+            MainActor.assumeIsolated {
+                guard let self, self.configStore.config.aiMemory != updated else { return }
+                self.configStore.config.aiMemory = updated
+            }
+        }
+        AISessionController.shared.attachMemoryGatewayDelegate(AIMemoryController.shared)
         if configStore.config.aiSessions.enabled {
             MainActor.assumeIsolated {
                 AISessionController.shared.applyConfig(configStore.config.aiSessions)
                 AISessionController.shared.startIfNeeded()
+            }
+        }
+        if configStore.config.aiMemory.enabled {
+            MainActor.assumeIsolated {
+                AIMemoryController.shared.applyConfig(configStore.config.aiMemory)
+                AIMemoryController.shared.startIfNeeded()
             }
         }
         startEventTapsIfPossible()
@@ -842,6 +864,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else if config.aiSessions.enabled {
             AISessionController.shared.applyConfig(config.aiSessions)
             AISessionController.shared.startIfNeeded()
+        }
+        if AIMemoryController.isInstantiated {
+            AIMemoryController.shared.applyConfig(config.aiMemory)
+        } else if config.aiMemory.enabled {
+            AIMemoryController.shared.applyConfig(config.aiMemory)
+            AIMemoryController.shared.startIfNeeded()
         }
         let needsLocalFileSearch = config.fileSearch.enabled
             && config.fileSearch.activated

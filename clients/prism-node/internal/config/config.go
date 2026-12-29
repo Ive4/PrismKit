@@ -2,6 +2,8 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -31,6 +33,14 @@ const (
 	DefaultGatewayPort             = 11436
 	DefaultAutoSyncIntervalMinutes = 15
 )
+
+// CustomSource stores a user-configured custom session directory source.
+type CustomSource struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	DirectoryPath string `json:"directory_path"`
+	Enabled       bool   `json:"enabled"`
+}
 
 // PairedNode stores a paired remote peer node managed by a Master / Multi-Master node.
 type PairedNode struct {
@@ -69,53 +79,65 @@ func DefaultEnabledTools() []string {
 
 // NodeConfig stores user preferences for the PrismNode GUI and daemon.
 type NodeConfig struct {
-	NodeName                string       `json:"node_name"`
-	Port                    int          `json:"port"`
-	AllowLAN                bool         `json:"allow_lan"`
-	BindInterface           string       `json:"bind_interface"`
-	HostOverride            string       `json:"host_override"`
-	PairTTLSeconds          int          `json:"pair_ttl_seconds"`
-	AutoStartServer         bool         `json:"auto_start_server"`
-	MinimizeToTray          bool         `json:"minimize_to_tray"`
-	Theme                   string       `json:"theme"`
-	DedupEnabled            bool         `json:"dedup_enabled"`
-	RedactSecrets           bool         `json:"redact_secrets"`
-	EnabledTools            []string     `json:"enabled_tools"`
-	CustomDirs              []string     `json:"custom_dirs"`
-	ExcludedPaths           []string     `json:"excluded_paths"`
-	RoleMode                string       `json:"role_mode"`
-	SyncMode                string       `json:"sync_mode"`
-	GatewayEnabled          bool         `json:"gateway_enabled"`
-	GatewayPort             int          `json:"gateway_port"`
-	AutoSyncIntervalMinutes int          `json:"auto_sync_interval_minutes"`
-	RelayRemoteSessions     bool         `json:"relay_remote_sessions"`
-	PairedNodes             []PairedNode `json:"paired_nodes"`
+	NodeName                    string         `json:"node_name"`
+	Port                        int            `json:"port"`
+	AllowLAN                    bool           `json:"allow_lan"`
+	BindInterface               string         `json:"bind_interface"`
+	HostOverride                string         `json:"host_override"`
+	PairTTLSeconds              int            `json:"pair_ttl_seconds"`
+	AutoStartServer             bool           `json:"auto_start_server"`
+	MinimizeToTray              bool           `json:"minimize_to_tray"`
+	Theme                       string         `json:"theme"`
+	DedupEnabled                bool           `json:"dedup_enabled"`
+	RedactSecrets               bool           `json:"redact_secrets"`
+	EnabledTools                []string       `json:"enabled_tools"`
+	CustomDirs                  []string       `json:"custom_dirs"`
+	CustomSources               []CustomSource `json:"custom_sources"`
+	ExcludedPaths               []string       `json:"excluded_paths"`
+	DefaultRenderMarkdown       bool           `json:"default_render_markdown"`
+	DefaultExpandToolSummary    bool           `json:"default_expand_tool_summary"`
+	HandoffDefaultTurns         int            `json:"handoff_default_turns"`
+	ExportIncludeMetadataHeader bool           `json:"export_include_metadata_header"`
+	ExportIncludeToolSummary    bool           `json:"export_include_tool_summary"`
+	RoleMode                    string         `json:"role_mode"`
+	SyncMode                    string         `json:"sync_mode"`
+	GatewayEnabled              bool           `json:"gateway_enabled"`
+	GatewayPort                 int            `json:"gateway_port"`
+	AutoSyncIntervalMinutes     int            `json:"auto_sync_interval_minutes"`
+	RelayRemoteSessions         bool           `json:"relay_remote_sessions"`
+	PairedNodes                 []PairedNode   `json:"paired_nodes"`
 }
 
 // DefaultConfig returns a fresh NodeConfig populated with safe defaults.
 func DefaultConfig() *NodeConfig {
 	return &NodeConfig{
-		NodeName:                "",
-		Port:                    protocol.DefaultPort,
-		AllowLAN:                false,
-		BindInterface:           "",
-		HostOverride:            "",
-		PairTTLSeconds:          protocol.DefaultPairTTL,
-		AutoStartServer:         true,
-		MinimizeToTray:          true,
-		Theme:                   "system",
-		DedupEnabled:            true,
-		RedactSecrets:           true,
-		EnabledTools:            DefaultEnabledTools(),
-		CustomDirs:              []string{},
-		ExcludedPaths:           []string{},
-		RoleMode:                RoleNode,
-		SyncMode:                SyncIncrementalMirror,
-		GatewayEnabled:          true,
-		GatewayPort:             DefaultGatewayPort,
-		AutoSyncIntervalMinutes: DefaultAutoSyncIntervalMinutes,
-		RelayRemoteSessions:     true,
-		PairedNodes:             []PairedNode{},
+		NodeName:                    "",
+		Port:                        protocol.DefaultPort,
+		AllowLAN:                    false,
+		BindInterface:               "",
+		HostOverride:                "",
+		PairTTLSeconds:              protocol.DefaultPairTTL,
+		AutoStartServer:             true,
+		MinimizeToTray:              true,
+		Theme:                       "system",
+		DedupEnabled:                true,
+		RedactSecrets:               true,
+		EnabledTools:                DefaultEnabledTools(),
+		CustomDirs:                  []string{},
+		CustomSources:               []CustomSource{},
+		ExcludedPaths:               []string{},
+		DefaultRenderMarkdown:       true,
+		DefaultExpandToolSummary:    false,
+		HandoffDefaultTurns:         5,
+		ExportIncludeMetadataHeader: true,
+		ExportIncludeToolSummary:    true,
+		RoleMode:                    RoleNode,
+		SyncMode:                    SyncIncrementalMirror,
+		GatewayEnabled:              true,
+		GatewayPort:                 DefaultGatewayPort,
+		AutoSyncIntervalMinutes:     DefaultAutoSyncIntervalMinutes,
+		RelayRemoteSessions:         true,
+		PairedNodes:                 []PairedNode{},
 	}
 }
 
@@ -196,6 +218,9 @@ func (c *NodeConfig) Normalize() {
 	} else if c.AutoSyncIntervalMinutes > 1440 {
 		c.AutoSyncIntervalMinutes = 1440
 	}
+	if c.HandoffDefaultTurns < 0 {
+		c.HandoffDefaultTurns = 0
+	}
 	if c.EnabledTools == nil {
 		c.EnabledTools = DefaultEnabledTools()
 	} else {
@@ -206,12 +231,79 @@ func (c *NodeConfig) Normalize() {
 	} else {
 		c.CustomDirs = uniqueTrimmed(c.CustomDirs)
 	}
+	c.CustomSources = normalizeCustomSources(c.CustomSources)
 	if c.ExcludedPaths == nil {
 		c.ExcludedPaths = []string{}
 	} else {
 		c.ExcludedPaths = uniqueTrimmed(c.ExcludedPaths)
 	}
 	c.PairedNodes = normalizePairedNodes(c.PairedNodes)
+}
+
+// EffectiveCustomDirs merges legacy CustomDirs and enabled CustomSources directories, deduplicated.
+func (c *NodeConfig) EffectiveCustomDirs() []string {
+	if c == nil {
+		return []string{}
+	}
+	seen := make(map[string]bool, len(c.CustomDirs)+len(c.CustomSources))
+	out := make([]string, 0, len(c.CustomDirs)+len(c.CustomSources))
+	add := func(raw string) {
+		t := strings.TrimSpace(raw)
+		if t == "" {
+			return
+		}
+		clean := filepath.Clean(t)
+		if seen[clean] {
+			return
+		}
+		seen[clean] = true
+		out = append(out, clean)
+	}
+	for _, dir := range c.CustomDirs {
+		add(dir)
+	}
+	for _, src := range c.CustomSources {
+		if src.Enabled {
+			add(src.DirectoryPath)
+		}
+	}
+	return out
+}
+
+func normalizeCustomSources(sources []CustomSource) []CustomSource {
+	if len(sources) == 0 {
+		return []CustomSource{}
+	}
+	seen := make(map[string]int, len(sources))
+	out := make([]CustomSource, 0, len(sources))
+	for _, src := range sources {
+		src.ID = strings.TrimSpace(src.ID)
+		src.Name = strings.TrimSpace(src.Name)
+		dir := strings.TrimSpace(src.DirectoryPath)
+		if dir == "" {
+			continue
+		}
+		src.DirectoryPath = filepath.Clean(dir)
+		if src.Name == "" {
+			base := filepath.Base(src.DirectoryPath)
+			if base == "" || base == "." || base == string(filepath.Separator) {
+				src.Name = src.DirectoryPath
+			} else {
+				src.Name = base
+			}
+		}
+		if src.ID == "" {
+			sum := sha256.Sum256([]byte(src.DirectoryPath))
+			src.ID = "src-" + hex.EncodeToString(sum[:6])
+		}
+		if idx, exists := seen[src.DirectoryPath]; exists {
+			out[idx] = src
+			continue
+		}
+		seen[src.DirectoryPath] = len(out)
+		out = append(out, src)
+	}
+	return out
 }
 
 func normalizePairedNodes(nodes []PairedNode) []PairedNode {
