@@ -609,3 +609,45 @@ func TestStatsCacheOnMastersChangedAndSummaryProvider(t *testing.T) {
 		t.Fatalf("expected full ListSessions for non-empty query: code=%d listCalls=%d", qRec.Code, provider.listCalls)
 	}
 }
+
+func TestServerRestrictTailscaleOnlyBlocksLANWhenAllowLANTrue(t *testing.T) {
+	now := time.UnixMilli(1_766_900_000_000)
+	srv, _, _ := newTestServer(t, &now, true, nil)
+
+	check := func(remoteAddr string) int {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/v1/health", nil)
+		req.RemoteAddr = remoteAddr
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	// Before restrictTailscaleOnly: LAN is allowed when AllowLAN=true.
+	if code := check("192.168.1.50:12345"); code != http.StatusOK {
+		t.Fatalf("expected LAN allowed with AllowLAN=true, got %d", code)
+	}
+
+	srv.SetRestrictTailscaleOnly(true)
+	if !srv.RestrictTailscaleOnly() {
+		t.Fatalf("expected RestrictTailscaleOnly()=true")
+	}
+
+	// LAN must now be rejected even though AllowLAN is still true.
+	if code := check("192.168.1.50:12345"); code != http.StatusForbidden {
+		t.Fatalf("expected LAN blocked when RestrictTailscaleOnly=true, got %d", code)
+	}
+	// Loopback and Tailscale remain allowed.
+	if code := check("127.0.0.1:12345"); code != http.StatusOK {
+		t.Fatalf("expected loopback allowed, got %d", code)
+	}
+	if code := check("100.64.1.2:12345"); code != http.StatusOK {
+		t.Fatalf("expected Tailscale allowed, got %d", code)
+	}
+
+	// Turning restriction off restores AllowLAN behavior.
+	srv.SetRestrictTailscaleOnly(false)
+	if code := check("192.168.1.50:12345"); code != http.StatusOK {
+		t.Fatalf("expected LAN allowed after clearing restriction, got %d", code)
+	}
+}

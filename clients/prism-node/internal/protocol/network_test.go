@@ -131,3 +131,105 @@ func TestIPv4KindHelpers(t *testing.T) {
 		t.Fatalf("unexpected LAN IPv4 match")
 	}
 }
+
+func TestParseAndMergeUserspaceTailscaleStatusJSON(t *testing.T) {
+	runningJSON := []byte(`{
+		"Version": "1.104.7",
+		"TUN": false,
+		"BackendState": "Running",
+		"CurrentTailnet": {"Name": "corp.ts.net"},
+		"TailscaleIPs": ["100.125.1.62", "fd7a:115c:a1e0::1"],
+		"Self": {"TailscaleIPs": ["100.125.1.62", "100.64.9.10"]}
+	}`)
+	parsed := parseTailscaleStatusInterfaces(runningJSON)
+	if len(parsed) != 2 {
+		t.Fatalf("expected 2 userspace Tailscale interfaces, got %d: %+v", len(parsed), parsed)
+	}
+	if parsed[0].Name != "tailscale-1" || parsed[0].IPv4 != "100.125.1.62" || !parsed[0].IsUp || !parsed[0].IsUserspace || !parsed[0].IsTailscale || parsed[0].DisplayName != "corp.ts.net" {
+		t.Fatalf("unexpected first parsed interface: %+v", parsed[0])
+	}
+	if parsed[0].TitleLabel() != "Tailscale · corp.ts.net" {
+		t.Fatalf("unexpected TitleLabel: %q", parsed[0].TitleLabel())
+	}
+	if parsed[1].Name != "tailscale-2" || parsed[1].IPv4 != "100.64.9.10" {
+		t.Fatalf("unexpected second parsed interface: %+v", parsed[1])
+	}
+
+	// Single IP without tailnet name uses name "tailscale" and label "Tailscale".
+	singleJSON := []byte(`{
+		"BackendState": "Running",
+		"TailscaleIPs": ["100.125.1.62"]
+	}`)
+	single := parseTailscaleStatusInterfaces(singleJSON)
+	if len(single) != 1 || single[0].Name != "tailscale" || single[0].TitleLabel() != "Tailscale" {
+		t.Fatalf("unexpected single parsed interface: %+v", single)
+	}
+
+	// Userspace Tailscale ranks ahead of LAN when absent from kernel interfaces.
+	lan := NetworkInterfaceInfo{Name: "Ethernet", IPv4: "192.168.11.72", IPv4Addrs: []string{"192.168.11.72"}, Kind: "lan", IsUp: true}
+	merged := mergeUserspaceTailscaleInterfaces([]NetworkInterfaceInfo{lan}, single)
+	if len(merged) != 2 || merged[0].Name != "tailscale" || merged[1].Name != "Ethernet" {
+		t.Fatalf("expected userspace Tailscale ahead of LAN, got %+v", merged)
+	}
+	if merged[1].TitleLabel() != "Ethernet" {
+		t.Fatalf("unexpected LAN TitleLabel: %q", merged[1].TitleLabel())
+	}
+
+	// Deduplicated when a kernel interface already carries the same Tailscale IPv4.
+	kernelTS := NetworkInterfaceInfo{Name: "utun6", IPv4: "100.125.1.62", IPv4Addrs: []string{"100.125.1.62"}, Kind: "tailscale", IsUp: true, IsTailscale: true}
+	deduped := mergeUserspaceTailscaleInterfaces([]NetworkInterfaceInfo{lan, kernelTS}, single)
+	if len(deduped) != 2 || deduped[0].Name != "utun6" || deduped[1].Name != "Ethernet" {
+		t.Fatalf("expected deduplication against kernel interface, got %+v", deduped)
+	}
+
+	// Windows name collision: disconnected kernel "Tailscale" (169.254.x.x) coexists with active userspace Tailscale.
+	winKernelTS := NetworkInterfaceInfo{Name: "Tailscale", IPv4: "169.254.12.34", IPv4Addrs: []string{"169.254.12.34"}, Kind: "tailscale", IsUp: true, IsTailscale: true, IsLinkLocal: true}
+	collided := mergeUserspaceTailscaleInterfaces([]NetworkInterfaceInfo{lan, winKernelTS}, single)
+	if len(collided) != 3 {
+		t.Fatalf("expected 3 interfaces when kernel and userspace IPs differ, got %d: %+v", len(collided), collided)
+	}
+	if collided[0].Name != "tailscale-userspace" || !collided[0].IsUserspace || collided[0].IPv4 != "100.125.1.62" {
+		t.Fatalf("expected renamed userspace interface at rank 0, got %+v", collided[0])
+	}
+	if _, resolved, err := resolveFromList(collided, "tailscale-userspace"); err != nil || resolved.IPv4 != "100.125.1.62" {
+		t.Fatalf("expected tailscale-userspace to resolve cleanly: resolved=%+v err=%v", resolved, err)
+	}
+	if _, _, err := resolveFromList(collided, "Tailscale"); err == nil || !strings.Contains(err.Error(), "link-local") {
+		t.Fatalf("expected kernel Tailscale to still resolve to link-local error, got %v", err)
+	}
+
+	// Stopped with no IPs yields empty list.
+	stoppedEmpty := parseTailscaleStatusInterfaces([]byte(`{"BackendState":"Stopped","TailscaleIPs":null,"Self":null}`))
+	if len(stoppedEmpty) != 0 {
+		t.Fatalf("expected empty list for stopped Tailscale without IPs, got %+v", stoppedEmpty)
+	}
+
+	// Stopped with an IP marks IsUp=false and fails resolveFromList with "down".
+	stoppedWithIP := parseTailscaleStatusInterfaces([]byte(`{"BackendState":"Stopped","TailscaleIPs":["100.125.1.62"]}`))
+	if len(stoppedWithIP) != 1 || stoppedWithIP[0].IsUp {
+		t.Fatalf("expected single down interface, got %+v", stoppedWithIP)
+	}
+	if _, _, err := resolveFromList(stoppedWithIP, "tailscale"); err == nil || !strings.Contains(err.Error(), "down") {
+		t.Fatalf("expected down error for stopped userspace Tailscale, got %v", err)
+	}
+}
+
+func TestExtractTailscaleCLIPathFromServiceImagePath(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{`"C:\Program Files\Tailscale\tailscaled.exe"`, `C:\Program Files\Tailscale\tailscale.exe`},
+		{`"C:\Program Files\Tailscale\tailscaled.exe" --tun=userspace-networking`, `C:\Program Files\Tailscale\tailscale.exe`},
+		{`"D:\Apps\Tailscale\tailscale.exe"`, `D:\Apps\Tailscale\tailscale.exe`},
+		{`C:\Custom\Tailscale\tailscaled.exe /service`, `C:\Custom\Tailscale\tailscale.exe`},
+		{`""`, ""},
+		{"", ""},
+		{`"C:\unterminated`, ""},
+	}
+	for _, tc := range cases {
+		if got := extractTailscaleCLIPathFromServiceImagePath(tc.in); got != tc.want {
+			t.Errorf("extractTailscaleCLIPathFromServiceImagePath(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

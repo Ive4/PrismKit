@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
-	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
@@ -48,7 +47,8 @@ type TailscalePeer struct {
 }
 
 type tailscaleStatusJSON struct {
-	Peer map[string]struct {
+	BackendState string `json:"BackendState"`
+	Peer         map[string]struct {
 		HostName     string   `json:"HostName"`
 		DNSName      string   `json:"DNSName"`
 		TailscaleIPs []string `json:"TailscaleIPs"`
@@ -57,38 +57,40 @@ type tailscaleStatusJSON struct {
 	} `json:"Peer"`
 }
 
-// DiscoverTailscalePeers runs `tailscale status --json` and returns peers sorted online-first.
+// DiscoverTailscalePeers runs `tailscale status --json` across all discovered CLI
+// candidates (preferring one reporting BackendState=="Running" or non-empty peers)
+// and returns peers sorted online-first.
 func DiscoverTailscalePeers(ctx context.Context, workerPort int) (bool, []TailscalePeer) {
 	if workerPort <= 0 {
 		workerPort = DefaultPort
 	}
-	candidates := []string{
-		"tailscale",
-		"/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-		"/usr/local/bin/tailscale",
-		"/opt/homebrew/bin/tailscale",
-		`C:\Program Files\Tailscale\tailscale.exe`,
-	}
-	var binPath string
-	for _, candidate := range candidates {
-		if p, err := exec.LookPath(candidate); err == nil {
-			binPath = p
-			break
-		}
-	}
-	if binPath == "" {
+	candidates := tailscaleCLICandidates()
+	if len(candidates) == 0 {
 		return false, []TailscalePeer{}
 	}
 
-	probeCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-	defer cancel()
-	cmd := exec.CommandContext(probeCtx, binPath, "status", "--json")
-	hideWindow(cmd)
-	out, err := cmd.Output()
-	if err != nil {
+	var chosenRaw []byte
+	for _, binPath := range candidates {
+		out, err := runTailscaleStatusJSON(ctx, binPath, 2500*time.Millisecond)
+		if err != nil || len(out) == 0 {
+			continue
+		}
+		var st tailscaleStatusJSON
+		if json.Unmarshal(out, &st) != nil {
+			continue
+		}
+		if chosenRaw == nil {
+			chosenRaw = out
+		}
+		if strings.EqualFold(strings.TrimSpace(st.BackendState), "running") || len(st.Peer) > 0 {
+			chosenRaw = out
+			break
+		}
+	}
+	if chosenRaw == nil {
 		return true, []TailscalePeer{}
 	}
-	peers := parseTailscaleStatusJSON(out, workerPort)
+	peers := parseTailscaleStatusJSON(chosenRaw, workerPort)
 	return true, peers
 }
 
@@ -432,6 +434,41 @@ func (c *DiscoveryClient) nowMs() int64 {
 	return fn().UnixMilli()
 }
 
+func (c *DiscoveryClient) pruneStalePeersLocked(nowMs int64) bool {
+	cutoff := nowMs - 35_000
+	removed := false
+	for k, v := range c.peers {
+		if v.LastSeenMs < cutoff {
+			delete(c.peers, k)
+			removed = true
+		}
+	}
+	return removed
+}
+
+func (c *DiscoveryClient) pruneStalePeers() {
+	c.mu.Lock()
+	if !c.running {
+		c.mu.Unlock()
+		return
+	}
+	nowMs := time.Now().UnixMilli()
+	if c.nowFunc != nil {
+		nowMs = c.nowFunc().UnixMilli()
+	}
+	if !c.pruneStalePeersLocked(nowMs) {
+		c.mu.Unlock()
+		return
+	}
+	snapshot := c.sortedPeersLocked()
+	cb := c.onUpdate
+	c.mu.Unlock()
+
+	if cb != nil {
+		cb(snapshot)
+	}
+}
+
 func (c *DiscoveryClient) upsertAndEmit(node DiscoveredNode) {
 	c.mu.Lock()
 	if !c.running {
@@ -443,12 +480,7 @@ func (c *DiscoveryClient) upsertAndEmit(node DiscoveredNode) {
 		nowMs = c.nowFunc().UnixMilli()
 	}
 	MergeDiscoveredNode(node, c.peers)
-	cutoff := nowMs - 35_000
-	for k, v := range c.peers {
-		if v.LastSeenMs < cutoff {
-			delete(c.peers, k)
-		}
-	}
+	c.pruneStalePeersLocked(nowMs)
 	snapshot := c.sortedPeersLocked()
 	cb := c.onUpdate
 	c.mu.Unlock()
@@ -536,6 +568,7 @@ func (c *DiscoveryClient) udpProbeLoop(ctx context.Context, conn net.PacketConn,
 		case <-rescanCh:
 			sendProbe()
 		case <-ticker.C:
+			c.pruneStalePeers()
 			sendProbe()
 		}
 	}
@@ -570,6 +603,9 @@ func (c *DiscoveryClient) probeTailscaleOnce(ctx context.Context) {
 	}
 	avail, peers := discoverFn(ctx, workerPort)
 	if !avail || len(peers) == 0 || ctx.Err() != nil {
+		if ctx.Err() == nil {
+			c.pruneStalePeers()
+		}
 		return
 	}
 
@@ -636,4 +672,7 @@ func (c *DiscoveryClient) probeTailscaleOnce(ctx context.Context) {
 		}()
 	}
 	wg.Wait()
+	if ctx.Err() == nil {
+		c.pruneStalePeers()
+	}
 }

@@ -4,6 +4,7 @@ package protocol
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -303,5 +304,103 @@ func TestDiscoveryClientTailscaleSkipsUnresponsiveOrInvalidPeers(t *testing.T) {
 	}
 	if peers[0].NodeID != activeID.NodeID || peers[0].NodeName != "Active-TS-Node" {
 		t.Fatalf("unexpected discovered peer: %+v", peers[0])
+	}
+}
+
+func TestDiscoverTailscalePeersTriesAllCandidates(t *testing.T) {
+	origCandidates := tailscaleCLICandidatesFn
+	origRun := runTailscaleStatusFn
+	defer func() {
+		tailscaleCLICandidatesFn = origCandidates
+		runTailscaleStatusFn = origRun
+	}()
+
+	tailscaleCLICandidatesFn = func() []string {
+		return []string{"broken-ts", "stopped-ts", "running-ts"}
+	}
+	var calls []string
+	runTailscaleStatusFn = func(_ context.Context, binPath string, _ time.Duration) ([]byte, error) {
+		calls = append(calls, binPath)
+		switch binPath {
+		case "broken-ts":
+			return nil, errors.New("exit status 1")
+		case "stopped-ts":
+			return []byte(`{"BackendState":"Stopped","Peer":{}}`), nil
+		case "running-ts":
+			return []byte(`{"BackendState":"Running","Peer":{"p1":{"HostName":"mac-mini","DNSName":"mac-mini.ts.net.","TailscaleIPs":["100.64.7.8"],"OS":"macOS","Online":true}}}`), nil
+		default:
+			return nil, errors.New("unexpected bin")
+		}
+	}
+
+	avail, peers := DiscoverTailscalePeers(context.Background(), 37225)
+	if !avail {
+		t.Fatalf("expected avail=true")
+	}
+	if len(calls) != 3 {
+		t.Fatalf("expected all 3 candidates to be tried, got %v", calls)
+	}
+	if len(peers) != 1 || peers[0].HostName != "mac-mini" || peers[0].IPv4 != "100.64.7.8" {
+		t.Fatalf("unexpected peers: %+v", peers)
+	}
+}
+
+func TestDiscoveryClientPrunesStalePeersWithoutNewUpserts(t *testing.T) {
+	var mu sync.Mutex
+	now := time.UnixMilli(1_766_900_000_000)
+	var updates [][]DiscoveredNode
+
+	client := NewDiscoveryClient(0, func(nodes []DiscoveredNode) {
+		mu.Lock()
+		cp := append([]DiscoveredNode(nil), nodes...)
+		updates = append(updates, cp)
+		mu.Unlock()
+	})
+	client.nowFunc = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	client.tailscaleDiscoverFn = func(_ context.Context, _ int) (bool, []TailscalePeer) {
+		return true, nil
+	}
+
+	client.mu.Lock()
+	client.running = true
+	client.mu.Unlock()
+
+	client.upsertAndEmit(DiscoveredNode{
+		ID:         "ts-old",
+		NodeID:     "ts-old",
+		NodeName:   "Old Peer",
+		Platform:   "macos",
+		HostPort:   "100.64.9.9:37225",
+		Source:     DiscoverySourceTailscale,
+		Online:     true,
+		LastSeenMs: now.UnixMilli(),
+	})
+	if got := client.Peers(); len(got) != 1 {
+		t.Fatalf("expected 1 peer after upsert, got %d", len(got))
+	}
+
+	// Advance clock past 35s TTL and run probeTailscaleOnce with no active peers.
+	mu.Lock()
+	now = now.Add(36 * time.Second)
+	mu.Unlock()
+
+	client.probeTailscaleOnce(context.Background())
+
+	if got := client.Peers(); len(got) != 0 {
+		t.Fatalf("expected stale peer to be pruned, got %+v", got)
+	}
+	mu.Lock()
+	lastCount := len(updates)
+	var lastLen int
+	if lastCount > 0 {
+		lastLen = len(updates[lastCount-1])
+	}
+	mu.Unlock()
+	if lastCount < 2 || lastLen != 0 {
+		t.Fatalf("expected onUpdate with empty slice after pruning; updates=%d lastLen=%d", lastCount, lastLen)
 	}
 }

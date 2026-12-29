@@ -80,9 +80,12 @@ func (d *DiscoveryResponder) StartOnInterface(udpPort int, bindInterface string,
 	bindInterface = strings.TrimSpace(bindInterface)
 	listenAddr := net.JoinHostPort("0.0.0.0", strconv.Itoa(udpPort))
 	if bindInterface != "" {
-		ip, _, err := ResolveInterfaceIPv4(bindInterface)
+		ip, info, err := ResolveInterfaceIPv4(bindInterface)
 		if err != nil {
 			return err
+		}
+		if info.IsUserspace {
+			return nil
 		}
 		listenAddr = net.JoinHostPort(ip, strconv.Itoa(udpPort))
 	}

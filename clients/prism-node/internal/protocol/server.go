@@ -78,9 +78,10 @@ type Server struct {
 	dataDir      string
 	identityMu   sync.RWMutex
 	identity     *NodeIdentity
-	provider     SessionProvider
-	allowLAN     atomic.Bool
-	roleModeMu   sync.RWMutex
+	provider              SessionProvider
+	allowLAN              atomic.Bool
+	restrictTailscaleOnly atomic.Bool
+	roleModeMu            sync.RWMutex
 	roleMode     string
 	relayEnabled atomic.Bool
 	nowFunc      func() time.Time
@@ -140,6 +141,17 @@ func (s *Server) SetAllowLAN(allow bool) {
 // AllowLAN reports whether RFC1918 LAN clients are currently accepted.
 func (s *Server) AllowLAN() bool {
 	return s.allowLAN.Load()
+}
+
+// SetRestrictTailscaleOnly restricts accepted sources to loopback and Tailscale
+// ranges even when AllowLAN is enabled (used when bound to a userspace Tailscale interface).
+func (s *Server) SetRestrictTailscaleOnly(restrict bool) {
+	s.restrictTailscaleOnly.Store(restrict)
+}
+
+// RestrictTailscaleOnly reports whether LAN access is suppressed for a userspace Tailscale bind.
+func (s *Server) RestrictTailscaleOnly() bool {
+	return s.restrictTailscaleOnly.Load()
 }
 
 // SetRoleMode hot-updates the server's advertised role mode (e.g. node/master/multi_master).
@@ -268,7 +280,8 @@ func (s *Server) Stats() ServerStats {
 
 // ServeHTTP enforces the source IP allowlist before routing requests.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !IsAllowedSourceIP(r.RemoteAddr, s.allowLAN.Load()) {
+	effectiveAllowLAN := s.allowLAN.Load() && !s.restrictTailscaleOnly.Load()
+	if !IsAllowedSourceIP(r.RemoteAddr, effectiveAllowLAN) {
 		writeJSON(w, http.StatusForbidden, ErrorResponse{OK: false, Error: "source ip not allowed"})
 		return
 	}

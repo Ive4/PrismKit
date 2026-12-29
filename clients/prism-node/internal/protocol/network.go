@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -15,19 +16,33 @@ var (
 	vpnNameKeywords   = []string{
 		"wg", "utun", "tun", "tap", "clash", "mihomo",
 		"zerotier", "wireguard", "easytier", "headscale",
-		"sing-box", "v2ray",
+		"sing-box", "v2ray", "zt",
 	}
 )
 
 // NetworkInterfaceInfo describes a local non-loopback IPv4 network interface.
 type NetworkInterfaceInfo struct {
 	Name        string   `json:"name"`
+	DisplayName string   `json:"display_name,omitempty"`
 	IPv4        string   `json:"ipv4"`
 	IPv4Addrs   []string `json:"ipv4_addrs"`
 	Kind        string   `json:"kind"` // "tailscale" | "lan" | "vpn" | "other"
 	IsUp        bool     `json:"is_up"`
 	IsTailscale bool     `json:"is_tailscale"`
 	IsLinkLocal bool     `json:"is_link_local"`
+	IsUserspace bool     `json:"is_userspace,omitempty"`
+}
+
+// TitleLabel returns a user-facing label for the interface in GUI lists.
+func (n NetworkInterfaceInfo) TitleLabel() string {
+	if n.IsUserspace {
+		disp := strings.TrimSpace(n.DisplayName)
+		if disp != "" && disp != n.Name {
+			return "Tailscale · " + disp
+		}
+		return "Tailscale"
+	}
+	return n.Name
 }
 
 type rawNetworkInterface struct {
@@ -61,10 +76,24 @@ func IsLANIPv4(ipStr string) bool {
 }
 
 // ListNetworkInterfaces enumerates non-loopback local interfaces that carry at
-// least one IPv4 address, classified and sorted for UI display.
+// least one IPv4 address (including cached CLI-backed userspace Tailscale),
+// classified and sorted for UI display.
 func ListNetworkInterfaces() []NetworkInterfaceInfo {
+	return listNetworkInterfaces(true, false)
+}
+
+// ListNetworkInterfacesFresh behaves like ListNetworkInterfaces but forces a
+// fresh Tailscale CLI status check instead of reusing the 5s cache.
+func ListNetworkInterfacesFresh() []NetworkInterfaceInfo {
+	return listNetworkInterfaces(true, true)
+}
+
+func listNetworkInterfaces(includeUserspaceTailscale, forceRefreshCLI bool) []NetworkInterfaceInfo {
 	ifaces, err := net.Interfaces()
 	if err != nil {
+		if includeUserspaceTailscale {
+			return mergeUserspaceTailscaleInterfaces(nil, detectUserspaceTailscaleInterfaces(forceRefreshCLI))
+		}
 		return []NetworkInterfaceInfo{}
 	}
 	raws := make([]rawNetworkInterface, 0, len(ifaces))
@@ -94,7 +123,63 @@ func ListNetworkInterfaces() []NetworkInterfaceInfo {
 			IPv4Addrs:  v4Addrs,
 		})
 	}
-	return classifyInterfaces(raws)
+	kernel := classifyInterfaces(raws)
+	if !includeUserspaceTailscale {
+		return kernel
+	}
+	userspace := detectUserspaceTailscaleInterfaces(forceRefreshCLI)
+	return mergeUserspaceTailscaleInterfaces(kernel, userspace)
+}
+
+func mergeUserspaceTailscaleInterfaces(kernel, userspace []NetworkInterfaceInfo) []NetworkInterfaceInfo {
+	kernelIPs := make(map[string]bool, len(kernel)*2)
+	usedNames := make(map[string]bool, len(kernel)+len(userspace))
+	for _, info := range kernel {
+		if info.IPv4 != "" {
+			kernelIPs[info.IPv4] = true
+		}
+		for _, ip := range info.IPv4Addrs {
+			if ip != "" {
+				kernelIPs[ip] = true
+			}
+		}
+		if info.Name != "" {
+			usedNames[strings.ToLower(info.Name)] = true
+		}
+	}
+
+	out := make([]NetworkInterfaceInfo, 0, len(kernel)+len(userspace))
+	out = append(out, kernel...)
+
+	for _, u := range userspace {
+		if u.IPv4 != "" && kernelIPs[u.IPv4] {
+			continue
+		}
+		item := u
+		if item.Name == "" || usedNames[strings.ToLower(item.Name)] {
+			base := "tailscale-userspace"
+			candidate := base
+			for suffix := 2; usedNames[strings.ToLower(candidate)]; suffix++ {
+				candidate = base + "-" + strconv.Itoa(suffix)
+			}
+			item.Name = candidate
+		}
+		usedNames[strings.ToLower(item.Name)] = true
+		out = append(out, item)
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		ri, rj := interfaceSortRank(out[i]), interfaceSortRank(out[j])
+		if ri != rj {
+			return ri < rj
+		}
+		li, lj := strings.ToLower(out[i].Name), strings.ToLower(out[j].Name)
+		if li != lj {
+			return li < lj
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
 }
 
 // ResolveInterfaceIPv4 resolves a user-selected interface name to a routable
@@ -102,6 +187,12 @@ func ListNetworkInterfaces() []NetworkInterfaceInfo {
 // ("", NetworkInterfaceInfo{}, nil).
 func ResolveInterfaceIPv4(ifaceName string) (string, NetworkInterfaceInfo, error) {
 	return resolveFromList(ListNetworkInterfaces(), ifaceName)
+}
+
+// ResolveInterfaceIPv4From resolves a user-selected interface name against a
+// pre-fetched interface snapshot.
+func ResolveInterfaceIPv4From(list []NetworkInterfaceInfo, ifaceName string) (string, NetworkInterfaceInfo, error) {
+	return resolveFromList(list, ifaceName)
 }
 
 func classifyInterfaces(raws []rawNetworkInterface) []NetworkInterfaceInfo {

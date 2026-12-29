@@ -620,6 +620,9 @@ func cmdIfaces(args []string) error {
 		if info.IsLinkLocal {
 			state += ",link-local"
 		}
+		if info.IsUserspace {
+			state += ",userspace"
+		}
 		fmt.Printf("%-24s %-15s %-9s %s\n", info.Name, info.IPv4, info.Kind, state)
 	}
 	return nil

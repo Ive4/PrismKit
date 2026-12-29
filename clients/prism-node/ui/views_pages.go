@@ -1996,9 +1996,9 @@ func (u *uiWidgets) bindInterfaceSection(gtx layout.Context, th *material.Theme,
 			info := info
 			badgeText, badgeBg, badgeFg := "其他", p.StatusNeutralFill, p.StatusNeutralText
 			switch {
-			case info.IsTailscale && !info.IsLinkLocal:
+			case info.IsTailscale && info.IsUp && !info.IsLinkLocal:
 				badgeText, badgeBg, badgeFg = "Tailscale", p.StatusSafeFill, p.StatusSafeText
-			case info.IsTailscale && info.IsLinkLocal:
+			case info.IsTailscale:
 				badgeText, badgeBg, badgeFg = "Tailscale · 未连接", p.StatusCheckFill, p.StatusCheckText
 			case info.Kind == "lan":
 				badgeText, badgeBg, badgeFg = "局域网", p.StatusInfoFill, p.StatusInfoText
@@ -2011,7 +2011,7 @@ func (u *uiWidgets) bindInterfaceSection(gtx layout.Context, th *material.Theme,
 			}
 			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Bottom: bottomGap}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return u.bindInterfaceOptionRow(gtx, th, p, u.getBtn(u.ifaceBtns, "iface:"+info.Name), strings.EqualFold(cfg.BindInterface, info.Name), info.Name, badgeText, badgeBg, badgeFg, false, info.IPv4, true)
+					return u.bindInterfaceOptionRow(gtx, th, p, u.getBtn(u.ifaceBtns, "iface:"+info.Name), strings.EqualFold(cfg.BindInterface, info.Name), info.TitleLabel(), badgeText, badgeBg, badgeFg, false, info.IPv4, true)
 				})
 			}))
 		}

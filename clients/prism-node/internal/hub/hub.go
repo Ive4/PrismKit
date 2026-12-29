@@ -444,14 +444,15 @@ func (h *Hub) StartWorkerServer() error {
 	h.workerServer.SetRoleMode(roleMode)
 	h.workerServer.SetRelayEnabled(relayEnabled)
 
-	freshIfaces := protocol.ListNetworkInterfaces()
+	freshIfaces := protocol.ListNetworkInterfacesFresh()
 	freshTS := protocol.DetectTailscaleIPv4()
 
 	addr := fmt.Sprintf("0.0.0.0:%d", port)
 	resolvedIP := "0.0.0.0"
 	resolvedIface := ""
+	resolvedUserspace := false
 	if bindIface != "" {
-		ip, info, err := protocol.ResolveInterfaceIPv4(bindIface)
+		ip, info, err := protocol.ResolveInterfaceIPv4From(freshIfaces, bindIface)
 		if err != nil {
 			h.mu.Lock()
 			h.ifaces = freshIfaces
@@ -466,8 +467,12 @@ func (h *Hub) StartWorkerServer() error {
 		}
 		resolvedIP = ip
 		resolvedIface = info.Name
-		addr = net.JoinHostPort(ip, strconv.Itoa(port))
+		resolvedUserspace = info.IsUserspace
+		if !resolvedUserspace {
+			addr = net.JoinHostPort(ip, strconv.Itoa(port))
+		}
 	}
+	h.workerServer.SetRestrictTailscaleOnly(resolvedUserspace)
 
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -507,7 +512,7 @@ func (h *Hub) StartWorkerServer() error {
 	h.workerErr = ""
 	h.mu.Unlock()
 
-	if !h.disableUDP && h.udpResponder != nil {
+	if !h.disableUDP && h.udpResponder != nil && !resolvedUserspace {
 		_ = h.udpResponder.StartOnInterface(protocol.DiscoveryUDPPort, resolvedIface, func() protocol.DiscoveryBeaconPacket {
 			id := h.Identity()
 			pub, _ := id.PublicKey()
@@ -682,7 +687,7 @@ func (h *Hub) UpdateConfig(fn func(*config.NodeConfig)) error {
 		bindChanged := newCfg.BindInterface != oldCfg.BindInterface
 
 		if bindChanged {
-			freshIfaces := protocol.ListNetworkInterfaces()
+			freshIfaces := protocol.ListNetworkInterfacesFresh()
 			freshTS := protocol.DetectTailscaleIPv4()
 			h.mu.Lock()
 			h.ifaces = freshIfaces
@@ -796,7 +801,7 @@ func (h *Hub) NetworkInterfaces() []protocol.NetworkInterfaceInfo {
 
 // RefreshNetworkInterfaces refreshes detected network interfaces and Tailscale IP.
 func (h *Hub) RefreshNetworkInterfaces() []protocol.NetworkInterfaceInfo {
-	fresh := protocol.ListNetworkInterfaces()
+	fresh := protocol.ListNetworkInterfacesFresh()
 	ts := protocol.DetectTailscaleIPv4()
 	h.mu.Lock()
 	h.ifaces = fresh
