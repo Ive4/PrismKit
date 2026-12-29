@@ -38,6 +38,12 @@ type SummaryProvider interface {
 	LoadSessionDetail(identity *NodeIdentity, globalOrRawID string) (*CanonicalSession, bool)
 }
 
+// ChangesProvider is optionally implemented by SessionProvider to serve
+// incremental session changes (including multi-master relay cursors) directly.
+type ChangesProvider interface {
+	ListChangedSessions(identity *NodeIdentity, sinceMs int64, limit int, includeRemote bool, excludeNodeID string) (sessions []CanonicalSession, nextCursorMs int64, hasMore bool, err error)
+}
+
 type fileStatKey struct {
 	exists  bool
 	modNano int64
@@ -58,21 +64,26 @@ func statFileKey(path string) fileStatKey {
 
 // ServerConfig configures the PrismSessionSync v1 HTTP server.
 type ServerConfig struct {
-	DataDir  string
-	Identity *NodeIdentity
-	Provider SessionProvider
-	AllowLAN bool
-	NowFunc  func() time.Time
+	DataDir      string
+	Identity     *NodeIdentity
+	Provider     SessionProvider
+	AllowLAN     bool
+	RoleMode     string
+	RelayEnabled bool
+	NowFunc      func() time.Time
 }
 
 // Server implements the PrismSessionSync v1 worker HTTP API.
 type Server struct {
-	dataDir    string
-	identityMu sync.RWMutex
-	identity   *NodeIdentity
-	provider   SessionProvider
-	allowLAN   atomic.Bool
-	nowFunc    func() time.Time
+	dataDir      string
+	identityMu   sync.RWMutex
+	identity     *NodeIdentity
+	provider     SessionProvider
+	allowLAN     atomic.Bool
+	roleModeMu   sync.RWMutex
+	roleMode     string
+	relayEnabled atomic.Bool
+	nowFunc      func() time.Time
 
 	requestsServed atomic.Int64
 	lastRequestMs  atomic.Int64
@@ -106,11 +117,13 @@ func NewServer(cfg ServerConfig) *Server {
 		dataDir:    cfg.DataDir,
 		identity:   cfg.Identity,
 		provider:   cfg.Provider,
+		roleMode:   strings.TrimSpace(cfg.RoleMode),
 		nowFunc:    nowFn,
 		nonceCache: make(map[string]int64),
 		mux:        http.NewServeMux(),
 	}
 	s.allowLAN.Store(cfg.AllowLAN)
+	s.relayEnabled.Store(cfg.RelayEnabled)
 	s.mux.HandleFunc("/v1/health", s.handleHealth)
 	s.mux.HandleFunc("/v1/pair/exchange", s.handlePairExchange)
 	s.mux.HandleFunc("/v1/sessions/changes", s.requireMasterAuth(s.handleChanges))
@@ -127,6 +140,31 @@ func (s *Server) SetAllowLAN(allow bool) {
 // AllowLAN reports whether RFC1918 LAN clients are currently accepted.
 func (s *Server) AllowLAN() bool {
 	return s.allowLAN.Load()
+}
+
+// SetRoleMode hot-updates the server's advertised role mode (e.g. node/master/multi_master).
+func (s *Server) SetRoleMode(roleMode string) {
+	s.roleModeMu.Lock()
+	s.roleMode = strings.TrimSpace(roleMode)
+	s.roleModeMu.Unlock()
+}
+
+// RoleMode returns the server's advertised role mode.
+func (s *Server) RoleMode() string {
+	s.roleModeMu.RLock()
+	rm := s.roleMode
+	s.roleModeMu.RUnlock()
+	return rm
+}
+
+// SetRelayEnabled hot-toggles multi-master remote session relay on /v1/sessions/changes.
+func (s *Server) SetRelayEnabled(enabled bool) {
+	s.relayEnabled.Store(enabled)
+}
+
+// RelayEnabled reports whether multi-master remote session relay is active.
+func (s *Server) RelayEnabled() bool {
+	return s.relayEnabled.Load()
 }
 
 // SetIdentity updates the server's active NodeIdentity (e.g. after rename).
@@ -258,14 +296,16 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	s.pairMu.Unlock()
 
 	writeJSON(w, http.StatusOK, HealthResponse{
-		OK:          true,
-		Proto:       ProtocolVersion,
-		NodeID:      id.NodeID,
-		NodeName:    id.NodeName,
-		Platform:    id.Platform,
-		PubKey:      id.PublicKeyB64,
-		FP:          Fingerprint(pub),
-		PairingOpen: pairingOpen,
+		OK:           true,
+		Proto:        ProtocolVersion,
+		NodeID:       id.NodeID,
+		NodeName:     id.NodeName,
+		Platform:     id.Platform,
+		PubKey:       id.PublicKeyB64,
+		FP:           Fingerprint(pub),
+		PairingOpen:  pairingOpen,
+		RoleMode:     s.RoleMode(),
+		RelayEnabled: s.RelayEnabled(),
 	})
 }
 
@@ -539,6 +579,35 @@ func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request) {
 		limit = 200
 	}
 
+	rawIncludeRemote := strings.ToLower(strings.TrimSpace(q.Get("include_remote")))
+	reqIncludeRemote := rawIncludeRemote == "1" || rawIncludeRemote == "true"
+	includeRemote := reqIncludeRemote && s.RelayEnabled()
+	excludeNode := strings.TrimSpace(q.Get("exclude_node"))
+
+	id := s.getIdentity()
+	if cp, ok := s.provider.(ChangesProvider); ok {
+		batch, nextCursor, hasMore, err := cp.ListChangedSessions(id, since, limit, includeRemote, excludeNode)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, ErrorResponse{OK: false, Error: err.Error()})
+			return
+		}
+		if batch == nil {
+			batch = []CanonicalSession{}
+		}
+		for i := range batch {
+			batch[i].NormalizeSlices()
+		}
+		writeJSONNegotiated(w, r, http.StatusOK, ChangesResponse{
+			OK:           true,
+			NodeID:       id.NodeID,
+			NodeName:     id.NodeName,
+			NextCursorMs: nextCursor,
+			HasMore:      hasMore,
+			Sessions:     batch,
+		})
+		return
+	}
+
 	sessions, err := s.listSessions()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{OK: false, Error: err.Error()})
@@ -555,6 +624,9 @@ func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request) {
 
 	filtered := make([]CanonicalSession, 0, len(sessions))
 	for _, sess := range sessions {
+		if excludeNode != "" && sess.NodeID == excludeNode {
+			continue
+		}
 		if since <= 0 || sess.UpdatedAtMs > since {
 			filtered = append(filtered, sess)
 		}
@@ -582,7 +654,6 @@ func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request) {
 		batch = []CanonicalSession{}
 	}
 
-	id := s.getIdentity()
 	writeJSONNegotiated(w, r, http.StatusOK, ChangesResponse{
 		OK:           true,
 		NodeID:       id.NodeID,

@@ -1,0 +1,2153 @@
+// SPDX-License-Identifier: MIT
+package hub
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime/debug"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lingcore/prismkit/clients/prism-node/internal/adapters"
+	"github.com/lingcore/prismkit/clients/prism-node/internal/config"
+	"github.com/lingcore/prismkit/clients/prism-node/internal/gateway"
+	"github.com/lingcore/prismkit/clients/prism-node/internal/protocol"
+	"github.com/lingcore/prismkit/clients/prism-node/internal/service"
+	"github.com/lingcore/prismkit/clients/prism-node/internal/skill"
+	"github.com/lingcore/prismkit/clients/prism-node/internal/store"
+)
+
+const (
+	dbFileName           = "hub.sqlite"
+	quickFlushBudget     = 1500 * time.Millisecond
+	maxSyncPagesPerNode  = 20
+	syncPageLimit        = 50
+	workerScanMinGap     = 2 * time.Second
+)
+
+// Options configures a unified Hub instance.
+type Options struct {
+	DataDir         string
+	HomeDir         string
+	LocalAppData    string
+	UICapable       bool
+	OnOpenUI        func() error
+	OnShutdown      func()
+	OnChange        func()
+	DisableUDP      bool
+	DiscoveryPort   int
+	DisableAutoSync bool
+}
+
+// NodeRuntimeState tracks live health/sync status of a paired remote peer.
+type NodeRuntimeState struct {
+	Online        bool   `json:"online"`
+	Syncing       bool   `json:"syncing"`
+	LastError     string `json:"last_error,omitempty"`
+	LastCheckedMs int64  `json:"last_checked_ms,omitempty"`
+}
+
+// ToolStat describes per-tool counts and enablement for UI / gateway status.
+type ToolStat struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Count    int    `json:"count"`
+	Detected bool   `json:"detected"`
+	Enabled  bool   `json:"enabled"`
+}
+
+// StatusSnapshot is a thread-safe runtime snapshot suitable for Desktop UI or CLI.
+type StatusSnapshot struct {
+	RoleMode          string               `json:"role_mode"`
+	SyncMode          string               `json:"sync_mode"`
+	WorkerRunning     bool                 `json:"worker_running"`
+	WorkerPort        int                  `json:"worker_port"`
+	WorkerErr         string               `json:"worker_err,omitempty"`
+	BoundIP           string               `json:"bound_ip"`
+	BindInterface     string               `json:"bind_interface"`
+	GatewayRunning    bool                 `json:"gateway_running"`
+	GatewayPort       int                  `json:"gateway_port"`
+	GatewayErr        string               `json:"gateway_err,omitempty"`
+	RelayEnabled      bool                 `json:"relay_enabled"`
+	TailscaleIP       string               `json:"tailscale_ip,omitempty"`
+	AutoStart         bool                 `json:"auto_start"`
+	Stats             protocol.ServerStats `json:"stats"`
+	TotalSessionCount int                  `json:"total_session_count"`
+	LocalSessionCount int                  `json:"local_session_count"`
+	PairedNodeCount   int                  `json:"paired_node_count"`
+	Syncing           bool                 `json:"syncing"`
+	LastSyncMs        int64                `json:"last_sync_ms,omitempty"`
+	CLIInstalled      bool                 `json:"cli_installed"`
+	SkillInstalled    bool                 `json:"skill_installed"`
+}
+
+// Hub is the unified cross-platform PrismNode controller managing config,
+// Ed25519 identity, SQLite WAL+FTS5 store, local incremental scanner,
+// worker server + UDP responder, loopback HTTP gateway, remote sync, and opt-in discovery.
+type Hub struct {
+	dataDir         string
+	homeDir         string
+	localAppData    string
+	disableUDP      bool
+	disableAutoSync bool
+
+	mu               sync.RWMutex
+	cfg              *config.NodeConfig
+	identity         *protocol.NodeIdentity
+	store            *store.Store
+	scanner          *adapters.Scanner
+	client           *protocol.Client
+	workerServer     *protocol.Server
+	workerHTTP       *http.Server
+	workerListening  bool
+	workerBoundPort  int
+	workerBoundIP    string
+	workerBoundIface string
+	workerErr        string
+	udpResponder     *protocol.DiscoveryResponder
+	gatewayServer    *gateway.Server
+	gatewayErr       string
+	discoveryClient  *protocol.DiscoveryClient
+	discoveredNodes  []protocol.DiscoveredNode
+	tailscaleIP      string
+	ifaces           []protocol.NetworkInterfaceInfo
+	autoStartOn      bool
+	nodeStates       map[string]NodeRuntimeState
+	masters          []protocol.AuthorizedMaster
+	activeCode       string
+	activeURI        string
+	activeExpiryMs   int64
+	sessionsVersion  uint64
+	scanning         bool
+	syncing          bool
+	lastSyncMs       int64
+	lastLocalScanAt  time.Time
+	started          bool
+
+	periodicCancel context.CancelFunc
+	scanMu         sync.Mutex
+	onChange       func()
+}
+
+// New initializes a Hub backed by <DataDir>/config.json, node_identity.json, and hub.sqlite.
+func New(opts Options) (*Hub, error) {
+	dataDir := strings.TrimSpace(opts.DataDir)
+	if dataDir == "" {
+		dataDir = protocol.DefaultDataDir()
+	}
+	homeDir := strings.TrimSpace(opts.HomeDir)
+	if homeDir == "" {
+		if h, err := os.UserHomeDir(); err == nil {
+			homeDir = h
+		}
+	}
+
+	cfg, err := config.Load(dataDir)
+	if err != nil {
+		cfg = config.DefaultConfig()
+	}
+	cfg.Normalize()
+
+	id, err := protocol.LoadOrCreateIdentity(dataDir)
+	if err != nil {
+		return nil, fmt.Errorf("load identity: %w", err)
+	}
+	if cfg.NodeName != "" && cfg.NodeName != id.NodeName {
+		if updated, uerr := protocol.UpdateNodeName(dataDir, cfg.NodeName); uerr == nil {
+			id = updated
+		}
+	} else if cfg.NodeName == "" {
+		cfg.NodeName = id.NodeName
+	}
+
+	st, err := store.Open(filepath.Join(dataDir, dbFileName))
+	if err != nil {
+		return nil, fmt.Errorf("open store: %w", err)
+	}
+
+	scanner := adapters.NewScanner(homeDir)
+	scanner.ApplyConfig(cfg)
+
+	client := protocol.NewClient(id)
+
+	initBoundIface := strings.TrimSpace(cfg.BindInterface)
+	initBoundIP := "0.0.0.0"
+	if initBoundIface != "" {
+		if ip, info, rerr := protocol.ResolveInterfaceIPv4(initBoundIface); rerr == nil {
+			initBoundIP = ip
+			initBoundIface = info.Name
+		} else {
+			initBoundIP = ""
+		}
+	}
+
+	h := &Hub{
+		dataDir:          dataDir,
+		homeDir:          homeDir,
+		localAppData:     strings.TrimSpace(opts.LocalAppData),
+		disableUDP:       opts.DisableUDP,
+		disableAutoSync:  opts.DisableAutoSync,
+		cfg:              cfg,
+		identity:         id,
+		store:            st,
+		scanner:          scanner,
+		client:           client,
+		udpResponder:     protocol.NewDiscoveryResponder(),
+		workerBoundIP:    initBoundIP,
+		workerBoundIface: initBoundIface,
+		tailscaleIP:      protocol.DetectTailscaleIPv4(),
+		ifaces:           protocol.ListNetworkInterfaces(),
+		autoStartOn:      service.IsInstalled(),
+		nodeStates:       make(map[string]NodeRuntimeState),
+		onChange:         opts.OnChange,
+	}
+
+	provider := &hubSessionProvider{hub: h}
+	h.workerServer = protocol.NewServer(protocol.ServerConfig{
+		DataDir:      dataDir,
+		Identity:     id,
+		Provider:     provider,
+		AllowLAN:     cfg.AllowLAN,
+		RoleMode:     cfg.RoleMode,
+		RelayEnabled: cfg.EffectiveRelayEnabled(),
+	})
+	h.workerServer.SetOnMastersChanged(func() {
+		h.RefreshMasters()
+	})
+
+	h.gatewayServer = gateway.NewServer(gateway.ServerConfig{
+		Delegate:   h,
+		RoleMode:   func() string { return h.Config().RoleMode },
+		UICapable:  opts.UICapable,
+		OnOpenUI:   opts.OnOpenUI,
+		OnShutdown: opts.OnShutdown,
+	})
+
+	discPort := opts.DiscoveryPort
+	if discPort <= 0 {
+		discPort = protocol.DiscoveryUDPPort
+	}
+	h.discoveryClient = protocol.NewDiscoveryClient(discPort, func(nodes []protocol.DiscoveredNode) {
+		h.mu.Lock()
+		cp := make([]protocol.DiscoveredNode, len(nodes))
+		copy(cp, nodes)
+		h.discoveredNodes = cp
+		h.mu.Unlock()
+		h.notify()
+	})
+
+	h.RefreshMasters()
+	h.loadExistingTicket()
+	return h, nil
+}
+
+// SetOnChange registers a listener notified whenever hub state changes.
+func (h *Hub) SetOnChange(fn func()) {
+	h.mu.Lock()
+	h.onChange = fn
+	h.mu.Unlock()
+}
+
+// SetControlCallbacks updates gateway control callbacks (/v1/control/open-ui, /v1/control/shutdown).
+func (h *Hub) SetControlCallbacks(uiCapable bool, onOpenUI func() error, onShutdown func()) {
+	if h.gatewayServer != nil {
+		h.gatewayServer.SetControlCallbacks(uiCapable, onOpenUI, onShutdown)
+	}
+}
+
+func (h *Hub) notify() {
+	h.mu.RLock()
+	fn := h.onChange
+	h.mu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+// DataDir returns the hub state directory.
+func (h *Hub) DataDir() string { return h.dataDir }
+
+// HomeDir returns the home directory used for local tool session scanning.
+func (h *Hub) HomeDir() string { return h.homeDir }
+
+// Store returns the underlying SQLite session store.
+func (h *Hub) Store() *store.Store { return h.store }
+
+// Config returns a deep copy of the active NodeConfig.
+func (h *Hub) Config() config.NodeConfig {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	cp := *h.cfg
+	cp.EnabledTools = append([]string{}, h.cfg.EnabledTools...)
+	cp.CustomDirs = append([]string{}, h.cfg.CustomDirs...)
+	cp.ExcludedPaths = append([]string{}, h.cfg.ExcludedPaths...)
+	cp.PairedNodes = append([]config.PairedNode{}, h.cfg.PairedNodes...)
+	return cp
+}
+
+// Identity returns a copy of the unified Ed25519 NodeIdentity.
+func (h *Hub) Identity() protocol.NodeIdentity {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return *h.identity
+}
+
+// Start launches all role-appropriate runtime services (worker HTTP + UDP in node/multi_master,
+// loopback gateway + periodic sync in master/multi_master).
+func (h *Hub) Start(ctx context.Context) error {
+	h.mu.Lock()
+	if h.started {
+		h.mu.Unlock()
+		return nil
+	}
+	h.started = true
+	cfg := *h.cfg
+	h.mu.Unlock()
+
+	return h.applyRuntimeServices(&cfg)
+}
+
+// Stop stops all network servers, UDP beacons, opt-in discovery, and periodic sync.
+// The underlying SQLite store remains open until Close() is called.
+func (h *Hub) Stop(ctx context.Context) error {
+	h.mu.Lock()
+	h.started = false
+	cancel := h.periodicCancel
+	h.periodicCancel = nil
+	h.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if h.discoveryClient != nil {
+		h.discoveryClient.Stop()
+	}
+	h.StopWorkerServer()
+	h.StopGatewayServer(ctx)
+	h.notify()
+	return nil
+}
+
+// Close stops all services and closes the SQLite store.
+func (h *Hub) Close() error {
+	_ = h.Stop(context.Background())
+	if h.store != nil {
+		return h.store.Close()
+	}
+	return nil
+}
+
+func (h *Hub) applyRuntimeServices(cfg *config.NodeConfig) error {
+	var errs []string
+
+	// Worker HTTP + UDP beacon: active in `node` and `multi_master` (when AutoStartServer is true).
+	wantWorker := cfg.RoleMode == config.RoleNode || cfg.RoleMode == config.RoleMultiMaster
+	h.workerServer.SetRoleMode(cfg.RoleMode)
+	h.workerServer.SetRelayEnabled(cfg.EffectiveRelayEnabled())
+	if wantWorker {
+		if err := h.StartWorkerServer(); err != nil {
+			errs = append(errs, "worker: "+err.Error())
+		}
+	} else {
+		h.StopWorkerServer()
+	}
+
+	// Loopback Gateway + Periodic Sync: active in `master` and `multi_master`.
+	wantGateway := cfg.IsMaster() && cfg.GatewayEnabled
+	if wantGateway {
+		if err := h.StartGatewayServer(); err != nil {
+			errs = append(errs, "gateway: "+err.Error())
+		}
+	} else {
+		h.StopGatewayServer(context.Background())
+	}
+
+	if cfg.IsMaster() && !h.disableAutoSync && cfg.AutoSyncIntervalMinutes > 0 {
+		h.schedulePeriodicSync(cfg.AutoSyncIntervalMinutes)
+	} else {
+		h.stopPeriodicSync()
+	}
+
+	if !cfg.IsMaster() && h.discoveryClient != nil && h.discoveryClient.IsRunning() {
+		h.discoveryClient.Stop()
+		h.mu.Lock()
+		h.discoveredNodes = nil
+		h.mu.Unlock()
+	}
+
+	h.notify()
+	if len(errs) > 0 {
+		return errors.New(strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+func (h *Hub) schedulePeriodicSync(minutes int) {
+	h.stopPeriodicSync()
+	if minutes <= 0 {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	h.mu.Lock()
+	h.periodicCancel = cancel
+	h.mu.Unlock()
+
+	interval := time.Duration(minutes) * time.Minute
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_, _ = h.SyncAllNodes(ctx, false, false)
+			}
+		}
+	}()
+}
+
+func (h *Hub) stopPeriodicSync() {
+	h.mu.Lock()
+	cancel := h.periodicCancel
+	h.periodicCancel = nil
+	h.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// StartWorkerServer binds and starts the worker HTTP server and UDP discovery responder.
+func (h *Hub) StartWorkerServer() error {
+	h.mu.Lock()
+	if h.workerListening {
+		h.mu.Unlock()
+		return nil
+	}
+	port := h.cfg.Port
+	bindIface := strings.TrimSpace(h.cfg.BindInterface)
+	roleMode := h.cfg.RoleMode
+	relayEnabled := h.cfg.EffectiveRelayEnabled()
+	h.mu.Unlock()
+
+	h.workerServer.SetRoleMode(roleMode)
+	h.workerServer.SetRelayEnabled(relayEnabled)
+
+	freshIfaces := protocol.ListNetworkInterfaces()
+	freshTS := protocol.DetectTailscaleIPv4()
+
+	addr := fmt.Sprintf("0.0.0.0:%d", port)
+	resolvedIP := "0.0.0.0"
+	resolvedIface := ""
+	if bindIface != "" {
+		ip, info, err := protocol.ResolveInterfaceIPv4(bindIface)
+		if err != nil {
+			h.mu.Lock()
+			h.ifaces = freshIfaces
+			h.tailscaleIP = freshTS
+			h.workerListening = false
+			h.workerBoundIP = ""
+			h.workerBoundIface = bindIface
+			h.workerErr = err.Error()
+			h.mu.Unlock()
+			h.notify()
+			return err
+		}
+		resolvedIP = ip
+		resolvedIface = info.Name
+		addr = net.JoinHostPort(ip, strconv.Itoa(port))
+	}
+
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		h.mu.Lock()
+		h.ifaces = freshIfaces
+		h.tailscaleIP = freshTS
+		h.workerListening = false
+		h.workerBoundIP = resolvedIP
+		h.workerBoundIface = resolvedIface
+		h.workerErr = err.Error()
+		h.mu.Unlock()
+		h.notify()
+		return err
+	}
+
+	hs := &http.Server{
+		Handler:           h.workerServer,
+		ReadHeaderTimeout: 10 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	actualPort := ln.Addr().(*net.TCPAddr).Port
+	h.mu.Lock()
+	if h.workerListening {
+		h.mu.Unlock()
+		_ = ln.Close()
+		return nil
+	}
+	h.workerHTTP = hs
+	h.workerListening = true
+	h.workerBoundPort = actualPort
+	h.workerBoundIP = resolvedIP
+	h.workerBoundIface = resolvedIface
+	h.ifaces = freshIfaces
+	h.tailscaleIP = freshTS
+	h.workerErr = ""
+	h.mu.Unlock()
+
+	if !h.disableUDP && h.udpResponder != nil {
+		_ = h.udpResponder.StartOnInterface(protocol.DiscoveryUDPPort, resolvedIface, func() protocol.DiscoveryBeaconPacket {
+			id := h.Identity()
+			pub, _ := id.PublicKey()
+			stats := h.workerServer.Stats()
+			h.mu.RLock()
+			p := h.workerBoundPort
+			allowLAN := h.cfg.AllowLAN
+			rm := h.cfg.RoleMode
+			relay := h.cfg.EffectiveRelayEnabled()
+			bIP := h.workerBoundIP
+			bIface := h.workerBoundIface
+			tsIP := h.tailscaleIP
+			h.mu.RUnlock()
+			if bIface != "" {
+				if protocol.IsTailscaleIPv4(bIP) {
+					tsIP = bIP
+				} else {
+					tsIP = ""
+				}
+			}
+			return protocol.DiscoveryBeaconPacket{
+				NodeID:       id.NodeID,
+				NodeName:     id.NodeName,
+				Platform:     id.Platform,
+				Port:         p,
+				Fingerprint:  protocol.Fingerprint(pub),
+				TailscaleIP:  tsIP,
+				AllowLAN:     allowLAN,
+				PairingOpen:  stats.PairingOpen,
+				RoleMode:     rm,
+				RelayEnabled: relay,
+			}
+		})
+	}
+
+	go func() {
+		err := hs.Serve(ln)
+		h.mu.Lock()
+		if h.workerHTTP == hs {
+			h.workerListening = false
+			h.workerHTTP = nil
+			if err != nil && !errors.Is(err, http.ErrServerClosed) {
+				h.workerErr = err.Error()
+			}
+		}
+		h.mu.Unlock()
+		h.notify()
+	}()
+
+	h.notify()
+	return nil
+}
+
+// StopWorkerServer shuts down the worker HTTP server and UDP beacon responder.
+func (h *Hub) StopWorkerServer() {
+	if h.udpResponder != nil {
+		h.udpResponder.Stop()
+	}
+	h.mu.Lock()
+	hs := h.workerHTTP
+	h.workerHTTP = nil
+	h.workerListening = false
+	h.workerBoundPort = 0
+	h.mu.Unlock()
+	if hs != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = hs.Shutdown(ctx)
+	}
+	h.notify()
+}
+
+// RestartWorkerServer stops and restarts the worker HTTP server.
+func (h *Hub) RestartWorkerServer() error {
+	h.StopWorkerServer()
+	return h.StartWorkerServer()
+}
+
+// StartGatewayServer binds and starts the loopback-only HTTP gateway (`127.0.0.1:<gateway_port>`).
+func (h *Hub) StartGatewayServer() error {
+	cfg := h.Config()
+	if err := h.gatewayServer.Start(cfg.GatewayPort); err != nil {
+		h.mu.Lock()
+		h.gatewayErr = err.Error()
+		h.mu.Unlock()
+		h.notify()
+		return err
+	}
+	h.mu.Lock()
+	h.gatewayErr = ""
+	h.mu.Unlock()
+	h.notify()
+	return nil
+}
+
+// StopGatewayServer shuts down the loopback HTTP gateway.
+func (h *Hub) StopGatewayServer(ctx context.Context) {
+	if h.gatewayServer != nil {
+		_ = h.gatewayServer.Stop(ctx)
+	}
+	h.mu.Lock()
+	h.gatewayErr = ""
+	h.mu.Unlock()
+	h.notify()
+}
+
+// WorkerPort returns the active worker TCP port (or configured port if stopped).
+func (h *Hub) WorkerPort() int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.workerBoundPort > 0 {
+		return h.workerBoundPort
+	}
+	return h.cfg.Port
+}
+
+// GatewayPort returns the active loopback gateway TCP port (or 0 if stopped).
+func (h *Hub) GatewayPort() int {
+	if h.gatewayServer != nil && h.gatewayServer.IsRunning() {
+		return h.gatewayServer.BoundPort()
+	}
+	return 0
+}
+
+// UpdateConfig mutates, normalizes, persists config.json, and hot-applies all runtime changes.
+func (h *Hub) UpdateConfig(fn func(*config.NodeConfig)) error {
+	h.mu.Lock()
+	oldCfg := *h.cfg
+	wasStarted := h.started
+	wasWorkerListening := h.workerListening
+	hadWorkerErr := h.workerErr != ""
+	fn(h.cfg)
+	h.cfg.Normalize()
+	if err := config.Save(h.dataDir, h.cfg); err != nil {
+		h.mu.Unlock()
+		return err
+	}
+	newCfg := *h.cfg
+	newCfg.EnabledTools = append([]string{}, h.cfg.EnabledTools...)
+	newCfg.CustomDirs = append([]string{}, h.cfg.CustomDirs...)
+	newCfg.ExcludedPaths = append([]string{}, h.cfg.ExcludedPaths...)
+	newCfg.PairedNodes = append([]config.PairedNode{}, h.cfg.PairedNodes...)
+	h.mu.Unlock()
+
+	if newCfg.AllowLAN != oldCfg.AllowLAN {
+		h.workerServer.SetAllowLAN(newCfg.AllowLAN)
+		if h.udpResponder != nil {
+			h.udpResponder.TriggerBroadcast()
+		}
+	}
+	if newCfg.NodeName != "" && newCfg.NodeName != oldCfg.NodeName {
+		if updated, err := protocol.UpdateNodeName(h.dataDir, newCfg.NodeName); err == nil {
+			h.mu.Lock()
+			h.identity = updated
+			h.mu.Unlock()
+			h.workerServer.SetIdentity(updated)
+			h.client.SetIdentity(updated)
+			if h.udpResponder != nil {
+				h.udpResponder.TriggerBroadcast()
+			}
+		}
+	}
+	h.workerServer.SetRoleMode(newCfg.RoleMode)
+	h.workerServer.SetRelayEnabled(newCfg.EffectiveRelayEnabled())
+	h.scanner.ApplyConfig(&newCfg)
+
+	var applyErr error
+	if wasStarted {
+		roleChanged := newCfg.RoleMode != oldCfg.RoleMode
+		gwChanged := newCfg.GatewayEnabled != oldCfg.GatewayEnabled || newCfg.GatewayPort != oldCfg.GatewayPort
+		workerPortChanged := newCfg.Port != oldCfg.Port
+		bindChanged := newCfg.BindInterface != oldCfg.BindInterface
+
+		if bindChanged {
+			freshIfaces := protocol.ListNetworkInterfaces()
+			freshTS := protocol.DetectTailscaleIPv4()
+			h.mu.Lock()
+			h.ifaces = freshIfaces
+			h.tailscaleIP = freshTS
+			h.mu.Unlock()
+		}
+
+		if roleChanged {
+			applyErr = h.applyRuntimeServices(&newCfg)
+		} else {
+			wantWorker := newCfg.RoleMode == config.RoleNode || newCfg.RoleMode == config.RoleMultiMaster
+			if wantWorker && (bindChanged && (wasWorkerListening || hadWorkerErr) || (workerPortChanged && wasWorkerListening)) {
+				if err := h.RestartWorkerServer(); err != nil {
+					applyErr = err
+				}
+			}
+			if gwChanged {
+				if newCfg.IsMaster() && newCfg.GatewayEnabled {
+					h.StopGatewayServer(context.Background())
+					if err := h.StartGatewayServer(); err != nil && applyErr == nil {
+						applyErr = err
+					}
+				} else {
+					h.StopGatewayServer(context.Background())
+				}
+			}
+			if newCfg.AutoSyncIntervalMinutes != oldCfg.AutoSyncIntervalMinutes {
+				if newCfg.IsMaster() && !h.disableAutoSync && newCfg.AutoSyncIntervalMinutes > 0 {
+					h.schedulePeriodicSync(newCfg.AutoSyncIntervalMinutes)
+				} else {
+					h.stopPeriodicSync()
+				}
+			}
+		}
+		if h.udpResponder != nil && (roleChanged || newCfg.RelayRemoteSessions != oldCfg.RelayRemoteSessions) {
+			h.udpResponder.TriggerBroadcast()
+		}
+	}
+
+	if newCfg.BindInterface != oldCfg.BindInterface || newCfg.Port != oldCfg.Port {
+		h.mu.RLock()
+		code := h.activeCode
+		h.mu.RUnlock()
+		if code != "" {
+			uri := h.buildPairingURI(code)
+			h.mu.Lock()
+			if h.activeCode == code {
+				h.activeURI = uri
+			}
+			h.mu.Unlock()
+		}
+	}
+
+	h.notify()
+	return applyErr
+}
+
+// SetRoleMode switches between node, master, and multi_master modes.
+func (h *Hub) SetRoleMode(role string) error {
+	norm := config.NormalizeRoleMode(role)
+	return h.UpdateConfig(func(c *config.NodeConfig) {
+		c.RoleMode = norm
+	})
+}
+
+// SetSyncMode switches between incremental_mirror and live_query_only modes.
+func (h *Hub) SetSyncMode(mode string) error {
+	norm := config.NormalizeSyncMode(mode)
+	return h.UpdateConfig(func(c *config.NodeConfig) {
+		c.SyncMode = norm
+	})
+}
+
+// ToggleAutoStart installs or uninstalls OS background auto-start for prism-node.
+func (h *Hub) ToggleAutoStart(enable bool) error {
+	if enable {
+		args := []string{"daemon", "--data-dir", h.dataDir}
+		if _, err := service.InstallWithArgs("", args); err != nil {
+			return err
+		}
+	} else {
+		if _, err := service.Uninstall(); err != nil {
+			return err
+		}
+	}
+	h.mu.Lock()
+	h.autoStartOn = enable
+	h.mu.Unlock()
+	h.notify()
+	return nil
+}
+
+// BoundStatus returns the currently bound worker IP and interface name.
+func (h *Hub) BoundStatus() (boundIP, bindInterface string) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.workerBoundIP == "" && h.workerBoundIface == "" {
+		return "0.0.0.0", h.cfg.BindInterface
+	}
+	return h.workerBoundIP, h.workerBoundIface
+}
+
+// NetworkInterfaces returns cached IPv4 interfaces.
+func (h *Hub) NetworkInterfaces() []protocol.NetworkInterfaceInfo {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	cp := make([]protocol.NetworkInterfaceInfo, len(h.ifaces))
+	copy(cp, h.ifaces)
+	return cp
+}
+
+// RefreshNetworkInterfaces refreshes detected network interfaces and Tailscale IP.
+func (h *Hub) RefreshNetworkInterfaces() []protocol.NetworkInterfaceInfo {
+	fresh := protocol.ListNetworkInterfaces()
+	ts := protocol.DetectTailscaleIPv4()
+	h.mu.Lock()
+	h.ifaces = fresh
+	h.tailscaleIP = ts
+	h.mu.Unlock()
+	h.notify()
+	cp := make([]protocol.NetworkInterfaceInfo, len(fresh))
+	copy(cp, fresh)
+	return cp
+}
+
+// NodeStates returns a snapshot map of paired node runtime states.
+func (h *Hub) NodeStates() map[string]NodeRuntimeState {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	out := make(map[string]NodeRuntimeState, len(h.nodeStates))
+	for k, v := range h.nodeStates {
+		out[k] = v
+	}
+	return out
+}
+
+// StatusSnapshot returns a comprehensive runtime snapshot for UI / CLI / diagnostics.
+func (h *Hub) StatusSnapshot() StatusSnapshot {
+	cfg := h.Config()
+	id := h.Identity()
+	totalCount, _ := h.store.TotalSessionCount()
+	countsByNode, _ := h.store.CountsByNode()
+	localCount := countsByNode[id.NodeID]
+	stats := h.workerServer.Stats()
+
+	h.mu.RLock()
+	workerRunning := h.workerListening
+	workerPort := h.workerBoundPort
+	if workerPort == 0 {
+		workerPort = cfg.Port
+	}
+	workerErr := h.workerErr
+	boundIP := h.workerBoundIP
+	boundIface := h.workerBoundIface
+	gwErr := h.gatewayErr
+	tsIP := h.tailscaleIP
+	autoStart := h.autoStartOn
+	syncing := h.syncing
+	lastSyncMs := h.lastSyncMs
+	h.mu.RUnlock()
+
+	gwRunning := h.gatewayServer != nil && h.gatewayServer.IsRunning()
+	gwPort := cfg.GatewayPort
+	if gwRunning {
+		gwPort = h.gatewayServer.BoundPort()
+	}
+
+	return StatusSnapshot{
+		RoleMode:          cfg.RoleMode,
+		SyncMode:          cfg.SyncMode,
+		WorkerRunning:     workerRunning,
+		WorkerPort:        workerPort,
+		WorkerErr:         workerErr,
+		BoundIP:           boundIP,
+		BindInterface:     boundIface,
+		GatewayRunning:    gwRunning,
+		GatewayPort:       gwPort,
+		GatewayErr:        gwErr,
+		RelayEnabled:      cfg.EffectiveRelayEnabled(),
+		TailscaleIP:       tsIP,
+		AutoStart:         autoStart,
+		Stats:             stats,
+		TotalSessionCount: totalCount,
+		LocalSessionCount: localCount,
+		PairedNodeCount:   len(cfg.PairedNodes),
+		Syncing:           syncing,
+		LastSyncMs:        lastSyncMs,
+		CLIInstalled:      h.IsCLIInstalled(),
+		SkillInstalled:    h.IsSkillInstalled(),
+	}
+}
+
+// SessionsVersion returns a monotonically increasing version bumped on store writes.
+func (h *Hub) SessionsVersion() uint64 {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.sessionsVersion
+}
+
+// IsScanning reports whether a local scan is currently running.
+func (h *Hub) IsScanning() bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.scanning
+}
+
+// IsSyncing reports whether a remote sync is currently running.
+func (h *Hub) IsSyncing() bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.syncing
+}
+
+// SyncLocal scans local AI tool directories incrementally and upserts changed sessions into hub.sqlite.
+// Returns the number of newly inserted or updated sessions.
+func (h *Hub) SyncLocal(ctx context.Context, forceFullRescan bool) (int, error) {
+	h.scanMu.Lock()
+	defer h.scanMu.Unlock()
+
+	if ctx != nil && ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+
+	h.mu.Lock()
+	h.scanning = true
+	h.mu.Unlock()
+	h.notify()
+	defer func() {
+		h.mu.Lock()
+		h.scanning = false
+		h.lastLocalScanAt = time.Now()
+		h.mu.Unlock()
+		h.notify()
+	}()
+
+	id := h.Identity()
+
+	if forceFullRescan {
+		h.scanner.ClearCache()
+		_ = h.store.ClearScanCursors()
+		sessions := h.scanner.Scan(&id)
+		changed, err := h.store.UpsertSessions(sessions, "")
+		if err != nil {
+			return 0, err
+		}
+		keep := make(map[string]bool, len(sessions))
+		for _, s := range sessions {
+			keep[s.GlobalID] = true
+		}
+		if err := h.store.PruneSessions(keep, id.NodeID); err != nil {
+			return changed, err
+		}
+		h.bumpSessionsVersion()
+		return changed, nil
+	}
+
+	summaries := h.scanner.ScanSummaries(&id)
+	if len(summaries) == 0 {
+		return 0, nil
+	}
+
+	existingList, err := h.store.AllSessions(id.NodeID)
+	if err != nil {
+		return 0, err
+	}
+	existingMap := make(map[string]protocol.CanonicalSession, len(existingList))
+	for _, s := range existingList {
+		existingMap[s.GlobalID] = s
+	}
+
+	var toUpsert []protocol.CanonicalSession
+	for _, sum := range summaries {
+		if ctx != nil && ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		prev, exists := existingMap[sum.GlobalID]
+		needsUpdate := !exists ||
+			sum.UpdatedAtMs > prev.UpdatedAtMs ||
+			sum.TurnCount > prev.TurnCount ||
+			sum.Title != prev.Title ||
+			sum.ViaOrchestrator != prev.ViaOrchestrator ||
+			sum.ProjectPath != prev.ProjectPath
+		if !needsUpdate {
+			continue
+		}
+		if detail, ok := h.scanner.LoadSessionDetail(&id, sum.GlobalID); ok && detail != nil {
+			toUpsert = append(toUpsert, *detail)
+		} else {
+			toUpsert = append(toUpsert, sum)
+		}
+	}
+
+	if len(toUpsert) == 0 {
+		return 0, nil
+	}
+	changed, err := h.store.UpsertSessions(toUpsert, "")
+	if err != nil {
+		return 0, err
+	}
+	if changed > 0 {
+		h.bumpSessionsVersion()
+	}
+	return changed, nil
+}
+
+// ScanAsync runs SyncLocal in a background goroutine and frees transient scan memory.
+func (h *Hub) ScanAsync(forceFullRescan bool) {
+	go func() {
+		_, _ = h.SyncLocal(context.Background(), forceFullRescan)
+		debug.FreeOSMemory()
+	}()
+}
+
+func (h *Hub) bumpSessionsVersion() {
+	h.mu.Lock()
+	h.sessionsVersion++
+	h.mu.Unlock()
+	h.notify()
+}
+
+// SyncAllNodes refreshes local sessions and synchronizes all enabled paired remote peers.
+// When quickFlush is true, enforces a bounded 1.5s concurrent flush budget.
+func (h *Hub) SyncAllNodes(ctx context.Context, quickFlush bool, forceFullRescan bool) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cfg := h.Config()
+	if !quickFlush {
+		h.mu.Lock()
+		h.syncing = true
+		h.mu.Unlock()
+		h.notify()
+		defer func() {
+			h.mu.Lock()
+			h.syncing = false
+			h.mu.Unlock()
+			h.notify()
+		}()
+	}
+
+	totalSynced := 0
+	if localChanged, err := h.SyncLocal(ctx, forceFullRescan); err == nil {
+		totalSynced += localChanged
+	}
+
+	// Only Master and Multi-Master nodes pull from paired remote peers.
+	if !cfg.IsMaster() {
+		if !quickFlush {
+			h.mu.Lock()
+			h.lastSyncMs = time.Now().UnixMilli()
+			h.mu.Unlock()
+		}
+		return totalSynced, nil
+	}
+
+	var enabledNodes []config.PairedNode
+	for _, n := range cfg.PairedNodes {
+		if n.Enabled {
+			enabledNodes = append(enabledNodes, n)
+		}
+	}
+	if len(enabledNodes) == 0 {
+		if !quickFlush {
+			h.mu.Lock()
+			h.lastSyncMs = time.Now().UnixMilli()
+			h.mu.Unlock()
+		}
+		return totalSynced, nil
+	}
+
+	if cfg.SyncMode == config.SyncLiveQueryOnly {
+		h.CheckNodesHealth(ctx, quickFlush)
+		return totalSynced, nil
+	}
+
+	runCtx := ctx
+	var cancel context.CancelFunc
+	if quickFlush {
+		runCtx, cancel = context.WithTimeout(ctx, quickFlushBudget)
+		defer cancel()
+	}
+
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	var firstErr error
+	for _, node := range enabledNodes {
+		n := node
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fetched, err := h.SyncNode(runCtx, n.NodeID)
+			mu.Lock()
+			totalSynced += fetched
+			if err != nil && firstErr == nil {
+				firstErr = err
+			}
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+
+	h.mu.Lock()
+	h.lastSyncMs = time.Now().UnixMilli()
+	h.mu.Unlock()
+	h.notify()
+	return totalSynced, firstErr
+}
+
+// SyncNode pulls incremental session pages from a single paired peer node.
+// Automatically sends include_remote=1 when the peer supports relay and exclude_node=<selfID>
+// to prevent echo loops in Multi-Master topologies.
+func (h *Hub) SyncNode(ctx context.Context, nodeID string) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cfg := h.Config()
+	var target *config.PairedNode
+	for i := range cfg.PairedNodes {
+		if cfg.PairedNodes[i].NodeID == nodeID {
+			cp := cfg.PairedNodes[i]
+			target = &cp
+			break
+		}
+	}
+	if target == nil {
+		return 0, fmt.Errorf("paired node not found: %s", nodeID)
+	}
+
+	h.mu.Lock()
+	st := h.nodeStates[nodeID]
+	st.Syncing = true
+	st.LastError = ""
+	h.nodeStates[nodeID] = st
+	h.mu.Unlock()
+	h.notify()
+
+	selfID := h.Identity().NodeID
+	includeRemote := target.RelayEnabled || target.RoleMode == config.RoleMultiMaster
+	cursor := target.LastCursorMs
+	if storedCur, found, err := h.store.GetNodeCursor(nodeID); err == nil && found && storedCur.LastCursorMs > cursor {
+		cursor = storedCur.LastCursorMs
+	}
+
+	totalUpserted := 0
+	for pageNum := 0; pageNum < maxSyncPagesPerNode; pageNum++ {
+		if ctx.Err() != nil {
+			h.setNodeState(nodeID, NodeRuntimeState{
+				Online:        false,
+				Syncing:       false,
+				LastError:     ctx.Err().Error(),
+				LastCheckedMs: time.Now().UnixMilli(),
+			})
+			return totalUpserted, ctx.Err()
+		}
+
+		page, err := h.client.FetchChanges(ctx, target.HostPort, cursor, syncPageLimit, includeRemote, selfID)
+		if err != nil {
+			h.setNodeState(nodeID, NodeRuntimeState{
+				Online:        false,
+				Syncing:       false,
+				LastError:     err.Error(),
+				LastCheckedMs: time.Now().UnixMilli(),
+			})
+			return totalUpserted, err
+		}
+
+		if len(page.Sessions) > 0 {
+			batch := make([]protocol.CanonicalSession, 0, len(page.Sessions))
+			for _, sess := range page.Sessions {
+				// Extra defensive check: never overwrite our own locally authored sessions from a remote relay.
+				if sess.NodeID == selfID {
+					continue
+				}
+				if cfg.RedactSecrets {
+					sess = SanitizeSession(sess, true)
+				}
+				batch = append(batch, sess)
+			}
+			if len(batch) > 0 {
+				upserted, uerr := h.store.UpsertSessions(batch, target.NodeID)
+				if uerr != nil {
+					h.setNodeState(nodeID, NodeRuntimeState{
+						Online:        true,
+						Syncing:       false,
+						LastError:     uerr.Error(),
+						LastCheckedMs: time.Now().UnixMilli(),
+					})
+					return totalUpserted, uerr
+				}
+				totalUpserted += upserted
+			}
+		}
+
+		prevCursor := cursor
+		if page.NextCursorMs > cursor {
+			cursor = page.NextCursorMs
+		}
+		if !page.HasMore || len(page.Sessions) == 0 || cursor <= prevCursor {
+			break
+		}
+	}
+
+	nowMs := time.Now().UnixMilli()
+	countsByNode, _ := h.store.CountsByNode()
+	cachedCount := countsByNode[nodeID]
+	_ = h.store.SaveNodeCursor(store.NodeCursor{
+		NodeID:             nodeID,
+		LastCursorMs:       cursor,
+		LastSyncedAtMs:     nowMs,
+		CachedSessionCount: cachedCount,
+	})
+
+	// Persist cursor progress into config.json.
+	h.mu.Lock()
+	for i := range h.cfg.PairedNodes {
+		if h.cfg.PairedNodes[i].NodeID == nodeID {
+			h.cfg.PairedNodes[i].LastCursorMs = cursor
+			h.cfg.PairedNodes[i].LastSyncedAtMs = nowMs
+			h.cfg.PairedNodes[i].CachedSessionCount = cachedCount
+			break
+		}
+	}
+	_ = config.Save(h.dataDir, h.cfg)
+	h.lastSyncMs = nowMs
+	h.mu.Unlock()
+
+	if totalUpserted > 0 {
+		h.bumpSessionsVersion()
+	}
+
+	h.setNodeState(nodeID, NodeRuntimeState{
+		Online:        true,
+		Syncing:       false,
+		LastError:     "",
+		LastCheckedMs: nowMs,
+	})
+	return totalUpserted, nil
+}
+
+func (h *Hub) setNodeState(nodeID string, state NodeRuntimeState) {
+	h.mu.Lock()
+	h.nodeStates[nodeID] = state
+	h.mu.Unlock()
+	h.notify()
+}
+
+// CheckNodesHealth probes /v1/health on all enabled paired peers concurrently and
+// refreshes their advertised role_mode and relay_enabled flags.
+func (h *Hub) CheckNodesHealth(ctx context.Context, quickBudget bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cfg := h.Config()
+	var nodes []config.PairedNode
+	for _, n := range cfg.PairedNodes {
+		if n.Enabled {
+			nodes = append(nodes, n)
+		}
+	}
+	if len(nodes) == 0 {
+		return
+	}
+
+	runCtx := ctx
+	var cancel context.CancelFunc
+	if quickBudget {
+		runCtx, cancel = context.WithTimeout(ctx, quickFlushBudget)
+		defer cancel()
+	}
+
+	var wg sync.WaitGroup
+	for _, node := range nodes {
+		n := node
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			health, err := h.client.CheckHealth(runCtx, n.HostPort)
+			nowMs := time.Now().UnixMilli()
+			if err != nil {
+				h.setNodeState(n.NodeID, NodeRuntimeState{
+					Online:        false,
+					Syncing:       false,
+					LastError:     err.Error(),
+					LastCheckedMs: nowMs,
+				})
+				return
+			}
+			// Update peer role/relay metadata if it changed.
+			resetStoreCursor := false
+			var lastSyncedAt int64
+			var cachedCount int
+			h.mu.Lock()
+			changed := false
+			for i := range h.cfg.PairedNodes {
+				if h.cfg.PairedNodes[i].NodeID == n.NodeID {
+					if health.RoleMode != "" && h.cfg.PairedNodes[i].RoleMode != health.RoleMode {
+						h.cfg.PairedNodes[i].RoleMode = health.RoleMode
+						changed = true
+					}
+					if h.cfg.PairedNodes[i].RelayEnabled != health.RelayEnabled {
+						// Reset cursor if peer newly enabled relay so synced_at_ms catches up cleanly.
+						if health.RelayEnabled && !h.cfg.PairedNodes[i].RelayEnabled {
+							h.cfg.PairedNodes[i].LastCursorMs = 0
+							resetStoreCursor = true
+							lastSyncedAt = h.cfg.PairedNodes[i].LastSyncedAtMs
+							cachedCount = h.cfg.PairedNodes[i].CachedSessionCount
+						}
+						h.cfg.PairedNodes[i].RelayEnabled = health.RelayEnabled
+						changed = true
+					}
+					break
+				}
+			}
+			if changed {
+				_ = config.Save(h.dataDir, h.cfg)
+			}
+			h.lastSyncMs = nowMs
+			h.mu.Unlock()
+
+			if resetStoreCursor {
+				_ = h.store.SaveNodeCursor(store.NodeCursor{
+					NodeID:             n.NodeID,
+					LastCursorMs:       0,
+					LastSyncedAtMs:     lastSyncedAt,
+					CachedSessionCount: cachedCount,
+				})
+			}
+
+			h.setNodeState(n.NodeID, NodeRuntimeState{
+				Online:        true,
+				Syncing:       false,
+				LastError:     "",
+				LastCheckedMs: nowMs,
+			})
+		}()
+	}
+	wg.Wait()
+}
+
+// LiveRemoteSearch concurrently queries /v1/sessions/search across remote peers within a 1.5s budget.
+func (h *Hub) LiveRemoteSearch(ctx context.Context, nodes []config.PairedNode, query string, tools []string, project string, days int, limit int) []protocol.CanonicalSession {
+	if len(nodes) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, cancel := context.WithTimeout(ctx, quickFlushBudget)
+	defer cancel()
+
+	var mu sync.Mutex
+	var collected []protocol.CanonicalSession
+	var wg sync.WaitGroup
+	projLower := strings.ToLower(strings.TrimSpace(project))
+
+	for _, node := range nodes {
+		n := node
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := h.client.SearchRemote(runCtx, n.HostPort, query, tools, days, limit)
+			nowMs := time.Now().UnixMilli()
+			if err != nil {
+				h.setNodeState(n.NodeID, NodeRuntimeState{
+					Online:        false,
+					Syncing:       false,
+					LastError:     err.Error(),
+					LastCheckedMs: nowMs,
+				})
+				return
+			}
+			h.setNodeState(n.NodeID, NodeRuntimeState{
+				Online:        true,
+				Syncing:       false,
+				LastError:     "",
+				LastCheckedMs: nowMs,
+			})
+			mu.Lock()
+			for _, sess := range resp.Sessions {
+				if projLower != "" &&
+					!strings.EqualFold(sess.ProjectName, project) &&
+					!strings.Contains(strings.ToLower(sess.ProjectPath), projLower) {
+					continue
+				}
+				collected = append(collected, sess)
+			}
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	return collected
+}
+
+// LiveRemoteDetail fetches full session turns on demand from the owning remote peer.
+func (h *Hub) LiveRemoteDetail(ctx context.Context, globalID string) (*protocol.CanonicalSession, bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cfg := h.Config()
+	for _, node := range cfg.PairedNodes {
+		if !node.Enabled {
+			continue
+		}
+		if strings.HasPrefix(globalID, node.NodeID+":") {
+			sess, err := h.client.FetchDetail(ctx, node.HostPort, globalID)
+			if err == nil && sess != nil {
+				return sess, true
+			}
+		}
+	}
+	// Fallback: try enabled peers with relay enabled when globalID belongs to a transitive node.
+	for _, node := range cfg.PairedNodes {
+		if !node.Enabled || (!node.RelayEnabled && node.RoleMode != config.RoleMultiMaster) {
+			continue
+		}
+		sess, err := h.client.FetchDetail(ctx, node.HostPort, globalID)
+		if err == nil && sess != nil {
+			return sess, true
+		}
+	}
+	return nil, false
+}
+
+// PairByURI pairs with a remote node using a pairing URI or host[:port] + 6-digit code.
+func (h *Hub) PairByURI(ctx context.Context, uriOrHostPort, code string) (*config.PairedNode, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	info, err := h.client.PairNode(ctx, uriOrHostPort, code)
+	if err != nil {
+		return nil, err
+	}
+	if info.NodeID == h.Identity().NodeID {
+		return nil, errors.New("cannot pair node with itself")
+	}
+
+	paired := config.PairedNode{
+		NodeID:          info.NodeID,
+		NodeName:        info.NodeName,
+		Platform:        info.Platform,
+		HostPort:        info.HostPort,
+		PublicKeyBase64: info.PublicKeyBase64,
+		Fingerprint:     info.Fingerprint,
+		Enabled:         true,
+		RoleMode:        info.RoleMode,
+		RelayEnabled:    info.RelayEnabled,
+	}
+
+	if err := h.UpdateConfig(func(c *config.NodeConfig) {
+		filtered := make([]config.PairedNode, 0, len(c.PairedNodes)+1)
+		for _, existing := range c.PairedNodes {
+			if existing.NodeID != paired.NodeID {
+				filtered = append(filtered, existing)
+			}
+		}
+		filtered = append(filtered, paired)
+		c.PairedNodes = filtered
+	}); err != nil {
+		return nil, err
+	}
+
+	h.setNodeState(paired.NodeID, NodeRuntimeState{
+		Online:        true,
+		Syncing:       false,
+		LastCheckedMs: time.Now().UnixMilli(),
+	})
+
+	if h.Config().SyncMode == config.SyncIncrementalMirror {
+		_, _ = h.SyncNode(ctx, paired.NodeID)
+	}
+	return &paired, nil
+}
+
+// PairDiscoveredNode pairs with a peer discovered via LAN/Tailscale discovery.
+func (h *Hub) PairDiscoveredNode(ctx context.Context, node protocol.DiscoveredNode, code string) (*config.PairedNode, error) {
+	uriOrHost := node.HostPort
+	if node.NodeID != "" && node.Fingerprint != "" {
+		uriOrHost = protocol.BuildPairingURI(node.HostPort, node.NodeID, node.NodeName, node.Platform, node.Fingerprint, code)
+	}
+	return h.PairByURI(ctx, uriOrHost, code)
+}
+
+// UnpairNode removes a paired peer and purges its cached sessions and sync cursor.
+func (h *Hub) UnpairNode(nodeID string) error {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return errors.New("empty nodeID")
+	}
+	if err := h.UpdateConfig(func(c *config.NodeConfig) {
+		filtered := make([]config.PairedNode, 0, len(c.PairedNodes))
+		for _, n := range c.PairedNodes {
+			if n.NodeID != nodeID {
+				filtered = append(filtered, n)
+			}
+		}
+		c.PairedNodes = filtered
+	}); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	delete(h.nodeStates, nodeID)
+	h.mu.Unlock()
+	if err := h.store.DeleteNodeSessions(nodeID); err != nil {
+		return err
+	}
+	h.bumpSessionsVersion()
+	return nil
+}
+
+// ToggleNodeEnabled pauses or resumes syncing with a paired node.
+func (h *Hub) ToggleNodeEnabled(nodeID string, enabled bool) error {
+	found := false
+	err := h.UpdateConfig(func(c *config.NodeConfig) {
+		for i := range c.PairedNodes {
+			if c.PairedNodes[i].NodeID == nodeID {
+				c.PairedNodes[i].Enabled = enabled
+				found = true
+				break
+			}
+		}
+	})
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("paired node not found: %s", nodeID)
+	}
+	return nil
+}
+
+// PairedNodes returns a copy of configured paired peer nodes.
+func (h *Hub) PairedNodes() []config.PairedNode {
+	return h.Config().PairedNodes
+}
+
+// Pairing ticket & authorized masters (Worker / Multi-Master side).
+
+func (h *Hub) loadExistingTicket() {
+	t, err := protocol.LoadPairTicket(h.dataDir)
+	if err != nil || t == nil || !t.IsActive(time.Now().UnixMilli()) {
+		return
+	}
+	uri := h.buildPairingURI(t.Code)
+	h.mu.Lock()
+	h.activeCode = t.Code
+	h.activeURI = uri
+	h.activeExpiryMs = t.ExpiresAtMs
+	h.mu.Unlock()
+}
+
+func (h *Hub) resolvePairingHost(cfg config.NodeConfig) string {
+	if host := strings.TrimSpace(cfg.HostOverride); host != "" {
+		return host
+	}
+	if bindIface := strings.TrimSpace(cfg.BindInterface); bindIface != "" {
+		if ip, _, err := protocol.ResolveInterfaceIPv4(bindIface); err == nil && ip != "" {
+			return ip
+		}
+		h.mu.RLock()
+		bIP := h.workerBoundIP
+		h.mu.RUnlock()
+		if bIP != "" && bIP != "0.0.0.0" {
+			return bIP
+		}
+	}
+	if ts := protocol.DetectTailscaleIPv4(); ts != "" {
+		return ts
+	}
+	return "127.0.0.1"
+}
+
+func (h *Hub) buildPairingURI(code string) string {
+	id := h.Identity()
+	cfg := h.Config()
+	pub, _ := id.PublicKey()
+	fp := protocol.Fingerprint(pub)
+	host := h.resolvePairingHost(cfg)
+	port := h.WorkerPort()
+	hostPort := host
+	if _, _, err := net.SplitHostPort(host); err != nil {
+		hostPort = net.JoinHostPort(host, strconv.Itoa(port))
+	}
+	return protocol.BuildPairingURI(hostPort, id.NodeID, id.NodeName, id.Platform, fp, code)
+}
+
+// GeneratePairingTicket generates a short-lived 6-digit pairing ticket and URI.
+func (h *Hub) GeneratePairingTicket() (code, uri string, expiresAtMs int64, err error) {
+	cfg := h.Config()
+	host := h.resolvePairingHost(cfg)
+	port := h.WorkerPort()
+	hostPort := host
+	if _, _, splitErr := net.SplitHostPort(host); splitErr != nil {
+		hostPort = net.JoinHostPort(host, strconv.Itoa(port))
+	}
+	ticket, err := protocol.CreatePairTicket(h.dataDir, hostPort, cfg.PairTTLSeconds)
+	if err != nil {
+		return "", "", 0, err
+	}
+	uri = h.buildPairingURI(ticket.Code)
+	h.mu.Lock()
+	h.activeCode = ticket.Code
+	h.activeURI = uri
+	h.activeExpiryMs = ticket.ExpiresAtMs
+	h.tailscaleIP = protocol.DetectTailscaleIPv4()
+	h.mu.Unlock()
+	if h.udpResponder != nil {
+		h.udpResponder.TriggerBroadcast()
+	}
+	h.notify()
+	return ticket.Code, uri, ticket.ExpiresAtMs, nil
+}
+
+// RevokePairingTicket deletes any active pairing ticket.
+func (h *Hub) RevokePairingTicket() {
+	_ = protocol.DeletePairTicket(h.dataDir)
+	h.mu.Lock()
+	h.activeCode = ""
+	h.activeURI = ""
+	h.activeExpiryMs = 0
+	h.mu.Unlock()
+	if h.udpResponder != nil {
+		h.udpResponder.TriggerBroadcast()
+	}
+	h.notify()
+}
+
+// PairingTicketSnapshot returns the active pairing code, URI, and remaining TTL in seconds.
+func (h *Hub) PairingTicketSnapshot() (code, uri string, remainingSec int) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.activeCode == "" {
+		return "", "", 0
+	}
+	rem := int((h.activeExpiryMs - time.Now().UnixMilli()) / 1000)
+	if rem <= 0 {
+		return "", "", 0
+	}
+	return h.activeCode, h.activeURI, rem
+}
+
+// RefreshMasters reloads authorized_masters.json into memory.
+func (h *Hub) RefreshMasters() {
+	masters, err := protocol.LoadAuthorizedMasters(h.dataDir)
+	if err != nil {
+		return
+	}
+	h.mu.Lock()
+	h.masters = masters
+	h.mu.Unlock()
+	h.notify()
+}
+
+// Masters returns authorized remote master nodes allowed to pull from this node.
+func (h *Hub) Masters() []protocol.AuthorizedMaster {
+	h.RefreshMasters()
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	cp := make([]protocol.AuthorizedMaster, len(h.masters))
+	copy(cp, h.masters)
+	return cp
+}
+
+// RevokeMaster revokes a single authorized master ID.
+func (h *Hub) RevokeMaster(masterID string) error {
+	if _, err := protocol.RevokeMaster(h.dataDir, masterID, false); err != nil {
+		return err
+	}
+	h.RefreshMasters()
+	return nil
+}
+
+// RevokeAllMasters revokes every authorized master.
+func (h *Hub) RevokeAllMasters() error {
+	if _, err := protocol.RevokeMaster(h.dataDir, "", true); err != nil {
+		return err
+	}
+	h.RefreshMasters()
+	return nil
+}
+
+// Opt-in peer discovery (Bluetooth-style: zero traffic until enabled).
+
+// SetDiscoveryScanning starts or stops opt-in LAN + Tailscale peer discovery.
+func (h *Hub) SetDiscoveryScanning(enabled bool) error {
+	if !enabled {
+		if h.discoveryClient != nil {
+			h.discoveryClient.Stop()
+		}
+		h.mu.Lock()
+		h.discoveredNodes = nil
+		h.mu.Unlock()
+		h.notify()
+		return nil
+	}
+	cfg := h.Config()
+	if !cfg.IsMaster() {
+		return errors.New("discovery requires master or multi_master role")
+	}
+	err := h.discoveryClient.Start(cfg.Port, h.Identity().NodeID)
+	h.notify()
+	return err
+}
+
+// IsDiscoveryScanning reports whether opt-in peer discovery is currently running.
+func (h *Hub) IsDiscoveryScanning() bool {
+	return h.discoveryClient != nil && h.discoveryClient.IsRunning()
+}
+
+// TriggerDiscoveryRescan triggers an immediate LAN + Tailscale probe if discovery is running.
+func (h *Hub) TriggerDiscoveryRescan() {
+	if h.discoveryClient != nil {
+		h.discoveryClient.TriggerRescan()
+	}
+}
+
+// DiscoveredNodes returns all currently discovered peers.
+func (h *Hub) DiscoveredNodes() []protocol.DiscoveredNode {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	cp := make([]protocol.DiscoveredNode, len(h.discoveredNodes))
+	copy(cp, h.discoveredNodes)
+	return cp
+}
+
+// NearbyUnpairedNodes returns discovered peers that are not already paired.
+func (h *Hub) NearbyUnpairedNodes() []protocol.DiscoveredNode {
+	paired := h.PairedNodes()
+	pairedIDs := make(map[string]bool, len(paired))
+	pairedHosts := make(map[string]bool, len(paired))
+	for _, n := range paired {
+		if n.NodeID != "" {
+			pairedIDs[n.NodeID] = true
+		}
+		if n.HostPort != "" {
+			pairedHosts[n.HostPort] = true
+		}
+	}
+	all := h.DiscoveredNodes()
+	out := make([]protocol.DiscoveredNode, 0, len(all))
+	for _, d := range all {
+		if d.NodeID != "" && pairedIDs[d.NodeID] {
+			continue
+		}
+		if d.HostPort != "" && pairedHosts[d.HostPort] {
+			continue
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
+// Query & Metadata helpers.
+
+func (h *Hub) resolveNodeFilter(raw string) string {
+	n := strings.TrimSpace(raw)
+	if n == "" || strings.EqualFold(n, "all") {
+		return ""
+	}
+	if strings.EqualFold(n, "local") {
+		return h.Identity().NodeID
+	}
+	return n
+}
+
+// SessionSummaries returns all indexed sessions (summaries) ordered by updated_at_ms DESC.
+func (h *Hub) SessionSummaries() []protocol.CanonicalSession {
+	list, err := h.store.AllSessions("")
+	if err != nil {
+		return []protocol.CanonicalSession{}
+	}
+	return list
+}
+
+// QuerySessions queries the persistent store and merges live remote results when in live_query_only mode.
+func (h *Hub) QuerySessions(ctx context.Context, filter store.QueryFilter) (store.QueryResult, error) {
+	rawNode := strings.TrimSpace(filter.NodeID)
+	resolvedNode := h.resolveNodeFilter(rawNode)
+	f := filter
+	f.NodeID = resolvedNode
+
+	res, err := h.store.QuerySessions(f)
+	if err != nil {
+		return store.QueryResult{}, err
+	}
+
+	cfg := h.Config()
+	selfID := h.Identity().NodeID
+	if cfg.IsMaster() && cfg.SyncMode == config.SyncLiveQueryOnly && !strings.EqualFold(rawNode, "local") && resolvedNode != selfID {
+		var matchingNodes []config.PairedNode
+		for _, n := range cfg.PairedNodes {
+			if n.Enabled && (resolvedNode == "" || resolvedNode == n.NodeID) {
+				matchingNodes = append(matchingNodes, n)
+			}
+		}
+		if len(matchingNodes) > 0 {
+			days := 0
+			if f.SinceMs > 0 {
+				diffMs := time.Now().UnixMilli() - f.SinceMs
+				if diffMs > 0 {
+					days = int((diffMs + 86_400_000 - 1) / 86_400_000)
+				}
+			}
+			limit := f.Limit
+			if limit <= 0 {
+				limit = 50
+			}
+			remote := h.LiveRemoteSearch(ctx, matchingNodes, f.Query, f.Tools, f.Project, days, limit)
+			seen := make(map[string]bool, len(res.Items))
+			for _, it := range res.Items {
+				seen[it.Session.GlobalID] = true
+			}
+			for _, rs := range remote {
+				if seen[rs.GlobalID] {
+					continue
+				}
+				seen[rs.GlobalID] = true
+				res.Items = append(res.Items, store.QueryItem{
+					Session: rs,
+					Snippet: store.PreviewText(rs.Title, 140),
+				})
+			}
+			sort.Slice(res.Items, func(i, j int) bool {
+				return res.Items[i].Session.UpdatedAtMs > res.Items[j].Session.UpdatedAtMs
+			})
+			if len(res.Items) > res.TotalMatched {
+				res.TotalMatched = len(res.Items)
+			}
+			if limit > 0 && len(res.Items) > limit {
+				res.Items = res.Items[:limit]
+			}
+		}
+	}
+	return res, nil
+}
+
+// LoadSessionDetail fetches a hydrated session from SQLite, falling back to live remote detail in live_query_only mode.
+func (h *Hub) LoadSessionDetail(ctx context.Context, globalID string) (*protocol.CanonicalSession, bool) {
+	if detail, found, err := h.store.SessionDetail(globalID); err == nil && found && detail != nil {
+		return detail, true
+	}
+	cfg := h.Config()
+	if cfg.IsMaster() && cfg.SyncMode == config.SyncLiveQueryOnly {
+		return h.LiveRemoteDetail(ctx, globalID)
+	}
+	return nil, false
+}
+
+// ToolStats returns per-tool session counts and enabled states.
+func (h *Hub) ToolStats() []ToolStat {
+	cfg := h.Config()
+	enabled := make(map[string]bool, len(cfg.EnabledTools))
+	for _, t := range cfg.EnabledTools {
+		enabled[strings.ToLower(t)] = true
+	}
+	counts, _ := h.store.CountsByTool("")
+	out := make([]ToolStat, 0, len(protocol.AllTools))
+	for _, id := range protocol.AllTools {
+		c := counts[id]
+		out = append(out, ToolStat{
+			ID:       id,
+			Name:     ToolDisplayName(id),
+			Count:    c,
+			Detected: c > 0,
+			Enabled:  enabled[id],
+		})
+	}
+	return out
+}
+
+// DistinctProjects returns distinct project names in the store.
+func (h *Hub) DistinctProjects(nodeID string) []string {
+	list, err := h.store.DistinctProjects(h.resolveNodeFilter(nodeID))
+	if err != nil {
+		return []string{}
+	}
+	return list
+}
+
+// CountsByNode returns session counts keyed by node_id.
+func (h *Hub) CountsByNode() map[string]int {
+	m, err := h.store.CountsByNode()
+	if err != nil {
+		return map[string]int{}
+	}
+	return m
+}
+
+// CountsByTool returns session counts keyed by tool.
+func (h *Hub) CountsByTool(nodeID string) map[string]int {
+	m, err := h.store.CountsByTool(h.resolveNodeFilter(nodeID))
+	if err != nil {
+		return map[string]int{}
+	}
+	return m
+}
+
+// CLI & Skill installers.
+
+func (h *Hub) IsCLIInstalled() bool {
+	return skill.IsCLIInstalled(h.homeDir, h.localAppData)
+}
+
+func (h *Hub) IsSkillInstalled() bool {
+	return skill.IsSkillInstalled(h.homeDir)
+}
+
+func (h *Hub) InstallCLI() ([]string, error) {
+	paths, err := skill.InstallCLI("", h.homeDir, h.localAppData)
+	h.notify()
+	return paths, err
+}
+
+func (h *Hub) InstallSkill() ([]string, error) {
+	paths, err := skill.InstallSkill(h.homeDir)
+	h.notify()
+	return paths, err
+}
+
+func (h *Hub) InstallCLIAndSkill() ([]string, []string, error) {
+	cliPaths, skillPaths, err := skill.InstallAll("", h.homeDir, h.localAppData)
+	h.notify()
+	return cliPaths, skillPaths, err
+}
+
+// gateway.Delegate implementation.
+
+// GatewayStatus implements gateway.Delegate.
+func (h *Hub) GatewayStatus(_ context.Context) gateway.StatusResponse {
+	cfg := h.Config()
+	id := h.Identity()
+	counts, _ := h.store.CountsByTool("")
+	if counts == nil {
+		counts = map[string]int{}
+	}
+	total, _ := h.store.TotalSessionCount()
+	byNode, _ := h.store.CountsByNode()
+	localCount := byNode[id.NodeID]
+
+	rawStats := h.ToolStats()
+	gwStats := make([]gateway.ToolStat, 0, len(rawStats))
+	for _, ts := range rawStats {
+		gwStats = append(gwStats, gateway.ToolStat{
+			Tool:         ts.ID,
+			DisplayName:  ts.Name,
+			Detected:     ts.Detected,
+			SessionCount: ts.Count,
+		})
+	}
+
+	h.mu.RLock()
+	workerRunning := h.workerListening
+	workerPort := h.workerBoundPort
+	if workerPort == 0 {
+		workerPort = cfg.Port
+	}
+	onlineNodes := 0
+	for _, st := range h.nodeStates {
+		if st.Online {
+			onlineNodes++
+		}
+	}
+	h.mu.RUnlock()
+
+	gwPort := cfg.GatewayPort
+	if h.gatewayServer != nil && h.gatewayServer.IsRunning() {
+		gwPort = h.gatewayServer.BoundPort()
+	}
+
+	return gateway.StatusResponse{
+		OK:                true,
+		Enabled:           true,
+		RoleMode:          cfg.RoleMode,
+		SyncMode:          cfg.SyncMode,
+		GatewayPort:       gwPort,
+		WorkerPort:        workerPort,
+		WorkerRunning:     workerRunning,
+		RelayEnabled:      cfg.EffectiveRelayEnabled(),
+		LocalNodeID:       id.NodeID,
+		NodeName:          id.NodeName,
+		Platform:          id.Platform,
+		TotalSessionCount: total,
+		LocalSessionCount: localCount,
+		PairedNodeCount:   len(cfg.PairedNodes),
+		OnlineNodeCount:   onlineNodes,
+		CountsByTool:      counts,
+		ToolStats:         gwStats,
+		Mode:              "gateway",
+	}
+}
+
+// GatewaySync implements gateway.Delegate.
+func (h *Hub) GatewaySync(ctx context.Context, quickFlush bool, forceFullRescan bool) gateway.SyncResponse {
+	synced, err := h.SyncAllNodes(ctx, quickFlush, forceFullRescan)
+	if err != nil {
+		return gateway.SyncResponse{
+			OK:             false,
+			Full:           forceFullRescan,
+			SyncedSessions: synced,
+			Error:          err.Error(),
+		}
+	}
+	return gateway.SyncResponse{
+		OK:             true,
+		Full:           forceFullRescan,
+		SyncedSessions: synced,
+	}
+}
+
+// GatewayDigest implements gateway.Delegate.
+func (h *Hub) GatewayDigest(ctx context.Context, filter gateway.QueryFilter, quickFlush bool) gateway.DigestResponse {
+	flushed := false
+	if quickFlush {
+		_, _ = h.SyncAllNodes(ctx, true, false)
+		flushed = true
+	}
+
+	var sinceMs int64
+	if filter.Days > 0 {
+		sinceMs = time.Now().UnixMilli() - int64(filter.Days)*86_400_000
+	}
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+
+	res, err := h.QuerySessions(ctx, store.QueryFilter{
+		Query:   filter.Query,
+		NodeID:  filter.NodeID,
+		Tools:   filter.Tools,
+		Project: filter.Project,
+		SinceMs: sinceMs,
+		Limit:   limit,
+	})
+	if err != nil {
+		return gateway.DigestResponse{
+			OK:           false,
+			Query:        filter.Query,
+			TotalMatched: 0,
+			FlushedNodes: flushed,
+			Items:        []gateway.DigestItem{},
+		}
+	}
+
+	items := make([]gateway.DigestItem, 0, len(res.Items))
+	for _, it := range res.Items {
+		models := it.Session.Models
+		if models == nil {
+			models = []string{}
+		}
+		items = append(items, gateway.DigestItem{
+			GlobalID:        it.Session.GlobalID,
+			NodeID:          it.Session.NodeID,
+			NodeName:        it.Session.NodeName,
+			Tool:            it.Session.Tool,
+			ViaOrchestrator: it.Session.ViaOrchestrator,
+			ProjectName:     it.Session.ProjectName,
+			ProjectPath:     it.Session.ProjectPath,
+			Title:           it.Session.Title,
+			TurnCount:       it.Session.TurnCount,
+			UpdatedAtMs:     it.Session.UpdatedAtMs,
+			Models:          models,
+			Snippet:         it.Snippet,
+		})
+	}
+	return gateway.DigestResponse{
+		OK:           true,
+		Query:        filter.Query,
+		TotalMatched: res.TotalMatched,
+		FlushedNodes: flushed,
+		Items:        items,
+	}
+}
+
+// GatewayOutline implements gateway.Delegate.
+func (h *Hub) GatewayOutline(ctx context.Context, globalID string) (*gateway.OutlineResponse, bool) {
+	detail, ok := h.LoadSessionDetail(ctx, globalID)
+	if !ok || detail == nil {
+		return nil, false
+	}
+	return BuildOutlineResponse(detail), true
+}
+
+// GatewayExcerpt implements gateway.Delegate.
+func (h *Hub) GatewayExcerpt(ctx context.Context, globalID string, fromTurn, toTurn, maxChars int) (*gateway.ExcerptResponse, bool) {
+	detail, ok := h.LoadSessionDetail(ctx, globalID)
+	if !ok || detail == nil {
+		return nil, false
+	}
+	return BuildExcerptResponse(detail, fromTurn, toTurn, maxChars), true
+}
+
+// GatewayHandoff implements gateway.Delegate.
+func (h *Hub) GatewayHandoff(ctx context.Context, globalID string, lastTurns int) (*gateway.HandoffResponse, bool) {
+	detail, ok := h.LoadSessionDetail(ctx, globalID)
+	if !ok || detail == nil {
+		return nil, false
+	}
+	return &gateway.HandoffResponse{
+		OK:       true,
+		GlobalID: detail.GlobalID,
+		Markdown: FormatHandoffMarkdown(detail, lastTurns),
+	}, true
+}
+
+// hubSessionProvider bridges Hub's SQLite store + incremental scanner into protocol.Server.
+type hubSessionProvider struct {
+	hub *Hub
+}
+
+func (p *hubSessionProvider) ensureFreshLocal() {
+	p.hub.mu.RLock()
+	last := p.hub.lastLocalScanAt
+	p.hub.mu.RUnlock()
+	if time.Since(last) >= workerScanMinGap {
+		_, _ = p.hub.SyncLocal(context.Background(), false)
+	}
+}
+
+func (p *hubSessionProvider) ListSessions(id *protocol.NodeIdentity) ([]protocol.CanonicalSession, error) {
+	p.ensureFreshLocal()
+	scopeNode := id.NodeID
+	cfg := p.hub.Config()
+	if cfg.EffectiveRelayEnabled() {
+		scopeNode = ""
+	}
+	summaries, err := p.hub.store.AllSessions(scopeNode)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]protocol.CanonicalSession, 0, len(summaries))
+	for _, s := range summaries {
+		if det, ok, derr := p.hub.store.SessionDetail(s.GlobalID); derr == nil && ok && det != nil {
+			out = append(out, *det)
+		} else {
+			out = append(out, s)
+		}
+	}
+	return out, nil
+}
+
+func (p *hubSessionProvider) ScanSummaries(id *protocol.NodeIdentity) []protocol.CanonicalSession {
+	p.ensureFreshLocal()
+	scopeNode := id.NodeID
+	cfg := p.hub.Config()
+	if cfg.EffectiveRelayEnabled() {
+		scopeNode = ""
+	}
+	list, err := p.hub.store.AllSessions(scopeNode)
+	if err != nil {
+		return []protocol.CanonicalSession{}
+	}
+	return list
+}
+
+func (p *hubSessionProvider) LoadSessionDetail(id *protocol.NodeIdentity, globalOrRawID string) (*protocol.CanonicalSession, bool) {
+	p.ensureFreshLocal()
+	det, found, err := p.hub.store.SessionDetail(globalOrRawID)
+	if err != nil || !found || det == nil {
+		return nil, false
+	}
+	cfg := p.hub.Config()
+	if !cfg.EffectiveRelayEnabled() && id != nil && det.NodeID != id.NodeID {
+		return nil, false
+	}
+	return det, true
+}
+
+func (p *hubSessionProvider) ListChangedSessions(id *protocol.NodeIdentity, sinceMs int64, limit int, includeRemote bool, excludeNodeID string) ([]protocol.CanonicalSession, int64, bool, error) {
+	p.ensureFreshLocal()
+	return p.hub.store.ChangedSessions(sinceMs, limit, includeRemote, excludeNodeID, id.NodeID)
+}

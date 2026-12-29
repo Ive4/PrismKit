@@ -1,95 +1,120 @@
 # prism-node
 
-零依赖跨平台伴随节点（100% Go 标准库、`CGO_ENABLED=0`），用于把 Windows / Linux / 其他 macOS 设备上的本地 AI 编程会话安全同步到 PrismKit 主机（`PrismSessionSync v1`）。
+零 CGO、跨平台统一 AI 会话引擎与桌面工作台（Pure Go、`CGO_ENABLED=0`），基于 `PrismSessionSync v1`（含防环路多 Master 扩展）将 macOS、Windows 与 Linux 设备上的本地 AI 编程会话统一索引、同步并暴露给本机网关、CLI 与 AI Agent Skill。
 
-Zero-dependency cross-platform companion worker (100% Go stdlib, `CGO_ENABLED=0`) that syncs local AI coding sessions from Windows, Linux, or secondary macOS machines to a PrismKit master hub over Tailscale (`PrismSessionSync v1`).
-
----
-
-## 功能特性 · Features
-
-- **只读采集**：支持 Antigravity、Claude Code、Codex、T3 Code、Alma/Herdr、Gemini CLI、OpenCode、Cursor、Windsurf、Pi、Amp、Hermes、Aider。
-- **纯 Go SQLite 读取**：内置只读 SQLite3 B-Tree 解析器（含 `.sqlite-wal` 已提交帧叠加），无 CGO 依赖；必要时自动回退至 `sqlite3 -readonly -json`。
-- **安全与隐私**：
-  - 默认仅允许本机回环（`127.0.0.0/8`、`::1`）与 Tailscale 网段（`100.64.0.0/10`、`fd7a:115c:a1e0::/48`）；RFC1918 局域网需显式开启 `--allow-lan`。
-  - Ed25519 双向配对签名（5 分钟一次性 6 位配对码，连续失败 5 次自动作废）。
-  - 请求级 Ed25519 签名 + 时间戳校验（±60s）+ 120s Nonce 防重放。
-  - 默认脱敏 API Key（`sk-`、`ghp_`、`github_pat_`、`AKIA`、`xox*-`、`Bearer ` 等）并折叠超长工具输出与 Base64 噪声。
-- **编排器去重**：自动将 T3 Code / Alma 会话与其底层 Codex / Claude 会话合并，保留完整轮次与 `via_orchestrator` 标记。
+Pure-Go (`CGO_ENABLED=0`) unified cross-platform AI Sessions Hub engine & desktop workbench supporting `node`, `master`, and `multi_master` modes across macOS, Windows, and Linux.
 
 ---
 
-## 桌面端 GUI（Gio 原生界面 · 免命令行）
+## 三种运行模式 · Unified Role Modes
 
-macOS 端已直接集成在 **`PrismKit.app`** 中（自带蓝牙式「服务发现」开关与 Markdown 渲染），无需额外安装独立的 macOS 节点客户端。
+每个 `prism-node` 实例都可在三种角色间热切换（持久化于 `config.json`）：
 
-Windows / Linux 端提供基于 **Gio**（`gioui.org v0.10.3`）的原生桌面客户端，源码位于 `clients/prism-node/ui/`（构建 UI 需 Go 1.27+；无头 CLI 仍保持 Go 1.22+ 零依赖标准库）：
+| 模式 | 配置值 | Worker 服务 (`:37225` + UDP `:37226`) | 本机网关 (`127.0.0.1:11436`) | 远端发现 & 同步 | 多 Master 防环路中继 |
+| --- | --- | :---: | :---: | :---: | :---: |
+| **Node（节点）** | `node` | 开启 | 关闭 | 关闭 | 否 |
+| **Master（主控）** | `master` | 关闭 | 开启 | 开启 | 否 |
+| **多 Master 互通** | `multi_master` | 开启 | 开启 | 开启 | 可开关（默认开启） |
 
-- **交互原型预览**：可在浏览器直接打开 `prototypes/prism-node-desktop/index.html` 查看 Warm Graphite 浅/深色主题、Windows 11 / Linux GNOME 窗口外观切换、系统托盘弹窗、6 位按键式配对码、Markdown 渲染与 4 个功能页签交互。
-- **自动被发现（UDP `:37226`）**：启动监听后自动响应 Mac 端 `PrismKit.app`「服务发现」探测（关闭扫描时主控端不发起任何后台探测）。
-- **系统托盘常驻**：关闭窗口默认最小化到托盘，托盘菜单一键打开主窗口、生成配对码并复制 URI、启停节点服务、立即扫描与退出。
-- **概览与配对**：服务状态卡片、Tailscale IP、**QR 二维码 + 6 位键帽配对码 + 实时倒计时进度条**及工具采集活性条。
-- **本地会话预览**：关键词/工具/时间范围筛选、右侧支持 **Markdown 渲染 / 原文切换** 与代码块一键复制，可导出整理版 Markdown 或跨机接力 Prompt。
-- **已授权主机**：查看分组 Ed25519 指纹并支持复制、单个或全部吊销。
-- **常规设置**：节点显示名称、开机自启动（`--minimized`）、启动自动开服、关闭最小化到托盘、浅色/深色/跟随系统主题、端口、允许局域网（热切换）、地址覆盖、配对有效期、编排器去重、密钥脱敏、13 个工具勾选卡片、自定义日志目录与排除路径前缀。
+- **默认安全策略**：新建或旧版配置默认 `node` 模式，仅允许回环（`127.0.0.0/8`、`::1`）与 Tailscale 网段（`100.64.0.0/10`）；局域网 RFC1918 需显式启用 `allow_lan`。
+- **统一 Ed25519 身份**：`node_identity.json` 保存单一密钥对，兼容双向配对签名、时间戳窗口（±60s）与 Nonce 防重放。
+- **零环路多 Master 同步**：基于纯 Go SQLite WAL (`hub.sqlite`) 的 `synced_at_ms` 单调游标与 `origin_via_node_id` 来源追踪，`Worker C -> Master A <-> Master B` 拓扑下自动收敛且零回声循环。
 
-```bash
-# 默认编译 Windows amd64 + Linux amd64 GUI 产物至 clients/prism-node/dist/prism-node-ui-*
-bash scripts/build-prism-node-ui.sh
-```
+---
 
-Windows 端产物 `prism-node-ui-windows-amd64.exe` 为纯 Go（`CGO_ENABLED=0`）无黑框 GUI 程序，双击即可使用；Linux 端产物 `prism-node-ui-linux-amd64` 支持 Wayland / X11 与 D-Bus StatusNotifierItem 系统托盘。
+## 核心特性 · Features
+
+- **13+ AI 编程工具只读采集**：Antigravity、Claude Code、Codex、T3 Code、Alma/Herdr、Gemini CLI、OpenCode、Cursor、Windsurf、Pi、Amp、Hermes、Aider 及自定义目录；内置编排器去重与 API Key / 私钥自动脱敏。
+- **纯 Go SQLite WAL + FTS5 中英文全文索引**：采用 `modernc.org/sqlite` 实现零 CGO 持久化存储与 CJK Bigram 分词，支持离线增量镜像（`incremental_mirror`）与按需实时查询（`live_query_only`）双模式。
+- **蓝牙式按需服务发现（Opt-in Discovery）**：默认关闭且零后台流量；在 `master` / `multi_master` 模式下开启后自动探测局域网 UDP `:37226` 信标与 Tailscale 在线节点。
+- **本机回环 HTTP 网关（`127.0.0.1:11436`）**：严格校验回环来源与防跨站 `POST`，提供 3 层渐进式披露接口：
+  - `GET /v1/sessions/status`、`POST /v1/sessions/sync`
+  - `GET /v1/sessions/digest` / `search`（L1 摘要与片段）
+  - `GET /v1/sessions/outline`（L2 逐轮大纲）
+  - `GET /v1/sessions/excerpt`、`GET /v1/sessions/handoff`（L3 定向摘录与跨机接力）
+  - `GET /v1/control/health`、`POST /v1/control/open-ui`、`POST /v1/control/shutdown`（宿主控制通道）
+- **跨平台 CLI 与 Agent Skill**：
+  - `prism-sessions`（POSIX `~/.local/bin/prism-sessions` / Windows `%LOCALAPPDATA%\PrismNode\bin\prism-sessions.cmd`）：优先命中本机网关实现零冷启动查询，守护进程未运行时自动回退至直读 `hub.sqlite`。
+  - `ai-session-digest` Skill：一键安装至 `~/.agents/skills/ai-session-digest/SKILL.md` 与 `~/.gemini/config/skills/ai-session-digest/SKILL.md`。
+
+---
+
+## 桌面端工作台与 macOS 薄壳架构 · Desktop Workbench & macOS Thin Shell
+
+### Windows / Linux（原生 Gio 桌面工作台）
+
+源码位于 `clients/prism-node/ui/`（Go 1.27+），采用 **守护进程 + 按需窗口子进程 IPC** 架构（关闭窗口即释放 100% GPU/字体内存，仅留极轻托盘守护进程）：
+
+- **动态侧边栏导航**：按当前角色自动展示 **概览**、**会话工作台**、**设备管理**（`master`/`multi_master`）、**已授权主机**（`node`/`multi_master`）、**设置**，并在标题栏显示模式徽章。
+- **概览页**：3 态角色切换、Worker (`:37225`) 与本机网关 (`127.0.0.1:11436`) 状态卡片、本机/远端会话计数、QR 二维码 + 6 位键帽配对码 + 倒计时、`prism-sessions` CLI / `ai-session-digest` Skill 一键安装卡、工具索引活性条。
+- **多机会话工作台**：多节点筛选胶囊（全部节点 / 本机 / 各已配对节点）、工具筛选、时间范围（全部 / 24h / 7 天 / 30 天）、EN+CJK 全文搜索；右侧支持 Markdown 渲染 / 原文切换、代码块复制、涉及文件与元数据展示、导出 Markdown、复制接力 Prompt 与复制 CLI 大纲命令。
+- **设备管理页**：蓝牙式服务发现开关 + 内联 6 位配对码直连、手动 URI / `host:port` 配对、已配对节点在线状态/启停/单节点同步/解除配对。
+- **系统托盘**：展示当前角色与端口状态，一键打开工作台、立即同步全部节点、生成配对码并复制 URI、启停服务与退出。
+
+### macOS（`PrismKit.app` 菜单栏薄壳 + 统一 Go 引擎）
+
+在 macOS 上，`PrismKit.app` 不再维护重复的 Swift 会话扫描器与 SQLite 引擎，而是作为轻量菜单栏宿主：
+
+1. 将统一编译的 `prism-node` / `prism-node-ui` 打包至 `PrismKit.app/Contents/Helpers/`；
+2. 以 `--managed-by-prismkit --role <role> --gateway-port 11436` 启动后台引擎（不抢占系统托盘）；
+3. 通过 `127.0.0.1:11436/v1/sessions/*` 监控状态与同步，通过 `POST /v1/control/open-ui` 按需唤起/聚焦桌面工作台窗口，退出时调用 `POST /v1/control/shutdown` 优雅关闭。
 
 ---
 
 ## 编译 · Build
 
 ```bash
-# 从仓库根目录交叉编译 5 个平台二进制（输出至 clients/prism-node/dist/）
+# 1. 交叉编译 5 个平台的无头引擎 + prism-sessions CLI（输出至 clients/prism-node/dist/）
 bash scripts/build-prism-node.sh
-```
 
-产物列表：
-- `prism-node-darwin-arm64`
-- `prism-node-darwin-amd64`
-- `prism-node-windows-amd64.exe`
-- `prism-node-linux-amd64`
-- `prism-node-linux-arm64`
-- `SHA256SUMS.txt`
+# 2. 编译桌面端 GUI（Windows amd64 纯 Go CGO_ENABLED=0 + Linux amd64；可选 --include-macos）
+bash scripts/build-prism-node-ui.sh
+```
 
 ---
 
 ## 快速开始 · Quick Start
 
-### 1. 检查本地可采集会话 · Scan Local Sessions
+### 1. 守护进程与模式切换
 
 ```bash
-prism-node scan
-prism-node scan --tool codex,claude --days 7 --json
+# 查看或切换角色模式（node / master / multi_master）
+prism-node mode
+prism-node mode multi_master
+
+# 启动统一后台引擎（按角色自动启停 Worker :37225 与本机网关 127.0.0.1:11436）
+prism-node daemon
+
+# 桌面端受管模式（供 macOS PrismKit.app 或自定义菜单栏宿主调用，无托盘）
+prism-node-ui --managed-by-prismkit --role multi_master --gateway-port 11436
 ```
 
-### 2. 生成一次性配对码并启动 · Pair via Tailscale
+### 2. 配对节点与同步
 
 ```bash
-# 自动检测 Tailscale 100.64.x.x IP，生成 300s 有效的一次性 6 位配对码并启动服务
+# 在被采集设备生成一次性 6 位配对码并启动服务
 prism-node pair --serve
 
-# 如需手动指定地址或允许局域网测试
-prism-node pair --host 100.64.0.10 --port 37225 --ttl 300 --allow-lan --serve
+# 在 Master / Multi-Master 端通过 URI 配对并同步
+prism-node nodes pair "prism-node://pair?..."
+prism-node nodes ls
+prism-node sync
 ```
 
-在 PrismKit 主机的 **AI 会话工作台 → + 关联节点** 中粘贴输出的 `prism-node://pair?...` URI，或选择自动发现的 Tailscale 节点并输入 6 位配对码。
-
-### 3. 日常运行与已配对主机管理 · Serve & Masters
+### 3. CLI 与 AI Agent Skill 检索
 
 ```bash
-# 启动监听（默认 0.0.0.0:37225，默认仅放行回环与 Tailscale IP）
-prism-node serve
+# 一键安装 prism-sessions CLI 包装脚本与 ai-session-digest Skill
+prism-node install-cli
+prism-node install-skill
 
-# 查看 / 吊销已授权的主控端
-prism-node masters ls
-prism-node masters revoke <master_id>
-prism-node masters revoke --all
+# 3 层渐进式会话检索（支持 --json）
+prism-sessions status
+prism-sessions digest --days 7
+prism-sessions search "关键词" --node all --tool codex,claude
+prism-sessions outline <global_id>
+prism-sessions excerpt <global_id> --from 1 --to 5 --max-chars 6000
+prism-sessions handoff <global_id> --last-turns 5
 ```
 
 ---
@@ -97,35 +122,15 @@ prism-node masters revoke --all
 ## 开机自启 · Auto-Start Service
 
 ```bash
-# 安装 / 卸载 / 查看状态
 prism-node service install
 prism-node service status
 prism-node service uninstall
 ```
 
 各平台默认位置：
-- **macOS**：`~/Library/LaunchAgents/io.prismkit.prism-node.plist`（LaunchAgent）
-- **Linux**：`~/.config/systemd/user/prism-node.service`（systemd user service）
-- **Windows**：计划任务 `PrismKitNode`（`schtasks /Create /SC ONLOGON`）
-
-### Windows 部署示例
-
-```powershell
-# 1. 将 prism-node-windows-amd64.exe 重命名为 prism-node.exe 并放入 %LOCALAPPDATA%\PrismNode\
-# 2. 注册登录自启
-.\prism-node.exe service install
-# 3. 首次配对（另开终端或在当前终端生成配对码）
-.\prism-node.exe pair --ttl 300
-```
-
-### Linux 部署示例
-
-```bash
-chmod +x prism-node-linux-amd64
-sudo mv prism-node-linux-amd64 /usr/local/bin/prism-node
-prism-node service install
-prism-node pair --ttl 300
-```
+- **macOS**：`~/Library/LaunchAgents/io.prismkit.prism-node.plist`
+- **Linux**：`~/.config/systemd/user/prism-node.service`
+- **Windows**：计划任务 `PrismKitNode`（桌面端设置页勾选开机自启自动使用 `--minimized`）
 
 ---
 
@@ -136,17 +141,21 @@ prism-node pair --ttl 300
 - **Windows**：`%APPDATA%\PrismNode`
 - **Linux**：`$XDG_DATA_HOME/prism-node`（回退 `~/.local/share/prism-node`）
 
-文件权限均为 `0600`：
-- `config.json`：桌面端常规配置、端口、主题与工具过滤规则
-- `node_identity.json`：节点 Ed25519 密钥对与元信息
-- `pair_ticket.json`：临时配对票据（配对成功、过期或失败 5 次后自动删除）
-- `authorized_masters.json`：已授权主控端公钥列表
+核心文件（敏感文件权限 `0600`）：
+- `config.json`：角色模式、同步模式、网关/节点端口、已配对节点、主题与工具过滤规则
+- `hub.sqlite`：纯 Go SQLite WAL + FTS5 会话库、扫描游标与远端同步进度
+- `node_identity.json`：统一 Ed25519 密钥对与节点身份
+- `pair_ticket.json`：临时配对票据（使用、过期或失败 5 次自动作废）
+- `authorized_masters.json`：允许拉取本机会话的已授权主控端公钥列表
 
 ---
 
 ## 测试 · Tests
 
 ```bash
-cd clients/prism-node
-go test -v ./...
+# 核心引擎（纯 Go, CGO_ENABLED=0）
+cd clients/prism-node && CGO_ENABLED=0 go test -v -count=1 ./...
+
+# 桌面端 UI 状态机与 IPC 套件
+cd clients/prism-node/ui && CGO_ENABLED=0 go test -v -count=1 ./...
 ```

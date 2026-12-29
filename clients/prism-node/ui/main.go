@@ -2,22 +2,82 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"runtime"
+	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"gioui.org/app"
 	"gioui.org/op"
 	"gioui.org/unit"
 	"gioui.org/widget/material"
+
+	"github.com/lingcore/prismkit/clients/prism-node/internal/config"
 )
+
+type launchOpts struct {
+	minimized         bool
+	managedByPrismKit bool
+	role              string
+	gatewayPort       int
+	workerPort        int
+	dataDir           string
+	homeDir           string
+}
+
+func resolveLaunchOverrides(opts launchOpts) (role string, gatewayPort int, workerPort int) {
+	role = strings.TrimSpace(opts.role)
+	if role == "" {
+		role = strings.TrimSpace(os.Getenv("PRISMNODE_ROLE"))
+	}
+	gatewayPort = opts.gatewayPort
+	if gatewayPort <= 0 {
+		if raw := strings.TrimSpace(os.Getenv("PRISMNODE_GATEWAY_PORT")); raw != "" {
+			if v, err := strconv.Atoi(raw); err == nil && v >= 1024 && v <= 65535 {
+				gatewayPort = v
+			}
+		}
+	}
+	workerPort = opts.workerPort
+	if workerPort <= 0 {
+		if raw := strings.TrimSpace(os.Getenv("PRISMNODE_WORKER_PORT")); raw != "" {
+			if v, err := strconv.Atoi(raw); err == nil && v >= 1024 && v <= 65535 {
+				workerPort = v
+			}
+		}
+	}
+	return role, gatewayPort, workerPort
+}
+
+func applyLaunchOverrides(nodeApp *NodeApp, opts launchOpts) {
+	role, gatewayPort, workerPort := resolveLaunchOverrides(opts)
+	if role != "" || gatewayPort > 0 || workerPort > 0 {
+		_ = nodeApp.UpdateConfig(func(c *config.NodeConfig) {
+			if role != "" {
+				c.RoleMode = config.NormalizeRoleMode(role)
+			}
+			if gatewayPort > 0 {
+				c.GatewayPort = gatewayPort
+				c.GatewayEnabled = true
+			}
+			if workerPort > 0 {
+				c.Port = workerPort
+			}
+		})
+	}
+}
 
 func runWindowProcess() {
 	addr := os.Getenv(envUIAddr)
 	token := os.Getenv(envUIToken)
+	managed := os.Getenv(envUIManaged) == "1"
 	if addr == "" || token == "" {
 		fmt.Fprintln(os.Stderr, "PrismNode --window requires daemon IPC environment variables")
 		os.Exit(1)
@@ -47,7 +107,6 @@ func runWindowProcess() {
 		select {
 		case chromeCh <- req:
 		default:
-			// Keep the latest pending chrome request while preserving any pending icon update.
 			select {
 			case old := <-chromeCh:
 				req.setIcon = req.setIcon || old.setIcon
@@ -117,13 +176,13 @@ func runWindowProcess() {
 		}
 	}()
 
-	widgets := newUIWidgets()
+	widgets := newUIWidgets(invalidate)
 	go func() {
 		w := &app.Window{}
 		w.Option(
-			app.Title("PrismNode · AI 会话同步节点"),
-			app.Size(unit.Dp(1100), unit.Dp(720)),
-			app.MinSize(unit.Dp(880), unit.Dp(580)),
+			app.Title("PrismNode · AI 会话工作台"),
+			app.Size(unit.Dp(1140), unit.Dp(740)),
+			app.MinSize(unit.Dp(900), unit.Dp(580)),
 		)
 		mu.Lock()
 		activeW = w
@@ -159,13 +218,12 @@ func runWindowProcess() {
 				mu.Lock()
 				activeW = nil
 				mu.Unlock()
-				minToTray := client.Config().MinimizeToTray
-				if !minToTray {
+				if !managed && !client.Config().MinimizeToTray {
 					client.RequestQuit()
 				}
 				client.Close()
 				// Exiting the --window process instantaneously releases 100% of
-				// D3D11 VRAM, Gio caches, HICONs, and loaded CJK fonts to the OS kernel.
+				// GPU VRAM, Gio caches, HICONs, and loaded CJK fonts to the OS kernel.
 				os.Exit(0)
 				return
 			case app.FrameEvent:
@@ -195,7 +253,7 @@ func runWindowProcess() {
 	app.Main()
 }
 
-func runDaemonMode(minimized bool, dataDir, homeDir string) {
+func runDaemonMode(opts launchOpts) {
 	var (
 		mu       sync.Mutex
 		quitting bool
@@ -221,7 +279,7 @@ func runDaemonMode(minimized bool, dataDir, homeDir string) {
 			ipc.Close()
 		}
 		if nodeApp != nil {
-			nodeApp.StopServer()
+			_ = nodeApp.Close()
 		}
 		if tray != nil {
 			tray.Close()
@@ -240,32 +298,65 @@ func runDaemonMode(minimized bool, dataDir, homeDir string) {
 	}
 
 	var err error
-	nodeApp, err = NewNodeApp(dataDir, homeDir, onChange)
+	nodeApp, err = NewNodeApp(opts.dataDir, opts.homeDir, onChange)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "PrismNode init failed: %v\n", err)
 		os.Exit(1)
 	}
 	nodeApp.SetOnQuit(quit)
+	applyLaunchOverrides(nodeApp, opts)
 
 	ipc, err = startUIIPCServer(nodeApp, quit)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "PrismNode UI IPC init failed: %v\n", err)
 		os.Exit(1)
 	}
-	childMgr = newWindowProcessManager(ipc)
+	childMgr = newWindowProcessManager(ipc, opts.managedByPrismKit)
 
-	if nodeApp.Config().AutoStartServer {
-		_ = nodeApp.StartServer()
+	showWindowFn := func() error {
+		childMgr.showWindow()
+		return nil
 	}
-	nodeApp.ScanAsync(false)
+	nodeApp.SetControlCallbacks(true, showWindowFn, quit)
 
-	if tc, terr := startSystemTray(nodeApp, childMgr.showWindow, quit); terr == nil {
-		tray = tc
-	} else {
-		fmt.Fprintf(os.Stderr, "tray unavailable (falling back to single-process window): %v\n", terr)
-		ipc.Close()
-		runSingleProcessFallback(nodeApp, minimized)
-		return
+	// Handle OS termination signals cleanly (important when hosted by macOS PrismKit.app).
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		select {
+		case <-sigCh:
+			quit()
+		case <-quitCh:
+		}
+	}()
+
+	cfg := nodeApp.Config()
+	if err := nodeApp.Start(context.Background()); err != nil {
+		fmt.Fprintf(os.Stderr, "PrismNode start warning: %v\n", err)
+	}
+	if !cfg.AutoStartServer && (cfg.RoleMode == config.RoleNode || cfg.RoleMode == config.RoleMultiMaster) {
+		nodeApp.StopServer()
+	}
+	// When hosted by macOS PrismKit.app, always ensure the loopback gateway is listening
+	// so /v1/control/open-ui, /v1/control/health, and /v1/control/shutdown remain reachable.
+	if opts.managedByPrismKit && !nodeApp.HubStatus().GatewayRunning {
+		_ = nodeApp.StartGatewayServer()
+	}
+
+	nodeApp.ScanAsync(false)
+	if cfg.IsMaster() {
+		go nodeApp.CheckNodesHealth(true)
+	}
+
+	if !opts.managedByPrismKit {
+		if tc, terr := startSystemTray(nodeApp, childMgr.showWindow, quit); terr == nil {
+			tray = tc
+		} else {
+			fmt.Fprintf(os.Stderr, "tray unavailable (falling back to single-process window): %v\n", terr)
+			ipc.Close()
+			runSingleProcessFallback(nodeApp, opts.minimized)
+			return
+		}
 	}
 
 	// Only broadcast state changes on toast expiry or active pairing countdown.
@@ -287,7 +378,7 @@ func runDaemonMode(minimized bool, dataDir, homeDir string) {
 		}
 	}()
 
-	if !minimized {
+	if !opts.minimized && !opts.managedByPrismKit {
 		childMgr.showWindow()
 	}
 
@@ -305,11 +396,7 @@ func runSingleProcessFallback(nodeApp *NodeApp, minimized bool) {
 		mu      sync.Mutex
 		activeW *app.Window
 	)
-	prevChange := nodeApp.onChange
-	nodeApp.onChange = func() {
-		if prevChange != nil {
-			prevChange()
-		}
+	invalidate := func() {
 		mu.Lock()
 		w := activeW
 		mu.Unlock()
@@ -318,29 +405,33 @@ func runSingleProcessFallback(nodeApp *NodeApp, minimized bool) {
 		}
 	}
 
+	nodeApp.SetOnChange(invalidate)
+	nodeApp.SetControlCallbacks(true, func() error {
+		invalidate()
+		return nil
+	}, func() {
+		_ = nodeApp.Close()
+		os.Exit(0)
+	})
+
 	go func() {
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for range ticker.C {
 			_, _, rem, _ := nodeApp.PairingSnapshot()
 			if rem > 0 || nodeApp.ConsumeExpiredToast() || nodeApp.CurrentToast() != "" {
-				mu.Lock()
-				w := activeW
-				mu.Unlock()
-				if w != nil {
-					w.Invalidate()
-				}
+				invalidate()
 			}
 		}
 	}()
 
-	widgets := newUIWidgets()
+	widgets := newUIWidgets(invalidate)
 	go func() {
 		w := &app.Window{}
 		w.Option(
-			app.Title("PrismNode · AI 会话同步节点"),
-			app.Size(unit.Dp(1100), unit.Dp(720)),
-			app.MinSize(unit.Dp(880), unit.Dp(580)),
+			app.Title("PrismNode · AI 会话工作台"),
+			app.Size(unit.Dp(1140), unit.Dp(740)),
+			app.MinSize(unit.Dp(900), unit.Dp(580)),
 		)
 		mu.Lock()
 		activeW = w
@@ -350,7 +441,7 @@ func runSingleProcessFallback(nodeApp *NodeApp, minimized bool) {
 		for {
 			switch e := w.Event().(type) {
 			case app.DestroyEvent:
-				nodeApp.StopServer()
+				_ = nodeApp.Close()
 				os.Exit(0)
 				return
 			case app.FrameEvent:
@@ -367,6 +458,11 @@ func runSingleProcessFallback(nodeApp *NodeApp, minimized bool) {
 func main() {
 	windowMode := flag.Bool("window", false, "run UI window subprocess")
 	minimized := flag.Bool("minimized", false, "start hidden in system tray")
+	_ = flag.Bool("daemon", false, "run background daemon mode")
+	managedByPrismKit := flag.Bool("managed-by-prismkit", false, "run daemon without system tray for PrismKit.app thin shell")
+	role := flag.String("role", "", "override role mode (node, master, multi_master)")
+	gatewayPort := flag.Int("gateway-port", 0, "override loopback gateway port")
+	workerPort := flag.Int("port", 0, "override worker listen port")
 	dataDir := flag.String("data-dir", "", "override state directory")
 	homeDir := flag.String("home-dir", "", "override home directory for session scanning")
 	flag.Parse()
@@ -376,20 +472,43 @@ func main() {
 		return
 	}
 
+	opts := launchOpts{
+		minimized:         *minimized,
+		managedByPrismKit: *managedByPrismKit,
+		role:              *role,
+		gatewayPort:       *gatewayPort,
+		workerPort:        *workerPort,
+		dataDir:           *dataDir,
+		homeDir:           *homeDir,
+	}
+
+	// When --managed-by-prismkit is set (including on macOS!), run daemon mode without tray
+	// so PrismKit.app owns the menu bar and opens Gio windows on demand via /v1/control/open-ui.
+	if opts.managedByPrismKit {
+		runDaemonMode(opts)
+		return
+	}
+
 	if runtime.GOOS == "darwin" {
-		// On macOS, gogpu/systray conflicts with Gio's NSApplication loop; run single-process window.
-		nodeApp, err := NewNodeApp(*dataDir, *homeDir, nil)
+		// Standalone macOS preview without PrismKit.app: run single-process window.
+		nodeApp, err := NewNodeApp(opts.dataDir, opts.homeDir, nil)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "PrismNode init failed: %v\n", err)
 			os.Exit(1)
 		}
-		if nodeApp.Config().AutoStartServer {
-			_ = nodeApp.StartServer()
+		applyLaunchOverrides(nodeApp, opts)
+		cfg := nodeApp.Config()
+		_ = nodeApp.Start(context.Background())
+		if !cfg.AutoStartServer && (cfg.RoleMode == config.RoleNode || cfg.RoleMode == config.RoleMultiMaster) {
+			nodeApp.StopServer()
 		}
 		nodeApp.ScanAsync(false)
-		runSingleProcessFallback(nodeApp, *minimized)
+		if cfg.IsMaster() {
+			go nodeApp.CheckNodesHealth(true)
+		}
+		runSingleProcessFallback(nodeApp, opts.minimized)
 		return
 	}
 
-	runDaemonMode(*minimized, *dataDir, *homeDir)
+	runDaemonMode(opts)
 }

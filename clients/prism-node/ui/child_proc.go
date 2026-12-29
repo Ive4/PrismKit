@@ -10,15 +10,16 @@ import (
 )
 
 type windowProcessManager struct {
-	ipc *uiIPCServer
+	ipc     *uiIPCServer
+	managed bool
 
 	mu   sync.Mutex
 	cmd  *exec.Cmd
 	done chan struct{}
 }
 
-func newWindowProcessManager(ipc *uiIPCServer) *windowProcessManager {
-	return &windowProcessManager{ipc: ipc}
+func newWindowProcessManager(ipc *uiIPCServer, managed bool) *windowProcessManager {
+	return &windowProcessManager{ipc: ipc, managed: managed}
 }
 
 func (pm *windowProcessManager) showWindow() {
@@ -39,10 +40,14 @@ func (pm *windowProcessManager) showWindow() {
 		return
 	}
 	cmd := exec.Command(exe, "--window")
-	cmd.Env = append(os.Environ(),
+	env := append(os.Environ(),
 		envUIAddr+"="+pm.ipc.Addr(),
 		envUIToken+"="+pm.ipc.Token(),
 	)
+	if pm.managed {
+		env = append(env, envUIManaged+"=1")
+	}
+	cmd.Env = env
 	if err := cmd.Start(); err != nil {
 		pm.mu.Unlock()
 		fmt.Fprintf(os.Stderr, "launch window process failed: %v\n", err)

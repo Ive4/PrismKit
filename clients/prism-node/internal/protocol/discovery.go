@@ -21,16 +21,18 @@ const (
 
 // DiscoveryBeaconPacket is broadcast over LAN UDP and returned to unicast probes.
 type DiscoveryBeaconPacket struct {
-	Proto       int    `json:"proto"`
-	Type        string `json:"type"`
-	NodeID      string `json:"node_id"`
-	NodeName    string `json:"node_name"`
-	Platform    string `json:"platform"`
-	Port        int    `json:"port"`
-	Fingerprint string `json:"fp"`
-	TailscaleIP string `json:"tailscale_ip,omitempty"`
-	AllowLAN    bool   `json:"allow_lan"`
-	PairingOpen bool   `json:"pairing_open"`
+	Proto        int    `json:"proto"`
+	Type         string `json:"type"`
+	NodeID       string `json:"node_id"`
+	NodeName     string `json:"node_name"`
+	Platform     string `json:"platform"`
+	Port         int    `json:"port"`
+	Fingerprint  string `json:"fp"`
+	TailscaleIP  string `json:"tailscale_ip,omitempty"`
+	AllowLAN     bool   `json:"allow_lan"`
+	PairingOpen  bool   `json:"pairing_open"`
+	RoleMode     string `json:"role_mode,omitempty"`
+	RelayEnabled bool   `json:"relay_enabled,omitempty"`
 }
 
 // DiscoveryProbePacket is sent by PrismKit master hubs while service discovery is ON.
