@@ -1474,8 +1474,17 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
             productivityItems.append(lmItem)
         }
         if config.aiSessions.enabled && config.aiSessions.showInMenuBar {
-            let aiItem = NSMenuItem(title: L("AI 会话汇聚"), action: nil, keyEquivalent: "")
-            aiItem.image = NSImage(systemSymbolName: "bubble.left.and.text.bubble.right", accessibilityDescription: nil)
+            let aiItem = NSMenuItem(title: L("AI 中枢"), action: nil, keyEquivalent: "")
+            aiItem.image = NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: nil)
+            if config.aiMemory.showMenuBarBadge {
+                let pendingCount = MainActor.assumeIsolated { () -> Int in
+                    guard AIMemoryController.isInstantiated else { return 0 }
+                    return AIMemoryController.shared.status?.pendingInboxCount ?? 0
+                }
+                if pendingCount > 0 {
+                    aiItem.badge = NSMenuItemBadge(count: pendingCount)
+                }
+            }
             aiItem.submenu = buildAISessionsSubmenu(snapshot: snapshot, target: target)
             productivityItems.append(aiItem)
         }
@@ -2098,13 +2107,17 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
     private static func buildAISessionsSubmenu(snapshot: ContextMenuSnapshot, target: AnyObject?) -> NSMenu {
         let submenu = NSMenu()
         submenu.autoenablesItems = false
-        let state = MainActor.assumeIsolated { () -> (gw: Bool, port: Int, total: Int, syncing: Bool) in
-            guard AISessionController.isInstantiated else {
-                return (false, snapshot.config.aiSessions.gatewayPort, 0, false)
+        let state = MainActor.assumeIsolated { () -> (gw: Bool, port: Int, total: Int, syncing: Bool, pendingInbox: Int) in
+            let gwState: (Bool, Int, Int, Bool)
+            if AISessionController.isInstantiated {
+                let c = AISessionController.shared
+                let port = c.gatewayBoundPort > 0 ? c.gatewayBoundPort : snapshot.config.aiSessions.gatewayPort
+                gwState = (c.gatewayRunning, port, c.totalSessionCount, c.isSyncing)
+            } else {
+                gwState = (false, snapshot.config.aiSessions.gatewayPort, 0, false)
             }
-            let c = AISessionController.shared
-            let port = c.gatewayBoundPort > 0 ? c.gatewayBoundPort : snapshot.config.aiSessions.gatewayPort
-            return (c.gatewayRunning, port, c.totalSessionCount, c.isSyncing)
+            let pending = AIMemoryController.isInstantiated ? (AIMemoryController.shared.status?.pendingInboxCount ?? 0) : 0
+            return (gwState.0, gwState.1, gwState.2, gwState.3, pending)
         }
         let statusTitle = state.syncing
             ? L("正在同步节点…")
@@ -2116,17 +2129,40 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         submenu.addItem(statusRow)
         submenu.addItem(.separator())
         submenu.addItem(makeMenuAction(
-            L("打开会话工作台…"),
+            L("打开 AI 中枢概览…"),
+            action: #selector(menuOpenAIHubOverview),
+            target: target,
+            symbol: "square.grid.2x2"
+        ))
+        submenu.addItem(makeMenuAction(
+            L("全部会话…"),
             action: #selector(menuOpenAISessionsWorkbench),
             target: target,
             symbol: "bubble.left.and.text.bubble.right"
         ))
-        submenu.addItem(makeMenuAction(
-            L("打开 AI 记忆工作台…"),
-            action: #selector(menuOpenAIMemoryWorkbench),
+        let inboxItem = makeMenuAction(
+            L("收件箱…"),
+            action: #selector(menuOpenAIHubInbox),
             target: target,
-            symbol: "brain.head.profile"
+            symbol: "tray"
+        )
+        if snapshot.config.aiMemory.showMenuBarBadge && state.pendingInbox > 0 {
+            inboxItem.badge = NSMenuItemBadge(count: state.pendingInbox)
+        }
+        submenu.addItem(inboxItem)
+        submenu.addItem(makeMenuAction(
+            L("知识库…"),
+            action: #selector(menuOpenAIHubKnowledge),
+            target: target,
+            symbol: "book.closed"
         ))
+        submenu.addItem(makeMenuAction(
+            L("整理…"),
+            action: #selector(menuOpenAIHubDistill),
+            target: target,
+            symbol: "sparkles"
+        ))
+        submenu.addItem(.separator())
         submenu.addItem(makeMenuAction(
             L("立即同步所有节点"),
             action: #selector(menuSyncAISessions),
@@ -2140,16 +2176,32 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
             symbol: "doc.on.doc"
         ))
         submenu.addItem(makeMenuAction(
-            L("AI 会话设置…"),
+            L("AI 中枢设置…"),
             action: #selector(menuOpenAISessionsSettings),
             target: target,
             symbol: "gearshape"
         ))
         return submenu
     }
+    @objc private func menuOpenAIHubOverview() {
+        guard configStore.config.aiSessions.enabled else { return }
+        MainActor.assumeIsolated { AISessionWindowController.shared.showPage(.overview) }
+    }
     @objc private func menuOpenAISessionsWorkbench() {
         guard configStore.config.aiSessions.enabled else { return }
-        MainActor.assumeIsolated { AISessionWindowController.shared.show() }
+        MainActor.assumeIsolated { AISessionWindowController.shared.showPage(.sessions) }
+    }
+    @objc private func menuOpenAIHubInbox() {
+        guard configStore.config.aiSessions.enabled else { return }
+        MainActor.assumeIsolated { AISessionWindowController.shared.showPage(.inbox) }
+    }
+    @objc private func menuOpenAIHubKnowledge() {
+        guard configStore.config.aiSessions.enabled else { return }
+        MainActor.assumeIsolated { AISessionWindowController.shared.showPage(.knowledge) }
+    }
+    @objc private func menuOpenAIHubDistill() {
+        guard configStore.config.aiSessions.enabled else { return }
+        MainActor.assumeIsolated { AISessionWindowController.shared.showPage(.distill) }
     }
     @objc private func menuOpenAIMemoryWorkbench() {
         guard configStore.config.aiSessions.enabled else { return }
@@ -2168,7 +2220,7 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         pb.setString("prism-sessions digest --days 1", forType: .string)
     }
     @objc private func menuOpenAISessionsSettings() {
-        MainActor.assumeIsolated { AISessionWindowController.shared.showSettings(tab: .sources) }
+        MainActor.assumeIsolated { AISessionWindowController.shared.showPage(.settings) }
     }
     @objc private func menuOpenActivityMonitor() {
         NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))

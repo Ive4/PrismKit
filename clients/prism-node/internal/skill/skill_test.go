@@ -149,3 +149,48 @@ func TestInstallSkillAndAll(t *testing.T) {
 		}
 	}
 }
+
+func TestInstallMemoryCLIAndSkillStatuses(t *testing.T) {
+	home := t.TempDir()
+
+	// POSIX
+	posixOpts := Options{HomeDir: home, GOOS: "darwin"}
+	cliPaths, skillPaths, err := InstallAllMemoryWithOptions("/usr/local/bin/prism-node", posixOpts)
+	if err != nil {
+		t.Fatalf("InstallAllMemoryWithOptions failed: %v", err)
+	}
+	if len(cliPaths) != 1 || filepath.Base(cliPaths[0]) != "prism-memory" {
+		t.Fatalf("unexpected memory CLI paths: %v", cliPaths)
+	}
+	if len(skillPaths) != 2 {
+		t.Fatalf("expected 2 memory skill paths, got %v", skillPaths)
+	}
+	if !IsMemoryCLIInstalledWithOptions(posixOpts) || !IsMemorySkillInstalled(home) {
+		t.Fatal("expected memory CLI and skill installed")
+	}
+
+	statuses := MemorySkillStatuses(home)
+	if len(statuses) != 2 || !statuses[0].Installed || !statuses[0].UpToDate || !statuses[1].Installed || !statuses[1].UpToDate {
+		t.Fatalf("unexpected MemorySkillStatuses: %+v", statuses)
+	}
+	// Modify one file and confirm UpToDate turns false.
+	if err := os.WriteFile(statuses[0].Path, []byte("outdated"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	statuses2 := MemorySkillStatuses(home)
+	if !statuses2[0].Installed || statuses2[0].UpToDate || !statuses2[1].UpToDate {
+		t.Fatalf("expected outdated detection, got %+v", statuses2)
+	}
+
+	// Windows (fresh home dir without ~/.local/bin)
+	winHome := t.TempDir()
+	winOpts := Options{HomeDir: winHome, LocalAppData: filepath.Join(winHome, "AppData", "Local"), GOOS: "windows"}
+	wPaths, err := InstallMemoryCLIWithOptions(`C:\Prism\prism-node.exe`, winOpts)
+	if err != nil || len(wPaths) != 1 || filepath.Base(wPaths[0]) != "prism-memory.cmd" {
+		t.Fatalf("unexpected Windows memory CLI paths: %v err=%v", wPaths, err)
+	}
+	raw, _ := os.ReadFile(wPaths[0])
+	if !strings.Contains(string(raw), `"C:\Prism\prism-node.exe" memory %*`) {
+		t.Fatalf("unexpected Windows cmd content:\n%s", string(raw))
+	}
+}

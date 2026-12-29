@@ -170,6 +170,7 @@ func startUIIPCServer(app *NodeApp, onQuit func()) (*uiIPCServer, error) {
 	mux.HandleFunc("/ui/open-data-dir", s.auth(s.handleOpenDataDir))
 	mux.HandleFunc("/ui/toast", s.auth(s.handleToast))
 	mux.HandleFunc("/ui/quit", s.auth(s.handleQuit))
+	s.registerMemoryRoutes(mux)
 
 	s.httpSv = &http.Server{
 		Handler:           mux,

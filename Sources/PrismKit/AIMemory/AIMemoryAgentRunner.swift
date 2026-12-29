@@ -93,6 +93,60 @@ final class AIMemoryAgentRunner: @unchecked Sendable {
         """
     }
 
+    static func makeRunID(weekly: Bool, date: Date = Date()) -> String {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyyMMdd-HHmmss"
+        let modeName = weekly ? "weekly" : "daily"
+        return "\(modeName)-\(df.string(from: date))"
+    }
+
+    static func saveRunRecord(
+        _ record: AIMemoryRunRecord,
+        runsDirectory: URL = AIMemoryConfigStore.defaultRunsDirectory
+    ) throws {
+        try FileManager.default.createDirectory(at: runsDirectory, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        let data = try encoder.encode(record)
+        let url = runsDirectory.appendingPathComponent("\(record.id).json")
+        try data.write(to: url, options: .atomic)
+    }
+
+    static func loadRecentRuns(
+        limit: Int = 20,
+        runsDirectory: URL = AIMemoryConfigStore.defaultRunsDirectory
+    ) -> [AIMemoryRunRecord] {
+        let safeLimit = max(1, min(limit, 200))
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: runsDirectory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+        let decoder = JSONDecoder()
+        var records: [AIMemoryRunRecord] = []
+        for url in urls where url.pathExtension.lowercased() == "json" {
+            guard let data = try? Data(contentsOf: url),
+                  let record = try? decoder.decode(AIMemoryRunRecord.self, from: data) else {
+                continue
+            }
+            records.append(record)
+        }
+        records.sort { $0.startedAtMs > $1.startedAtMs }
+        return Array(records.prefix(safeLimit))
+    }
+
+    static func loadRunLog(record: AIMemoryRunRecord) -> String {
+        guard !record.logPath.isEmpty,
+              let text = try? String(contentsOfFile: record.logPath, encoding: .utf8) else {
+            return ""
+        }
+        return text
+    }
+
     func cancel() {
         lock.withLock {
             cancelled = true

@@ -63,6 +63,36 @@ const (
 	iconChat
 	iconWand
 	iconCursor
+	iconInbox
+	iconBook
+	iconPlug
+	iconClock
+	iconDoc
+	iconArchive
+	iconCalendar
+	iconPulse
+	iconAlert
+	iconInfo
+	iconCheckCircle
+	iconXCircle
+	iconPlay
+	iconStop
+	iconExternal
+	iconEye
+	iconFilter
+	iconMore
+	iconPlus
+	iconLock
+	iconWifi
+	iconEdit
+	iconRelay
+	iconBot
+	iconNote
+	iconGear
+	iconArrowRight
+	iconHome
+	iconSun
+	iconMoon
 )
 
 type iconCacheKey struct {
@@ -590,6 +620,273 @@ func buildVecIconPath(p *clip.Path, icon vecIcon, s func(float32, float32) f32.P
 		p.Close()
 		p.MoveTo(s(12.8, 13.5))
 		p.LineTo(s(16.8, 19.5))
+
+	case iconInbox:
+		p.MoveTo(s(4, 13.5))
+		p.LineTo(s(6.2, 6.2))
+		p.CubeTo(s(6.4, 5.5), s(7.0, 5), s(7.6, 5))
+		p.LineTo(s(16.4, 5))
+		p.CubeTo(s(17.0, 5), s(17.6, 5.5), s(17.8, 6.2))
+		p.LineTo(s(20, 13.5))
+		p.LineTo(s(20, 18))
+		p.CubeTo(s(20, 18.6), s(19.6, 19), s(19, 19))
+		p.LineTo(s(5, 19))
+		p.CubeTo(s(4.4, 19), s(4, 18.6), s(4, 18))
+		p.Close()
+		p.MoveTo(s(4, 13.5))
+		p.LineTo(s(8.5, 13.5))
+		p.LineTo(s(9.5, 15.5))
+		p.LineTo(s(14.5, 15.5))
+		p.LineTo(s(15.5, 13.5))
+		p.LineTo(s(20, 13.5))
+
+	case iconBook:
+		p.MoveTo(s(5, 4.5))
+		p.LineTo(s(14.5, 4.5))
+		p.CubeTo(s(15.9, 4.5), s(17, 5.6), s(17, 7))
+		p.LineTo(s(17, 19.5))
+		p.LineTo(s(7.5, 19.5))
+		p.CubeTo(s(6.1, 19.5), s(5, 18.4), s(5, 17))
+		p.Close()
+		p.MoveTo(s(5, 17))
+		p.CubeTo(s(5, 15.6), s(6.1, 14.5), s(7.5, 14.5))
+		p.LineTo(s(17, 14.5))
+		p.MoveTo(s(9, 8.5))
+		p.LineTo(s(13.5, 8.5))
+
+	case iconPlug:
+		p.MoveTo(s(9, 3.5))
+		p.LineTo(s(9, 7.5))
+		p.MoveTo(s(15, 3.5))
+		p.LineTo(s(15, 7.5))
+		p.MoveTo(s(6.5, 7.5))
+		p.LineTo(s(17.5, 7.5))
+		p.LineTo(s(17.5, 11))
+		p.CubeTo(s(17.5, 14.0), s(15.0, 16.5), s(12, 16.5))
+		p.CubeTo(s(9.0, 16.5), s(6.5, 14.0), s(6.5, 11))
+		p.Close()
+		p.MoveTo(s(12, 16.5))
+		p.LineTo(s(12, 20.5))
+
+	case iconClock:
+		pathCircle(p, 12, 12, 8.5, s)
+		p.MoveTo(s(12, 7.5))
+		p.LineTo(s(12, 12))
+		p.LineTo(s(15, 14))
+
+	case iconDoc, iconNote:
+		p.MoveTo(s(6.5, 3.5))
+		p.LineTo(s(14, 3.5))
+		p.LineTo(s(18, 7.5))
+		p.LineTo(s(18, 19))
+		p.CubeTo(s(18, 19.8), s(17.3, 20.5), s(16.5, 20.5))
+		p.LineTo(s(6.5, 20.5))
+		p.CubeTo(s(5.7, 20.5), s(5, 19.8), s(5, 19))
+		p.LineTo(s(5, 5))
+		p.CubeTo(s(5, 4.2), s(5.7, 3.5), s(6.5, 3.5))
+		p.Close()
+		p.MoveTo(s(14, 3.5))
+		p.LineTo(s(14, 8))
+		p.LineTo(s(18, 8))
+		if icon == iconNote {
+			p.MoveTo(s(8.5, 12))
+			p.LineTo(s(14.5, 12))
+			p.MoveTo(s(8.5, 15.5))
+			p.LineTo(s(12.5, 15.5))
+		}
+
+	case iconArchive:
+		pathRoundedBox(p, 3.5, 4.5, 17, 4, 1, s)
+		p.MoveTo(s(5, 8.5))
+		p.LineTo(s(5, 18))
+		p.CubeTo(s(5, 18.8), s(5.7, 19.5), s(6.5, 19.5))
+		p.LineTo(s(17.5, 19.5))
+		p.CubeTo(s(18.3, 19.5), s(19, 18.8), s(19, 18))
+		p.LineTo(s(19, 8.5))
+		p.MoveTo(s(10, 12.5))
+		p.LineTo(s(14, 12.5))
+
+	case iconCalendar:
+		pathRoundedBox(p, 4, 5.5, 16, 14.5, 2, s)
+		p.MoveTo(s(4, 10))
+		p.LineTo(s(20, 10))
+		p.MoveTo(s(8.5, 3.5))
+		p.LineTo(s(8.5, 7.5))
+		p.MoveTo(s(15.5, 3.5))
+		p.LineTo(s(15.5, 7.5))
+
+	case iconPulse:
+		p.MoveTo(s(3, 12))
+		p.LineTo(s(7, 12))
+		p.LineTo(s(9, 7))
+		p.LineTo(s(13, 17))
+		p.LineTo(s(15, 12))
+		p.LineTo(s(21, 12))
+
+	case iconAlert:
+		p.MoveTo(s(12, 4.2))
+		p.LineTo(s(20.6, 19.5))
+		p.LineTo(s(3.4, 19.5))
+		p.Close()
+		p.MoveTo(s(12, 10))
+		p.LineTo(s(12, 14.2))
+		p.MoveTo(s(12, 16.8))
+		p.LineTo(s(12, 17.3))
+
+	case iconInfo:
+		pathCircle(p, 12, 12, 8.5, s)
+		p.MoveTo(s(12, 11))
+		p.LineTo(s(12, 16))
+		p.MoveTo(s(12, 7.8))
+		p.LineTo(s(12, 8.4))
+
+	case iconCheckCircle:
+		pathCircle(p, 12, 12, 8.5, s)
+		p.MoveTo(s(8.3, 12.2))
+		p.LineTo(s(10.8, 14.7))
+		p.LineTo(s(15.7, 9.7))
+
+	case iconXCircle:
+		pathCircle(p, 12, 12, 8.5, s)
+		p.MoveTo(s(9.2, 9.2))
+		p.LineTo(s(14.8, 14.8))
+		p.MoveTo(s(14.8, 9.2))
+		p.LineTo(s(9.2, 14.8))
+
+	case iconPlay:
+		p.MoveTo(s(8, 5.5))
+		p.LineTo(s(8, 18.5))
+		p.LineTo(s(18.5, 12))
+		p.Close()
+
+	case iconStop:
+		pathRoundedBox(p, 6.5, 6.5, 11, 11, 2, s)
+
+	case iconExternal:
+		p.MoveTo(s(14, 4))
+		p.LineTo(s(20, 4))
+		p.LineTo(s(20, 10))
+		p.MoveTo(s(20, 4))
+		p.LineTo(s(11, 13))
+		p.MoveTo(s(18, 14))
+		p.LineTo(s(18, 18.5))
+		p.CubeTo(s(18, 19.3), s(17.3, 20), s(16.5, 20))
+		p.LineTo(s(5.5, 20))
+		p.CubeTo(s(4.7, 20), s(4, 19.3), s(4, 18.5))
+		p.LineTo(s(4, 7.5))
+		p.CubeTo(s(4, 6.7), s(4.7, 6), s(5.5, 6))
+		p.LineTo(s(10, 6))
+
+	case iconEye:
+		p.MoveTo(s(2.5, 12))
+		p.CubeTo(s(5.5, 6.2), s(8.7, 5.5), s(12, 5.5))
+		p.CubeTo(s(15.3, 5.5), s(18.5, 6.2), s(21.5, 12))
+		p.CubeTo(s(18.5, 17.8), s(15.3, 18.5), s(12, 18.5))
+		p.CubeTo(s(8.7, 18.5), s(5.5, 17.8), s(2.5, 12))
+		p.Close()
+		pathCircle(p, 12, 12, 2.8, s)
+
+	case iconFilter:
+		p.MoveTo(s(4, 6))
+		p.LineTo(s(20, 6))
+		p.MoveTo(s(7, 12))
+		p.LineTo(s(17, 12))
+		p.MoveTo(s(10, 18))
+		p.LineTo(s(14, 18))
+
+	case iconMore:
+		pathCircle(p, 6, 12, 1.1, s)
+		pathCircle(p, 12, 12, 1.1, s)
+		pathCircle(p, 18, 12, 1.1, s)
+
+	case iconPlus:
+		p.MoveTo(s(12, 5))
+		p.LineTo(s(12, 19))
+		p.MoveTo(s(5, 12))
+		p.LineTo(s(19, 12))
+
+	case iconLock:
+		pathRoundedBox(p, 5, 10.5, 14, 9.5, 2, s)
+		p.MoveTo(s(8.5, 10.5))
+		p.LineTo(s(8.5, 8))
+		p.CubeTo(s(8.5, 6.0), s(10.0, 4.5), s(12, 4.5))
+		p.CubeTo(s(14.0, 4.5), s(15.5, 6.0), s(15.5, 8))
+		p.LineTo(s(15.5, 10.5))
+
+	case iconWifi:
+		pathArc(p, 12, 19, 12.5, -135, -45, 14, s)
+		pathArc(p, 12, 19, 8.5, -135, -45, 12, s)
+		pathArc(p, 12, 19, 4.5, -135, -45, 10, s)
+		pathCircle(p, 12, 19, 0.9, s)
+
+	case iconEdit:
+		p.MoveTo(s(15.5, 4.5))
+		p.LineTo(s(19.5, 8.5))
+		p.LineTo(s(9, 19))
+		p.LineTo(s(5, 19))
+		p.LineTo(s(5, 15))
+		p.Close()
+		p.MoveTo(s(13, 7))
+		p.LineTo(s(17, 11))
+
+	case iconRelay:
+		p.MoveTo(s(4, 8))
+		p.LineTo(s(15.5, 8))
+		p.CubeTo(s(17.7, 8), s(19.5, 9.8), s(19.5, 12))
+		p.CubeTo(s(19.5, 14.2), s(17.7, 16), s(15.5, 16))
+		p.LineTo(s(8, 16))
+		p.MoveTo(s(11, 12.5))
+		p.LineTo(s(7.5, 16))
+		p.LineTo(s(11, 19.5))
+
+	case iconBot:
+		pathRoundedBox(p, 5, 8, 14, 11, 3, s)
+		p.MoveTo(s(12, 4.5))
+		p.LineTo(s(12, 8))
+		pathCircle(p, 9.5, 13.5, 0.9, s)
+		pathCircle(p, 14.5, 13.5, 0.9, s)
+
+	case iconGear:
+		pathCircle(p, 12, 12, 3.0, s)
+		pathCircle(p, 12, 12, 7.6, s)
+		p.MoveTo(s(12, 2.6))
+		p.LineTo(s(12, 4.8))
+		p.MoveTo(s(12, 19.2))
+		p.LineTo(s(12, 21.4))
+		p.MoveTo(s(2.6, 12))
+		p.LineTo(s(4.8, 12))
+		p.MoveTo(s(19.2, 12))
+		p.LineTo(s(21.4, 12))
+
+	case iconArrowRight:
+		p.MoveTo(s(5, 12))
+		p.LineTo(s(19, 12))
+		p.MoveTo(s(13, 6))
+		p.LineTo(s(19, 12))
+		p.LineTo(s(13, 18))
+
+	case iconHome:
+		p.MoveTo(s(4, 10.5))
+		p.LineTo(s(12, 4))
+		p.LineTo(s(20, 10.5))
+		p.MoveTo(s(6, 9.5))
+		p.LineTo(s(6, 19))
+		p.LineTo(s(18, 19))
+		p.LineTo(s(18, 9.5))
+
+	case iconSun:
+		pathCircle(p, 12, 12, 4, s)
+		p.MoveTo(s(12, 2.5))
+		p.LineTo(s(12, 4.5))
+		p.MoveTo(s(12, 19.5))
+		p.LineTo(s(12, 21.5))
+		p.MoveTo(s(2.5, 12))
+		p.LineTo(s(4.5, 12))
+		p.MoveTo(s(19.5, 12))
+		p.LineTo(s(21.5, 12))
+
+	case iconMoon:
+		pathArc(p, 12, 12, 7.8, -50, 210, 18, s)
 	}
 }
 

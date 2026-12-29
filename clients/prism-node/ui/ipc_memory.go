@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: MIT
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"strconv"
+
+	"github.com/lingcore/prismkit/clients/prism-node/internal/memory"
+)
+
+func (s *uiIPCServer) registerMemoryRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/ui/memory/status", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.app.MemoryStatus())
+	}))
+	mux.HandleFunc("/ui/memory/reindex", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		res, err := s.app.MemoryReindex()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
+	mux.HandleFunc("/ui/memory/context", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		maxChars, _ := strconv.Atoi(r.URL.Query().Get("max_chars"))
+		if maxChars <= 0 {
+			maxChars = 6000
+		}
+		res, err := s.app.MemoryContext(r.URL.Query().Get("project"), maxChars)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
+	mux.HandleFunc("/ui/memory/search", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		var f memory.SearchFilter
+		_ = json.NewDecoder(r.Body).Decode(&f)
+		res, err := s.app.MemorySearch(f)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
+	mux.HandleFunc("/ui/memory/note", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		res, err := s.app.MemoryGetNote(r.URL.Query().Get("path"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
+	mux.HandleFunc("/ui/memory/links", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		res, err := s.app.MemoryGetLinks(r.URL.Query().Get("path"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
+	mux.HandleFunc("/ui/memory/inbox", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		items, err := s.app.MemoryListInbox(r.URL.Query().Get("status"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, http.StatusOK, items)
+	}))
+	mux.HandleFunc("/ui/memory/propose", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		var req memory.ProposeRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		it, err := s.app.MemoryPropose(req)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, http.StatusOK, it)
+	}))
+	mux.HandleFunc("/ui/memory/inbox/update", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		var req memory.InboxUpdateRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		it, err := s.app.MemoryUpdateInbox(req)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, http.StatusOK, it)
+	}))
+	mux.HandleFunc("/ui/memory/inbox/status", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		var req memory.InboxStatusRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := s.app.MemoryUpdateInboxStatus(req.ID, req.Status); err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}))
+	mux.HandleFunc("/ui/memory/lint", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		res, err := s.app.MemoryLint()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
+	mux.HandleFunc("/ui/memory/diff", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		res, err := s.app.MemoryDiff()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
+	mux.HandleFunc("/ui/memory/verify", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		res, err := s.app.MemoryVerify()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
+	mux.HandleFunc("/ui/memory/commit", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		var req memory.CommitRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		res, err := s.app.MemoryCommit(req)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
+	mux.HandleFunc("/ui/memory/discard", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		if err := s.app.MemoryDiscardChanges(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}))
+	mux.HandleFunc("/ui/memory/runs", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		if limit <= 0 {
+			limit = 20
+		}
+		runs, err := s.app.MemoryListRuns(limit)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, http.StatusOK, runs)
+	}))
+	mux.HandleFunc("/ui/memory/activity", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		if limit <= 0 {
+			limit = 10
+		}
+		writeJSON(w, http.StatusOK, s.app.MemoryRecentActivity(limit))
+	}))
+	mux.HandleFunc("/ui/memory/session-links", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.app.MemorySessionLinks())
+	}))
+	mux.HandleFunc("/ui/memory/distill/start", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Weekly bool `json:"weekly"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if err := s.app.MemoryStartDistill(body.Weekly); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}))
+	mux.HandleFunc("/ui/memory/distill/stop", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		s.app.MemoryStopDistill()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}))
+	mux.HandleFunc("/ui/memory/distill/snapshot", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.app.MemoryDistillSnapshot())
+	}))
+	mux.HandleFunc("/ui/memory/distill/prompt", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		weekly := r.URL.Query().Get("weekly") == "1"
+		writeJSON(w, http.StatusOK, map[string]string{"prompt": s.app.MemoryCopyablePrompt(weekly)})
+	}))
+	mux.HandleFunc("/ui/memory/tools", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.app.MemoryToolStatus())
+	}))
+	mux.HandleFunc("/ui/memory/tools/install", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		if err := s.app.MemoryInstallAllTools(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}))
+	mux.HandleFunc("/ui/core/restart", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		if err := s.app.RestartCoreServices(); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}))
+}
+
+// MARK: - RemoteNodeClient AI Memory Methods
+
+func (c *RemoteNodeClient) MemoryStatus() memory.StatusSummary {
+	var out memory.StatusSummary
+	_ = c.doJSON(http.MethodGet, "/ui/memory/status", nil, &out)
+	return out
+}
+
+func (c *RemoteNodeClient) MemoryReindex() (*memory.ReindexResult, error) {
+	var out memory.ReindexResult
+	if err := c.doJSON(http.MethodPost, "/ui/memory/reindex", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *RemoteNodeClient) MemoryContext(project string, maxChars int) (*memory.ContextResponse, error) {
+	var out memory.ContextResponse
+	path := "/ui/memory/context?max_chars=" + strconv.Itoa(maxChars) + "&project=" + urlQueryEscape(project)
+	if err := c.doJSON(http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *RemoteNodeClient) MemorySearch(filter memory.SearchFilter) (*memory.SearchResponse, error) {
+	var out memory.SearchResponse
+	if err := c.doJSON(http.MethodPost, "/ui/memory/search", filter, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *RemoteNodeClient) MemoryGetNote(relPath string) (*memory.NoteRecord, error) {
+	var out memory.NoteRecord
+	if err := c.doJSON(http.MethodGet, "/ui/memory/note?path="+urlQueryEscape(relPath), nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *RemoteNodeClient) MemoryGetLinks(relPath string) (*memory.LinksResponse, error) {
+	var out memory.LinksResponse
+	if err := c.doJSON(http.MethodGet, "/ui/memory/links?path="+urlQueryEscape(relPath), nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *RemoteNodeClient) MemoryListInbox(status string) ([]memory.InboxItem, error) {
+	var out []memory.InboxItem
+	if err := c.doJSON(http.MethodGet, "/ui/memory/inbox?status="+urlQueryEscape(status), nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *RemoteNodeClient) MemoryPropose(req memory.ProposeRequest) (*memory.InboxItem, error) {
+	var out memory.InboxItem
+	if err := c.doJSON(http.MethodPost, "/ui/memory/propose", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *RemoteNodeClient) MemoryUpdateInbox(req memory.InboxUpdateRequest) (*memory.InboxItem, error) {
+	var out memory.InboxItem
+	if err := c.doJSON(http.MethodPost, "/ui/memory/inbox/update", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *RemoteNodeClient) MemoryUpdateInboxStatus(id, status string) error {
+	return c.doJSON(http.MethodPost, "/ui/memory/inbox/status", memory.InboxStatusRequest{ID: id, Status: status}, nil)
+}
+
+func (c *RemoteNodeClient) MemoryLint() (*memory.LintReport, error) {
+	var out memory.LintReport
+	if err := c.doJSON(http.MethodGet, "/ui/memory/lint", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *RemoteNodeClient) MemoryDiff() (*memory.DiffReport, error) {
+	var out memory.DiffReport
+	if err := c.doJSON(http.MethodGet, "/ui/memory/diff", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *RemoteNodeClient) MemoryVerify() (*memory.VerifyReport, error) {
+	var out memory.VerifyReport
+	if err := c.doJSON(http.MethodGet, "/ui/memory/verify", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *RemoteNodeClient) MemoryCommit(req memory.CommitRequest) (*memory.CommitResponse, error) {
+	var out memory.CommitResponse
+	if err := c.doJSON(http.MethodPost, "/ui/memory/commit", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *RemoteNodeClient) MemoryDiscardChanges() error {
+	return c.doJSON(http.MethodPost, "/ui/memory/discard", nil, nil)
+}
+
+func (c *RemoteNodeClient) MemoryListRuns(limit int) ([]memory.RunRecord, error) {
+	var out []memory.RunRecord
+	if err := c.doJSON(http.MethodGet, "/ui/memory/runs?limit="+strconv.Itoa(limit), nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *RemoteNodeClient) MemoryRecentActivity(limit int) []memory.ActivityItem {
+	var out []memory.ActivityItem
+	_ = c.doJSON(http.MethodGet, "/ui/memory/activity?limit="+strconv.Itoa(limit), nil, &out)
+	return out
+}
+
+func (c *RemoteNodeClient) MemorySessionLinks() map[string]memory.SessionMemoryLink {
+	var out map[string]memory.SessionMemoryLink
+	_ = c.doJSON(http.MethodGet, "/ui/memory/session-links", nil, &out)
+	if out == nil {
+		return map[string]memory.SessionMemoryLink{}
+	}
+	return out
+}
+
+func (c *RemoteNodeClient) MemoryStartDistill(weekly bool) error {
+	return c.doJSON(http.MethodPost, "/ui/memory/distill/start", map[string]bool{"weekly": weekly}, nil)
+}
+
+func (c *RemoteNodeClient) MemoryStopDistill() {
+	_ = c.doJSON(http.MethodPost, "/ui/memory/distill/stop", nil, nil)
+}
+
+func (c *RemoteNodeClient) MemoryDistillSnapshot() memory.DistillSnapshot {
+	var out memory.DistillSnapshot
+	_ = c.doJSON(http.MethodGet, "/ui/memory/distill/snapshot", nil, &out)
+	return out
+}
+
+func (c *RemoteNodeClient) MemoryCopyablePrompt(weekly bool) string {
+	var resp struct {
+		Prompt string `json:"prompt"`
+	}
+	q := "0"
+	if weekly {
+		q = "1"
+	}
+	_ = c.doJSON(http.MethodGet, "/ui/memory/distill/prompt?weekly="+q, nil, &resp)
+	return resp.Prompt
+}
+
+func (c *RemoteNodeClient) MemoryToolStatus() MemoryToolStatus {
+	var out MemoryToolStatus
+	_ = c.doJSON(http.MethodGet, "/ui/memory/tools", nil, &out)
+	return out
+}
+
+func (c *RemoteNodeClient) MemoryInstallAllTools() error {
+	return c.doJSON(http.MethodPost, "/ui/memory/tools/install", nil, nil)
+}
+
+func (c *RemoteNodeClient) RestartCoreServices() error {
+	return c.doJSON(http.MethodPost, "/ui/core/restart", nil, nil)
+}
+
+func urlQueryEscape(s string) string {
+	var b []byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' {
+			b = append(b, c)
+		} else {
+			const hex = "0123456789ABCDEF"
+			b = append(b, '%', hex[c>>4], hex[c&15])
+		}
+	}
+	return string(b)
+}

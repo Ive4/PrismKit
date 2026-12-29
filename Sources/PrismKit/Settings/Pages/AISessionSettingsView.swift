@@ -34,6 +34,20 @@ struct AISessionSettingsView: View {
         }
     }
 
+    private var memoryStatusSnapshot: (vaultConfigured: Bool, totalNotes: Int, pendingInbox: Int, undistilled: Int) {
+        guard AIMemoryController.isInstantiated else {
+            let cfg = configStore.config.aiMemory
+            return (!cfg.vaultPath.isEmpty, 0, 0, 0)
+        }
+        let m = AIMemoryController.shared
+        return (
+            !configStore.config.aiMemory.vaultPath.isEmpty,
+            m.status?.totalNotes ?? 0,
+            m.status?.pendingInboxCount ?? 0,
+            m.status?.undistilledSessionCount ?? 0
+        )
+    }
+
     var body: some View {
         ZStack(alignment: .bottom) {
             ScrollViewReader { proxy in
@@ -91,10 +105,10 @@ struct AISessionSettingsView: View {
     private var headerView: some View {
         HStack(alignment: .center, spacing: PrismSpacing.medium) {
             VStack(alignment: .leading, spacing: PrismSpacing.xxSmall) {
-                Text(L("AI 会话"))
+                Text(L("AI 中枢"))
                     .font(PrismTypography.pageTitle)
                     .foregroundStyle(PrismColors.textPrimary)
-                Text(L("系统级入口与全局热键；详细功能配置已下沉至 AI 会话独立窗口"))
+                Text(L("系统级入口与全局热键；会话、记忆、设备与详细配置统一收口至 AI 中枢独立窗口"))
                     .font(PrismTypography.callout)
                     .foregroundStyle(PrismColors.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -112,7 +126,7 @@ struct AISessionSettingsView: View {
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .tint(PrismColors.statusSafeText)
-                    .accessibilityLabel(L("启用 AI 会话"))
+                    .accessibilityLabel(L("启用 AI 中枢"))
                     .onChange(of: config.enabled) {
                         controller.applyConfig(config)
                     }
@@ -126,23 +140,23 @@ struct AISessionSettingsView: View {
     private var quickEntryCard: some View {
         SettingsCard(title: L("快捷入口")) {
             SettingsRow(
-                symbol: "bubble.left.and.text.bubble.right",
-                title: L("AI 会话工作台"),
-                subtitle: L("独立窗口检索跨设备会话、管理节点与配置全部 AI 会话参数")
+                symbol: "square.grid.2x2",
+                title: L("AI 中枢"),
+                subtitle: L("统一管理跨设备会话、收件箱、LLM Wiki 知识库、记忆整理与设备同步")
             ) {
                 HStack(spacing: PrismSpacing.xSmall) {
-                    Button(L("AI 记忆")) {
-                        AISessionWindowController.shared.showMemory()
+                    Button(L("收件箱")) {
+                        AISessionWindowController.shared.showPage(.inbox)
                     }
                     .buttonStyle(.prism(.secondary, size: .small))
 
-                    Button(L("设备管理")) {
-                        AISessionWindowController.shared.showDeviceManager()
+                    Button(L("设备")) {
+                        AISessionWindowController.shared.showPage(.devices)
                     }
                     .buttonStyle(.prism(.secondary, size: .small))
 
-                    Button(L("打开工作台")) {
-                        AISessionWindowController.shared.show()
+                    Button(L("打开 AI 中枢")) {
+                        AISessionWindowController.shared.showPage(.overview)
                     }
                     .buttonStyle(.prism(.primary, size: .small))
                 }
@@ -156,7 +170,7 @@ struct AISessionSettingsView: View {
         SettingsCard(title: L("系统集成")) {
             SettingsShortcutRow(
                 symbol: "keyboard",
-                title: L("打开 AI 会话工作台快捷键"),
+                title: L("打开 AI 中枢快捷键"),
                 subtitle: L("全局热键，保留在此处以统一检测与截图、翻译、下载等功能的冲突"),
                 shortcut: $config.openShortcut
             ) { value in
@@ -174,8 +188,8 @@ struct AISessionSettingsView: View {
 
             SettingsToggleRow(
                 symbol: "menubar.rectangle",
-                title: L("在菜单栏显示 AI 会话子菜单"),
-                subtitle: L("快速打开工作台、立即同步或复制 digest 命令"),
+                title: L("在菜单栏显示 AI 中枢子菜单"),
+                subtitle: L("快速打开概览、全部会话、收件箱、知识库与整理"),
                 isOn: $config.showInMenuBar
             )
             .onChange(of: config.showInMenuBar) {
@@ -188,6 +202,7 @@ struct AISessionSettingsView: View {
 
     private var overviewCard: some View {
         let iface = bindInterfaceSummary
+        let mem = memoryStatusSnapshot
 
         return SettingsCard(
             title: L("当前状态概览"),
@@ -251,21 +266,39 @@ struct AISessionSettingsView: View {
                         .lineLimit(1)
                 }
                 .settingsAnchor(.aiSessionsNodes)
+
+                overviewTile(label: L("LLM Wiki 知识库")) {
+                    Text(mem.vaultConfigured
+                         ? L("%ld 个词条", mem.totalNotes)
+                         : L("未连接 Vault"))
+                        .font(PrismTypography.numbers(12, weight: .medium))
+                        .foregroundStyle(mem.vaultConfigured ? PrismColors.textPrimary : PrismColors.textTertiary)
+                        .lineLimit(1)
+                }
+
+                overviewTile(label: L("待整理 / 收件箱")) {
+                    Text(mem.vaultConfigured
+                         ? L("%ld 会话 · %ld 收件箱", mem.undistilled, mem.pendingInbox)
+                         : "—")
+                        .font(PrismTypography.numbers(12, weight: .medium))
+                        .foregroundStyle(mem.pendingInbox > 0 ? PrismColors.statusCheckText : PrismColors.textPrimary)
+                        .lineLimit(1)
+                }
             }
             .padding(PrismSpacing.medium)
 
             SettingsCardDivider()
 
             HStack(alignment: .center, spacing: PrismSpacing.small) {
-                Text(L("采集工具、脱敏去重、排除路径、网关端口、CLI/Skill、节点角色、绑定网卡与阅读导出设置已移至独立窗口。"))
+                Text(L("采集工具、脱敏去重、排除路径、同步网络、记忆知识库、整理执行器与阅读导出设置均位于 AI 中枢独立窗口。"))
                     .font(PrismTypography.metadata)
                     .foregroundStyle(PrismColors.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
 
                 Spacer(minLength: PrismSpacing.xSmall)
 
-                Button(L("打开 AI 会话设置 ›")) {
-                    AISessionWindowController.shared.showSettings(tab: .sources)
+                Button(L("打开 AI 中枢设置 ›")) {
+                    AISessionWindowController.shared.showPage(.settings)
                 }
                 .buttonStyle(.prism(.secondary, size: .small))
                 .fixedSize()

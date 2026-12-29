@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -17,6 +18,7 @@ import (
 	"github.com/lingcore/prismkit/clients/prism-node/internal/adapters"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/config"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/hub"
+	"github.com/lingcore/prismkit/clients/prism-node/internal/instance"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/protocol"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/service"
 )
@@ -26,6 +28,9 @@ const version = "0.2.0"
 func main() {
 	if isSessionsBinaryName(os.Args[0]) {
 		os.Exit(executeSessionsCLI(os.Args[1:], cliEnv{}, os.Stdout, os.Stderr))
+	}
+	if isMemoryBinaryName(os.Args[0]) {
+		os.Exit(executeMemoryCLI(os.Args[1:], cliEnv{}, os.Stdout, os.Stderr))
 	}
 	if len(os.Args) < 2 {
 		printUsage()
@@ -38,6 +43,8 @@ func main() {
 	switch cmd {
 	case "sessions":
 		os.Exit(executeSessionsCLI(args, cliEnv{}, os.Stdout, os.Stderr))
+	case "memory":
+		os.Exit(executeMemoryCLI(args, cliEnv{}, os.Stdout, os.Stderr))
 	case "status", "sync", "digest", "search", "outline", "excerpt", "handoff", "install-cli", "install-skill":
 		os.Exit(executeSessionsCLI(append([]string{cmd}, args...), cliEnv{}, os.Stdout, os.Stderr))
 	}
@@ -82,6 +89,7 @@ Usage:
   prism-node daemon        [--role node|master|multi_master] [--gateway-port 11436] [--port 37225] [--allow-lan] [--bind <iface>] [--data-dir <dir>] [--home-dir <dir>]
   prism-node serve         (alias of daemon; respects configured role_mode)
   prism-node sessions      <status|sync|digest|search|outline|excerpt|handoff|install-cli|install-skill> [args...]
+  prism-node memory        <status|reindex|context|search|get|links|propose|inbox|lint|prepare-daily|prepare-weekly|verify-vault|diff|commit-daily|runs|install-cli|install-skill> [args...]
   prism-node status|sync|digest|search|outline|excerpt|handoff|install-cli|install-skill   (top-level aliases)
   prism-node mode          [node|master|multi_master] [--sync-mode incremental_mirror|live_query_only] [--relay true|false] [--json] [--data-dir <dir>]
   prism-node nodes         [ls|pair <uri-or-host> [--code 123456]|unpair <id>|enable <id>|disable <id>] [--json] [--data-dir <dir>]
@@ -113,6 +121,19 @@ func cmdDaemon(args []string, legacyServe bool) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+
+	// Only one prism-node process (CLI daemon or desktop UI) may own a data directory.
+	guard, err := instance.Acquire(*dataDir, instance.KindDaemon)
+	if errors.Is(err, instance.ErrAlreadyRunning) {
+		if info, rerr := instance.ReadInfo(*dataDir); rerr == nil && info.PID > 0 {
+			return fmt.Errorf("prism-node is already running (pid %d, %s) for data dir %s", info.PID, info.Kind, *dataDir)
+		}
+		return fmt.Errorf("prism-node is already running for data dir %s", *dataDir)
+	}
+	if err != nil {
+		return fmt.Errorf("acquire instance lock: %w", err)
+	}
+	defer guard.Release()
 
 	// Track which flags were explicitly set so we only override persisted config when requested.
 	setFlags := make(map[string]bool)

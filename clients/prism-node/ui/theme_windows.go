@@ -27,6 +27,7 @@ var (
 	procIsIconic                 = modUser32.NewProc("IsIconic")
 	procShowWindow               = modUser32.NewProc("ShowWindow")
 	procSetForegroundWindow      = modUser32.NewProc("SetForegroundWindow")
+	procAllowSetForegroundWindow = modUser32.NewProc("AllowSetForegroundWindow")
 )
 
 const (
@@ -215,4 +216,11 @@ func focusProcessWindow(pid int) bool {
 	}
 	_, _, _ = procSetForegroundWindow.Call(found)
 	return true
+}
+
+// allowSetForegroundAny lets the already-running instance (and its window
+// child process) steal focus when a second launch hands activation over to it.
+func allowSetForegroundAny() {
+	const asfwAny = ^uint32(0)
+	_, _, _ = procAllowSetForegroundWindow.Call(uintptr(asfwAny))
 }

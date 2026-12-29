@@ -106,6 +106,187 @@ type NodeConfig struct {
 	AutoSyncIntervalMinutes     int            `json:"auto_sync_interval_minutes"`
 	RelayRemoteSessions         bool           `json:"relay_remote_sessions"`
 	PairedNodes                 []PairedNode   `json:"paired_nodes"`
+	Memory                      MemoryConfig   `json:"memory"`
+}
+
+// Memory device roles and agent runner presets.
+const (
+	MemoryRolePrimary   = "primary"
+	MemoryRoleSecondary = "secondary"
+
+	MemoryRunnerClaude = "claude"
+	MemoryRunnerCodex  = "codex"
+	MemoryRunnerGemini = "gemini"
+	MemoryRunnerCustom = "custom"
+
+	DefaultMemoryHotMaxLines = 50
+)
+
+// MemoryConfig stores AI Memory & LLM Wiki settings inside config.json.
+type MemoryConfig struct {
+	Enabled                 bool   `json:"enabled"`
+	VaultPath               string `json:"vault_path"`
+	DeviceRole              string `json:"device_role"`
+	DeviceID                string `json:"device_id"`
+	HotMaxLines             int    `json:"hot_max_lines"`
+	AutoIndexOnLaunch       bool   `json:"auto_index_on_launch"`
+	AgentRunnerPreset       string `json:"agent_runner_preset"`
+	CustomRunnerCommand     string `json:"custom_runner_command"`
+	AutoPushOnCommit        bool   `json:"auto_push_on_commit"`
+	ScheduledDistillEnabled bool   `json:"scheduled_distill_enabled"`
+	DailyDistillHour        int    `json:"daily_distill_hour"`
+	DailyDistillMinute      int    `json:"daily_distill_minute"`
+	WeeklyDistillWeekday    int    `json:"weekly_distill_weekday"`
+	WeeklyDistillHour       int    `json:"weekly_distill_hour"`
+	AutoCommitOnPass        bool   `json:"auto_commit_on_pass"`
+	DefaultLandingTab       string `json:"default_landing_tab"`
+	ShowTrayBadge           bool   `json:"show_tray_badge"`
+}
+
+// DefaultMemoryConfig returns backward-compatible defaults for AI Memory.
+func DefaultMemoryConfig() MemoryConfig {
+	home, _ := os.UserHomeDir()
+	return MemoryConfig{
+		Enabled:                 true,
+		VaultPath:               DetectDefaultVaultPath(home),
+		DeviceRole:              MemoryRolePrimary,
+		DeviceID:                "",
+		HotMaxLines:             DefaultMemoryHotMaxLines,
+		AutoIndexOnLaunch:       true,
+		AgentRunnerPreset:       MemoryRunnerClaude,
+		CustomRunnerCommand:     "",
+		AutoPushOnCommit:        false,
+		ScheduledDistillEnabled: false,
+		DailyDistillHour:        22,
+		DailyDistillMinute:      30,
+		WeeklyDistillWeekday:    0,
+		WeeklyDistillHour:       21,
+		AutoCommitOnPass:        false,
+		DefaultLandingTab:       "overview",
+		ShowTrayBadge:           true,
+	}
+}
+
+// Normalize clamps and cleans all MemoryConfig fields.
+func (m *MemoryConfig) Normalize() {
+	m.VaultPath = strings.TrimSpace(m.VaultPath)
+	m.DeviceID = strings.TrimSpace(m.DeviceID)
+	m.CustomRunnerCommand = strings.TrimSpace(m.CustomRunnerCommand)
+	switch strings.ToLower(strings.TrimSpace(m.DeviceRole)) {
+	case MemoryRolePrimary, MemoryRoleSecondary:
+		m.DeviceRole = strings.ToLower(strings.TrimSpace(m.DeviceRole))
+	default:
+		m.DeviceRole = MemoryRolePrimary
+	}
+	if m.HotMaxLines == 0 {
+		m.HotMaxLines = DefaultMemoryHotMaxLines
+	} else if m.HotMaxLines < 10 {
+		m.HotMaxLines = 10
+	} else if m.HotMaxLines > 500 {
+		m.HotMaxLines = 500
+	}
+	switch strings.ToLower(strings.TrimSpace(m.AgentRunnerPreset)) {
+	case MemoryRunnerClaude, MemoryRunnerCodex, MemoryRunnerGemini, MemoryRunnerCustom:
+		m.AgentRunnerPreset = strings.ToLower(strings.TrimSpace(m.AgentRunnerPreset))
+	default:
+		m.AgentRunnerPreset = MemoryRunnerClaude
+	}
+	if m.DailyDistillHour < 0 || m.DailyDistillHour > 23 {
+		m.DailyDistillHour = 22
+	}
+	if m.DailyDistillMinute < 0 || m.DailyDistillMinute > 59 {
+		m.DailyDistillMinute = 30
+	}
+	if m.WeeklyDistillWeekday < 0 || m.WeeklyDistillWeekday > 6 {
+		m.WeeklyDistillWeekday = 0
+	}
+	if m.WeeklyDistillHour < 0 || m.WeeklyDistillHour > 23 {
+		m.WeeklyDistillHour = 21
+	}
+	switch strings.ToLower(strings.TrimSpace(m.DefaultLandingTab)) {
+	case "overview", "sessions", "inbox", "last":
+		m.DefaultLandingTab = strings.ToLower(strings.TrimSpace(m.DefaultLandingTab))
+	default:
+		m.DefaultLandingTab = "overview"
+	}
+}
+
+// DetectDefaultVaultPath locates a local Obsidian/Tolaria vault directory if one exists.
+func DetectDefaultVaultPath(homeDir string) string {
+	home := strings.TrimSpace(homeDir)
+	if home == "" {
+		return ""
+	}
+	primary := filepath.Join(home, "Documents", "Ive4-Vualt")
+	if info, err := os.Stat(primary); err == nil && info.IsDir() {
+		return primary
+	}
+	tolariaCandidates := []string{
+		filepath.Join(home, ".config", "com.tolaria.app", "vaults.json"),
+		filepath.Join(home, "AppData", "Roaming", "com.tolaria.app", "vaults.json"),
+	}
+	if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" && homeDir == "" {
+		tolariaCandidates = append([]string{filepath.Join(appData, "com.tolaria.app", "vaults.json")}, tolariaCandidates...)
+	}
+	for _, candidate := range tolariaCandidates {
+		data, err := os.ReadFile(candidate)
+		if err != nil {
+			continue
+		}
+		if parsed := ParseTolariaVaultPath(data); parsed != "" {
+			if info, serr := os.Stat(parsed); serr == nil && info.IsDir() {
+				return parsed
+			}
+		}
+	}
+	return ""
+}
+
+// ParseTolariaVaultPath extracts the active vault path from Tolaria's vaults.json format.
+func ParseTolariaVaultPath(data []byte) string {
+	var raw any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return ""
+	}
+	if obj, ok := raw.(map[string]any); ok {
+		for _, k := range []string{"active", "activePath"} {
+			if s, ok := obj[k].(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+		if list, ok := obj["vaults"].([]any); ok {
+			// Prefer entry with active == true
+			for _, item := range list {
+				if m, ok := item.(map[string]any); ok {
+					if active, ok := m["active"].(bool); ok && active {
+						if p, ok := m["path"].(string); ok && strings.TrimSpace(p) != "" {
+							return strings.TrimSpace(p)
+						}
+					}
+				}
+			}
+			// Otherwise take first valid entry (object with path or string)
+			for _, item := range list {
+				if m, ok := item.(map[string]any); ok {
+					if p, ok := m["path"].(string); ok && strings.TrimSpace(p) != "" {
+						return strings.TrimSpace(p)
+					}
+				} else if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+					return strings.TrimSpace(s)
+				}
+			}
+		}
+	}
+	if arr, ok := raw.([]any); ok {
+		for _, item := range arr {
+			if m, ok := item.(map[string]any); ok {
+				if p, ok := m["path"].(string); ok && strings.TrimSpace(p) != "" {
+					return strings.TrimSpace(p)
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // DefaultConfig returns a fresh NodeConfig populated with safe defaults.
@@ -138,6 +319,7 @@ func DefaultConfig() *NodeConfig {
 		AutoSyncIntervalMinutes:     DefaultAutoSyncIntervalMinutes,
 		RelayRemoteSessions:         true,
 		PairedNodes:                 []PairedNode{},
+		Memory:                      DefaultMemoryConfig(),
 	}
 }
 
@@ -238,6 +420,7 @@ func (c *NodeConfig) Normalize() {
 		c.ExcludedPaths = uniqueTrimmed(c.ExcludedPaths)
 	}
 	c.PairedNodes = normalizePairedNodes(c.PairedNodes)
+	c.Memory.Normalize()
 }
 
 // EffectiveCustomDirs merges legacy CustomDirs and enabled CustomSources directories, deduplicated.

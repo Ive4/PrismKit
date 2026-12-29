@@ -21,8 +21,10 @@ protocol AIMemoryGatewayDelegate: AnyObject, Sendable {
     func memoryGatewayGetLinks(ref: String) -> AIMemoryLinksResponse?
     func memoryGatewayPropose(body: Data) -> Result<AIMemoryInboxItem, NSError>
     func memoryGatewayListInbox(status: String, limit: Int) -> [AIMemoryInboxItem]
+    func memoryGatewayUpdateInboxItem(body: Data) -> Result<AIMemoryInboxItem, NSError>
     func memoryGatewayUpdateInboxStatus(body: Data) -> Result<[String: Any], NSError>
     func memoryGatewayMarkPendingInboxApplied() -> Int
+    func memoryGatewayListRuns(limit: Int) -> [AIMemoryRunRecord]
     func memoryGatewayLint() -> AIMemoryLintReport?
     func memoryGatewayPrepareDaily(sinceCursorMs: Int64?, days: Int?, limit: Int) -> AIMemoryDailyBundle?
     func memoryGatewayPrepareWeekly(days: Int) -> AIMemoryWeeklyBundle?
@@ -384,6 +386,15 @@ final class AISessionGatewayServer: @unchecked Sendable {
             struct InboxWrap: Encodable { var ok: Bool; var items: [AIMemoryInboxItem] }
             sendEncodable(conn: conn, status: 200, value: InboxWrap(ok: true, items: items))
 
+        case ("POST", "/v1/memory/inbox/update"):
+            switch memoryDelegate.memoryGatewayUpdateInboxItem(body: body) {
+            case .success(let item):
+                sendEncodable(conn: conn, status: 200, value: item)
+            case .failure(let err):
+                let status = err.code == 404 ? 404 : 400
+                sendError(conn: conn, status: status, message: err.localizedDescription)
+            }
+
         case ("POST", "/v1/memory/inbox/status"):
             switch memoryDelegate.memoryGatewayUpdateInboxStatus(body: body) {
             case .success(let payload):
@@ -395,6 +406,12 @@ final class AISessionGatewayServer: @unchecked Sendable {
         case ("POST", "/v1/memory/inbox/mark-applied"):
             let count = memoryDelegate.memoryGatewayMarkPendingInboxApplied()
             sendJSONObject(conn: conn, status: 200, object: ["ok": true, "count": count])
+
+        case ("GET", "/v1/memory/runs"):
+            let limit = Int(query["limit"] ?? "20") ?? 20
+            let runs = memoryDelegate.memoryGatewayListRuns(limit: limit)
+            struct RunsWrap: Encodable { var ok: Bool; var runs: [AIMemoryRunRecord] }
+            sendEncodable(conn: conn, status: 200, value: RunsWrap(ok: true, runs: runs))
 
         case ("GET", "/v1/memory/lint"):
             guard let report = memoryDelegate.memoryGatewayLint() else {

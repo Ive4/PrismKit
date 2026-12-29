@@ -1,0 +1,876 @@
+// SPDX-License-Identifier: MIT
+
+import AppKit
+import SwiftUI
+
+enum AIHubKnowledgeMode: String, Hashable {
+    case browse
+    case health
+}
+
+enum AIHubKnowledgeSmartFilter: String, CaseIterable, Identifiable {
+    case unreviewed
+    case lowConfidence
+    case sourced
+    case updatedThisWeek
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .unreviewed: L("未审校")
+        case .lowConfidence: L("低置信度")
+        case .sourced: L("来自会话")
+        case .updatedThisWeek: L("本周更新")
+        }
+    }
+}
+
+@MainActor
+final class AIMemoryKnowledgeUIState: ObservableObject {
+    @Published var mode: AIHubKnowledgeMode = .browse
+    @Published var activeLayer: String = "wiki"
+    @Published var activeFolder: String? = nil
+    @Published var smartFilter: AIHubKnowledgeSmartFilter? = nil
+    @Published var expandedLintGroups: Set<String> = ["broken_link", "hot_over_limit"]
+    var searchDebounceTask: Task<Void, Never>?
+}
+
+struct AIMemoryKnowledgeView: View {
+    @ObservedObject var memoryController: AIMemoryController
+    @ObservedObject var sessionController: AISessionController
+    @Binding var memoryConfig: AIMemoryConfig
+    @ObservedObject var ui: AIMemoryKnowledgeUIState
+    let onOpenSession: (String) -> Void
+
+    @FocusState private var searchFocused: Bool
+
+    private var lintTotalCount: Int {
+        guard let lint = memoryController.lintReport else { return 0 }
+        return lint.unprocessedRaw.count
+            + lint.brokenLinks.count
+            + lint.orphanNotes.count
+            + lint.unindexedWiki.count
+            + lint.missingFrontmatter.count
+            + lint.lowConfidence.count
+            + (lint.hotLineCount > lint.hotMaxLines ? 1 : 0)
+    }
+
+    private var vaultBranch: String {
+        if let branch = memoryController.diffReport?.branch, !branch.isEmpty {
+            return branch
+        }
+        return "main"
+    }
+
+    private var subtitleText: String {
+        let path = AIHubFormatter.abbreviatePath(memoryConfig.vaultPath)
+        let notes = memoryController.status?.totalNotes ?? 0
+        let indexed = (memoryController.status?.lastIndexedAtMs ?? 0) > 0
+            ? L("索引于 %@", AIHubFormatter.clockString(fromMs: memoryController.status?.lastIndexedAtMs ?? 0))
+            : L("尚未索引")
+        return "\(path) · \(vaultBranch) · \(L("%ld 个词条", notes)) · \(indexed)"
+    }
+
+    private var layerOptions: [(id: String, label: String, symbol: String, guardText: String?)] {
+        [
+            ("wiki", "Wiki", "book.closed", nil),
+            ("memory", "Memory", "person", nil),
+            ("learning", "Learning", "calendar", L("仅保护不删")),
+            ("raw", "Raw", "archivebox", L("严格只读")),
+            ("templates", "Templates", "doc.text", nil),
+        ]
+    }
+
+    private var displayedNotes: [AIMemoryNoteRecord] {
+        let base = memoryController.searchResults
+        if !memoryController.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return base
+        }
+        if let smart = ui.smartFilter {
+            let weekCutoffMs = Int64((Date().timeIntervalSince1970 - 7 * 86400) * 1000)
+            return base.filter { note in
+                switch smart {
+                case .unreviewed:
+                    return !note.reviewed && note.layer != "raw"
+                case .lowConfidence:
+                    return note.confidence.lowercased() == "low"
+                case .sourced:
+                    return !note.sources.isEmpty
+                case .updatedThisWeek:
+                    return note.mtimeMs >= weekCutoffMs
+                }
+            }
+        }
+        if let folder = ui.activeFolder, ui.activeLayer == "wiki" {
+            let prefix = "10-Wiki/\(folder)/"
+            return base.filter { $0.path.hasPrefix(prefix) }
+        }
+        return base
+    }
+
+    private var wikiSubfolders: [(name: String, count: Int)] {
+        guard ui.activeLayer == "wiki" else { return [] }
+        var counts: [String: Int] = [:]
+        for note in memoryController.searchResults where note.path.hasPrefix("10-Wiki/") {
+            let rest = note.path.dropFirst("10-Wiki/".count)
+            let parts = rest.split(separator: "/")
+            if parts.count >= 2 {
+                let folder = String(parts[0])
+                counts[folder, default: 0] += 1
+            }
+        }
+        return counts.keys.sorted().map { (name: $0, count: counts[$0] ?? 0) }
+    }
+
+    var body: some View {
+        if memoryConfig.vaultPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            AIMemoryOnboardingView(
+                pageTitle: L("知识库"),
+                controller: memoryController,
+                config: $memoryConfig
+            )
+        } else {
+            VStack(alignment: .leading, spacing: 0) {
+                AIHubPageHeader(title: L("知识库"), subtitle: subtitleText) {
+                    HStack(spacing: PrismSpacing.xSmall) {
+                        AIHubSegmentedControl(
+                            selection: $ui.mode,
+                            options: [
+                                AIHubSegmentOption(value: .browse, title: L("浏览")),
+                                AIHubSegmentOption(
+                                    value: .health,
+                                    title: L("体检"),
+                                    badgeCount: lintTotalCount > 0 ? lintTotalCount : nil,
+                                    badgeIsWarning: true
+                                ),
+                            ]
+                        )
+
+                        Button {
+                            Task { await memoryController.reindex(forceFull: false) }
+                        } label: {
+                            HStack(spacing: 5) {
+                                if memoryController.isIndexing {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                }
+                                Text(L("刷新索引"))
+                            }
+                        }
+                        .buttonStyle(.prism(.secondary, size: .regular))
+                        .disabled(memoryController.isIndexing)
+                    }
+                }
+
+                Rectangle()
+                    .fill(PrismColors.borderSubtle)
+                    .frame(height: 0.5)
+
+                if ui.mode == .health {
+                    healthView
+                } else {
+                    browseView
+                }
+            }
+            .background(PrismColors.surfaceBase)
+            .onAppear {
+                memoryController.selectedLayer = ui.activeLayer
+                Task {
+                    await memoryController.runSearch()
+                    if memoryController.lintReport == nil {
+                        await memoryController.runLint()
+                    }
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: AISessionWindowController.focusSearchNotification)) { _ in
+                ui.mode = .browse
+                searchFocused = true
+            }
+            .onChange(of: memoryController.searchQuery) {
+                ui.searchDebounceTask?.cancel()
+                ui.searchDebounceTask = Task {
+                    try? await Task.sleep(nanoseconds: 180_000_000)
+                    guard !Task.isCancelled else { return }
+                    let hasQuery = !memoryController.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    memoryController.selectedLayer = (hasQuery || ui.smartFilter != nil) ? "all" : ui.activeLayer
+                    await memoryController.runSearch()
+                }
+            }
+            .onDisappear {
+                ui.searchDebounceTask?.cancel()
+                ui.searchDebounceTask = nil
+            }
+        }
+    }
+
+    // MARK: - Browse Split View
+
+    private var browseView: some View {
+        HStack(spacing: 0) {
+            VStack(spacing: 0) {
+                listHeader
+                Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+                noteList
+            }
+            .frame(width: 350)
+            .background(PrismColors.surfaceCard)
+            .overlay(alignment: .trailing) {
+                Rectangle().fill(PrismColors.borderSubtle).frame(width: 0.5)
+            }
+
+            readerPane
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(PrismColors.surfaceBase)
+        }
+    }
+
+    private var listHeader: some View {
+        let layerCounts = memoryController.status?.countsByLayer ?? [:]
+        return VStack(alignment: .leading, spacing: 8) {
+            PrismSearchField(
+                text: $memoryController.searchQuery,
+                placeholder: L("搜索知识库（中英文）"),
+                isLoading: memoryController.isIndexing,
+                shortcutHint: "⌘F",
+                onSubmit: {
+                    ui.searchDebounceTask?.cancel()
+                    Task {
+                        let hasQuery = !memoryController.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        memoryController.selectedLayer = hasQuery ? "all" : ui.activeLayer
+                        await memoryController.runSearch()
+                    }
+                },
+                onClear: {
+                    ui.searchDebounceTask?.cancel()
+                    memoryController.selectedLayer = ui.smartFilter != nil ? "all" : ui.activeLayer
+                    Task { await memoryController.runSearch() }
+                },
+                focus: $searchFocused
+            )
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(layerOptions, id: \.id) { opt in
+                        let selected = ui.smartFilter == nil && ui.activeLayer == opt.id
+                        AIHubChipButton(
+                            title: opt.label,
+                            symbol: opt.symbol,
+                            count: layerCounts[opt.id],
+                            isSelected: selected
+                        ) {
+                            ui.activeLayer = opt.id
+                            ui.activeFolder = nil
+                            ui.smartFilter = nil
+                            memoryController.searchQuery = ""
+                            memoryController.selectedLayer = opt.id
+                            Task { await memoryController.runSearch() }
+                        }
+                    }
+                }
+            }
+
+            HStack(spacing: 5) {
+                if ui.smartFilter == nil && ui.activeLayer == "wiki" && !wikiSubfolders.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 4) {
+                            ForEach(wikiSubfolders, id: \.name) { folder in
+                                AIHubSubChipButton(
+                                    title: folder.name,
+                                    count: folder.count,
+                                    isSelected: ui.activeFolder == folder.name
+                                ) {
+                                    ui.activeFolder = (ui.activeFolder == folder.name) ? nil : folder.name
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Spacer(minLength: 0)
+                }
+
+                Menu {
+                    Button {
+                        ui.smartFilter = nil
+                        memoryController.selectedLayer = ui.activeLayer
+                        Task { await memoryController.runSearch() }
+                    } label: {
+                        HStack {
+                            Text(L("不筛选"))
+                            if ui.smartFilter == nil { Image(systemName: "checkmark") }
+                        }
+                    }
+                    Divider()
+                    ForEach(AIHubKnowledgeSmartFilter.allCases) { filter in
+                        Button {
+                            ui.smartFilter = filter
+                            memoryController.searchQuery = ""
+                            memoryController.selectedLayer = "all"
+                            Task { await memoryController.runSearch() }
+                        } label: {
+                            HStack {
+                                Text(filter.title)
+                                if ui.smartFilter == filter { Image(systemName: "checkmark") }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "line.3.horizontal.decrease")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(ui.smartFilter?.title ?? L("筛选"))
+                            .font(.system(size: 11.5, weight: .medium))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8.5, weight: .semibold))
+                    }
+                    .foregroundStyle(ui.smartFilter != nil ? PrismColors.onActionPrimary : PrismColors.textSecondary)
+                    .padding(.horizontal, 9)
+                    .frame(height: 22)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(ui.smartFilter != nil ? PrismColors.actionPrimary : PrismColors.fillSecondary)
+                    )
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 12)
+        .padding(.bottom, 8)
+    }
+
+    private var noteList: some View {
+        let notes = displayedNotes
+        let activeLayerMeta = layerOptions.first { $0.id == ui.activeLayer }
+        let countLabel: String = {
+            if !memoryController.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return L("全库搜索 · %ld 条匹配", notes.count)
+            }
+            if let smart = ui.smartFilter {
+                return "\(smart.title) · \(L("%ld 条", notes.count))"
+            }
+            let suffix = ui.activeFolder.map { "/\($0)" } ?? ""
+            var text = "\(activeLayerMeta?.label ?? ui.activeLayer)\(suffix) · \(L("%ld 个词条", notes.count))"
+            if let guardText = activeLayerMeta?.guardText {
+                text += " · \(guardText)"
+            }
+            return text
+        }()
+
+        return ScrollView(.vertical, showsIndicators: true) {
+            LazyVStack(alignment: .leading, spacing: 2) {
+                Text(countLabel)
+                    .font(.system(size: 11))
+                    .foregroundStyle(PrismColors.textTertiary)
+                    .padding(.horizontal, 10)
+                    .padding(.top, 6)
+                    .padding(.bottom, 4)
+
+                if notes.isEmpty {
+                    AIHubEmptyState(
+                        symbol: "magnifyingglass",
+                        title: L("未找到匹配词条"),
+                        subtitle: L("支持中英文，CJK 按二元组检索")
+                    )
+                    .frame(minHeight: 240)
+                } else {
+                    ForEach(notes) { note in
+                        noteRow(note)
+                    }
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.bottom, 12)
+        }
+    }
+
+    private func noteRow(_ note: AIMemoryNoteRecord) -> some View {
+        let isSelected = memoryController.selectedNote?.path == note.path
+        let shape = RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+        return Button {
+            Task { await memoryController.selectNote(path: note.path) }
+        } label: {
+            HoverReader { hovering in
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 5) {
+                        Text(note.title)
+                            .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                            .foregroundStyle(PrismColors.textPrimary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        if note.reviewed {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(PrismColors.statusSafeText)
+                                .help(L("已审校"))
+                        }
+                        if note.confidence.lowercased() == "low" {
+                            PrismBadgePill(
+                                text: L("低置信"),
+                                textColor: PrismColors.statusCheckText,
+                                bgTint: .orange,
+                                density: .compact
+                            )
+                        }
+                    }
+
+                    Text(verbatim: note.path)
+                        .font(PrismTypography.monospaced(10.5))
+                        .foregroundStyle(PrismColors.textTertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    if !note.snippet.isEmpty {
+                        Text(note.snippet)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(PrismColors.textSecondary)
+                            .lineLimit(2)
+                    }
+
+                    HStack(spacing: 5) {
+                        Text(AIHubFormatter.shortDateString(fromMs: note.mtimeMs))
+                        Text("·")
+                        Text(L("反链 %ld", note.incomingLinkCount))
+                        if !note.sources.isEmpty {
+                            Text("·")
+                            Image(systemName: "bubble.left")
+                                .font(.system(size: 9.5))
+                            Text("\(note.sources.count)")
+                        }
+                    }
+                    .font(PrismTypography.numbers(10.5, weight: .regular))
+                    .foregroundStyle(PrismColors.textTertiary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    shape.fill(isSelected
+                               ? PrismColors.fillSecondary
+                               : (hovering ? PrismColors.surfaceCardHover : Color.clear))
+                )
+                .contentShape(shape)
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private var readerPane: some View {
+        if let note = memoryController.selectedNote {
+            let layerMeta = layerOptions.first { $0.id == note.layer }
+            let links = memoryController.selectedNoteLinks
+            let linkedSessions = note.sources.compactMap { src in
+                sessionController.sessions.first { $0.globalID == src || $0.rawSessionID == src }
+            }
+
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(verbatim: note.path.replacingOccurrences(of: "/", with: " / "))
+                            .font(PrismTypography.monospaced(11))
+                            .foregroundStyle(PrismColors.textTertiary)
+                            .textSelection(.enabled)
+
+                        Text(note.title)
+                            .font(.system(size: 22, weight: .semibold))
+                            .foregroundStyle(PrismColors.textPrimary)
+                            .textSelection(.enabled)
+
+                        HStack(spacing: 6) {
+                            PrismBadgePill(
+                                text: layerMeta?.label ?? note.layer,
+                                textColor: PrismColors.statusNeutralText,
+                                bgTint: .secondary
+                            )
+                            if !note.noteType.isEmpty {
+                                PrismBadgePill(
+                                    text: note.noteType,
+                                    textColor: PrismColors.statusNeutralText,
+                                    bgTint: .secondary
+                                )
+                            }
+                            if !note.confidence.isEmpty {
+                                PrismBadgePill(
+                                    text: L("置信度 %@", note.confidence),
+                                    textColor: note.confidence.lowercased() == "low" ? PrismColors.statusCheckText : PrismColors.statusInfoText,
+                                    bgTint: note.confidence.lowercased() == "low" ? .orange : .blue
+                                )
+                            }
+                            if note.reviewed {
+                                PrismBadgePill(
+                                    text: L("已审校 · 仅追加"),
+                                    symbol: "checkmark.circle",
+                                    textColor: PrismColors.statusSafeText,
+                                    bgTint: .green
+                                )
+                            }
+                            if let guardText = layerMeta?.guardText {
+                                PrismBadgePill(
+                                    text: guardText,
+                                    symbol: "lock",
+                                    textColor: PrismColors.statusCheckText,
+                                    bgTint: .orange
+                                )
+                            }
+
+                            Text(L("%ld 行 · %@ 更新", note.lineCount, AIHubFormatter.shortDateString(fromMs: note.mtimeMs)))
+                                .font(PrismTypography.numbers(11.5, weight: .regular))
+                                .foregroundStyle(PrismColors.textTertiary)
+
+                            Spacer(minLength: 8)
+
+                            Button {
+                                let url = URL(fileURLWithPath: memoryConfig.vaultPath).appendingPathComponent(note.path)
+                                _ = AIHubFormatter.openFile(url.path)
+                            } label: {
+                                Label(L("打开"), systemImage: "arrow.up.right.square")
+                            }
+                            .buttonStyle(.prism(.secondary, size: .small))
+
+                            Button {
+                                let url = URL(fileURLWithPath: memoryConfig.vaultPath).appendingPathComponent(note.path)
+                                _ = AIHubFormatter.revealInFinder(url.path)
+                            } label: {
+                                Image(systemName: "folder")
+                                    .font(.system(size: 12))
+                            }
+                            .buttonStyle(.prism(.quiet, size: .small, width: .square))
+                            .help(L("在访达显示"))
+                            .accessibilityLabel(L("在访达显示"))
+                        }
+                    }
+
+                    if let links, (!links.outgoing.isEmpty || !links.incoming.isEmpty || !links.broken.isEmpty || !note.sources.isEmpty) {
+                        AIHubCard {
+                            VStack(alignment: .leading, spacing: 8) {
+                                linkRow(
+                                    label: L("出链 %ld", links.outgoing.count),
+                                    items: links.outgoing + links.broken.filter { b in
+                                        !links.outgoing.contains { $0.rawTarget == b.rawTarget }
+                                    }
+                                )
+                                linkRow(label: L("反链 %ld", links.incoming.count), items: links.incoming)
+
+                                if !note.sources.isEmpty {
+                                    HStack(alignment: .top, spacing: 8) {
+                                        Text(L("来源会话"))
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(PrismColors.textTertiary)
+                                            .frame(width: 60, alignment: .leading)
+                                            .padding(.top, 3)
+
+                                        FlowChipWrap {
+                                            ForEach(note.sources, id: \.self) { src in
+                                                if let session = linkedSessions.first(where: { $0.globalID == src || $0.rawSessionID == src }) {
+                                                    AIHubLinkChip(title: session.title.isEmpty ? src : session.title, tool: session.tool) {
+                                                        onOpenSession(session.globalID)
+                                                    }
+                                                } else {
+                                                    AIHubLinkChip(title: src, tool: nil) {
+                                                        onOpenSession(src)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                        }
+                    }
+
+                    AIHubCard {
+                        AISessionMarkdownView(
+                            markdown: note.body ?? "",
+                            onCopyCode: { code in
+                                AIHubFormatter.copy(code)
+                                memoryController.showToast(L("已复制代码"), symbol: "doc.on.doc")
+                            }
+                        )
+                        .padding(20)
+                    }
+                }
+                .frame(maxWidth: 820, alignment: .leading)
+                .padding(.horizontal, 32)
+                .padding(.vertical, 22)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        } else {
+            AIHubEmptyState(
+                symbol: "doc.text",
+                title: L("选择左侧词条"),
+                subtitle: L("查看正文、双向链接与来源会话")
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func linkRow(label: String, items: [AIMemoryLinkInfo]) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text(label)
+                .font(.system(size: 11))
+                .foregroundStyle(PrismColors.textTertiary)
+                .frame(width: 60, alignment: .leading)
+                .padding(.top, 3)
+
+            if items.isEmpty {
+                Text(L("无"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(PrismColors.textTertiary)
+                    .padding(.top, 2)
+            } else {
+                FlowChipWrap {
+                    ForEach(items) { link in
+                        let display = link.alias ?? URL(fileURLWithPath: link.target).deletingPathExtension().lastPathComponent
+                        AIHubLinkChip(title: display, isBroken: !link.exists) {
+                            if let resolved = link.resolvedPath, link.exists {
+                                Task { await memoryController.selectNote(path: resolved) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Health / Lint View
+
+    private var healthView: some View {
+        let lint = memoryController.lintReport
+        let errorCount = (lint?.brokenLinks.count ?? 0) + ((lint?.hotLineCount ?? 0) > (lint?.hotMaxLines ?? 50) ? 1 : 0)
+        let warnCount = (lint?.unprocessedRaw.count ?? 0) + (lint?.orphanNotes.count ?? 0) + (lint?.unindexedWiki.count ?? 0) + (lint?.missingFrontmatter.count ?? 0)
+        let reviewCount = lint?.lowConfidence.count ?? 0
+
+        return ScrollView(.vertical, showsIndicators: true) {
+            VStack(alignment: .leading, spacing: 14) {
+                AIHubCard {
+                    HStack(spacing: 10) {
+                        healthStatBox(value: errorCount, label: L("错误"), fill: errorCount > 0 ? PrismColors.statusDangerFill : PrismColors.fillSecondary, fg: errorCount > 0 ? PrismColors.statusDangerText : PrismColors.textPrimary)
+                        healthStatBox(value: warnCount, label: L("提醒"), fill: warnCount > 0 ? PrismColors.statusCheckFill : PrismColors.fillSecondary, fg: warnCount > 0 ? PrismColors.statusCheckText : PrismColors.textPrimary)
+                        healthStatBox(value: reviewCount, label: L("待复核"), fill: reviewCount > 0 ? PrismColors.statusInfoFill : PrismColors.fillSecondary, fg: reviewCount > 0 ? PrismColors.statusInfoText : PrismColors.textPrimary)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(L("上次体检 %@", (lint?.checkedAtMs ?? 0) > 0 ? AIHubFormatter.clockString(fromMs: lint?.checkedAtMs ?? 0) : "—"))
+                                .font(.system(size: 12))
+                                .foregroundStyle(PrismColors.textPrimary)
+                            Text(L("确定性规则 · 0 Token · prism-memory lint"))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(PrismColors.textTertiary)
+                        }
+                        .padding(.leading, 6)
+
+                        Spacer()
+
+                        Button(L("重新体检")) {
+                            Task { await memoryController.runLint() }
+                        }
+                        .buttonStyle(.prism(.secondary, size: .small))
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 14)
+                }
+
+                AIHubCard {
+                    if let lint {
+                        lintGroup(key: "broken_link", title: L("失效双向链接"), severity: .danger, items: lint.brokenLinks.map { ($0.path, $0.message) })
+                        divider()
+                        lintGroup(key: "hot_over_limit", title: L("hot.md 行数规范"), severity: lint.hotLineCount > lint.hotMaxLines ? .danger : .safe, trailingMeta: "\(lint.hotLineCount) / \(lint.hotMaxLines) \(L("行"))", items: lint.hotLineCount > lint.hotMaxLines ? [("20-Memory/hot.md", L("超出上限 %ld 行", lint.hotLineCount - lint.hotMaxLines))] : [])
+                        divider()
+                        lintGroup(key: "unprocessed_raw", title: L("未摄入 00-Raw/"), severity: .check, items: lint.unprocessedRaw.map { ($0, L("待整理")) })
+                        divider()
+                        lintGroup(key: "unindexed_wiki", title: L("未收录到 index.md"), severity: .check, items: lint.unindexedWiki.map { ($0, L("缺少索引链接")) })
+                        divider()
+                        lintGroup(key: "orphan_notes", title: L("孤立 Wiki 词条"), severity: .check, items: lint.orphanNotes.map { ($0, L("无反向链接")) })
+                        divider()
+                        lintGroup(key: "missing_fm", title: L("Frontmatter 不完整"), severity: .check, items: lint.missingFrontmatter.map { ($0.path, $0.detail) })
+                        divider()
+                        lintGroup(key: "low_confidence", title: L("低置信度待复核"), severity: .info, items: lint.lowConfidence.map { ($0, "confidence: low") })
+                    } else {
+                        Text(L("尚未生成体检结果"))
+                            .font(PrismTypography.callout)
+                            .foregroundStyle(PrismColors.textTertiary)
+                            .padding(PrismSpacing.medium)
+                    }
+                }
+            }
+            .frame(maxWidth: 860, alignment: .leading)
+            .padding(.horizontal, 28)
+            .padding(.vertical, 16)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private enum LintSeverity {
+        case danger, check, info, safe
+
+        var textColor: Color {
+            switch self {
+            case .danger: PrismColors.statusDangerText
+            case .check: PrismColors.statusCheckText
+            case .info: PrismColors.statusInfoText
+            case .safe: PrismColors.statusSafeText
+            }
+        }
+
+        var bgTint: Color {
+            switch self {
+            case .danger: .red
+            case .check: .orange
+            case .info: .blue
+            case .safe: .green
+            }
+        }
+    }
+
+    private func healthStatBox(value: Int, label: String, fill: Color, fg: Color) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            Text("\(value)")
+                .font(PrismTypography.numbers(20, weight: .semibold))
+                .foregroundStyle(fg)
+            Text(label)
+                .font(.system(size: 11.5))
+                .foregroundStyle(PrismColors.textSecondary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(fill))
+    }
+
+    private func divider() -> some View {
+        Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+    }
+
+    private func lintGroup(
+        key: String,
+        title: String,
+        severity: LintSeverity,
+        trailingMeta: String? = nil,
+        items: [(path: String, message: String)]
+    ) -> some View {
+        let isOpen = ui.expandedLintGroups.contains(key) && !items.isEmpty
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                guard !items.isEmpty else { return }
+                if ui.expandedLintGroups.contains(key) {
+                    ui.expandedLintGroups.remove(key)
+                } else {
+                    ui.expandedLintGroups.insert(key)
+                }
+            } label: {
+                HoverReader { hovering in
+                    HStack(spacing: 10) {
+                        Image(systemName: items.isEmpty ? "checkmark.circle" : (isOpen ? "chevron.down" : "chevron.right"))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(items.isEmpty ? PrismColors.statusSafeText : PrismColors.textTertiary)
+                            .frame(width: 16)
+
+                        Text(title)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(PrismColors.textPrimary)
+
+                        if let trailingMeta {
+                            Text(trailingMeta)
+                                .font(PrismTypography.numbers(11.5, weight: .regular))
+                                .foregroundStyle(PrismColors.textTertiary)
+                        }
+
+                        Spacer()
+
+                        PrismBadgePill(
+                            text: items.isEmpty ? L("通过") : "\(items.count)",
+                            textColor: items.isEmpty ? PrismColors.statusSafeText : severity.textColor,
+                            bgTint: items.isEmpty ? .green : severity.bgTint,
+                            monospacedDigits: !items.isEmpty
+                        )
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 11)
+                    .background(hovering && !items.isEmpty ? PrismColors.surfaceCardHover : Color.clear)
+                    .contentShape(Rectangle())
+                }
+            }
+            .buttonStyle(.plain)
+
+            if isOpen {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(Array(items.prefix(40).enumerated()), id: \.offset) { _, item in
+                        HStack(spacing: 10) {
+                            Text(verbatim: item.path)
+                                .font(PrismTypography.monospaced(11.5))
+                                .foregroundStyle(PrismColors.textPrimary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Text(item.message)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(PrismColors.textTertiary)
+                                .lineLimit(1)
+                            Spacer()
+                            AIHubCardLinkButton(title: L("打开")) {
+                                ui.mode = .browse
+                                memoryController.searchQuery = ""
+                                ui.smartFilter = nil
+                                Task { await memoryController.selectNote(path: item.path) }
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                    }
+                }
+                .padding(.leading, 36)
+                .padding(.trailing, 16)
+                .padding(.bottom, 10)
+            }
+        }
+    }
+}
+
+// MARK: - Lightweight Wrapping Flow Layout (macOS 14+)
+
+struct FlowChipWrap: Layout {
+    var spacing: CGFloat = 5
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .greatestFiniteMagnitude
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var lineHeight: CGFloat = 0
+        var maxLineWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > 0 && currentX + size.width > maxWidth {
+                maxLineWidth = max(maxLineWidth, currentX - spacing)
+                currentX = 0
+                currentY += lineHeight + spacing
+                lineHeight = 0
+            }
+            currentX += size.width + spacing
+            lineHeight = max(lineHeight, size.height)
+        }
+        maxLineWidth = max(maxLineWidth, max(0, currentX - spacing))
+        return CGSize(width: maxLineWidth, height: currentY + lineHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var currentX = bounds.minX
+        var currentY = bounds.minY
+        var lineHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > bounds.minX && currentX + size.width > bounds.maxX {
+                currentX = bounds.minX
+                currentY += lineHeight + spacing
+                lineHeight = 0
+            }
+            subview.place(at: CGPoint(x: currentX, y: currentY), proposal: ProposedViewSize(size))
+            currentX += size.width + spacing
+            lineHeight = max(lineHeight, size.height)
+        }
+    }
+}

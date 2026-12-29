@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>PrismKit · AI 中枢重设计原型</title>
+  <script>if ((location.hash.split('/')[1] || '') === 'dark') document.documentElement.dataset.theme = 'dark';</script>
+  <link rel="stylesheet" href="./styles-base.css">
+  <link rel="stylesheet" href="./styles-pages.css">
+  <script src="./icons.js" defer></script>
+  <script src="./data.js" defer></script>
+  <script src="./app.js" defer></script>
+  <script src="./pages-sessions.js" defer></script>
+  <script src="./pages-memory.js" defer></script>
+  <script src="./pages-system.js" defer></script>
+</head>
+<body>
+  <div class="studio">
+    <header class="studio-head" aria-label="原型控制栏">
+      <div class="studio-brand">
+        <span class="studio-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>
+        </span>
+        <div>
+          <div class="studio-title">PrismKit · AI 中枢重设计原型</div>
+          <div class="studio-sub">会话 → 收件箱 → 整理 → 知识库 → 上下文 · Warm Graphite</div>
+        </div>
+      </div>
+      <div class="studio-controls">
+        <div class="seg" role="group" aria-label="模拟状态" id="simSeg">
+          <button type="button" class="on" data-sim="ok">正常</button>
+          <button type="button" data-sim="partial">节点离线</button>
+          <button type="button" data-sim="stopped">网关未开</button>
+          <button type="button" data-sim="running">整理中</button>
+          <button type="button" data-sim="novault">首次使用</button>
+        </div>
+        <div class="seg" role="group" aria-label="外观" id="themeSeg">
+          <button type="button" class="on" data-theme-set="light">浅色</button>
+          <button type="button" data-theme-set="dark">深色</button>
+        </div>
+        <button type="button" class="btn secondary sm" id="notesBtn" aria-expanded="false">设计说明</button>
+      </div>
+    </header>
+
+    <main class="stage">
+      <div class="win" id="win" role="application" aria-label="PrismKit AI 中枢窗口">
+        <aside class="side" id="side" aria-label="主导航"></aside>
+        <section class="main" id="main" aria-live="polite"></section>
+        <div class="overlay-root" id="overlayRoot"></div>
+        <div class="toast-wrap" id="toastWrap" aria-live="polite"></div>
+      </div>
+    </main>
+
+    <aside class="drawer" id="drawer" aria-hidden="true" aria-label="设计说明">
+      <div class="drawer-head">
+        <div>
+          <h2>设计说明</h2>
+          <p>信息架构、迁移对照与后端需求</p>
+        </div>
+        <button type="button" class="btn quiet sm icon" id="drawerClose" aria-label="关闭">✕</button>
+      </div>
+      <div class="drawer-body" id="drawerBody"></div>
+    </aside>
+  </div>
+</body>
+</html>

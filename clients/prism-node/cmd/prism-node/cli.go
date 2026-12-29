@@ -8,7 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"path/filepath"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,7 +23,8 @@ import (
 
 // isSessionsBinaryName reports whether argv[0] invokes the prism-sessions CLI alias.
 func isSessionsBinaryName(argv0 string) bool {
-	base := strings.ToLower(filepath.Base(strings.TrimSpace(argv0)))
+	norm := strings.ReplaceAll(strings.TrimSpace(argv0), `\`, "/")
+	base := strings.ToLower(path.Base(norm))
 	base = strings.TrimSuffix(base, ".exe")
 	base = strings.TrimSuffix(base, ".cmd")
 	return base == "prism-sessions"

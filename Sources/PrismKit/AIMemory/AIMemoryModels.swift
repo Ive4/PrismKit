@@ -105,6 +105,61 @@ enum AIMemoryInboxStatus: String, Codable, CaseIterable, Identifiable, Sendable 
     }
 }
 
+enum AIHubLandingTab: String, Codable, CaseIterable, Identifiable, Sendable {
+    case overview
+    case sessions
+    case inbox
+    case last
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .overview: L("概览")
+        case .sessions: L("全部会话")
+        case .inbox: L("收件箱")
+        case .last: L("上次所在页面")
+        }
+    }
+}
+
+enum AISessionDistillStatus: String, Codable, CaseIterable, Identifiable, Sendable {
+    case pending
+    case proposed
+    case distilled
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .pending: L("未整理")
+        case .proposed: L("已提炼")
+        case .distilled: L("已整理")
+        }
+    }
+}
+
+struct AISessionMemoryLink: Codable, Equatable, Sendable {
+    var status: AISessionDistillStatus
+    var inboxItemIDs: [String]
+    var linkedNotePaths: [String]
+    var linkedNoteTitles: [String]
+
+    static let emptyPending = AISessionMemoryLink(
+        status: .pending,
+        inboxItemIDs: [],
+        linkedNotePaths: [],
+        linkedNoteTitles: []
+    )
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case inboxItemIDs = "inbox_item_ids"
+        case linkedNotePaths = "linked_note_paths"
+        case linkedNoteTitles = "linked_note_titles"
+    }
+}
+
 struct AIMemoryConfig: Codable, Equatable, Sendable {
     static let defaultHotMaxLines = 50
 
@@ -117,6 +172,14 @@ struct AIMemoryConfig: Codable, Equatable, Sendable {
     var agentRunnerPreset: AIMemoryRunnerPreset = .claude
     var customRunnerCommand: String = ""
     var autoPushOnCommit = false
+    var scheduledDistillEnabled = false
+    var dailyDistillHour = 22
+    var dailyDistillMinute = 30
+    var weeklyDistillWeekday = 1
+    var weeklyDistillHour = 21
+    var autoCommitOnPass = false
+    var defaultLandingTab: AIHubLandingTab = .overview
+    var showMenuBarBadge = true
 
     func normalized() -> AIMemoryConfig {
         var copy = self
@@ -124,6 +187,10 @@ struct AIMemoryConfig: Codable, Equatable, Sendable {
         copy.deviceID = copy.deviceID.trimmingCharacters(in: .whitespacesAndNewlines)
         copy.hotMaxLines = min(max(copy.hotMaxLines, 10), 500)
         copy.customRunnerCommand = copy.customRunnerCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.dailyDistillHour = min(max(copy.dailyDistillHour, 0), 23)
+        copy.dailyDistillMinute = min(max(copy.dailyDistillMinute, 0), 59)
+        copy.weeklyDistillWeekday = min(max(copy.weeklyDistillWeekday, 1), 7)
+        copy.weeklyDistillHour = min(max(copy.weeklyDistillHour, 0), 23)
         return copy
     }
 
@@ -145,6 +212,18 @@ struct AIMemoryConfig: Codable, Equatable, Sendable {
         customRunnerCommand = ((try? c.decodeIfPresent(String.self, forKey: .customRunnerCommand)) ?? d.customRunnerCommand)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         autoPushOnCommit = (try? c.decodeIfPresent(Bool.self, forKey: .autoPushOnCommit)) ?? d.autoPushOnCommit
+        scheduledDistillEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .scheduledDistillEnabled)) ?? d.scheduledDistillEnabled
+        let rawDailyHour = (try? c.decodeIfPresent(Int.self, forKey: .dailyDistillHour)) ?? d.dailyDistillHour
+        dailyDistillHour = min(max(rawDailyHour, 0), 23)
+        let rawDailyMinute = (try? c.decodeIfPresent(Int.self, forKey: .dailyDistillMinute)) ?? d.dailyDistillMinute
+        dailyDistillMinute = min(max(rawDailyMinute, 0), 59)
+        let rawWeeklyDay = (try? c.decodeIfPresent(Int.self, forKey: .weeklyDistillWeekday)) ?? d.weeklyDistillWeekday
+        weeklyDistillWeekday = min(max(rawWeeklyDay, 1), 7)
+        let rawWeeklyHour = (try? c.decodeIfPresent(Int.self, forKey: .weeklyDistillHour)) ?? d.weeklyDistillHour
+        weeklyDistillHour = min(max(rawWeeklyHour, 0), 23)
+        autoCommitOnPass = (try? c.decodeIfPresent(Bool.self, forKey: .autoCommitOnPass)) ?? d.autoCommitOnPass
+        defaultLandingTab = (try? c.decodeIfPresent(AIHubLandingTab.self, forKey: .defaultLandingTab)) ?? d.defaultLandingTab
+        showMenuBarBadge = (try? c.decodeIfPresent(Bool.self, forKey: .showMenuBarBadge)) ?? d.showMenuBarBadge
     }
 
     static func detectDefaultVaultPath(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) -> String {
@@ -317,6 +396,9 @@ struct AIMemoryInboxItem: Codable, Equatable, Identifiable, Sendable {
     var status: String
     var createdAtMs: Int64
     var updatedAtMs: Int64
+    var targetPath: String = ""
+    var similarNotePath: String = ""
+    var similarNoteTitle: String = ""
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -330,7 +412,134 @@ struct AIMemoryInboxItem: Codable, Equatable, Identifiable, Sendable {
         case status
         case createdAtMs = "created_at_ms"
         case updatedAtMs = "updated_at_ms"
+        case targetPath = "target_path"
+        case similarNotePath = "similar_note_path"
+        case similarNoteTitle = "similar_note_title"
     }
+
+    init(
+        id: String,
+        kind: String,
+        title: String,
+        content: String,
+        why: String,
+        project: String,
+        sessionGlobalID: String,
+        tags: [String],
+        status: String,
+        createdAtMs: Int64,
+        updatedAtMs: Int64,
+        targetPath: String = "",
+        similarNotePath: String = "",
+        similarNoteTitle: String = ""
+    ) {
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.content = content
+        self.why = why
+        self.project = project
+        self.sessionGlobalID = sessionGlobalID
+        self.tags = tags
+        self.status = status
+        self.createdAtMs = createdAtMs
+        self.updatedAtMs = updatedAtMs
+        self.targetPath = targetPath
+        self.similarNotePath = similarNotePath
+        self.similarNoteTitle = similarNoteTitle
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? ""
+        kind = (try? c.decodeIfPresent(String.self, forKey: .kind)) ?? "fact"
+        title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? ""
+        content = (try? c.decodeIfPresent(String.self, forKey: .content)) ?? ""
+        why = (try? c.decodeIfPresent(String.self, forKey: .why)) ?? ""
+        project = (try? c.decodeIfPresent(String.self, forKey: .project)) ?? ""
+        sessionGlobalID = (try? c.decodeIfPresent(String.self, forKey: .sessionGlobalID)) ?? ""
+        tags = (try? c.decodeIfPresent([String].self, forKey: .tags)) ?? []
+        status = (try? c.decodeIfPresent(String.self, forKey: .status)) ?? AIMemoryInboxStatus.pending.rawValue
+        createdAtMs = (try? c.decodeIfPresent(Int64.self, forKey: .createdAtMs)) ?? 0
+        updatedAtMs = (try? c.decodeIfPresent(Int64.self, forKey: .updatedAtMs)) ?? 0
+        targetPath = (try? c.decodeIfPresent(String.self, forKey: .targetPath)) ?? ""
+        similarNotePath = (try? c.decodeIfPresent(String.self, forKey: .similarNotePath)) ?? ""
+        similarNoteTitle = (try? c.decodeIfPresent(String.self, forKey: .similarNoteTitle)) ?? ""
+    }
+}
+
+struct AIMemoryRunRecord: Codable, Equatable, Identifiable, Sendable {
+    var id: String
+    var startedAtMs: Int64
+    var finishedAtMs: Int64
+    var durationSec: Int
+    var kind: String
+    var runner: String
+    var exitCode: Int32
+    var succeeded: Bool
+    var changedFileCount: Int
+    var appliedInboxCount: Int
+    var commitHash: String
+    var errorSummary: String
+    var logPath: String
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case startedAtMs = "started_at_ms"
+        case finishedAtMs = "finished_at_ms"
+        case durationSec = "duration_sec"
+        case kind
+        case runner
+        case exitCode = "exit_code"
+        case succeeded
+        case changedFileCount = "changed_file_count"
+        case appliedInboxCount = "applied_inbox_count"
+        case commitHash = "commit_hash"
+        case errorSummary = "error_summary"
+        case logPath = "log_path"
+    }
+}
+
+struct AIMemoryActivityItem: Codable, Equatable, Identifiable, Sendable {
+    var id: String
+    var timestamp: String
+    var summary: String
+}
+
+struct AIHubUnifiedSearchResult: Equatable, Sendable {
+    var sessions: [CanonicalSession]
+    var notes: [AIMemoryNoteRecord]
+    var inboxItems: [AIMemoryInboxItem]
+
+    static let empty = AIHubUnifiedSearchResult(sessions: [], notes: [], inboxItems: [])
+}
+
+struct AISkillDirectoryStatus: Equatable, Identifiable, Sendable {
+    var skillName: String
+    var directoryPath: String
+    var displayDir: String
+    var installed: Bool
+    var upToDate: Bool
+
+    var id: String { "\(skillName):\(directoryPath)" }
+}
+
+struct AISkillInstallOverview: Equatable, Identifiable, Sendable {
+    var skillName: String
+    var directories: [AISkillDirectoryStatus]
+
+    var id: String { skillName }
+    var allInstalled: Bool { directories.allSatisfy(\.installed) }
+    var allUpToDate: Bool { directories.allSatisfy { $0.installed && $0.upToDate } }
+}
+
+struct AICLIInstallStatus: Equatable, Identifiable, Sendable {
+    var name: String
+    var path: String
+    var installed: Bool
+    var version: String
+
+    var id: String { name }
 }
 
 struct AIMemoryLintIssue: Codable, Equatable, Identifiable, Sendable {
@@ -430,6 +639,7 @@ struct AIMemoryContextSection: Codable, Equatable, Identifiable, Sendable {
     var truncated: Bool
 
     var id: String { path }
+    var charCount: Int { content.count }
 }
 
 struct AIMemoryContextResponse: Codable, Equatable, Sendable {

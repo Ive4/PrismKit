@@ -19,6 +19,7 @@ import (
 	"github.com/lingcore/prismkit/clients/prism-node/internal/adapters"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/config"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/gateway"
+	"github.com/lingcore/prismkit/clients/prism-node/internal/memory"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/protocol"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/service"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/skill"
@@ -108,6 +109,7 @@ type Hub struct {
 	cfg              *config.NodeConfig
 	identity         *protocol.NodeIdentity
 	store            *store.Store
+	memory           *memory.Service
 	scanner          *adapters.Scanner
 	client           *protocol.Client
 	workerServer     *protocol.Server
@@ -144,6 +146,7 @@ type Hub struct {
 	started          bool
 
 	periodicCancel     context.CancelFunc
+	schedMemCancel     context.CancelFunc
 	scanMu             sync.Mutex
 	onChange           func()
 	onPairingCompleted func(masterName string)
@@ -185,6 +188,12 @@ func New(opts Options) (*Hub, error) {
 		return nil, fmt.Errorf("open store: %w", err)
 	}
 
+	memSvc, err := memory.NewService(dataDir, cfg.Memory, st, nil)
+	if err != nil {
+		_ = st.Close()
+		return nil, fmt.Errorf("open memory service: %w", err)
+	}
+
 	scanner := adapters.NewScanner(homeDir)
 	scanner.ApplyConfig(cfg)
 
@@ -210,6 +219,7 @@ func New(opts Options) (*Hub, error) {
 		cfg:              cfg,
 		identity:         id,
 		store:            st,
+		memory:           memSvc,
 		scanner:          scanner,
 		client:           client,
 		udpResponder:     protocol.NewDiscoveryResponder(),
@@ -259,12 +269,14 @@ func New(opts Options) (*Hub, error) {
 	})
 
 	h.gatewayServer = gateway.NewServer(gateway.ServerConfig{
-		Delegate:   h,
-		RoleMode:   func() string { return h.Config().RoleMode },
-		UICapable:  opts.UICapable,
-		OnOpenUI:   opts.OnOpenUI,
-		OnShutdown: opts.OnShutdown,
+		Delegate:       h,
+		MemoryDelegate: memSvc,
+		RoleMode:       func() string { return h.Config().RoleMode },
+		UICapable:      opts.UICapable,
+		OnOpenUI:       opts.OnOpenUI,
+		OnShutdown:     opts.OnShutdown,
 	})
+	memSvc.SetOnChange(h.notify)
 
 	discPort := opts.DiscoveryPort
 	if discPort <= 0 {
@@ -356,7 +368,14 @@ func (h *Hub) Start(ctx context.Context) error {
 	cfg := *h.cfg
 	h.mu.Unlock()
 
-	return h.applyRuntimeServices(&cfg)
+	if err := h.applyRuntimeServices(&cfg); err != nil {
+		return err
+	}
+	if cfg.Memory.Enabled && cfg.Memory.AutoIndexOnLaunch && memory.VaultExists(cfg.Memory.VaultPath) {
+		h.memory.ReindexAsync(false)
+	}
+	h.scheduleMemoryDistill()
+	return nil
 }
 
 // Stop stops all network servers, UDP beacons, opt-in discovery, and periodic sync.
@@ -366,10 +385,15 @@ func (h *Hub) Stop(ctx context.Context) error {
 	h.started = false
 	cancel := h.periodicCancel
 	h.periodicCancel = nil
+	schedCancel := h.schedMemCancel
+	h.schedMemCancel = nil
 	h.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
+	}
+	if schedCancel != nil {
+		schedCancel()
 	}
 	if h.discoveryClient != nil {
 		h.discoveryClient.Stop()
@@ -380,13 +404,19 @@ func (h *Hub) Stop(ctx context.Context) error {
 	return nil
 }
 
-// Close stops all services and closes the SQLite store.
+// Close stops all services and closes the SQLite stores.
 func (h *Hub) Close() error {
 	_ = h.Stop(context.Background())
-	if h.store != nil {
-		return h.store.Close()
+	var memErr error
+	if h.memory != nil {
+		memErr = h.memory.Close()
 	}
-	return nil
+	if h.store != nil {
+		if err := h.store.Close(); err != nil {
+			return err
+		}
+	}
+	return memErr
 }
 
 func (h *Hub) applyRuntimeServices(cfg *config.NodeConfig) error {
@@ -720,6 +750,12 @@ func (h *Hub) UpdateConfig(fn func(*config.NodeConfig)) error {
 	h.workerServer.SetRoleMode(newCfg.RoleMode)
 	h.workerServer.SetRelayEnabled(newCfg.EffectiveRelayEnabled())
 	h.scanner.ApplyConfig(&newCfg)
+	if h.memory != nil {
+		h.memory.SetConfig(newCfg.Memory)
+		if wasStarted && newCfg.Memory.VaultPath != oldCfg.Memory.VaultPath && newCfg.Memory.Enabled && memory.VaultExists(newCfg.Memory.VaultPath) {
+			h.memory.ReindexAsync(true)
+		}
+	}
 
 	var applyErr error
 	if wasStarted {

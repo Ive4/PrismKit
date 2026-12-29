@@ -12,6 +12,9 @@ final class AISessionWindowController: NSObject, NSWindowDelegate {
     static let toggleSettingsNotification = Notification.Name("PrismKitAISessionToggleSettings")
     static let openMemoryNotification = Notification.Name("PrismKitAISessionOpenMemory")
     static let openSessionsNotification = Notification.Name("PrismKitAISessionOpenSessions")
+    static let openPageNotification = Notification.Name("PrismKitAIHubOpenPage")
+    static let toggleCommandPaletteNotification = Notification.Name("PrismKitAIHubToggleCommandPalette")
+    static let dismissOverlayNotification = Notification.Name("PrismKitAIHubDismissOverlay")
 
     private var window: NSWindow?
     private var keyMonitor: Any?
@@ -77,15 +80,15 @@ final class AISessionWindowController: NSObject, NSWindowDelegate {
             let created = NSWindow(contentViewController: host)
             created.identifier = Self.windowID
             created.setFrameAutosaveName("AISessionWorkbenchWindow")
-            created.title = L("AI 会话")
+            created.title = L("AI 中枢")
             created.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
             created.titlebarAppearsTransparent = true
             created.titleVisibility = .hidden
             created.backgroundColor = NSColor(PrismColors.surfaceBase)
-            created.minSize = NSSize(width: 940, height: 580)
+            created.minSize = NSSize(width: 980, height: 620)
             center = !created.setFrameUsingName("AISessionWorkbenchWindow")
             if center {
-                created.setContentSize(NSSize(width: 1120, height: 720))
+                created.setContentSize(NSSize(width: 1180, height: 740))
             }
             created.isReleasedWhenClosed = false
             created.delegate = self
@@ -102,6 +105,27 @@ final class AISessionWindowController: NSObject, NSWindowDelegate {
         if didExist {
             Task {
                 await controller.refreshLocalAndQuery()
+                await memoryController.refreshStatusAndInbox()
+            }
+        }
+    }
+
+    func showPage(_ page: AIHubPage, at pointer: CGPoint = NSEvent.mouseLocation) {
+        let alreadyVisible = window != nil
+        show(at: pointer)
+        if alreadyVisible {
+            NotificationCenter.default.post(
+                name: Self.openPageNotification,
+                object: nil,
+                userInfo: ["page": page.rawValue]
+            )
+        } else {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(
+                    name: Self.openPageNotification,
+                    object: nil,
+                    userInfo: ["page": page.rawValue]
+                )
             }
         }
     }
@@ -132,10 +156,17 @@ final class AISessionWindowController: NSObject, NSWindowDelegate {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak window] event in
             guard let window, event.window === window else { return event }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if flags.isEmpty && event.keyCode == 53 {
+                NotificationCenter.default.post(name: Self.dismissOverlayNotification, object: nil)
+                return event
+            }
             guard flags == .command, let ch = event.charactersIgnoringModifiers?.lowercased() else {
                 return event
             }
             switch ch {
+            case "k":
+                NotificationCenter.default.post(name: Self.toggleCommandPaletteNotification, object: nil)
+                return nil
             case "f":
                 NotificationCenter.default.post(name: Self.focusSearchNotification, object: nil)
                 return nil
@@ -153,10 +184,46 @@ final class AISessionWindowController: NSObject, NSWindowDelegate {
                 NotificationCenter.default.post(name: Self.toggleSettingsNotification, object: nil)
                 return nil
             case "1":
-                NotificationCenter.default.post(name: Self.openSessionsNotification, object: nil)
+                NotificationCenter.default.post(
+                    name: Self.openPageNotification,
+                    object: nil,
+                    userInfo: ["page": AIHubPage.overview.rawValue]
+                )
                 return nil
             case "2":
-                NotificationCenter.default.post(name: Self.openMemoryNotification, object: nil)
+                NotificationCenter.default.post(
+                    name: Self.openPageNotification,
+                    object: nil,
+                    userInfo: ["page": AIHubPage.sessions.rawValue]
+                )
+                return nil
+            case "3":
+                NotificationCenter.default.post(
+                    name: Self.openPageNotification,
+                    object: nil,
+                    userInfo: ["page": AIHubPage.inbox.rawValue]
+                )
+                return nil
+            case "4":
+                NotificationCenter.default.post(
+                    name: Self.openPageNotification,
+                    object: nil,
+                    userInfo: ["page": AIHubPage.knowledge.rawValue]
+                )
+                return nil
+            case "5":
+                NotificationCenter.default.post(
+                    name: Self.openPageNotification,
+                    object: nil,
+                    userInfo: ["page": AIHubPage.distill.rawValue]
+                )
+                return nil
+            case "6":
+                NotificationCenter.default.post(
+                    name: Self.openPageNotification,
+                    object: nil,
+                    userInfo: ["page": AIHubPage.context.rawValue]
+                )
                 return nil
             default:
                 return event

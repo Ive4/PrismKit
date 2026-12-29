@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+import SQLite3
 import XCTest
 @testable import PrismKit
 
@@ -145,14 +146,185 @@ final class AIMemoryTests: XCTestCase {
         XCTAssertEqual(lint.lowConfidence, ["10-Wiki/concepts/orphan.md"])
         XCTAssertEqual(lint.hotLineCount, 55)
 
-        // Inbox lifecycle
-        let proposed = try store.propose(kind: "decision", title: "Use SQLite", content: "Stay local", why: "fast", sessionGlobalID: "node:codex:1")
+        // Inbox lifecycle + editing + target_path
+        let proposed = try store.propose(
+            kind: "decision",
+            title: "Use SQLite",
+            content: "Stay local",
+            why: "fast",
+            sessionGlobalID: "node:codex:1",
+            targetPath: "20-Memory/decisions.md"
+        )
+        XCTAssertEqual(proposed.targetPath, "20-Memory/decisions.md")
         XCTAssertEqual(store.pendingInboxCount(), 1)
+        let edited = store.updateInboxItem(
+            id: proposed.id,
+            kind: "concept",
+            title: "SQLite 中文检索方案",
+            content: "Updated content with bigram details",
+            why: "merge with existing note",
+            project: "PrismKit",
+            targetPath: "10-Wiki/concepts/fts5-search.md"
+        )
+        XCTAssertEqual(edited?.kind, "concept")
+        XCTAssertEqual(edited?.targetPath, "10-Wiki/concepts/fts5-search.md")
+        XCTAssertEqual(edited?.similarNotePath, "10-Wiki/concepts/fts5-search.md")
+        XCTAssertEqual(edited?.similarNoteTitle, "SQLite 中文检索方案")
+
+        let listed = store.listInbox(status: "pending")
+        XCTAssertEqual(listed.first?.similarNotePath, "10-Wiki/concepts/fts5-search.md")
+
         XCTAssertTrue(store.updateInboxStatus(id: proposed.id, status: .discarded))
         XCTAssertEqual(store.pendingInboxCount(), 0)
         XCTAssertTrue(store.updateInboxStatus(id: proposed.id, status: .pending))
         XCTAssertEqual(store.markPendingInboxApplied(), 1)
         XCTAssertEqual(store.pendingInboxCount(), 0)
+    }
+
+    func testSessionMemoryLinksAndSimilarNoteMigration() throws {
+        let root = try makeTempDir("links")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = root.appendingPathComponent("vault", isDirectory: true)
+        let dbURL = root.appendingPathComponent("memory.sqlite")
+
+        try write(vault.appendingPathComponent("10-Wiki/concepts/fts5-bigram.md"), """
+        ---
+        type: concept
+        sources:
+          - n:codex:from-source
+        ---
+        # SQLite FTS5 中文 bigram 检索
+        使用重叠二元组实现中文检索。
+        """)
+        try write(vault.appendingPathComponent("20-Memory/decisions.md"), """
+        # Decisions
+        参考会话 n:claude:from-body 确认架构约定。
+        """)
+
+        let store = try AIMemoryStore(databaseURL: dbURL)
+        try store.reindexVault(vaultURL: vault, forceFull: true)
+
+        // Propose similar title triggers FTS5/substring detection
+        let simItem = try store.propose(
+            kind: "concept",
+            title: "FTS5 中文 bigram",
+            content: "Notes about bigram",
+            sessionGlobalID: "n:codex:proposed"
+        )
+        XCTAssertEqual(simItem.similarNotePath, "10-Wiki/concepts/fts5-bigram.md")
+
+        let sProposed = CanonicalSession(globalID: "n:codex:proposed", rawSessionID: "p", nodeID: "n", nodeName: "mac", platform: "macos", tool: "codex", updatedAtMs: 5_000, turnCount: 1)
+        let sSource = CanonicalSession(globalID: "n:codex:from-source", rawSessionID: "s", nodeID: "n", nodeName: "mac", platform: "macos", tool: "codex", updatedAtMs: 5_000, turnCount: 1)
+        let sBody = CanonicalSession(globalID: "n:claude:from-body", rawSessionID: "b", nodeID: "n", nodeName: "mac", platform: "macos", tool: "claude", updatedAtMs: 5_000, turnCount: 1)
+        let sWatermark = CanonicalSession(globalID: "n:codex:old", rawSessionID: "o", nodeID: "n", nodeName: "mac", platform: "macos", tool: "codex", updatedAtMs: 1_500, turnCount: 1)
+        let sPending = CanonicalSession(globalID: "n:codex:new", rawSessionID: "n", nodeID: "n", nodeName: "mac", platform: "macos", tool: "codex", updatedAtMs: 9_000, turnCount: 1)
+
+        let links = store.sessionMemoryLinks(
+            for: [sProposed, sSource, sBody, sWatermark, sPending],
+            lastDailyCursorMs: 2_000
+        )
+        XCTAssertEqual(links["n:codex:proposed"]?.status, .proposed)
+        XCTAssertEqual(links["n:codex:proposed"]?.inboxItemIDs, [simItem.id])
+        XCTAssertEqual(links["n:codex:from-source"]?.status, .distilled)
+        XCTAssertEqual(links["n:codex:from-source"]?.linkedNotePaths, ["10-Wiki/concepts/fts5-bigram.md"])
+        XCTAssertEqual(links["n:claude:from-body"]?.status, .distilled)
+        XCTAssertEqual(links["n:claude:from-body"]?.linkedNotePaths, ["20-Memory/decisions.md"])
+        XCTAssertEqual(links["n:codex:old"]?.status, .distilled)
+        XCTAssertEqual(links["n:codex:new"]?.status, .pending)
+    }
+
+    func testRunHistoryActivityAndBackwardCompatConfig() throws {
+        let root = try makeTempDir("runs")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runsDir = root.appendingPathComponent("runs", isDirectory: true)
+        let vault = root.appendingPathComponent("vault", isDirectory: true)
+
+        let r1 = AIMemoryRunRecord(
+            id: "daily-20261228-223000", startedAtMs: 1_000, finishedAtMs: 193_000, durationSec: 192,
+            kind: "daily", runner: "claude", exitCode: 0, succeeded: true,
+            changedFileCount: 7, appliedInboxCount: 4, commitHash: "a41c9e2",
+            errorSummary: "", logPath: ""
+        )
+        let r2 = AIMemoryRunRecord(
+            id: "weekly-20261229-210000", startedAtMs: 5_000, finishedAtMs: 100_000, durationSec: 95,
+            kind: "weekly", runner: "codex", exitCode: 1, succeeded: false,
+            changedFileCount: 0, appliedInboxCount: 0, commitHash: "",
+            errorSummary: "exit 1", logPath: ""
+        )
+        try AIMemoryAgentRunner.saveRunRecord(r1, runsDirectory: runsDir)
+        try AIMemoryAgentRunner.saveRunRecord(r2, runsDirectory: runsDir)
+        let loaded = AIMemoryAgentRunner.loadRecentRuns(limit: 10, runsDirectory: runsDir)
+        XCTAssertEqual(loaded.count, 2)
+        XCTAssertEqual(loaded.first?.id, r2.id)
+
+        try write(vault.appendingPathComponent("log.md"), """
+        # Log
+        - 2026-12-27 21:06 每周升维已提交 3f9c2aa
+        ## [2026-12-28 22:30] daily | 今日整理已提交 a41c9e2
+        - **2026-12-29 21:05** codex 投递「多主同步防回声」到收件箱
+        """)
+        let activity = AIMemoryVaultEngine.parseRecentLogActivity(vaultURL: vault, limit: 5)
+        XCTAssertEqual(activity.count, 3)
+        XCTAssertEqual(activity.first?.timestamp, "2026-12-29 21:05")
+        XCTAssertTrue(activity.first?.summary.contains("多主同步防回声") == true)
+
+        // Legacy AIMemoryConfig without new scheduling/UI keys decodes with safe defaults
+        let legacyJSON = #"{"enabled":true,"vaultPath":"/tmp/v","deviceRole":"primary","hotMaxLines":60}"#.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(AIMemoryConfig.self, from: legacyJSON)
+        XCTAssertFalse(decoded.scheduledDistillEnabled)
+        XCTAssertEqual(decoded.dailyDistillHour, 22)
+        XCTAssertEqual(decoded.dailyDistillMinute, 30)
+        XCTAssertEqual(decoded.weeklyDistillWeekday, 1)
+        XCTAssertEqual(decoded.weeklyDistillHour, 21)
+        XCTAssertFalse(decoded.autoCommitOnPass)
+        XCTAssertEqual(decoded.defaultLandingTab, .overview)
+        XCTAssertTrue(decoded.showMenuBarBadge)
+        XCTAssertEqual(decoded.hotMaxLines, 60)
+
+        // Backward-compatible AISessionRoleMode & relayRemoteSessions decoding
+        XCTAssertEqual(try JSONDecoder().decode(AISessionRoleMode.self, from: Data(#""node""#.utf8)), .workerNode)
+        XCTAssertEqual(try JSONDecoder().decode(AISessionRoleMode.self, from: Data(#""worker_node""#.utf8)), .workerNode)
+        XCTAssertEqual(try JSONDecoder().decode(AISessionRoleMode.self, from: Data(#""master""#.utf8)), .masterHub)
+        XCTAssertEqual(try JSONDecoder().decode(AISessionRoleMode.self, from: Data(#""master_hub""#.utf8)), .masterHub)
+        XCTAssertEqual(try JSONDecoder().decode(AISessionRoleMode.self, from: Data(#""multi_master""#.utf8)), .multiMaster)
+        XCTAssertTrue(AISessionRoleMode.multiMaster.servesRemoteNodes)
+        XCTAssertTrue(AISessionRoleMode.workerNode.servesRemoteNodes)
+        XCTAssertFalse(AISessionRoleMode.masterHub.servesRemoteNodes)
+
+        let legacySessionCfg = try JSONDecoder().decode(AISessionConfig.self, from: Data(#"{"roleMode":"master_hub"}"#.utf8))
+        XCTAssertEqual(legacySessionCfg.roleMode, .masterHub)
+        XCTAssertTrue(legacySessionCfg.relayRemoteSessions)
+
+        // Legacy SQLite inbox_items table without target_path migrates cleanly
+        let legacyDB = root.appendingPathComponent("legacy-memory.sqlite")
+        var rawDB: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(legacyDB.path, &rawDB), SQLITE_OK)
+        let legacySQL = """
+        CREATE TABLE inbox_items (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            title TEXT NOT NULL,
+            content TEXT NOT NULL,
+            why TEXT NOT NULL DEFAULT '',
+            project TEXT NOT NULL DEFAULT '',
+            session_global_id TEXT NOT NULL DEFAULT '',
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+        INSERT INTO inbox_items VALUES ('leg-1','fact','Legacy','Body','','','', '[]','pending',100,100);
+        """
+        XCTAssertEqual(sqlite3_exec(rawDB, legacySQL, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(rawDB)
+
+        let migratedStore = try AIMemoryStore(databaseURL: legacyDB)
+        let migratedItems = migratedStore.listInbox(status: "pending")
+        XCTAssertEqual(migratedItems.count, 1)
+        XCTAssertEqual(migratedItems.first?.id, "leg-1")
+        XCTAssertEqual(migratedItems.first?.targetPath, "")
+        let updatedLegacy = migratedStore.updateInboxItem(id: "leg-1", targetPath: "20-Memory/decisions.md")
+        XCTAssertEqual(updatedLegacy?.targetPath, "20-Memory/decisions.md")
     }
 
     func testPrepareDailyWatermarkAndSessionBundle() throws {
@@ -322,11 +494,45 @@ final class AIMemoryTests: XCTestCase {
         XCTAssertEqual(searchCode, 0, "stderr: \(err.joined())")
         XCTAssertTrue(out.joined().contains("20-Memory/profile.md"))
 
-        // Skill installer in isolated temp home
+        // Skill & CLI installer status checks in isolated temp home
         let fakeHome = root.appendingPathComponent("home", isDirectory: true)
         try AIMemorySkillInstaller.installAll(executablePath: "/Applications/PrismKit.app/Contents/MacOS/PrismKit", homeDirectory: fakeHome)
         XCTAssertTrue(AIMemorySkillInstaller.isCLIInstalled(homeDirectory: fakeHome))
         XCTAssertTrue(AIMemorySkillInstaller.isSkillInstalled(homeDirectory: fakeHome))
+        let overviews = AIMemorySkillInstaller.allSkillOverviews(homeDirectory: fakeHome)
+        XCTAssertEqual(overviews.count, 2)
+        XCTAssertTrue(overviews.first(where: { $0.skillName == "ai-memory-wiki" })?.allUpToDate == true)
+        let cliInfos = AIMemorySkillInstaller.cliStatuses(homeDirectory: fakeHome, version: "1.2.3")
+        XCTAssertEqual(cliInfos.first(where: { $0.name == "prism-memory" })?.installed, true)
+        XCTAssertEqual(cliInfos.first(where: { $0.name == "prism-memory" })?.version, "1.2.3")
+
+        // Gateway inbox/update and runs routes
+        let updateBody = try JSONSerialization.data(withJSONObject: ["id": "missing-id", "title": "New"])
+        var updateReq = URLRequest(url: URL(string: "http://127.0.0.1:\(boundPort)/v1/memory/inbox/update")!)
+        updateReq.httpMethod = "POST"
+        updateReq.httpBody = updateBody
+        updateReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let sem = DispatchSemaphore(value: 0)
+        var updateStatus = 0
+        URLSession.shared.dataTask(with: updateReq) { _, resp, _ in
+            updateStatus = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 3)
+        XCTAssertEqual(updateStatus, 404)
+
+        out.removeAll()
+        let runsCode = AIMemoryCLI.execute(
+            args: ["runs", "--limit", "5", "--json"],
+            config: memCfg,
+            sessionConfig: sessCfg,
+            store: memStore,
+            useGateway: true,
+            writeStdout: { out.append($0) },
+            writeStderr: { err.append($0) }
+        )
+        XCTAssertEqual(runsCode, 0)
+        XCTAssertTrue(out.joined().contains("\"runs\""))
     }
 
     private final class MockMemoryGatewayDelegate: AIMemoryGatewayDelegate, @unchecked Sendable {
@@ -360,8 +566,19 @@ final class AIMemoryTests: XCTestCase {
             return .success(try! store.propose(kind: "fact", title: t, content: c))
         }
         func memoryGatewayListInbox(status: String, limit: Int) -> [AIMemoryInboxItem] { store.listInbox(status: status, limit: limit) }
+        func memoryGatewayUpdateInboxItem(body: Data) -> Result<AIMemoryInboxItem, NSError> {
+            guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let id = obj["id"] as? String else {
+                return .failure(NSError(domain: "test", code: 400))
+            }
+            guard let item = store.updateInboxItem(id: id, title: obj["title"] as? String) else {
+                return .failure(NSError(domain: "test", code: 404))
+            }
+            return .success(item)
+        }
         func memoryGatewayUpdateInboxStatus(body: Data) -> Result<[String: Any], NSError> { .success(["ok": true]) }
         func memoryGatewayMarkPendingInboxApplied() -> Int { store.markPendingInboxApplied() }
+        func memoryGatewayListRuns(limit: Int) -> [AIMemoryRunRecord] { [] }
         func memoryGatewayLint() -> AIMemoryLintReport? {
             store.runLint(vaultURL: URL(fileURLWithPath: config.vaultPath), hotMaxLines: config.hotMaxLines)
         }

@@ -6,12 +6,14 @@ import SwiftUI
 struct AIMemorySettingsSection: View {
     @ObservedObject var controller: AIMemoryController
     @Binding var config: AIMemoryConfig
+    var showRunnerCard: Bool = true
 
     var body: some View {
-        VStack(alignment: .leading, spacing: PrismSpacing.medium) {
+        VStack(alignment: .leading, spacing: 14) {
             vaultCard
-            cliSkillCard
-            runnerCard
+            if showRunnerCard {
+                runnerCard
+            }
         }
         .onAppear {
             controller.refreshInstallStatus()
@@ -19,38 +21,26 @@ struct AIMemorySettingsSection: View {
     }
 
     private var vaultCard: some View {
-        SettingsCard(title: L("LLM Wiki 知识库")) {
-            SettingsRow(
-                symbol: "brain.head.profile",
-                title: L("启用 AI 记忆系统"),
-                subtitle: L("维护 Vault 派生 CJK FTS5 索引、暂存收件箱、会话蒸馏水位线与红线校验")
+        AIHubCard {
+            AIHubSettingRow(
+                title: L("LLM Wiki Vault"),
+                subtitle: config.vaultPath.isEmpty ? L("尚未配置") : AIHubFormatter.abbreviatePath(config.vaultPath),
+                monospacedSubtitle: !config.vaultPath.isEmpty
             ) {
-                Toggle("", isOn: $config.enabled)
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .tint(PrismColors.statusSafeText)
-            }
-
-            SettingsCardDivider()
-
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: PrismSpacing.small) {
-                    Text(L("Vault 本地目录"))
-                        .font(PrismTypography.rowTitle)
-                        .foregroundStyle(PrismColors.textPrimary)
-                    Spacer()
+                HStack(spacing: 6) {
                     Button(L("自动探测")) {
                         let detected = AIMemoryConfig.detectDefaultVaultPath()
                         if !detected.isEmpty {
                             config.vaultPath = detected
+                            controller.applyConfig(config)
                             controller.showToast(L("已定位 Vault 目录"))
                         } else {
                             controller.showToast(L("未找到默认 Vault 目录"), symbol: "exclamationmark.triangle", isError: true)
                         }
                     }
-                    .buttonStyle(.prism(.soft, size: .small))
+                    .buttonStyle(.prism(.quiet, size: .small))
 
-                    Button(L("选择目录…")) {
+                    Button(L("更改…")) {
                         let panel = NSOpenPanel()
                         panel.canChooseDirectories = true
                         panel.canChooseFiles = false
@@ -58,99 +48,119 @@ struct AIMemorySettingsSection: View {
                         panel.prompt = L("选择 Vault")
                         if panel.runModal() == .OK, let url = panel.url {
                             config.vaultPath = url.path
+                            controller.applyConfig(config)
                         }
                     }
                     .buttonStyle(.prism(.secondary, size: .small))
                 }
-
-                TextField(L("例如 /Users/ive4/Documents/Ive4-Vualt"), text: $config.vaultPath)
-                    .font(PrismTypography.monospaced(11.5))
-                    .textFieldStyle(.roundedBorder)
             }
-            .padding(.horizontal, PrismSpacing.small)
-            .padding(.vertical, 10)
 
-            SettingsCardDivider()
+            Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
 
-            SettingsRow(
-                symbol: "desktopcomputer",
-                title: L("当前设备角色"),
-                subtitle: L("主力机写入 YYYY-MM-DD.md；辅助机写入带设备后缀文件避免 Git 冲突")
+            AIHubSettingRow(
+                title: L("本机身份"),
+                subtitle: L("主力机负责每日与每周整理；辅助机只维护当日 daily")
             ) {
-                Picker("", selection: $config.deviceRole) {
-                    ForEach(AIMemoryDeviceRole.allCases) { role in
-                        Text(role.title).tag(role)
+                AIHubSegmentedControl(
+                    selection: Binding(
+                        get: { config.deviceRole },
+                        set: { role in
+                            config.deviceRole = role
+                            controller.applyConfig(config)
+                        }
+                    ),
+                    options: [
+                        AIHubSegmentOption(value: .primary, title: L("主力机")),
+                        AIHubSegmentOption(value: .secondary, title: L("辅助机")),
+                    ],
+                    compact: true
+                )
+            }
+
+            Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+
+            AIHubSettingRow(
+                title: L("设备 ID"),
+                subtitle: L("写入 daily 的 device_id")
+            ) {
+                TextField(AISessionAdapters.defaultLocalNodeName(), text: Binding(
+                    get: { config.deviceID },
+                    set: { id in
+                        config.deviceID = id
+                        controller.applyConfig(config)
                     }
-                }
-                .labelsHidden()
-                .frame(width: 175)
+                ))
+                .textFieldStyle(.plain)
+                .font(PrismTypography.monospaced(11.5))
+                .foregroundStyle(PrismColors.textPrimary)
+                .padding(.horizontal, 8)
+                .frame(width: 150, height: 26)
+                .background(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).fill(PrismColors.surfaceBase))
+                .overlay(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).strokeBorder(PrismColors.borderStrong, lineWidth: 1))
             }
 
-            SettingsCardDivider()
+            Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
 
-            SettingsRow(
-                symbol: "text.line.first.and.arrowtriangle.forward",
+            AIHubSettingRow(
                 title: L("hot.md 行数上限"),
-                subtitle: L("超出该行数时体检与红线校验会拦截提交")
+                subtitle: L("超过上限时红线校验失败")
             ) {
-                Stepper(
-                    value: $config.hotMaxLines,
-                    in: 10...500,
-                    step: 5
-                ) {
-                    Text(L("%ld 行", config.hotMaxLines))
-                        .font(PrismTypography.numbers(12, weight: .semibold))
+                HStack(spacing: 6) {
+                    Button {
+                        config.hotMaxLines = max(10, config.hotMaxLines - 5)
+                        controller.applyConfig(config)
+                    } label: {
+                        Text("−")
+                            .font(.system(size: 13, weight: .semibold))
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+
+                    Text("\(config.hotMaxLines)")
+                        .font(PrismTypography.numbers(12.5, weight: .semibold))
                         .foregroundStyle(PrismColors.textPrimary)
+                        .frame(minWidth: 28)
+
+                    Button {
+                        config.hotMaxLines = min(500, config.hotMaxLines + 5)
+                        controller.applyConfig(config)
+                    } label: {
+                        Text("+")
+                            .font(.system(size: 13, weight: .semibold))
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
                 }
+                .padding(.horizontal, 3)
+                .background(Capsule(style: .continuous).fill(PrismColors.surfaceBase))
+                .overlay(Capsule(style: .continuous).strokeBorder(PrismColors.borderStrong, lineWidth: 1))
             }
 
-            SettingsCardDivider()
+            Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
 
-            SettingsRow(
-                symbol: "arrow.triangle.2.circlepath",
-                title: L("启动时自动增量索引"),
+            AIHubSettingRow(
+                title: L("启动时自动刷新索引"),
                 subtitle: L("仅扫描变更过的 Markdown 文件，零修改 Vault 原文")
             ) {
-                Toggle("", isOn: $config.autoIndexOnLaunch)
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .tint(PrismColors.statusSafeText)
-            }
-        }
-    }
-
-    private var cliSkillCard: some View {
-        SettingsCard(title: L("统一 CLI 与 Skill 部署")) {
-            SettingsRow(
-                symbol: "terminal",
-                title: "prism-memory CLI",
-                subtitle: controller.cliInstalled ? L("已安装至 ~/.local/bin/prism-memory") : L("尚未安装")
-            ) {
-                Button(controller.cliInstalled ? L("重新安装") : L("安装 CLI")) {
-                    controller.installCLI()
-                }
-                .buttonStyle(.prism(.secondary, size: .small))
-            }
-
-            SettingsCardDivider()
-
-            SettingsRow(
-                symbol: "wand.and.stars",
-                title: "ai-memory-wiki Skill",
-                subtitle: controller.skillInstalled ? L("已部署至 ~/.agents/skills 与 ~/.gemini/config/skills") : L("尚未部署")
-            ) {
-                Button(controller.skillInstalled ? L("重新部署") : L("部署 Skill")) {
-                    controller.installSkill()
-                }
-                .buttonStyle(.prism(.secondary, size: .small))
+                Toggle("", isOn: Binding(
+                    get: { config.autoIndexOnLaunch },
+                    set: { on in
+                        config.autoIndexOnLaunch = on
+                        controller.applyConfig(config)
+                    }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .tint(PrismColors.statusSafeText)
             }
         }
     }
 
     private var runnerCard: some View {
-        SettingsCard(title: L("外部 Agent 编译执行器")) {
-            SettingsRow(
-                symbol: "cpu",
+        AIHubCard {
+            AIHubCardHeader(title: L("外部 Agent 编译执行器"))
+            AIHubSettingRow(
                 title: L("默认执行器"),
                 subtitle: config.agentRunnerPreset.defaultCommandHint
             ) {
@@ -160,33 +170,19 @@ struct AIMemorySettingsSection: View {
                     }
                 }
                 .labelsHidden()
-                .frame(width: 160)
+                .frame(width: 150)
             }
 
-            if config.agentRunnerPreset == .custom {
-                SettingsCardDivider()
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(L("自定义命令模板"))
-                        .font(PrismTypography.rowTitle)
-                        .foregroundStyle(PrismColors.textPrimary)
-                    TextField(L("支持 {prompt_file} 与 {vault_path} 占位符"), text: $config.customRunnerCommand)
-                        .font(PrismTypography.monospaced(11.5))
-                        .textFieldStyle(.roundedBorder)
-                }
-                .padding(.horizontal, PrismSpacing.small)
-                .padding(.vertical, 10)
-            }
+            Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
 
-            SettingsCardDivider()
-
-            SettingsRow(
-                symbol: "arrow.up.circle",
+            AIHubSettingRow(
                 title: L("提交后默认推送远端"),
-                subtitle: L("执行 git pull --rebase origin main && git push origin main")
+                subtitle: L("执行 git pull --rebase && git push")
             ) {
                 Toggle("", isOn: $config.autoPushOnCommit)
                     .labelsHidden()
                     .toggleStyle(.switch)
+                    .controlSize(.small)
                     .tint(PrismColors.statusSafeText)
             }
         }

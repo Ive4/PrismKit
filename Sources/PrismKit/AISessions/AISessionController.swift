@@ -12,6 +12,7 @@ final class AISessionController: ObservableObject {
     }()
 
     @Published var sessions: [CanonicalSession] = []
+    @Published var recentSessions: [CanonicalSession] = []
     @Published var selectedSessionID: String? = nil
     @Published var selectedSessionDetail: CanonicalSession? = nil
     @Published var searchQuery: String = ""
@@ -102,7 +103,7 @@ final class AISessionController: ObservableObject {
             self.availableInterfaces = updated
             if changed {
                 let cfg = self.configBox.get()
-                if self.started && cfg.enabled && cfg.roleMode == .workerNode && (!self.workerServerRunning || self.workerServerError != nil) {
+                if self.started && cfg.enabled && cfg.roleMode.servesRemoteNodes && (!self.workerServerRunning || self.workerServerError != nil) {
                     self.applyRuntimeServices(cfg)
                 }
             }
@@ -128,7 +129,7 @@ final class AISessionController: ObservableObject {
             showToast(L("已切换为自动监听全部网卡 (0.0.0.0)"), symbol: "network")
             return
         }
-        if configBox.get().roleMode == .workerNode, let error = workerServerError {
+        if configBox.get().roleMode.servesRemoteNodes, let error = workerServerError {
             showToast(error, symbol: "exclamationmark.triangle.fill", isError: true)
             return
         }
@@ -330,7 +331,7 @@ final class AISessionController: ObservableObject {
             gatewayError = nil
         }
 
-        if config.enabled && config.roleMode == .workerNode, let workerServer {
+        if config.enabled && config.roleMode.servesRemoteNodes, let workerServer {
             if availableInterfaces.isEmpty {
                 let kernel = AISessionDiscovery.availableNetworkInterfaces(includeUserspaceTailscale: false)
                 let cached = AISessionDiscovery.cachedUserspaceTailscaleInterfaces()
@@ -496,6 +497,7 @@ final class AISessionController: ObservableObject {
 
         let base = await Task.detached(priority: .utility) { () -> (
             sessions: [CanonicalSession],
+            recent: [CanonicalSession],
             stats: [AISessionToolStat],
             projects: [String],
             total: Int,
@@ -522,11 +524,12 @@ final class AISessionController: ObservableObject {
                 limit: 100,
                 includeTurns: false
             ))
+            let recent = store.querySessions(AISessionQueryFilter(limit: 10, includeTurns: false))
             let projects = store.distinctProjects()
             let total = store.totalSessionCount()
             let localCount = store.totalSessionCount(nodeID: adaptersRef.nodeID)
             let detail = currentSelectedID.flatMap { store.sessionDetail(globalID: $0) }
-            return (rows, stats, projects, total, localCount, detail)
+            return (rows, recent, stats, projects, total, localCount, detail)
         }.value
 
         var mergedRows = base.sessions
@@ -553,6 +556,7 @@ final class AISessionController: ObservableObject {
         }
 
         self.sessions = mergedRows
+        self.recentSessions = base.recent
         self.toolStats = base.stats
         self.availableProjects = base.projects
         self.totalSessionCount = base.total
@@ -1003,6 +1007,10 @@ final class AISessionController: ObservableObject {
                 self.selectedSessionDetail = nil
             }
         }
+    }
+
+    func outline(for globalID: String) async -> AISessionOutlineResponse? {
+        await sessionsGatewayOutline(globalID: globalID)
     }
 
     func exportMarkdown(for session: CanonicalSession) -> String {

@@ -19,15 +19,36 @@ enum AISessionSyncMode: String, Codable, CaseIterable, Identifiable, Sendable {
 }
 
 enum AISessionRoleMode: String, Codable, CaseIterable, Identifiable, Sendable {
-    case masterHub = "master_hub"
     case workerNode = "worker_node"
+    case masterHub = "master_hub"
+    case multiMaster = "multi_master"
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .masterHub: L("主控中心")
-        case .workerNode: L("工作节点")
+        case .workerNode: L("节点")
+        case .masterHub: L("主控")
+        case .multiMaster: L("多主")
+        }
+    }
+
+    var servesRemoteNodes: Bool {
+        self == .workerNode || self == .multiMaster
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self))?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        switch raw {
+        case "worker_node", "node":
+            self = .workerNode
+        case "master_hub", "master":
+            self = .masterHub
+        case "multi_master", "multimaster":
+            self = .multiMaster
+        default:
+            self = .masterHub
         }
     }
 }
@@ -171,6 +192,7 @@ struct AISessionConfig: Codable, Equatable, Sendable {
 
     var enabled = true
     var roleMode: AISessionRoleMode = .masterHub
+    var relayRemoteSessions: Bool = true
     var syncMode: AISessionSyncMode = .incrementalMirror
     var gatewayAutoStart = true
     var gatewayPort = AISessionConfig.defaultGatewayPort
@@ -208,6 +230,7 @@ struct AISessionConfig: Codable, Equatable, Sendable {
         let d = AISessionConfig()
         enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? d.enabled
         roleMode = (try? c.decodeIfPresent(AISessionRoleMode.self, forKey: .roleMode)) ?? d.roleMode
+        relayRemoteSessions = (try? c.decodeIfPresent(Bool.self, forKey: .relayRemoteSessions)) ?? d.relayRemoteSessions
         syncMode = (try? c.decodeIfPresent(AISessionSyncMode.self, forKey: .syncMode)) ?? d.syncMode
         gatewayAutoStart = (try? c.decodeIfPresent(Bool.self, forKey: .gatewayAutoStart)) ?? d.gatewayAutoStart
         let rawGatewayPort = (try? c.decodeIfPresent(Int.self, forKey: .gatewayPort)) ?? d.gatewayPort

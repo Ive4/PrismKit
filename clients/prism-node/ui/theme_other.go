@@ -35,3 +35,5 @@ func applyWin32WindowIcon(_ uintptr) {}
 func destroyWin32WindowIcons() {}
 
 func focusProcessWindow(_ int) bool { return false }
+
+func allowSetForegroundAny() {}

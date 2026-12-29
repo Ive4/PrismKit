@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lingcore/prismkit/clients/prism-node/internal/memory"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/protocol"
 )
 
@@ -161,13 +163,36 @@ type Delegate interface {
 	GatewayHandoff(ctx context.Context, globalID string, lastTurns int) (*HandoffResponse, bool)
 }
 
+// MemoryDelegate supplies AI Memory & LLM Wiki operations to the loopback HTTP gateway.
+type MemoryDelegate interface {
+	Status() memory.StatusSummary
+	Reindex(forceFull bool) (memory.ReindexResult, error)
+	Context(project string, maxChars int) (memory.ContextResponse, bool)
+	Search(filter memory.SearchFilter) memory.SearchResponse
+	GetNote(ref string, maxChars int) (*memory.NoteRecord, bool)
+	GetLinks(ref string) (*memory.LinksResponse, bool)
+	Propose(req memory.ProposeRequest) (memory.InboxItem, error)
+	ListInbox(status string, limit int) []memory.InboxItem
+	UpdateInboxItem(req memory.InboxUpdateRequest) (memory.InboxItem, error)
+	UpdateInboxStatus(id, status string) bool
+	MarkPendingInboxApplied() int
+	Lint() (memory.LintReport, bool)
+	PrepareDaily(sinceCursorMs *int64, days *int, limit int) (memory.DailyBundle, bool)
+	PrepareWeekly(days int) (memory.WeeklyBundle, bool)
+	Verify() (memory.VerifyReport, bool)
+	Diff() (memory.DiffReport, bool)
+	CommitDaily(req memory.CommitRequest) (memory.CommitResponse, error)
+	Runs(limit int) []memory.RunRecord
+}
+
 // ServerConfig configures the loopback-only HTTP gateway server.
 type ServerConfig struct {
-	Delegate   Delegate
-	RoleMode   func() string
-	UICapable  bool
-	OnOpenUI   func() error
-	OnShutdown func()
+	Delegate       Delegate
+	MemoryDelegate MemoryDelegate
+	RoleMode       func() string
+	UICapable      bool
+	OnOpenUI       func() error
+	OnShutdown     func()
 }
 
 // Server serves the loopback-only PrismNode HTTP Gateway (`127.0.0.1:<port>`).
@@ -189,6 +214,13 @@ func NewServer(cfg ServerConfig) *Server {
 func (s *Server) SetDelegate(d Delegate) {
 	s.mu.Lock()
 	s.cfg.Delegate = d
+	s.mu.Unlock()
+}
+
+// SetMemoryDelegate replaces the active AI Memory gateway delegate.
+func (s *Server) SetMemoryDelegate(d MemoryDelegate) {
+	s.mu.Lock()
+	s.cfg.MemoryDelegate = d
 	s.mu.Unlock()
 }
 
@@ -354,6 +386,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if strings.HasPrefix(path, "/v1/memory/") {
+		s.serveMemory(w, r, cfg.MemoryDelegate, path)
+		return
+	}
+
 	if cfg.Delegate == nil {
 		writeError(w, http.StatusServiceUnavailable, "Sessions gateway delegate unavailable")
 		return
@@ -495,6 +532,295 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, handoff)
+
+	default:
+		writeError(w, http.StatusNotFound, "Endpoint not found: "+path)
+	}
+}
+
+func (s *Server) serveMemory(w http.ResponseWriter, r *http.Request, md MemoryDelegate, path string) {
+	if md == nil {
+		writeError(w, http.StatusServiceUnavailable, "Memory gateway delegate unavailable")
+		return
+	}
+	q := r.URL.Query()
+	readBody := func() ([]byte, error) {
+		defer r.Body.Close()
+		return io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	}
+
+	switch {
+	case r.Method == http.MethodGet && path == "/v1/memory/status":
+		writeJSON(w, http.StatusOK, md.Status())
+
+	case r.Method == http.MethodPost && path == "/v1/memory/reindex":
+		full := parseBoolQuery(q.Get("full"))
+		res, err := md.Reindex(full)
+		if err != nil {
+			writeError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+
+	case r.Method == http.MethodGet && path == "/v1/memory/context":
+		maxChars := 8000
+		if v, err := strconv.Atoi(strings.TrimSpace(q.Get("max_chars"))); err == nil && v > 0 {
+			maxChars = v
+		}
+		resp, ok := md.Context(q.Get("project"), maxChars)
+		if !ok {
+			writeError(w, http.StatusNotFound, "Vault directory not found")
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+
+	case r.Method == http.MethodGet && path == "/v1/memory/search":
+		limit := 20
+		if v, err := strconv.Atoi(strings.TrimSpace(q.Get("limit"))); err == nil && v > 0 {
+			limit = v
+		}
+		var reviewed *bool
+		if raw := strings.ToLower(strings.TrimSpace(q.Get("reviewed"))); raw != "" {
+			switch raw {
+			case "true", "1", "yes":
+				b := true
+				reviewed = &b
+			case "false", "0", "no":
+				b := false
+				reviewed = &b
+			}
+		}
+		resp := md.Search(memory.SearchFilter{
+			Query:    q.Get("q"),
+			Layer:    q.Get("layer"),
+			NoteType: q.Get("type"),
+			Tag:      q.Get("tag"),
+			Reviewed: reviewed,
+			Smart:    q.Get("smart"),
+			Limit:    limit,
+		})
+		writeJSON(w, http.StatusOK, resp)
+
+	case r.Method == http.MethodGet && (path == "/v1/memory/note" || path == "/v1/memory/get"):
+		ref := strings.TrimSpace(q.Get("ref"))
+		if ref == "" {
+			ref = strings.TrimSpace(q.Get("path"))
+		}
+		if ref == "" {
+			writeError(w, http.StatusBadRequest, "Missing required query parameter: ref")
+			return
+		}
+		maxChars := 20000
+		if v, err := strconv.Atoi(strings.TrimSpace(q.Get("max_chars"))); err == nil && v > 0 {
+			maxChars = v
+		}
+		note, ok := md.GetNote(ref, maxChars)
+		if !ok || note == nil {
+			writeError(w, http.StatusNotFound, "Note not found: "+ref)
+			return
+		}
+		writeJSON(w, http.StatusOK, note)
+
+	case r.Method == http.MethodGet && path == "/v1/memory/links":
+		ref := strings.TrimSpace(q.Get("ref"))
+		if ref == "" {
+			ref = strings.TrimSpace(q.Get("path"))
+		}
+		if ref == "" {
+			writeError(w, http.StatusBadRequest, "Missing required query parameter: ref")
+			return
+		}
+		links, ok := md.GetLinks(ref)
+		if !ok || links == nil {
+			writeError(w, http.StatusNotFound, "Note not found: "+ref)
+			return
+		}
+		writeJSON(w, http.StatusOK, links)
+
+	case r.Method == http.MethodPost && path == "/v1/memory/propose":
+		body, err := readBody()
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		var req memory.ProposeRequest
+		if err := memory.DecodeJSON(body, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		item, err := md.Propose(req)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, item)
+
+	case r.Method == http.MethodGet && path == "/v1/memory/inbox":
+		statusFilter := q.Get("status")
+		if statusFilter == "" {
+			statusFilter = memory.InboxPending
+		}
+		limit := 100
+		if v, err := strconv.Atoi(strings.TrimSpace(q.Get("limit"))); err == nil && v > 0 {
+			limit = v
+		}
+		items := md.ListInbox(statusFilter, limit)
+		if items == nil {
+			items = []memory.InboxItem{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "items": items})
+
+	case r.Method == http.MethodPost && path == "/v1/memory/inbox/update":
+		body, err := readBody()
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		var req memory.InboxUpdateRequest
+		if err := memory.DecodeJSON(body, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		item, err := md.UpdateInboxItem(req)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "item": item})
+
+	case r.Method == http.MethodPost && path == "/v1/memory/inbox/status":
+		body, err := readBody()
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		var req memory.InboxStatusRequest
+		if err := memory.DecodeJSON(body, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if strings.TrimSpace(req.ID) == "" || strings.TrimSpace(req.Status) == "" {
+			writeError(w, http.StatusBadRequest, "id and status are required")
+			return
+		}
+		if !md.UpdateInboxStatus(req.ID, req.Status) {
+			writeError(w, http.StatusBadRequest, "Failed to update inbox status (invalid id or status)")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": req.ID, "status": req.Status})
+
+	case r.Method == http.MethodPost && path == "/v1/memory/inbox/mark-applied":
+		count := md.MarkPendingInboxApplied()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": count})
+
+	case r.Method == http.MethodGet && path == "/v1/memory/lint":
+		report, ok := md.Lint()
+		if !ok {
+			writeError(w, http.StatusNotFound, "Vault directory not found")
+			return
+		}
+		writeJSON(w, http.StatusOK, report)
+
+	case (r.Method == http.MethodPost || r.Method == http.MethodGet) && path == "/v1/memory/prepare-daily":
+		var since *int64
+		var days *int
+		limit := 50
+		if r.Method == http.MethodPost {
+			if body, err := readBody(); err == nil && len(body) > 0 {
+				var req memory.PrepareDailyRequest
+				if json.Unmarshal(body, &req) == nil {
+					since = req.SinceCursorMs
+					days = req.Days
+					if req.Limit > 0 {
+						limit = req.Limit
+					}
+				}
+			}
+		}
+		if since == nil {
+			if v, err := strconv.ParseInt(strings.TrimSpace(q.Get("since")), 10, 64); err == nil {
+				since = &v
+			}
+		}
+		if days == nil {
+			if v, err := strconv.Atoi(strings.TrimSpace(q.Get("days"))); err == nil && v > 0 {
+				days = &v
+			}
+		}
+		if v, err := strconv.Atoi(strings.TrimSpace(q.Get("limit"))); err == nil && v > 0 {
+			limit = v
+		}
+		bundle, ok := md.PrepareDaily(since, days, limit)
+		if !ok {
+			writeError(w, http.StatusNotFound, "Vault directory not found")
+			return
+		}
+		writeJSON(w, http.StatusOK, bundle)
+
+	case (r.Method == http.MethodPost || r.Method == http.MethodGet) && path == "/v1/memory/prepare-weekly":
+		days := 7
+		if r.Method == http.MethodPost {
+			if body, err := readBody(); err == nil && len(body) > 0 {
+				var req memory.PrepareWeeklyRequest
+				if json.Unmarshal(body, &req) == nil && req.Days > 0 {
+					days = req.Days
+				}
+			}
+		}
+		if v, err := strconv.Atoi(strings.TrimSpace(q.Get("days"))); err == nil && v > 0 {
+			days = v
+		}
+		bundle, ok := md.PrepareWeekly(days)
+		if !ok {
+			writeError(w, http.StatusNotFound, "Vault directory not found")
+			return
+		}
+		writeJSON(w, http.StatusOK, bundle)
+
+	case r.Method == http.MethodGet && path == "/v1/memory/verify":
+		report, ok := md.Verify()
+		if !ok {
+			writeError(w, http.StatusNotFound, "Vault directory not found")
+			return
+		}
+		writeJSON(w, http.StatusOK, report)
+
+	case r.Method == http.MethodGet && path == "/v1/memory/diff":
+		report, ok := md.Diff()
+		if !ok {
+			writeError(w, http.StatusNotFound, "Vault directory not found")
+			return
+		}
+		writeJSON(w, http.StatusOK, report)
+
+	case r.Method == http.MethodPost && path == "/v1/memory/commit-daily":
+		body, err := readBody()
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		var req memory.CommitRequest
+		if err := memory.DecodeJSON(body, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		resp, err := md.CommitDaily(req)
+		if err != nil {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+
+	case r.Method == http.MethodGet && path == "/v1/memory/runs":
+		limit := 20
+		if v, err := strconv.Atoi(strings.TrimSpace(q.Get("limit"))); err == nil && v > 0 {
+			limit = v
+		}
+		runs := md.Runs(limit)
+		if runs == nil {
+			runs = []memory.RunRecord{}
+		}
+		writeJSON(w, http.StatusOK, memory.RunsResponse{OK: true, Runs: runs})
 
 	default:
 		writeError(w, http.StatusNotFound, "Endpoint not found: "+path)

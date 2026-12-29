@@ -1,0 +1,945 @@
+// SPDX-License-Identifier: MIT
+
+import AppKit
+import SwiftUI
+
+enum AIHubDistillMode: String, Hashable {
+    case daily
+    case weekly
+}
+
+@MainActor
+final class AIMemoryDistillUIState: ObservableObject {
+    @Published var mode: AIHubDistillMode = .daily
+    @Published var expandedDiffFile: String? = nil
+    @Published var logExpandedWhenDone: Bool = false
+    @Published var commitMessage: String = ""
+    @Published var pushAfterCommit: Bool = false
+    @Published var elapsedSeconds: Int = 0
+    @Published var lastRunSucceeded: Bool = false
+    @Published var justCommittedHash: String? = nil
+    var timerTask: Task<Void, Never>?
+}
+
+struct AIMemoryDistillView: View {
+    @ObservedObject var memoryController: AIMemoryController
+    @ObservedObject var sessionController: AISessionController
+    @Binding var memoryConfig: AIMemoryConfig
+    @ObservedObject var ui: AIMemoryDistillUIState
+    let onGoToPendingSessions: () -> Void
+    let onGoToInbox: () -> Void
+    let onGoToKnowledgeHealth: () -> Void
+
+    private enum Phase {
+        case idle
+        case running
+        case review
+        case committed
+    }
+
+    private var phase: Phase {
+        if memoryController.isRunningAgent {
+            return .running
+        }
+        if ui.justCommittedHash != nil {
+            return .committed
+        }
+        if let diff = memoryController.diffReport, !diff.changedFiles.isEmpty {
+            return .review
+        }
+        return .idle
+    }
+
+    private var isWeekly: Bool {
+        ui.mode == .weekly
+    }
+
+    private var vaultBranch: String {
+        let b = memoryController.diffReport?.branch ?? ""
+        return b.isEmpty ? "main" : b
+    }
+
+    var body: some View {
+        if memoryConfig.vaultPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            AIMemoryOnboardingView(
+                pageTitle: L("整理"),
+                controller: memoryController,
+                config: $memoryConfig
+            )
+        } else {
+            VStack(alignment: .leading, spacing: 0) {
+                AIHubPageHeader(
+                    title: L("整理"),
+                    subtitle: L("把会话和收件箱编译进知识库 · 复用本机已登录 CLI，零内置 API 费用")
+                ) {
+                    HStack(spacing: PrismSpacing.xSmall) {
+                        AIHubSegmentedControl(
+                            selection: $ui.mode,
+                            options: [
+                                AIHubSegmentOption(value: .daily, title: L("每日")),
+                                AIHubSegmentOption(value: .weekly, title: L("每周")),
+                            ]
+                        )
+                        .disabled(phase == .running)
+
+                        primaryCTA
+                    }
+                }
+
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        watermarkCard
+                        stepsPipeline
+                        runHistoryCard
+                    }
+                    .frame(maxWidth: 860, alignment: .leading)
+                    .padding(.horizontal, 28)
+                    .padding(.top, 2)
+                    .padding(.bottom, 28)
+                    .frame(maxWidth: .infinity)
+                }
+            }
+            .background(PrismColors.surfaceBase)
+            .onAppear {
+                ui.pushAfterCommit = memoryConfig.autoPushOnCommit
+                Task {
+                    await memoryController.refreshDiffAndVerify()
+                    if memoryController.lintReport == nil {
+                        await memoryController.runLint()
+                    }
+                }
+            }
+            .onChange(of: memoryController.isRunningAgent) { _, running in
+                if running {
+                    ui.justCommittedHash = nil
+                    ui.elapsedSeconds = 0
+                    startTimer()
+                } else {
+                    stopTimer()
+                    ui.lastRunSucceeded = (memoryController.lastRunnerExitCode == 0)
+                    Task { await memoryController.refreshDiffAndVerify() }
+                }
+            }
+            .onDisappear {
+                stopTimer()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var primaryCTA: some View {
+        switch phase {
+        case .running:
+            Button {
+                memoryController.cancelAgentRun()
+            } label: {
+                Label(L("停止"), systemImage: "stop.fill")
+            }
+            .buttonStyle(.prism(.secondary, size: .regular))
+
+        case .review:
+            Button {
+                commitChanges()
+            } label: {
+                Text(L("提交并推进水位线"))
+            }
+            .buttonStyle(.prism(.primary, size: .regular))
+            .disabled(memoryController.diffReport?.verifyReport.passed != true)
+
+        case .committed:
+            Button {
+                ui.justCommittedHash = nil
+            } label: {
+                Label(L("今日已整理"), systemImage: "checkmark")
+            }
+            .buttonStyle(.prism(.secondary, size: .regular))
+            .disabled(true)
+
+        case .idle:
+            Button {
+                ui.justCommittedHash = nil
+                Task { await memoryController.runAgentDistillation(weekly: isWeekly) }
+            } label: {
+                Label(isWeekly ? L("运行每周升维") : L("运行今日整理"), systemImage: "play.fill")
+            }
+            .buttonStyle(.prism(.primary, size: .regular))
+        }
+    }
+
+    // MARK: - Watermark & Runner Card
+
+    private var watermarkCard: some View {
+        let wmMs = memoryController.status?.lastDailyCursorMs ?? 0
+        let wmText = wmMs > 0 ? AIHubFormatter.shortDateString(fromMs: wmMs) : L("尚未整理")
+        let undistilled = memoryController.status?.undistilledSessionCount ?? 0
+        let isDone = phase == .committed
+
+        return AIHubCard {
+            HStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(L("水位线"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(PrismColors.textTertiary)
+                    Text(isDone ? L("刚刚") : wmText)
+                        .font(PrismTypography.numbers(14, weight: .semibold))
+                        .foregroundStyle(PrismColors.textPrimary)
+                }
+
+                ZStack {
+                    if isDone {
+                        Capsule(style: .continuous)
+                            .fill(PrismColors.statusSafeText)
+                            .frame(height: 4)
+                    } else {
+                        GeometryReader { geo in
+                            Path { p in
+                                p.move(to: CGPoint(x: 0, y: geo.size.height / 2))
+                                p.addLine(to: CGPoint(x: geo.size.width, y: geo.size.height / 2))
+                            }
+                            .stroke(
+                                PrismColors.statusInfoText.opacity(0.6),
+                                style: StrokeStyle(lineWidth: 3, lineCap: .round, dash: [6, 5])
+                            )
+                        }
+                        .frame(height: 6)
+
+                        Text(isWeekly ? L("近 7 天") : L("%ld 条会话待整理", undistilled))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(PrismColors.statusInfoText)
+                            .padding(.horizontal, 8)
+                            .background(PrismColors.surfaceCard)
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: 22, maxHeight: 22)
+
+                VStack(alignment: .trailing, spacing: 1) {
+                    Text(L("现在"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(PrismColors.textTertiary)
+                    Text(AIHubFormatter.clockString(fromMs: Int64(Date().timeIntervalSince1970 * 1000)))
+                        .font(PrismTypography.numbers(14, weight: .semibold))
+                        .foregroundStyle(PrismColors.textPrimary)
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 16)
+            .padding(.bottom, 12)
+
+            Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+
+            HStack(spacing: 10) {
+                Text(L("执行器"))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(PrismColors.textSecondary)
+
+                Menu {
+                    ForEach(AIMemoryRunnerPreset.allCases) { preset in
+                        Button {
+                            memoryConfig.agentRunnerPreset = preset
+                            memoryController.applyConfig(memoryConfig)
+                        } label: {
+                            HStack {
+                                Text(preset.title)
+                                if memoryConfig.agentRunnerPreset == preset {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "terminal")
+                            .font(.system(size: 10.5))
+                        Text(memoryConfig.agentRunnerPreset.title)
+                            .font(.system(size: 12, weight: .medium))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8.5, weight: .semibold))
+                    }
+                    .foregroundStyle(PrismColors.textPrimary)
+                    .padding(.horizontal, 10)
+                    .frame(height: 24)
+                    .background(Capsule(style: .continuous).fill(PrismColors.fillSecondary))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+
+                Text(verbatim: runnerCommandPreview)
+                    .font(PrismTypography.monospaced(11))
+                    .foregroundStyle(PrismColors.textTertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+
+                Button {
+                    memoryController.copyAgentPrompt(weekly: isWeekly)
+                } label: {
+                    Label(L("复制指令手动运行"), systemImage: "doc.on.doc")
+                }
+                .buttonStyle(.prism(.quiet, size: .small))
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+            .background(PrismColors.surfaceBase)
+        }
+    }
+
+    private var runnerCommandPreview: String {
+        if memoryConfig.agentRunnerPreset == .custom, !memoryConfig.customRunnerCommand.isEmpty {
+            return memoryConfig.customRunnerCommand
+        }
+        return memoryConfig.agentRunnerPreset.defaultCommandHint
+            .replacingOccurrences(of: "<vault>", with: AIHubFormatter.abbreviatePath(memoryConfig.vaultPath))
+    }
+
+    // MARK: - 4-Step Pipeline
+
+    private enum StepVisualState {
+        case done, active, ready, wait
+    }
+
+    private func stepState(_ n: Int) -> StepVisualState {
+        switch phase {
+        case .committed:
+            return .done
+        case .review:
+            return n <= 3 ? .done : .active
+        case .running:
+            if n == 1 { return .done }
+            if n == 2 { return .active }
+            return .wait
+        case .idle:
+            return n == 1 ? .ready : .wait
+        }
+    }
+
+    private var stepsPipeline: some View {
+        let verify = memoryController.diffReport?.verifyReport
+        let passedCount = verify.map { v in
+            let rules = ["raw_readonly", "learning_protected", "reviewed_append_only", "hot_line_limit", "log_append_only"]
+            return rules.filter { r in !v.violations.contains { $0.rule == r } }.count
+        } ?? 0
+
+        return VStack(spacing: 10) {
+            pipelineStep(
+                number: 1,
+                title: L("准备原料包"),
+                subtitle: isWeekly ? "prism-memory prepare-weekly · \(L("确定性、0 Token"))" : "prism-memory prepare-daily · \(L("确定性、0 Token"))",
+                badge: stepBadge(stepState(1)),
+                isLast: false
+            ) {
+                bundleStepBody
+            }
+
+            pipelineStep(
+                number: 2,
+                title: L("Agent 编译"),
+                subtitle: L("%@ 在 Vault 内编辑笔记 · 零内置 API 费用", memoryConfig.agentRunnerPreset.title),
+                badge: stepBadge(stepState(2)),
+                isLast: false
+            ) {
+                agentStepBody
+            }
+
+            pipelineStep(
+                number: 3,
+                title: L("红线校验"),
+                subtitle: L("prism-memory verify-vault · 任一失败则禁止提交"),
+                badge: (stepState(3) == .done || phase == .review) ? PrismBadgePill(
+                    text: L("%ld/5 通过", passedCount),
+                    textColor: passedCount == 5 ? PrismColors.statusSafeText : PrismColors.statusDangerText,
+                    bgTint: passedCount == 5 ? .green : .red
+                ) : nil,
+                isLast: false
+            ) {
+                guardrailsGrid(verify: verify)
+            }
+
+            pipelineStep(
+                number: 4,
+                title: L("审阅并提交"),
+                subtitle: L("Git 提交后推进水位线，收件箱条目标记归档"),
+                badge: stepBadge(stepState(4)),
+                isLast: true
+            ) {
+                reviewStepBody
+            }
+        }
+    }
+
+    private func stepBadge(_ st: StepVisualState) -> PrismBadgePill? {
+        switch st {
+        case .done:
+            return PrismBadgePill(text: L("完成"), textColor: PrismColors.statusSafeText, bgTint: .green)
+        case .active:
+            return PrismBadgePill(text: L("进行中"), textColor: PrismColors.statusInfoText, bgTint: .blue)
+        case .ready:
+            return PrismBadgePill(text: L("就绪"), textColor: PrismColors.statusNeutralText, bgTint: .secondary)
+        case .wait:
+            return nil
+        }
+    }
+
+    private func pipelineStep<Body: View>(
+        number: Int,
+        title: String,
+        subtitle: String,
+        badge: PrismBadgePill?,
+        isLast: Bool,
+        @ViewBuilder content: () -> Body
+    ) -> some View {
+        let st = stepState(number)
+        let cardShape = RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
+        return HStack(alignment: .top, spacing: 12) {
+            VStack(spacing: 0) {
+                ZStack {
+                    Circle()
+                        .fill(st == .done ? PrismColors.statusSafeText : PrismColors.surfaceCard)
+                        .frame(width: 24, height: 24)
+                    Circle()
+                        .strokeBorder(
+                            st == .done ? PrismColors.statusSafeText : (st == .active ? PrismColors.actionPrimary : (st == .ready ? PrismColors.textSecondary : PrismColors.borderStrong)),
+                            lineWidth: st == .active ? 1.5 : 1
+                        )
+                        .frame(width: 24, height: 24)
+
+                    if st == .done {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(PrismColors.surfaceCard)
+                    } else if st == .active && number == 2 {
+                        ProgressView().controlSize(.mini).scaleEffect(0.6)
+                    } else {
+                        Text("\(number)")
+                            .font(PrismTypography.numbers(11.5, weight: .semibold))
+                            .foregroundStyle(st == .wait ? PrismColors.textTertiary : PrismColors.textPrimary)
+                    }
+                }
+                .padding(.top, 12)
+
+                if !isLast {
+                    Rectangle()
+                        .fill(PrismColors.borderSubtle)
+                        .frame(width: 1)
+                        .frame(maxHeight: .infinity)
+                        .padding(.top, 4)
+                }
+            }
+            .frame(width: 24)
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(title)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(st == .wait ? PrismColors.textSecondary : PrismColors.textPrimary)
+                        Text(subtitle)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(PrismColors.textTertiary)
+                    }
+                    Spacer()
+                    if let badge {
+                        badge
+                    }
+                }
+
+                content()
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(cardShape.fill(st == .wait ? Color.clear : PrismColors.surfaceCard))
+            .overlay(
+                cardShape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var bundleStepBody: some View {
+        let undistilled = memoryController.status?.undistilledSessionCount ?? 0
+        let pendingInbox = memoryController.status?.pendingInboxCount ?? 0
+        let rawCount = memoryController.lintReport?.unprocessedRaw.count ?? 0
+        let errCount = memoryController.lintReport?.brokenLinks.count ?? 0
+        let warnCount = (memoryController.lintReport?.orphanNotes.count ?? 0) + (memoryController.lintReport?.unindexedWiki.count ?? 0)
+
+        if stepState(1) == .done {
+            Text(isWeekly
+                 ? L("近 7 天 Daily · 灵感种子 · log.md 最近行")
+                 : L("%ld 条会话 · %ld 条收件箱 · %ld 份 Raw · 体检 %ld 项提醒", undistilled, pendingInbox, rawCount, errCount + warnCount))
+                .font(.system(size: 12))
+                .foregroundStyle(PrismColors.textSecondary)
+        } else {
+            VStack(spacing: 0) {
+                if isWeekly {
+                    bundleRow(symbol: "calendar", text: L("近 7 天 Daily 笔记"), trailing: L("汇总周回顾"), action: nil)
+                    Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+                    bundleRow(symbol: "sparkles", text: L("灵感种子"), trailing: L("从 Daily 的「想法」收集"), action: nil)
+                    Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+                    bundleRow(symbol: "doc.text", text: L("log.md 最近 40 行"), trailing: L("用于周回顾"), action: nil)
+                } else {
+                    bundleRow(symbol: "bubble.left.and.text.bubble.right", text: L("%ld 条未整理会话", undistilled), trailing: L("自上次水位线起"), action: onGoToPendingSessions)
+                    Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+                    bundleRow(symbol: "tray", text: L("%ld 条候选记忆", pendingInbox), trailing: L("整理前可编辑或忽略"), action: onGoToInbox)
+                    Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+                    bundleRow(symbol: "archivebox", text: L("%ld 份 00-Raw 原料", rawCount), trailing: L("只读摄入"), action: nil)
+                    Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+                    bundleRow(symbol: "waveform.path.ecg", text: L("体检 %ld 错误 · %ld 提醒", errCount, warnCount), trailing: L("随原料包交给 Agent 修复"), action: onGoToKnowledgeHealth)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            )
+        }
+    }
+
+    private func bundleRow(symbol: String, text: String, trailing: String, action: (() -> Void)?) -> some View {
+        let content = HStack(spacing: 10) {
+            Image(systemName: symbol)
+                .font(.system(size: 12.5))
+                .foregroundStyle(PrismColors.textTertiary)
+                .frame(width: 16)
+            Text(text)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(PrismColors.textPrimary)
+            Text(trailing)
+                .font(.system(size: 11.5))
+                .foregroundStyle(PrismColors.textTertiary)
+                .lineLimit(1)
+            Spacer()
+            if action != nil {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(PrismColors.textTertiary)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(PrismColors.surfaceBase)
+        .contentShape(Rectangle())
+
+        return Group {
+            if let action {
+                Button(action: action) {
+                    content
+                }
+                .buttonStyle(.plain)
+            } else {
+                content
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var agentStepBody: some View {
+        let st = stepState(2)
+        if st == .wait {
+            Text(L("Agent 先读 Vault 的 AGENTS.md，按需下钻 prism-sessions outline / excerpt，只在 Vault 内写入。"))
+                .font(.system(size: 12))
+                .foregroundStyle(PrismColors.textTertiary)
+        } else if st == .active {
+            darkTerminalLog
+            HStack {
+                Text(L("可以离开此页，完成后会通知你"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(PrismColors.textTertiary)
+                Spacer()
+                Button {
+                    memoryController.cancelAgentRun()
+                } label: {
+                    Label(L("停止"), systemImage: "stop.fill")
+                        .foregroundStyle(PrismColors.statusDangerText)
+                }
+                .buttonStyle(.prism(.quiet, size: .small))
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                Button {
+                    ui.logExpandedWhenDone.toggle()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: ui.logExpandedWhenDone ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(PrismColors.textTertiary)
+                        Text(summaryLogLine)
+                            .font(.system(size: 12))
+                            .foregroundStyle(PrismColors.textSecondary)
+                    }
+                }
+                .buttonStyle(.plain)
+
+                if ui.logExpandedWhenDone && !memoryController.runnerLog.isEmpty {
+                    darkTerminalLog
+                }
+            }
+        }
+    }
+
+    private var summaryLogLine: String {
+        let exitCode = memoryController.lastRunnerExitCode ?? 0
+        if exitCode == 0 {
+            return L("完成 · exit 0 · 查看日志")
+        }
+        return L("退出码 %ld · 查看日志", exitCode)
+    }
+
+    private var darkTerminalLog: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "terminal")
+                    .font(.system(size: 10.5))
+                Text(verbatim: runnerCommandPreview)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer()
+                Text(verbatim: AIHubFormatter.formatTimer(ui.elapsedSeconds))
+            }
+            .font(PrismTypography.monospaced(11))
+            .foregroundStyle(Color(nsColor: NSColor.hex(0x8F8B85)))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color(nsColor: NSColor.hex(0x1C1B1A)))
+
+            Rectangle().fill(Color(nsColor: NSColor.hex(0x2E2D2B))).frame(height: 0.5)
+
+            ScrollView(.vertical, showsIndicators: true) {
+                Text(memoryController.runnerLog.isEmpty ? L("正在准备原料包并启动外部 Agent…") : memoryController.runnerLog)
+                    .font(PrismTypography.monospaced(11.5))
+                    .foregroundStyle(Color(nsColor: NSColor.hex(0xD9D6D0)))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+            }
+            .frame(maxHeight: 220)
+            .background(Color(nsColor: NSColor.hex(0x171615)))
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color(nsColor: NSColor.hex(0x2E2D2B)), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        )
+    }
+
+    private func guardrailsGrid(verify: AIMemoryVerifyReport?) -> some View {
+        let rules: [(id: String, title: String, okSub: String)] = [
+            ("raw_readonly", L("00-Raw/ 只读"), L("无改/删/重命名")),
+            ("learning_protected", L("Learning/ 保护"), L("无删除或重命名")),
+            ("reviewed_append_only", L("已审校仅追加"), L("仅追加无删改")),
+            ("hot_line_limit", L("hot.md 行数"), L("%ld / %ld 行", verify?.hotLineCount ?? (memoryController.status?.hotLineCount ?? 0), memoryConfig.hotMaxLines)),
+            ("log_append_only", L("log.md 仅追加"), L("仅追加无删改")),
+        ]
+        let isChecked = (stepState(3) == .done || phase == .review || verify != nil)
+
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: 6)], spacing: 6) {
+            ForEach(rules, id: \.id) { rule in
+                let violations = verify?.violations.filter { $0.rule == rule.id } ?? []
+                let passed = violations.isEmpty
+                HStack(alignment: .top, spacing: 7) {
+                    Image(systemName: isChecked ? (passed ? "checkmark.circle.fill" : "xmark.octagon.fill") : "shield")
+                        .font(.system(size: 13))
+                        .foregroundStyle(isChecked ? (passed ? PrismColors.statusSafeText : PrismColors.statusDangerText) : PrismColors.textTertiary)
+                        .padding(.top, 1)
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(rule.title)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(PrismColors.textPrimary)
+                        Text(isChecked ? (passed ? rule.okSub : L("%ld 项违规", violations.count)) : L("等待校验"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(isChecked && !passed ? PrismColors.statusDangerText : PrismColors.textTertiary)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(PrismColors.surfaceBase))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(isChecked && !passed ? PrismColors.statusDangerText.opacity(0.4) : PrismColors.borderSubtle, lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var reviewStepBody: some View {
+        if phase == .committed {
+            AIHubAssistCard(
+                tone: .safe,
+                symbol: "checkmark.circle.fill",
+                title: L("已提交 %@ · 水位线已推进", ui.justCommittedHash ?? "HEAD"),
+                subtitle: ui.pushAfterCommit ? L("已推送到远端") : L("未推送（可在设置中开启自动推送）")
+            ) {
+                Button(L("完成")) {
+                    ui.justCommittedHash = nil
+                }
+                .buttonStyle(.prism(.quiet, size: .small))
+            }
+        } else if let diff = memoryController.diffReport, !diff.changedFiles.isEmpty {
+            let fileDiffs = parseFileDiffs(diff.unifiedDiff, fallbackFiles: diff.changedFiles)
+            VStack(spacing: 0) {
+                ForEach(Array(fileDiffs.enumerated()), id: \.element.path) { idx, file in
+                    if idx > 0 {
+                        Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+                    }
+                    let isOpen = ui.expandedDiffFile == file.path
+                    Button {
+                        ui.expandedDiffFile = isOpen ? nil : file.path
+                    } label: {
+                        HoverReader { hovering in
+                            HStack(spacing: 8) {
+                                Image(systemName: isOpen ? "chevron.down" : "chevron.right")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(PrismColors.textTertiary)
+                                Text(verbatim: file.path)
+                                    .font(PrismTypography.monospaced(11.5))
+                                    .foregroundStyle(PrismColors.textPrimary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer()
+                                Text("+\(file.additions)")
+                                    .font(PrismTypography.monospaced(11))
+                                    .foregroundStyle(PrismColors.statusSafeText)
+                                Text("−\(file.deletions)")
+                                    .font(PrismTypography.monospaced(11))
+                                    .foregroundStyle(PrismColors.statusDangerText)
+                                    .frame(minWidth: 26, alignment: .trailing)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(hovering ? PrismColors.surfaceCardHover : PrismColors.surfaceCard)
+                            .contentShape(Rectangle())
+                        }
+                    }
+                    .buttonStyle(.plain)
+
+                    if isOpen && !file.lines.isEmpty {
+                        Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+                        ScrollView(.horizontal, showsIndicators: true) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                ForEach(Array(file.lines.prefix(200).enumerated()), id: \.offset) { _, line in
+                                    Text(verbatim: line.isEmpty ? " " : line)
+                                        .font(PrismTypography.monospaced(11))
+                                        .foregroundStyle(diffLineColor(line))
+                                        .padding(.horizontal, 12)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(diffLineBG(line))
+                                }
+                            }
+                            .padding(.vertical, 6)
+                        }
+                        .background(PrismColors.surfaceBase)
+                    }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            )
+
+            HStack(spacing: 12) {
+                TextField(L("提交说明（默认 %@: distill）", isWeekly ? "weekly" : "daily"), text: $ui.commitMessage)
+                    .textFieldStyle(.plain)
+                    .font(PrismTypography.body)
+                    .foregroundStyle(PrismColors.textPrimary)
+                    .padding(.horizontal, 10)
+                    .frame(height: 30)
+                    .background(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).fill(PrismColors.surfaceBase))
+                    .overlay(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).strokeBorder(PrismColors.borderStrong, lineWidth: 1))
+
+                HStack(spacing: 6) {
+                    Toggle("", isOn: $ui.pushAfterCommit)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .tint(PrismColors.statusSafeText)
+                    Text(L("提交后推送到 %@", vaultBranch))
+                        .font(.system(size: 12))
+                        .foregroundStyle(PrismColors.textSecondary)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    Task {
+                        await memoryController.discardVaultChanges()
+                        ui.expandedDiffFile = nil
+                    }
+                } label: {
+                    Text(L("放弃全部改动"))
+                        .foregroundStyle(PrismColors.statusDangerText)
+                }
+                .buttonStyle(.prism(.quiet, size: .small))
+
+                Spacer()
+
+                Text(L("%ld 个文件", diff.changedFiles.count))
+                    .font(PrismTypography.monospaced(11))
+                    .foregroundStyle(PrismColors.textTertiary)
+
+                Button(L("提交并推进水位线")) {
+                    commitChanges()
+                }
+                .buttonStyle(.prism(.primary, size: .regular))
+                .disabled(!diff.verifyReport.passed)
+            }
+        }
+    }
+
+    private var runHistoryCard: some View {
+        let runs = memoryController.recentRuns
+        let scheduleHint = memoryConfig.scheduledDistillEnabled
+            ? L("每日 %02d:%02d · 每周 %02d:00（主力机）", memoryConfig.dailyDistillHour, memoryConfig.dailyDistillMinute, memoryConfig.weeklyDistillHour)
+            : L("手动整理（可在设置中开启定时）")
+        return AIHubCard {
+            AIHubCardHeader(title: L("整理记录"), subtitle: scheduleHint)
+            if runs.isEmpty {
+                Text(L("暂无整理记录，点击上方「运行今日整理」开始第一次编译"))
+                    .font(PrismTypography.callout)
+                    .foregroundStyle(PrismColors.textTertiary)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+            } else {
+                ForEach(Array(runs.prefix(12).enumerated()), id: \.element.id) { idx, run in
+                    if idx > 0 {
+                        Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+                    }
+                    HStack(spacing: 10) {
+                        Image(systemName: run.succeeded ? "checkmark.circle.fill" : "xmark.circle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(run.succeeded ? PrismColors.statusSafeText : PrismColors.statusDangerText)
+
+                        Text(AIHubFormatter.shortDateString(fromMs: run.startedAtMs))
+                            .font(PrismTypography.numbers(12, weight: .medium))
+                            .foregroundStyle(PrismColors.textPrimary)
+                            .frame(minWidth: 72, alignment: .leading)
+
+                        PrismBadgePill(
+                            text: run.kind == "weekly" ? L("每周") : L("每日"),
+                            textColor: PrismColors.statusNeutralText,
+                            bgTint: .secondary
+                        )
+
+                        Text("\(run.runner) · \(AIHubFormatter.formatDuration(Double(run.durationSec)))")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(PrismColors.textTertiary)
+                            .lineLimit(1)
+
+                        Spacer(minLength: 8)
+
+                        if run.succeeded {
+                            Text(L("%ld 个文件 · 归档 %ld", run.changedFileCount, run.appliedInboxCount))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(PrismColors.textTertiary)
+                            if !run.commitHash.isEmpty {
+                                Text(verbatim: run.commitHash)
+                                    .font(PrismTypography.monospaced(11))
+                                    .foregroundStyle(PrismColors.textTertiary)
+                            }
+                        } else {
+                            Text(run.errorSummary.isEmpty ? L("退出码 %ld", run.exitCode) : run.errorSummary)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(PrismColors.statusDangerText)
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                }
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func commitChanges() {
+        let fallbackMsg = isWeekly ? "weekly: distill" : "daily: distill"
+        let msg = ui.commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task {
+            await memoryController.commitDaily(
+                message: msg.isEmpty ? fallbackMsg : msg,
+                push: ui.pushAfterCommit,
+                markInboxApplied: true
+            )
+            ui.commitMessage = ""
+            if (memoryController.diffReport?.changedFiles.isEmpty) == true {
+                let hash = AIMemoryVaultEngine.headCommitShortHash(vaultURL: URL(fileURLWithPath: memoryConfig.vaultPath))
+                ui.justCommittedHash = hash.isEmpty ? "HEAD" : hash
+            }
+        }
+    }
+
+    private func startTimer() {
+        stopTimer()
+        ui.timerTask = Task { @MainActor in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled else { break }
+                ui.elapsedSeconds += 1
+            }
+        }
+    }
+
+    private func stopTimer() {
+        ui.timerTask?.cancel()
+        ui.timerTask = nil
+    }
+
+    private struct ParsedFileDiff {
+        let path: String
+        var additions: Int
+        var deletions: Int
+        var lines: [String]
+    }
+
+    private func parseFileDiffs(_ unified: String, fallbackFiles: [String]) -> [ParsedFileDiff] {
+        guard !unified.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return fallbackFiles.map { ParsedFileDiff(path: $0, additions: 0, deletions: 0, lines: []) }
+        }
+        var results: [ParsedFileDiff] = []
+        var current: ParsedFileDiff?
+        for line in unified.components(separatedBy: "\n") {
+            if line.hasPrefix("diff --git ") {
+                if let c = current { results.append(c) }
+                let parts = line.split(separator: " ")
+                let path = parts.last.map { String($0).replacingOccurrences(of: "b/", with: "") } ?? "file"
+                current = ParsedFileDiff(path: path, additions: 0, deletions: 0, lines: [])
+                continue
+            }
+            if current == nil { continue }
+            if line.hasPrefix("+++") || line.hasPrefix("---") || line.hasPrefix("index ") { continue }
+            if line.hasPrefix("+") {
+                current?.additions += 1
+            } else if line.hasPrefix("-") {
+                current?.deletions += 1
+            }
+            current?.lines.append(line)
+        }
+        if let c = current { results.append(c) }
+        return results.isEmpty
+            ? fallbackFiles.map { ParsedFileDiff(path: $0, additions: 0, deletions: 0, lines: []) }
+            : results
+    }
+
+    private func diffLineColor(_ line: String) -> Color {
+        if line.hasPrefix("+") { return PrismColors.statusSafeText }
+        if line.hasPrefix("-") { return PrismColors.statusDangerText }
+        if line.hasPrefix("@@") { return PrismColors.statusInfoText }
+        return PrismColors.textSecondary
+    }
+
+    private func diffLineBG(_ line: String) -> Color {
+        if line.hasPrefix("+") { return PrismColors.statusSafeFill.opacity(0.6) }
+        if line.hasPrefix("-") { return PrismColors.statusDangerFill.opacity(0.6) }
+        return Color.clear
+    }
+}

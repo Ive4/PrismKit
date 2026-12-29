@@ -245,3 +245,47 @@ func TestConfigMacParityFieldsAndCustomSources(t *testing.T) {
 		t.Fatalf("expected decoded negative HandoffDefaultTurns=0, got %d", negLoaded.HandoffDefaultTurns)
 	}
 }
+
+func TestMemoryConfigDefaultsAndTolariaParsing(t *testing.T) {
+	dir := t.TempDir()
+	// Legacy JSON without memory field retains defaults.
+	if err := os.WriteFile(filepath.Join(dir, configFileName), []byte(`{"node_name":"old"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Memory.Enabled || cfg.Memory.DeviceRole != MemoryRolePrimary || cfg.Memory.HotMaxLines != DefaultMemoryHotMaxLines || !cfg.Memory.AutoIndexOnLaunch || cfg.Memory.AgentRunnerPreset != MemoryRunnerClaude || !cfg.Memory.ShowTrayBadge || cfg.Memory.DefaultLandingTab != "overview" {
+		t.Fatalf("unexpected Memory defaults: %+v", cfg.Memory)
+	}
+
+	// Partial memory object keeps unspecified defaults.
+	if err := os.WriteFile(filepath.Join(dir, configFileName), []byte(`{"memory":{"vault_path":"/v","hot_max_lines":5,"agent_runner_preset":"codex"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg2, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg2.Memory.VaultPath != "/v" || cfg2.Memory.HotMaxLines != 10 || cfg2.Memory.AgentRunnerPreset != MemoryRunnerCodex || !cfg2.Memory.Enabled || !cfg2.Memory.ShowTrayBadge {
+		t.Fatalf("unexpected partial Memory config: %+v", cfg2.Memory)
+	}
+
+	// Tolaria vaults.json formats
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{`{"active":"/vault/a"}`, "/vault/a"},
+		{`{"activePath":"/vault/b"}`, "/vault/b"},
+		{`{"vaults":[{"path":"/v1"},{"path":"/v2","active":true}]}`, "/v2"},
+		{`{"vaults":["/v3"]}`, "/v3"},
+		{`[{"path":"/v4"}]`, "/v4"},
+	}
+	for _, tc := range cases {
+		if got := ParseTolariaVaultPath([]byte(tc.raw)); got != tc.want {
+			t.Fatalf("ParseTolariaVaultPath(%s) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}

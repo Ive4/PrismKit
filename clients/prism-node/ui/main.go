@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -15,11 +16,13 @@ import (
 	"time"
 
 	"gioui.org/app"
+	"gioui.org/io/system"
 	"gioui.org/op"
 	"gioui.org/unit"
 	"gioui.org/widget/material"
 
 	"github.com/lingcore/prismkit/clients/prism-node/internal/config"
+	"github.com/lingcore/prismkit/clients/prism-node/internal/instance"
 )
 
 type launchOpts struct {
@@ -180,9 +183,9 @@ func runWindowProcess() {
 	go func() {
 		w := &app.Window{}
 		w.Option(
-			app.Title("PrismNode · AI 会话"),
-			app.Size(unit.Dp(1120), unit.Dp(720)),
-			app.MinSize(unit.Dp(940), unit.Dp(580)),
+			app.Title("PrismKit · AI 中枢"),
+			app.Size(unit.Dp(1180), unit.Dp(740)),
+			app.MinSize(unit.Dp(980), unit.Dp(620)),
 		)
 		mu.Lock()
 		activeW = w
@@ -253,7 +256,7 @@ func runWindowProcess() {
 	app.Main()
 }
 
-func runDaemonMode(opts launchOpts) {
+func runDaemonMode(opts launchOpts, guard *instance.Guard) {
 	var (
 		mu       sync.Mutex
 		quitting bool
@@ -284,6 +287,7 @@ func runDaemonMode(opts launchOpts) {
 		if tray != nil {
 			tray.Close()
 		}
+		guard.Release()
 		close(quitCh)
 		os.Exit(0)
 	}
@@ -312,6 +316,10 @@ func runDaemonMode(opts launchOpts) {
 		os.Exit(1)
 	}
 	childMgr = newWindowProcessManager(ipc, opts.managedByPrismKit)
+	// A second launch of the app activates this instance instead of starting another one.
+	if err := guard.ServeActivation(childMgr.showWindow); err != nil {
+		fmt.Fprintf(os.Stderr, "PrismNode single-instance activation unavailable: %v\n", err)
+	}
 
 	showWindowFn := func() error {
 		childMgr.showWindow()
@@ -354,7 +362,7 @@ func runDaemonMode(opts launchOpts) {
 		} else {
 			fmt.Fprintf(os.Stderr, "tray unavailable (falling back to single-process window): %v\n", terr)
 			ipc.Close()
-			runSingleProcessFallback(nodeApp, opts.minimized)
+			runSingleProcessFallback(nodeApp, opts.minimized, guard)
 			return
 		}
 	}
@@ -386,7 +394,7 @@ func runDaemonMode(opts launchOpts) {
 	<-quitCh
 }
 
-func runSingleProcessFallback(nodeApp *NodeApp, minimized bool) {
+func runSingleProcessFallback(nodeApp *NodeApp, minimized bool, guard *instance.Guard) {
 	_ = minimized
 	shaper, _ := loadShaper()
 	th := material.NewTheme()
@@ -407,11 +415,26 @@ func runSingleProcessFallback(nodeApp *NodeApp, minimized bool) {
 	}
 
 	nodeApp.SetOnChange(invalidate)
+	raise := func() {
+		mu.Lock()
+		w := activeW
+		mu.Unlock()
+		if w != nil {
+			w.Perform(system.ActionRaise)
+			w.Invalidate()
+		}
+		focusProcessWindow(os.Getpid())
+	}
+	guard.SetOnActivate(raise)
+	if err := guard.ServeActivation(raise); err != nil {
+		fmt.Fprintf(os.Stderr, "PrismNode single-instance activation unavailable: %v\n", err)
+	}
 	nodeApp.SetControlCallbacks(true, func() error {
-		invalidate()
+		raise()
 		return nil
 	}, func() {
 		_ = nodeApp.Close()
+		guard.Release()
 		os.Exit(0)
 	})
 
@@ -431,9 +454,9 @@ func runSingleProcessFallback(nodeApp *NodeApp, minimized bool) {
 	go func() {
 		w := &app.Window{}
 		w.Option(
-			app.Title("PrismNode · AI 会话"),
-			app.Size(unit.Dp(1120), unit.Dp(720)),
-			app.MinSize(unit.Dp(940), unit.Dp(580)),
+			app.Title("PrismKit · AI 中枢"),
+			app.Size(unit.Dp(1180), unit.Dp(740)),
+			app.MinSize(unit.Dp(980), unit.Dp(620)),
 		)
 		mu.Lock()
 		activeW = w
@@ -444,6 +467,7 @@ func runSingleProcessFallback(nodeApp *NodeApp, minimized bool) {
 			switch e := w.Event().(type) {
 			case app.DestroyEvent:
 				_ = nodeApp.Close()
+				guard.Release()
 				os.Exit(0)
 				return
 			case app.FrameEvent:
@@ -484,10 +508,21 @@ func main() {
 		homeDir:           *homeDir,
 	}
 
+	// Single instance per data directory: a second launch focuses the running
+	// instance's window and exits instead of spawning another daemon/tray icon.
+	guard, err := instance.Acquire(opts.dataDir, instance.KindUI)
+	if errors.Is(err, instance.ErrAlreadyRunning) {
+		os.Exit(handleSecondInstance(opts))
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "PrismNode single-instance lock unavailable: %v\n", err)
+		guard = nil
+	}
+
 	// When --managed-by-prismkit is set (including on macOS!), run daemon mode without tray
 	// so PrismKit.app owns the menu bar and opens Gio windows on demand via /v1/control/open-ui.
 	if opts.managedByPrismKit {
-		runDaemonMode(opts)
+		runDaemonMode(opts, guard)
 		return
 	}
 
@@ -496,6 +531,7 @@ func main() {
 		nodeApp, err := NewNodeApp(opts.dataDir, opts.homeDir, nil)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "PrismNode init failed: %v\n", err)
+			guard.Release()
 			os.Exit(1)
 		}
 		applyLaunchOverrides(nodeApp, opts)
@@ -508,9 +544,30 @@ func main() {
 		if cfg.IsMaster() {
 			go nodeApp.CheckNodesHealth(true)
 		}
-		runSingleProcessFallback(nodeApp, opts.minimized)
+		runSingleProcessFallback(nodeApp, opts.minimized, guard)
 		return
 	}
 
-	runDaemonMode(opts)
+	runDaemonMode(opts, guard)
+}
+
+// handleSecondInstance runs when another prism-node process already owns the
+// data directory. It asks that instance to show its window and returns the exit code.
+func handleSecondInstance(opts launchOpts) int {
+	if opts.managedByPrismKit {
+		fmt.Fprintln(os.Stderr, "PrismNode is already running; managed launch skipped")
+		return 0
+	}
+	// Let the running instance take the foreground (Windows foreground-lock rules).
+	allowSetForegroundAny()
+	info, err := instance.Activate(opts.dataDir, 3*time.Second)
+	if err == nil {
+		return 0
+	}
+	if errors.Is(err, instance.ErrNotActivatable) {
+		fmt.Fprintf(os.Stderr, "PrismNode: prism-node %s (pid %d) is already running for this data directory\n", info.Kind, info.PID)
+	} else {
+		fmt.Fprintf(os.Stderr, "PrismNode is already running but could not be activated: %v\n", err)
+	}
+	return 1
 }

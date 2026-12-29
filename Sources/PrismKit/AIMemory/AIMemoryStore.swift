@@ -94,12 +94,27 @@ final class AIMemoryStore: @unchecked Sendable {
                 session_global_id TEXT NOT NULL DEFAULT '',
                 tags_json TEXT NOT NULL DEFAULT '[]',
                 status TEXT NOT NULL DEFAULT 'pending',
+                target_path TEXT NOT NULL DEFAULT '',
                 created_at_ms INTEGER NOT NULL,
                 updated_at_ms INTEGER NOT NULL
             );
 
             CREATE INDEX IF NOT EXISTS idx_inbox_status_created ON inbox_items(status, created_at_ms DESC);
             """)
+
+            // Safe migration for existing databases missing target_path column.
+            var hasTargetPath = false
+            try withStatement("PRAGMA table_info(inbox_items);") { stmt in
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    if colString(stmt, 1) == "target_path" {
+                        hasTargetPath = true
+                        break
+                    }
+                }
+            }
+            if !hasTargetPath {
+                try exec("ALTER TABLE inbox_items ADD COLUMN target_path TEXT NOT NULL DEFAULT '';")
+            }
         }
     }
 
@@ -642,27 +657,36 @@ final class AIMemoryStore: @unchecked Sendable {
         maxChars: Int = 8000
     ) -> AIMemoryContextResponse {
         let safeMax = max(500, min(maxChars, 50_000))
-        let candidates: [(path: String, title: String)] = [
+        let projectFilter = project?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let projectFilterLower = projectFilter.lowercased()
+        var candidates: [(path: String, title: String)] = [
             ("20-Memory/profile.md", "Profile"),
+            ("20-Memory/devices.md", "Devices"),
             ("20-Memory/hot.md", "Hot Memory"),
             ("20-Memory/decisions.md", "Decisions (ADR)"),
             ("10-Wiki/overview.md", "Wiki Overview"),
         ]
+        if !projectFilter.isEmpty,
+           !projectFilter.contains("/"),
+           !projectFilter.contains("\\"),
+           !projectFilter.contains("..") {
+            let projectNotePath = "10-Wiki/Projects/\(projectFilter).md"
+            candidates.append((projectNotePath, "Project: \(projectFilter)"))
+        }
         let hotLines = AIMemoryVaultEngine.hotLineCount(vaultURL: vaultURL)
         var sections: [AIMemoryContextSection] = []
         var used = 0
         var truncated = false
-        let projectFilter = project?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
 
         for item in candidates {
             let url = vaultURL.appendingPathComponent(item.path)
             guard let raw = try? String(contentsOf: url, encoding: .utf8) else { continue }
             var body = AIMemoryVaultEngine.parseFrontmatter(raw).body
-            if item.path == "20-Memory/decisions.md" && !projectFilter.isEmpty {
+            if item.path == "20-Memory/decisions.md" && !projectFilterLower.isEmpty {
                 let blocks = body.components(separatedBy: "\n## ")
                 let matched = blocks.enumerated().compactMap { idx, block -> String? in
                     if idx == 0 { return nil }
-                    return block.lowercased().contains(projectFilter) ? ("## " + block) : nil
+                    return block.lowercased().contains(projectFilterLower) ? ("## " + block) : nil
                 }
                 body = matched.isEmpty ? "" : matched.joined(separator: "\n\n")
             }
@@ -708,7 +732,154 @@ final class AIMemoryStore: @unchecked Sendable {
         )
     }
 
+    // MARK: - Session Distillation State Derivation
+
+    func sessionMemoryLinks(
+        for sessions: [CanonicalSession],
+        lastDailyCursorMs: Int64? = nil
+    ) -> [String: AISessionMemoryLink] {
+        guard !sessions.isEmpty else { return [:] }
+        let watermark = lastDailyCursorMs ?? lastDailyCursorMsInternal()
+        return lock.withLock {
+            var pendingInboxBySession: [String: [String]] = [:]
+            try? withStatement("SELECT id, session_global_id FROM inbox_items WHERE status = 'pending' AND session_global_id != '';") { stmt in
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    let id = colString(stmt, 0)
+                    let sid = colString(stmt, 1)
+                    pendingInboxBySession[sid, default: []].append(id)
+                }
+            }
+
+            // Collect candidate note references once for O(sessions + notes) lookup.
+            var noteRows: [(path: String, title: String, sources: [String], body: String)] = []
+            try? withStatement("SELECT path, title, sources_json, body FROM notes;") { stmt in
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    noteRows.append((
+                        path: colString(stmt, 0),
+                        title: colString(stmt, 1),
+                        sources: decodeJSONStringArray(colString(stmt, 2)),
+                        body: colString(stmt, 3)
+                    ))
+                }
+            }
+
+            var result: [String: AISessionMemoryLink] = [:]
+            result.reserveCapacity(sessions.count)
+
+            for session in sessions {
+                let gid = session.globalID
+                let pendingIDs = pendingInboxBySession[gid] ?? []
+                var notePaths: [String] = []
+                var noteTitles: [String] = []
+                var seenPaths: Set<String> = []
+
+                if !gid.isEmpty {
+                    for row in noteRows {
+                        let matchedSource = row.sources.contains(where: { $0 == gid || $0.contains(gid) })
+                        let matchedBody = matchedSource ? false : row.body.contains(gid)
+                        if (matchedSource || matchedBody), seenPaths.insert(row.path).inserted {
+                            notePaths.append(row.path)
+                            noteTitles.append(row.title)
+                        }
+                    }
+                }
+
+                let status: AISessionDistillStatus
+                if !pendingIDs.isEmpty {
+                    status = .proposed
+                } else if !notePaths.isEmpty || (watermark > 0 && session.updatedAtMs <= watermark) {
+                    status = .distilled
+                } else {
+                    status = .pending
+                }
+
+                result[gid] = AISessionMemoryLink(
+                    status: status,
+                    inboxItemIDs: pendingIDs,
+                    linkedNotePaths: notePaths,
+                    linkedNoteTitles: noteTitles
+                )
+            }
+            return result
+        }
+    }
+
+    private func lastDailyCursorMsInternal() -> Int64 {
+        lock.withLock {
+            Int64(getMetaLocked("last_daily_cursor_ms") ?? "0") ?? 0
+        }
+    }
+
     // MARK: - Staging Inbox CRUD
+
+    private func findSimilarNoteLocked(title: String) -> (path: String, title: String)? {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2 else { return nil }
+
+        // 1. Direct normalized title substring match in non-raw/non-template notes first
+        let lowerQuery = trimmed.lowercased()
+        var bestDirect: (path: String, title: String)? = nil
+        try? withStatement("""
+        SELECT path, title FROM notes
+        WHERE layer NOT IN ('raw', 'templates')
+          AND (LOWER(title) = LOWER(?) OR LOWER(title) LIKE LOWER(?) ESCAPE '\\' OR LOWER(?) LIKE ('%' || LOWER(title) || '%'))
+        ORDER BY CASE WHEN LOWER(title) = LOWER(?) THEN 0 ELSE 1 END, LENGTH(title) ASC
+        LIMIT 1;
+        """) { stmt in
+            let escaped = AISessionStore.escapeLikePattern(trimmed)
+            bindText(stmt, 1, trimmed)
+            bindText(stmt, 2, "%\(escaped)%")
+            bindText(stmt, 3, lowerQuery)
+            bindText(stmt, 4, trimmed)
+            if sqlite3_step(stmt) == SQLITE_ROW {
+                let candidateTitle = colString(stmt, 1)
+                if candidateTitle.count >= 2 {
+                    bestDirect = (colString(stmt, 0), candidateTitle)
+                }
+            }
+        }
+        if let bestDirect { return bestDirect }
+
+        // 2. FTS5 title-column similarity search (supports CJK bigrams + ASCII words)
+        if !AISessionStore.containsSingleCharCJKToken(trimmed) {
+            let ftsTokens = AISessionStore.tokenizeForFTS(trimmed)
+                .split(whereSeparator: \.isWhitespace)
+                .map { String($0).replacingOccurrences(of: "\"", with: "") }
+                .filter { $0.count >= 2 }
+            let uniqueTokens = Array(NSOrderedSet(array: ftsTokens).compactMap { $0 as? String }.prefix(6))
+            if uniqueTokens.count >= 2 {
+                // Match notes sharing title tokens using OR for recall, ranked by BM25 on title.
+                let orExpr = uniqueTokens.map { "title : \"\($0)\"" }.joined(separator: " OR ")
+                var candidate: (path: String, title: String)? = nil
+                try? withStatement("""
+                SELECT n.path, n.title FROM notes n
+                JOIN notes_fts f ON f.path = n.path
+                WHERE n.layer NOT IN ('raw', 'templates')
+                  AND notes_fts MATCH ?
+                ORDER BY bm25(notes_fts, 10.0, 5.0, 2.0, 0.5) ASC
+                LIMIT 1;
+                """) { stmt in
+                    bindText(stmt, 1, orExpr)
+                    if sqlite3_step(stmt) == SQLITE_ROW {
+                        let p = colString(stmt, 0)
+                        let t = colString(stmt, 1)
+                        let candidateTokens = Set(
+                            AISessionStore.tokenizeForFTS(t)
+                                .split(whereSeparator: \.isWhitespace)
+                                .map { String($0).lowercased() }
+                        )
+                        let queryTokens = Set(uniqueTokens.map { $0.lowercased() })
+                        let overlap = candidateTokens.intersection(queryTokens).count
+                        if overlap >= min(2, queryTokens.count) {
+                            candidate = (p, t)
+                        }
+                    }
+                }
+                return candidate
+            }
+        }
+        return nil
+    }
 
     @discardableResult
     func propose(
@@ -718,10 +889,11 @@ final class AIMemoryStore: @unchecked Sendable {
         why: String = "",
         project: String = "",
         sessionGlobalID: String = "",
-        tags: [String] = []
+        tags: [String] = [],
+        targetPath: String = ""
     ) throws -> AIMemoryInboxItem {
         let now = Int64(Date().timeIntervalSince1970 * 1000)
-        let item = AIMemoryInboxItem(
+        var item = AIMemoryInboxItem(
             id: UUID().uuidString.lowercased(),
             kind: kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
             title: title.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -732,14 +904,15 @@ final class AIMemoryStore: @unchecked Sendable {
             tags: tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty },
             status: AIMemoryInboxStatus.pending.rawValue,
             createdAtMs: now,
-            updatedAtMs: now
+            updatedAtMs: now,
+            targetPath: AIMemoryVaultEngine.normalizeRelativePath(targetPath.trimmingCharacters(in: .whitespacesAndNewlines))
         )
         try lock.withLock {
             try withStatement("""
             INSERT INTO inbox_items (
                 id, kind, title, content, why, project, session_global_id,
-                tags_json, status, created_at_ms, updated_at_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                tags_json, status, target_path, created_at_ms, updated_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """) { stmt in
                 bindText(stmt, 1, item.id)
                 bindText(stmt, 2, item.kind)
@@ -750,9 +923,14 @@ final class AIMemoryStore: @unchecked Sendable {
                 bindText(stmt, 7, item.sessionGlobalID)
                 bindText(stmt, 8, encodeJSONStringArray(item.tags))
                 bindText(stmt, 9, item.status)
-                sqlite3_bind_int64(stmt, 10, item.createdAtMs)
-                sqlite3_bind_int64(stmt, 11, item.updatedAtMs)
+                bindText(stmt, 10, item.targetPath)
+                sqlite3_bind_int64(stmt, 11, item.createdAtMs)
+                sqlite3_bind_int64(stmt, 12, item.updatedAtMs)
                 try stepDone(stmt)
+            }
+            if let sim = findSimilarNoteLocked(title: item.title) {
+                item.similarNotePath = sim.path
+                item.similarNoteTitle = sim.title
             }
         }
         return item
@@ -763,7 +941,7 @@ final class AIMemoryStore: @unchecked Sendable {
         return lock.withLock {
             var sql = """
             SELECT id, kind, title, content, why, project, session_global_id,
-                   tags_json, status, created_at_ms, updated_at_ms
+                   tags_json, status, target_path, created_at_ms, updated_at_ms
             FROM inbox_items
             """
             let filterStatus = (status?.lowercased() == "all") ? nil : status?.lowercased()
@@ -775,7 +953,51 @@ final class AIMemoryStore: @unchecked Sendable {
             try? withStatement(sql) { stmt in
                 if let filterStatus { bindText(stmt, 1, filterStatus) }
                 while sqlite3_step(stmt) == SQLITE_ROW {
+                    let title = colString(stmt, 2)
+                    let sim = findSimilarNoteLocked(title: title)
                     items.append(AIMemoryInboxItem(
+                        id: colString(stmt, 0),
+                        kind: colString(stmt, 1),
+                        title: title,
+                        content: colString(stmt, 3),
+                        why: colString(stmt, 4),
+                        project: colString(stmt, 5),
+                        sessionGlobalID: colString(stmt, 6),
+                        tags: decodeJSONStringArray(colString(stmt, 7)),
+                        status: colString(stmt, 8),
+                        createdAtMs: sqlite3_column_int64(stmt, 10),
+                        updatedAtMs: sqlite3_column_int64(stmt, 11),
+                        targetPath: colString(stmt, 9),
+                        similarNotePath: sim?.path ?? "",
+                        similarNoteTitle: sim?.title ?? ""
+                    ))
+                }
+            }
+            return items
+        }
+    }
+
+    @discardableResult
+    func updateInboxItem(
+        id: String,
+        kind: String? = nil,
+        title: String? = nil,
+        content: String? = nil,
+        why: String? = nil,
+        project: String? = nil,
+        targetPath: String? = nil
+    ) -> AIMemoryInboxItem? {
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        return lock.withLock {
+            var existing: AIMemoryInboxItem?
+            try? withStatement("""
+            SELECT id, kind, title, content, why, project, session_global_id,
+                   tags_json, status, target_path, created_at_ms, updated_at_ms
+            FROM inbox_items WHERE id = ? LIMIT 1;
+            """) { stmt in
+                bindText(stmt, 1, id)
+                if sqlite3_step(stmt) == SQLITE_ROW {
+                    existing = AIMemoryInboxItem(
                         id: colString(stmt, 0),
                         kind: colString(stmt, 1),
                         title: colString(stmt, 2),
@@ -785,12 +1007,58 @@ final class AIMemoryStore: @unchecked Sendable {
                         sessionGlobalID: colString(stmt, 6),
                         tags: decodeJSONStringArray(colString(stmt, 7)),
                         status: colString(stmt, 8),
-                        createdAtMs: sqlite3_column_int64(stmt, 9),
-                        updatedAtMs: sqlite3_column_int64(stmt, 10)
-                    ))
+                        createdAtMs: sqlite3_column_int64(stmt, 10),
+                        updatedAtMs: sqlite3_column_int64(stmt, 11),
+                        targetPath: colString(stmt, 9)
+                    )
                 }
             }
-            return items
+            guard var item = existing else { return nil }
+
+            if let kind {
+                let cleaned = kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !cleaned.isEmpty { item.kind = cleaned }
+            }
+            if let title {
+                item.title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let content {
+                item.content = content.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let why {
+                item.why = why.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let project {
+                item.project = project.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let targetPath {
+                item.targetPath = AIMemoryVaultEngine.normalizeRelativePath(targetPath.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            item.updatedAtMs = now
+
+            var updated = false
+            try? withStatement("""
+            UPDATE inbox_items
+            SET kind = ?, title = ?, content = ?, why = ?, project = ?, target_path = ?, updated_at_ms = ?
+            WHERE id = ?;
+            """) { stmt in
+                bindText(stmt, 1, item.kind)
+                bindText(stmt, 2, item.title)
+                bindText(stmt, 3, item.content)
+                bindText(stmt, 4, item.why)
+                bindText(stmt, 5, item.project)
+                bindText(stmt, 6, item.targetPath)
+                sqlite3_bind_int64(stmt, 7, item.updatedAtMs)
+                bindText(stmt, 8, item.id)
+                try stepDone(stmt)
+                updated = sqlite3_changes(db) > 0
+            }
+            guard updated else { return nil }
+            if let sim = findSimilarNoteLocked(title: item.title) {
+                item.similarNotePath = sim.path
+                item.similarNoteTitle = sim.title
+            }
+            return item
         }
     }
 

@@ -9,6 +9,7 @@ import (
 
 	"github.com/lingcore/prismkit/clients/prism-node/internal/config"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/hub"
+	"github.com/lingcore/prismkit/clients/prism-node/internal/memory"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/protocol"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/store"
 )
@@ -93,6 +94,33 @@ type UIController interface {
 	IsCLIInstalled() bool
 	IsSkillInstalled() bool
 	InstallCLIAndSkill() ([]string, []string, error)
+
+	// AI Memory & LLM Wiki Hub
+	MemoryStatus() memory.StatusSummary
+	MemoryReindex() (*memory.ReindexResult, error)
+	MemoryContext(project string, maxChars int) (*memory.ContextResponse, error)
+	MemorySearch(filter memory.SearchFilter) (*memory.SearchResponse, error)
+	MemoryGetNote(relPath string) (*memory.NoteRecord, error)
+	MemoryGetLinks(relPath string) (*memory.LinksResponse, error)
+	MemoryListInbox(status string) ([]memory.InboxItem, error)
+	MemoryPropose(req memory.ProposeRequest) (*memory.InboxItem, error)
+	MemoryUpdateInbox(req memory.InboxUpdateRequest) (*memory.InboxItem, error)
+	MemoryUpdateInboxStatus(id, status string) error
+	MemoryLint() (*memory.LintReport, error)
+	MemoryDiff() (*memory.DiffReport, error)
+	MemoryVerify() (*memory.VerifyReport, error)
+	MemoryCommit(req memory.CommitRequest) (*memory.CommitResponse, error)
+	MemoryDiscardChanges() error
+	MemoryListRuns(limit int) ([]memory.RunRecord, error)
+	MemoryRecentActivity(limit int) []memory.ActivityItem
+	MemorySessionLinks() map[string]memory.SessionMemoryLink
+	MemoryStartDistill(weekly bool) error
+	MemoryStopDistill()
+	MemoryDistillSnapshot() memory.DistillSnapshot
+	MemoryCopyablePrompt(weekly bool) string
+	MemoryToolStatus() MemoryToolStatus
+	MemoryInstallAllTools() error
+	RestartCoreServices() error
 
 	// Utilities
 	ExportSessionMarkdown(sess *protocol.CanonicalSession) (string, error)

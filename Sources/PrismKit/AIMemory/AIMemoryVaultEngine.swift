@@ -559,6 +559,62 @@ enum AIMemoryVaultEngine {
         )
     }
 
+    static func headCommitShortHash(vaultURL: URL) -> String {
+        guard isGitRepository(vaultURL: vaultURL) else { return "" }
+        let res = runGit(vaultURL: vaultURL, args: ["rev-parse", "--short", "HEAD"])
+        guard res.exitCode == 0 else { return "" }
+        return res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func parseRecentLogActivity(vaultURL: URL, limit: Int = 10) -> [AIMemoryActivityItem] {
+        let safeLimit = max(1, min(limit, 100))
+        let logURL = vaultURL.appendingPathComponent("log.md")
+        guard let raw = try? String(contentsOf: logURL, encoding: .utf8) else { return [] }
+        let lines = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+
+        var parsed: [AIMemoryActivityItem] = []
+        let tsRegex = try? NSRegularExpression(
+            pattern: #"^(?:##+\s*|[-*]\s*)?(?:\[?(\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2})?)\]?\s*(?:\*\*)?(?:[:|·—-]\s*)?|\*\*(\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2})?)\*\*\s*(?:[:|·—-]\s*)?)(.+)$"#
+        )
+
+        for (idx, rawLine) in lines.enumerated() {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed != "---", !trimmed.hasPrefix("# ") else { continue }
+            var timestamp = ""
+            var summary = trimmed
+
+            if let tsRegex {
+                let ns = trimmed as NSString
+                if let m = tsRegex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)) {
+                    let g1 = m.range(at: 1)
+                    let g2 = m.range(at: 2)
+                    let g3 = m.range(at: 3)
+                    if g1.location != NSNotFound {
+                        timestamp = ns.substring(with: g1)
+                    } else if g2.location != NSNotFound {
+                        timestamp = ns.substring(with: g2)
+                    }
+                    if g3.location != NSNotFound {
+                        summary = ns.substring(with: g3).trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                }
+            }
+            if summary.hasPrefix("- ") || summary.hasPrefix("* ") {
+                summary = String(summary.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            } else if summary.hasPrefix("## ") {
+                summary = String(summary.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+            }
+            summary = summary.replacingOccurrences(of: "**", with: "")
+            guard !summary.isEmpty else { continue }
+            parsed.append(AIMemoryActivityItem(id: "log-\(idx)-\(timestamp)", timestamp: timestamp, summary: summary))
+        }
+
+        return Array(parsed.reversed().prefix(safeLimit))
+    }
+
     // MARK: - Git Helper
 
     static func runGit(vaultURL: URL, args: [String], timeoutSec: TimeInterval = 15) -> AIMemoryGitResult {

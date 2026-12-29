@@ -135,8 +135,9 @@ enum AIMemoryCLI {
               prism-memory search [query] [--layer wiki|memory|learning|raw|templates|root] [--type T] [--tag T] [--reviewed true|false] [--limit N] [--json]
               prism-memory get <path_or_alias> [--max-chars N] [--json]
               prism-memory links <path_or_alias> [--json]
-              prism-memory propose [--kind K] [--title T] [--content C] [--why W] [--project P] [--session ID] [--tags a,b] [--json]
-              prism-memory inbox [list|discard|apply|mark-applied] [id] [--status pending|applied|discarded|all] [--json]
+              prism-memory propose [--kind K] [--title T] [--content C] [--why W] [--project P] [--session ID] [--tags a,b] [--target PATH] [--json]
+              prism-memory inbox [list|update|discard|apply|mark-applied] [id] [--status pending|applied|discarded|all] [--json]
+              prism-memory runs [--limit N] [--json]
               prism-memory lint [--json]
               prism-memory prepare-daily [--since MS|--days N] [--limit N] [--json]
               prism-memory prepare-weekly [--days N] [--json]
@@ -410,16 +411,17 @@ enum AIMemoryCLI {
             }
 
         case "propose":
-            let opts = parseOptions(tail, valueFlags: ["--kind", "--title", "--content", "--why", "--project", "--session", "--tags"])
+            let opts = parseOptions(tail, valueFlags: ["--kind", "--title", "--content", "--why", "--project", "--session", "--tags", "--target"])
             let kind = opts.values["--kind"] ?? "fact"
             let title = opts.values["--title"] ?? (opts.positionals.first ?? "")
             let content = opts.values["--content"] ?? (opts.positionals.count > 1 ? opts.positionals[1] : "")
             let why = opts.values["--why"] ?? ""
             let project = opts.values["--project"] ?? ""
             let session = opts.values["--session"] ?? ""
+            let targetPath = opts.values["--target"] ?? ""
             let tags = (opts.values["--tags"] ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
             guard !title.isEmpty && !content.isEmpty else {
-                return outputError("Usage: prism-memory propose --kind fact --title <title> --content <content> [--why W] [--project P] [--session ID] [--tags a,b] [--json]")
+                return outputError("Usage: prism-memory propose --kind fact --title <title> --content <content> [--why W] [--project P] [--session ID] [--tags a,b] [--target PATH] [--json]")
             }
             let bodyObj: [String: Any] = [
                 "kind": kind,
@@ -429,6 +431,7 @@ enum AIMemoryCLI {
                 "project": project,
                 "session_global_id": session,
                 "tags": tags,
+                "target_path": targetPath,
             ]
             let bodyData = try? JSONSerialization.data(withJSONObject: bodyObj)
             let gw = requestGateway(method: "POST", path: "/v1/memory/propose", body: bodyData)
@@ -440,7 +443,7 @@ enum AIMemoryCLI {
             case .unreachable:
                 guard let mem = openMemoryStore() else { return outputError("Failed to open memory database.") }
                 do {
-                    let item = try mem.propose(kind: kind, title: title, content: content, why: why, project: project, sessionGlobalID: session, tags: tags)
+                    let item = try mem.propose(kind: kind, title: title, content: content, why: why, project: project, sessionGlobalID: session, tags: tags, targetPath: targetPath)
                     if wantsJSON { outputEncodable(item) } else { writeStdout("Staged proposal [\(item.id)]: \(item.title)") }
                     return 0
                 } catch {
@@ -475,6 +478,42 @@ enum AIMemoryCLI {
                         writeStdout("Inbox (\(statusFilter)): \(items.count) item(s)")
                         for i in items { writeStdout("- [\(i.kind)] \(i.title) (\(i.id))") }
                     }
+                    return 0
+                }
+
+            case "update":
+                let opts = parseOptions(rest, valueFlags: ["--kind", "--title", "--content", "--why", "--project", "--target"])
+                guard let id = opts.positionals.first, !id.isEmpty else {
+                    return outputError("Usage: prism-memory inbox update <id> [--kind K] [--title T] [--content C] [--why W] [--project P] [--target PATH] [--json]")
+                }
+                var payload: [String: Any] = ["id": id]
+                if let v = opts.values["--kind"] { payload["kind"] = v }
+                if let v = opts.values["--title"] { payload["title"] = v }
+                if let v = opts.values["--content"] { payload["content"] = v }
+                if let v = opts.values["--why"] { payload["why"] = v }
+                if let v = opts.values["--project"] { payload["project"] = v }
+                if let v = opts.values["--target"] { payload["target_path"] = v }
+                let bodyData = try? JSONSerialization.data(withJSONObject: payload)
+                let gw = requestGateway(method: "POST", path: "/v1/memory/inbox/update", body: bodyData)
+                switch gw {
+                case .response(let status, let data):
+                    guard status == 200 else { return handleGatewayError(status: status, data: data) }
+                    if wantsJSON { outputJSON(data) } else { writeStdout("Updated inbox item: \(id)") }
+                    return 0
+                case .unreachable:
+                    guard let mem = openMemoryStore() else { return outputError("Failed to open memory database.") }
+                    guard let updated = mem.updateInboxItem(
+                        id: id,
+                        kind: opts.values["--kind"],
+                        title: opts.values["--title"],
+                        content: opts.values["--content"],
+                        why: opts.values["--why"],
+                        project: opts.values["--project"],
+                        targetPath: opts.values["--target"]
+                    ) else {
+                        return outputError("Inbox item not found: \(id)")
+                    }
+                    if wantsJSON { outputEncodable(updated) } else { writeStdout("Updated inbox item [\(updated.id)]: \(updated.title)") }
                     return 0
                 }
 
@@ -523,6 +562,41 @@ enum AIMemoryCLI {
 
             default:
                 return outputError("Unknown inbox subcommand: \(sub)")
+            }
+
+        case "runs":
+            let opts = parseOptions(tail, valueFlags: ["--limit"])
+            let limit = Int(opts.values["--limit"] ?? "20") ?? 20
+            let gw = requestGateway(method: "GET", path: "/v1/memory/runs", queryItems: [
+                URLQueryItem(name: "limit", value: String(limit)),
+            ])
+            switch gw {
+            case .response(let status, let data):
+                guard status == 200 else { return handleGatewayError(status: status, data: data) }
+                if wantsJSON {
+                    outputJSON(data)
+                } else if let payload = try? JSONDecoder().decode(RunsListPayload.self, from: data) {
+                    writeStdout("Runs: \(payload.runs.count)")
+                    for r in payload.runs {
+                        let flag = r.succeeded ? "OK" : "FAIL"
+                        writeStdout("- [\(flag)] \(r.id) (\(r.kind), \(r.runner), \(r.durationSec)s, files: \(r.changedFileCount), commit: \(r.commitHash.isEmpty ? "-" : r.commitHash))")
+                    }
+                } else {
+                    outputJSON(data)
+                }
+                return 0
+            case .unreachable:
+                let runs = AIMemoryAgentRunner.loadRecentRuns(limit: limit)
+                if wantsJSON {
+                    outputEncodable(RunsListPayload(ok: true, runs: runs))
+                } else {
+                    writeStdout("Runs: \(runs.count)")
+                    for r in runs {
+                        let flag = r.succeeded ? "OK" : "FAIL"
+                        writeStdout("- [\(flag)] \(r.id) (\(r.kind), \(r.runner), \(r.durationSec)s, files: \(r.changedFileCount), commit: \(r.commitHash.isEmpty ? "-" : r.commitHash))")
+                    }
+                }
+                return 0
             }
 
         case "lint":
@@ -714,6 +788,11 @@ enum AIMemoryCLI {
     private struct InboxListPayload: Codable {
         var ok: Bool
         var items: [AIMemoryInboxItem]
+    }
+
+    private struct RunsListPayload: Codable {
+        var ok: Bool
+        var runs: [AIMemoryRunRecord]
     }
 
     private struct ParsedOptions {

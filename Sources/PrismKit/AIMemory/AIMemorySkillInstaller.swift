@@ -26,6 +26,83 @@ enum AIMemorySkillInstaller {
         return skillURLs(homeDirectory: homeDirectory).allSatisfy { fm.fileExists(atPath: $0.path) }
     }
 
+    static func skillDirectoryStatuses(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [AISkillDirectoryStatus] {
+        buildDirectoryStatuses(
+            skillName: "ai-memory-wiki",
+            relativePaths: skillRelativePaths,
+            expectedContent: skillMarkdown,
+            homeDirectory: homeDirectory
+        )
+    }
+
+    static func allSkillOverviews(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [AISkillInstallOverview] {
+        let sessionDirs = buildDirectoryStatuses(
+            skillName: "ai-session-digest",
+            relativePaths: AISessionSkillInstaller.skillRelativePaths,
+            expectedContent: AISessionSkillInstaller.skillMarkdown,
+            homeDirectory: homeDirectory
+        )
+        let memoryDirs = skillDirectoryStatuses(homeDirectory: homeDirectory)
+        return [
+            AISkillInstallOverview(skillName: "ai-session-digest", directories: sessionDirs),
+            AISkillInstallOverview(skillName: "ai-memory-wiki", directories: memoryDirs),
+        ]
+    }
+
+    static func cliStatuses(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        version: String = AppVersion.current
+    ) -> [AICLIInstallStatus] {
+        let sessionsURL = AISessionSkillInstaller.cliURL(homeDirectory: homeDirectory)
+        let memoryURL = cliURL(homeDirectory: homeDirectory)
+        let fm = FileManager.default
+        return [
+            AICLIInstallStatus(
+                name: "prism-sessions",
+                path: sessionsURL.path,
+                installed: fm.isExecutableFile(atPath: sessionsURL.path),
+                version: version
+            ),
+            AICLIInstallStatus(
+                name: "prism-memory",
+                path: memoryURL.path,
+                installed: fm.isExecutableFile(atPath: memoryURL.path),
+                version: version
+            ),
+        ]
+    }
+
+    private static func buildDirectoryStatuses(
+        skillName: String,
+        relativePaths: [String],
+        expectedContent: String,
+        homeDirectory: URL
+    ) -> [AISkillDirectoryStatus] {
+        let fm = FileManager.default
+        return relativePaths.map { rel in
+            let url = homeDirectory.appendingPathComponent(rel)
+            let installed = fm.fileExists(atPath: url.path)
+            let upToDate: Bool
+            if installed, let existing = try? String(contentsOf: url, encoding: .utf8) {
+                upToDate = existing == expectedContent
+            } else {
+                upToDate = false
+            }
+            let displayDir = "~/" + rel.components(separatedBy: "/").prefix(while: { $0 != skillName }).joined(separator: "/")
+            return AISkillDirectoryStatus(
+                skillName: skillName,
+                directoryPath: url.path,
+                displayDir: displayDir,
+                installed: installed,
+                upToDate: upToDate
+            )
+        }
+    }
+
     static func installCLI(
         executablePath: String = AISessionSkillInstaller.defaultAppExecutablePath(),
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser

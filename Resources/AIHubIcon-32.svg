@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 1024 1024">
+  <title>PrismKit · AI 中枢 · 棱心聚光</title>
+  <defs>
+    <clipPath id="hex-prism-ring">
+      <path clip-rule="evenodd" d="M 470.4 236 Q 512 212 553.6 236 L 730.2 338 Q 771.8 362 771.8 410 L 771.8 614 Q 771.8 662 730.2 686 L 553.6 788 Q 512 812 470.4 788 L 293.8 686 Q 252.2 662 252.2 614 L 252.2 410 Q 252.2 362 293.8 338 Z M 512 396 L 411.5 570 L 612.5 570 Z" />
+    </clipPath>
+    <linearGradient id="blade-session" x1="252" y1="260" x2="540" y2="520" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#00F2F5" />
+      <stop offset=".36" stop-color="#00C4FF" />
+      <stop offset="1" stop-color="#0064FF" />
+    </linearGradient>
+    <linearGradient id="blade-device" x1="650" y1="240" x2="720" y2="740" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#1864FF" />
+      <stop offset=".48" stop-color="#2121F2" />
+      <stop offset="1" stop-color="#1408B8" />
+    </linearGradient>
+    <linearGradient id="blade-memory" x1="740" y1="620" x2="290" y2="710" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#8B2CFF" />
+      <stop offset=".52" stop-color="#5A0EE0" />
+      <stop offset="1" stop-color="#25068C" />
+    </linearGradient>
+    <linearGradient id="core-prism" x1="512" y1="466" x2="512" y2="536" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#00C4FF" />
+      <stop offset="1" stop-color="#5A0EE0" />
+    </linearGradient>
+    <linearGradient id="porcelain" x1=".45" y1="0" x2=".55" y2="1">
+      <stop stop-color="#FFFFFF" />
+      <stop offset=".44" stop-color="#F8FAFF" />
+      <stop offset="1" stop-color="#E5E9F6" />
+    </linearGradient>
+    <linearGradient id="rim" x1=".4" y1="0" x2=".6" y2="1">
+      <stop stop-color="#DEE5F3" />
+      <stop offset=".31" stop-color="#F1F4FF" />
+      <stop offset=".84" stop-color="#D4D9E7" />
+      <stop offset="1" stop-color="#B6BDD3" />
+    </linearGradient>
+  </defs>
+  <rect id="plate-rim" x="64" y="64" width="896" height="896" rx="224" fill="url(#rim)" />
+  <rect id="plate-face" x="76.8" y="76.8" width="870.4" height="870.4" rx="211.2" fill="url(#porcelain)" />
+  <g id="mark" transform="translate(-51.2 -51.2) scale(1.1)">
+    <g clip-path="url(#hex-prism-ring)">
+      <rect width="1024" height="1024" fill="url(#blade-device)" />
+      <path fill="url(#blade-memory)" d="M 512 512 L 612.5 570 L 813.5 918 L 100 918 L 100 530 L 430 530 Z" />
+      <path fill="url(#blade-session)" d="M 512 396 L 713 48 L 100 48 L 100 570 L 411.5 570 L 512 512 Z" />
+    </g>
+    <path fill="url(#core-prism)" d="M 506.5 475.53 Q 512 466 517.5 475.53 L 546.34 525.47 Q 551.84 535 540.84 535 L 483.16 535 Q 472.16 535 477.66 525.47 Z" />
+  </g>
+</svg>
