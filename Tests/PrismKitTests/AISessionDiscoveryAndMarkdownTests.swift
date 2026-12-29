@@ -393,4 +393,72 @@ final class AISessionDiscoveryAndMarkdownTests: XCTestCase {
         XCTAssertNotNil(controller.workerBoundAddress)
         XCTAssertEqual(controller.currentConfig.bindInterface, "")
     }
+
+    func testParseTailscaleHealthRequiresValidActiveService() {
+        let peer = TailscaleDiscoveredPeer(
+            id: "peer-key-1",
+            hostName: "workstation-ts",
+            dnsName: "workstation-ts.tail.ts.net",
+            ipv4: "100.64.5.10",
+            os: "Windows",
+            online: true,
+            suggestedHostPort: "100.64.5.10:37225"
+        )
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // 1) Valid 200 response with ok=true and remote node_id succeeds.
+        let validJSON = Data(#"{"ok":true,"node_id":"win-99","node_name":"  Workstation  ","platform":"Windows","fp":"AABBCC11","pairing_open":true}"#.utf8)
+        let parsed = AISessionDiscovery.parseTailscaleHealth(
+            data: validJSON,
+            statusCode: 200,
+            peer: peer,
+            localNodeID: "mac-local",
+            now: now
+        )
+        XCTAssertNotNil(parsed)
+        XCTAssertEqual(parsed?.id, "win-99")
+        XCTAssertEqual(parsed?.nodeID, "win-99")
+        XCTAssertEqual(parsed?.nodeName, "Workstation")
+        XCTAssertEqual(parsed?.platform, "windows")
+        XCTAssertEqual(parsed?.hostPort, "100.64.5.10:37225")
+        XCTAssertEqual(parsed?.fingerprint, "aabbcc11")
+        XCTAssertEqual(parsed?.source, .tailscale)
+        XCTAssertEqual(parsed?.pairingOpen, true)
+        XCTAssertEqual(parsed?.lastSeen, now)
+
+        // Blank node_name/platform falls back to Tailscale peer metadata.
+        let minimalJSON = Data(#"{"ok":true,"node_id":"win-100","node_name":"   ","platform":""}"#.utf8)
+        let fallbackParsed = AISessionDiscovery.parseTailscaleHealth(
+            data: minimalJSON,
+            statusCode: 200,
+            peer: peer,
+            localNodeID: "mac-local",
+            now: now
+        )
+        XCTAssertEqual(fallbackParsed?.nodeName, "workstation-ts")
+        XCTAssertEqual(fallbackParsed?.platform, "windows")
+        XCTAssertEqual(fallbackParsed?.pairingOpen, false)
+
+        // 2) Non-200 status must be rejected.
+        XCTAssertNil(AISessionDiscovery.parseTailscaleHealth(data: validJSON, statusCode: 404, peer: peer, localNodeID: "mac-local", now: now))
+        XCTAssertNil(AISessionDiscovery.parseTailscaleHealth(data: validJSON, statusCode: 500, peer: peer, localNodeID: "mac-local", now: now))
+
+        // 3) ok != true or missing ok must be rejected.
+        let okFalse = Data(#"{"ok":false,"node_id":"win-99"}"#.utf8)
+        let okMissing = Data(#"{"node_id":"win-99"}"#.utf8)
+        XCTAssertNil(AISessionDiscovery.parseTailscaleHealth(data: okFalse, statusCode: 200, peer: peer, localNodeID: "mac-local", now: now))
+        XCTAssertNil(AISessionDiscovery.parseTailscaleHealth(data: okMissing, statusCode: 200, peer: peer, localNodeID: "mac-local", now: now))
+
+        // 4) Missing, empty, or self node_id must be rejected.
+        let emptyNodeID = Data(#"{"ok":true,"node_id":""}"#.utf8)
+        let missingNodeID = Data(#"{"ok":true}"#.utf8)
+        let selfNodeID = Data(#"{"ok":true,"node_id":"mac-local"}"#.utf8)
+        XCTAssertNil(AISessionDiscovery.parseTailscaleHealth(data: emptyNodeID, statusCode: 200, peer: peer, localNodeID: "mac-local", now: now))
+        XCTAssertNil(AISessionDiscovery.parseTailscaleHealth(data: missingNodeID, statusCode: 200, peer: peer, localNodeID: "mac-local", now: now))
+        XCTAssertNil(AISessionDiscovery.parseTailscaleHealth(data: selfNodeID, statusCode: 200, peer: peer, localNodeID: "mac-local", now: now))
+
+        // 5) Invalid / non-JSON body must be rejected.
+        XCTAssertNil(AISessionDiscovery.parseTailscaleHealth(data: Data("not json".utf8), statusCode: 200, peer: peer, localNodeID: "mac-local", now: now))
+        XCTAssertNil(AISessionDiscovery.parseTailscaleHealth(data: Data(), statusCode: 200, peer: peer, localNodeID: "mac-local", now: now))
+    }
 }

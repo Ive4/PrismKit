@@ -321,17 +321,62 @@ final class AISessionDiscovery: @unchecked Sendable {
         }
     }
 
-    private func upsertAndEmit(_ node: DiscoveredSessionNode) {
-        guard running else { return }
-        Self.mergeNode(node, into: &peers)
-        let cutoff = Date().addingTimeInterval(-35)
-        peers = peers.filter { $0.value.lastSeen >= cutoff }
-        let sorted = peers.values.sorted { a, b in
+    static func parseTailscaleHealth(
+        data: Data,
+        statusCode: Int,
+        peer: TailscaleDiscoveredPeer,
+        localNodeID: String,
+        now: Date = Date()
+    ) -> DiscoveredSessionNode? {
+        guard statusCode == 200,
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              (obj["ok"] as? Bool) == true,
+              let nodeID = obj["node_id"] as? String,
+              !nodeID.isEmpty,
+              nodeID != localNodeID else {
+            return nil
+        }
+        let rawName = (obj["node_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nodeName = (rawName?.isEmpty == false) ? rawName! : peer.hostName
+        let rawPlatform = (obj["platform"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let platform = ((rawPlatform?.isEmpty == false) ? rawPlatform! : peer.os).lowercased()
+        return DiscoveredSessionNode(
+            id: nodeID,
+            nodeID: nodeID,
+            nodeName: nodeName,
+            platform: platform,
+            hostPort: peer.suggestedHostPort,
+            fingerprint: (obj["fp"] as? String)?.lowercased(),
+            source: .tailscale,
+            pairingOpen: (obj["pairing_open"] as? Bool) ?? false,
+            allowLAN: false,
+            online: true,
+            lastSeen: now
+        )
+    }
+
+    private func sortedPeersLocked() -> [DiscoveredSessionNode] {
+        peers.values.sorted { a, b in
             if a.pairingOpen != b.pairingOpen { return a.pairingOpen && !b.pairingOpen }
             if a.online != b.online { return a.online && !b.online }
             return a.nodeName.localizedCaseInsensitiveCompare(b.nodeName) == .orderedAscending
         }
-        onUpdate(sorted)
+    }
+
+    private func pruneStalePeersLocked(now: Date = Date(), emitIfChanged: Bool = true) {
+        let cutoff = now.addingTimeInterval(-35)
+        let beforeCount = peers.count
+        peers = peers.filter { $0.value.lastSeen >= cutoff }
+        if emitIfChanged && peers.count != beforeCount {
+            onUpdate(sortedPeersLocked())
+        }
+    }
+
+    private func upsertAndEmit(_ node: DiscoveredSessionNode) {
+        guard running else { return }
+        Self.mergeNode(node, into: &peers)
+        pruneStalePeersLocked(emitIfChanged: false)
+        onUpdate(sortedPeersLocked())
     }
 
     // MARK: - Bonjour Browser
@@ -352,8 +397,23 @@ final class AISessionDiscovery: @unchecked Sendable {
             domain: "local."
         )
         let browser = NWBrowser(for: descriptor, using: params)
-        browser.browseResultsChangedHandler = { [weak self] results, _ in
+        browser.browseResultsChangedHandler = { [weak self] results, changes in
             guard let self, self.running else { return }
+            var removedAny = false
+            for change in changes {
+                if case .removed(let old) = change,
+                   case .bonjour(let txt) = old.metadata,
+                   let nodeID = txt["id"], !nodeID.isEmpty,
+                   self.peers[nodeID]?.source == .bonjour {
+                    self.peers.removeValue(forKey: nodeID)
+                    self.resolvedBonjourHosts.removeValue(forKey: nodeID)
+                    self.probingBonjourIDs.remove(nodeID)
+                    removedAny = true
+                }
+            }
+            if removedAny {
+                self.onUpdate(self.sortedPeersLocked())
+            }
             for result in results {
                 self.handleBonjourResult(result)
             }
@@ -559,6 +619,7 @@ final class AISessionDiscovery: @unchecked Sendable {
         let pt = DispatchSource.makeTimerSource(queue: queue)
         pt.schedule(deadline: .now() + 6, repeating: 6, leeway: .seconds(1))
         pt.setEventHandler { [weak self] in
+            self?.pruneStalePeersLocked()
             self?.sendUDPProbeNow()
         }
         pt.resume()
@@ -622,37 +683,16 @@ final class AISessionDiscovery: @unchecked Sendable {
             await withTaskGroup(of: DiscoveredSessionNode?.self) { group in
                 for peer in discovered.peers where peer.online {
                     group.addTask {
-                        guard let url = URL(string: "http://\(peer.suggestedHostPort)/v1/health") else { return nil }
-                        if let (data, resp) = try? await probeSession.data(from: url),
-                           let http = resp as? HTTPURLResponse, http.statusCode == 200,
-                           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                           let nodeID = obj["node_id"] as? String, !nodeID.isEmpty, nodeID != myID {
-                            return DiscoveredSessionNode(
-                                id: nodeID,
-                                nodeID: nodeID,
-                                nodeName: (obj["node_name"] as? String) ?? peer.hostName,
-                                platform: ((obj["platform"] as? String) ?? peer.os).lowercased(),
-                                hostPort: peer.suggestedHostPort,
-                                fingerprint: (obj["fp"] as? String)?.lowercased(),
-                                source: .tailscale,
-                                pairingOpen: (obj["pairing_open"] as? Bool) ?? false,
-                                allowLAN: false,
-                                online: true,
-                                lastSeen: Date()
-                            )
+                        guard let url = URL(string: "http://\(peer.suggestedHostPort)/v1/health"),
+                              let (data, resp) = try? await probeSession.data(from: url),
+                              let http = resp as? HTTPURLResponse else {
+                            return nil
                         }
-                        return DiscoveredSessionNode(
-                            id: peer.suggestedHostPort,
-                            nodeID: nil,
-                            nodeName: peer.hostName,
-                            platform: peer.os,
-                            hostPort: peer.suggestedHostPort,
-                            fingerprint: nil,
-                            source: .tailscale,
-                            pairingOpen: false,
-                            allowLAN: false,
-                            online: true,
-                            lastSeen: Date()
+                        return Self.parseTailscaleHealth(
+                            data: data,
+                            statusCode: http.statusCode,
+                            peer: peer,
+                            localNodeID: myID
                         )
                     }
                 }
@@ -662,6 +702,11 @@ final class AISessionDiscovery: @unchecked Sendable {
                         self?.upsertAndEmit(item)
                     }
                 }
+            }
+            guard !Task.isCancelled else { return }
+            self.queue.async { [weak self] in
+                guard let self, self.running else { return }
+                self.pruneStalePeersLocked()
             }
         }
     }

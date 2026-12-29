@@ -633,21 +633,6 @@ func (c *DiscoveryClient) probeTailscaleOnce(ctx context.Context) {
 					}
 				}
 			}
-			// Peer is online on Tailscale, though /v1/health did not respond.
-			if ctx.Err() == nil {
-				c.upsertAndEmit(DiscoveredNode{
-					ID:          p.SuggestedHostPort,
-					NodeID:      "",
-					NodeName:    p.HostName,
-					Platform:    p.OS,
-					HostPort:    p.SuggestedHostPort,
-					Source:      DiscoverySourceTailscale,
-					PairingOpen: false,
-					AllowLAN:    false,
-					Online:      true,
-					LastSeenMs:  c.nowMs(),
-				})
-			}
 		}()
 	}
 	wg.Wait()

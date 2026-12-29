@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -245,4 +246,62 @@ func TestDiscoveryClientTriggerRescanWakesBothUDPAndTailscale(t *testing.T) {
 	waitFor(1)
 	client.TriggerRescan()
 	waitFor(2)
+}
+
+func TestDiscoveryClientTailscaleSkipsUnresponsiveOrInvalidPeers(t *testing.T) {
+	// 1. Active valid peer
+	activeDir := t.TempDir()
+	activeID, _ := LoadOrCreateIdentity(activeDir)
+	activeID.NodeName = "Active-TS-Node"
+	activeSrv := NewServer(ServerConfig{DataDir: activeDir, Identity: activeID, AllowLAN: true})
+	activeHTTP := httptest.NewServer(activeSrv)
+	defer activeHTTP.Close()
+	activeHP := strings.TrimPrefix(activeHTTP.URL, "http://")
+
+	// 2. Unresponsive peer (bound then immediately closed ephemeral port)
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to allocate closed port: %v", err)
+	}
+	deadHP := closedLn.Addr().String()
+	_ = closedLn.Close()
+
+	// 3. Non-PrismKit HTTP server returning 200 with ok=false / non-health JSON
+	invalidHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":false,"node_id":"fake-node"}`))
+	}))
+	defer invalidHTTP.Close()
+	invalidHP := strings.TrimPrefix(invalidHTTP.URL, "http://")
+
+	// 4. HTTP 404 server
+	notFoundHTTP := httptest.NewServer(http.NotFoundHandler())
+	defer notFoundHTTP.Close()
+	notFoundHP := strings.TrimPrefix(notFoundHTTP.URL, "http://")
+
+	client := NewDiscoveryClient(0, nil)
+	client.probeTargetsOverride = []*net.UDPAddr{}
+	client.tailscaleDiscoverFn = func(_ context.Context, _ int) (bool, []TailscalePeer) {
+		return true, []TailscalePeer{
+			{ID: "ts-dead", HostName: "dead-box", OS: "linux", Online: true, SuggestedHostPort: deadHP},
+			{ID: "ts-invalid", HostName: "invalid-box", OS: "linux", Online: true, SuggestedHostPort: invalidHP},
+			{ID: "ts-404", HostName: "web-box", OS: "macos", Online: true, SuggestedHostPort: notFoundHP},
+			{ID: "ts-active", HostName: "active-box", OS: "macos", Online: true, SuggestedHostPort: activeHP},
+		}
+	}
+
+	client.mu.Lock()
+	client.running = true
+	client.localNodeID = "local-node-id"
+	client.mu.Unlock()
+
+	client.probeTailscaleOnce(context.Background())
+
+	peers := client.Peers()
+	if len(peers) != 1 {
+		t.Fatalf("expected exactly 1 active Tailscale peer, got %d: %+v", len(peers), peers)
+	}
+	if peers[0].NodeID != activeID.NodeID || peers[0].NodeName != "Active-TS-Node" {
+		t.Fatalf("unexpected discovered peer: %+v", peers[0])
+	}
 }
