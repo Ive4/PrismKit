@@ -20,7 +20,7 @@ struct SettingsItem: Identifiable {
         case performanceMenuBarStyle, combinePerformanceProcessors, performanceRefreshInterval, performanceEffects
         case chargingMode, chargingLimit, chargingSailing, chargingDischarge, chargingHeatProtection, chargingSleepPolicy, chargingHelper
         case statusTrioEnabled, statusTrioPlacement, statusTrioPopoverEnabled, statusTrioStyle, statusTrioScrollVolume, statusTrioSections, statusTrioLocation
-        case archiveEnabled, archiveShortcut, archiveEngine, archivePresets, archiveDMGPolicy
+        case archiveEnabled, archiveShortcut, archiveEngine, archivePresets, archiveDMGPolicy, archiveFinderMenu
         case downloadsEnabled, downloadsShortcut, downloadsEngine, downloadsDirectory, downloadsProxy, downloadsClipboard
         case localModelsEnabled, localModelsShortcut, localModelsGateway, localModelsRuntimes, localModelsMemory, localModelsAlma, localModelsDirectory
         case aiSessionsEnabled, aiSessionsShortcut, aiSessionsSkillGateway, aiSessionsNodes, aiSessionsToolsPrivacy
@@ -265,6 +265,8 @@ extension SettingsItem {
               keywords: "压缩预设 解压目录 分卷 加密 隐藏文件 preset extract compress default"),
         .init(id: .archiveDMGPolicy, tab: .archive, title: "DMG 与软件包策略",
               keywords: "dmg 磁盘镜像 app pkg 挂载 安装 关联 排除 容器 disk image mount install"),
+        .init(id: .archiveFinderMenu, tab: .archive, title: "访达右键菜单",
+              keywords: "右键 访达 扩展 菜单 压缩 解压 右键解压 右键压缩 finder context menu extension right click"),
         .init(id: .autoSwitchInputSource, tab: .inputSource, title: "按应用自动切换输入法",
               keywords: "输入法 自动切换 中英文 记忆 规则 input source method keyboard switch app"),
         .init(id: .inputSourceIndicator, tab: .inputSource, title: "光标旁显示输入法浮标",

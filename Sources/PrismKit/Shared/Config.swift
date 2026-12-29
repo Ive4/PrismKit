@@ -789,6 +789,7 @@ struct DisplayConfig: Codable, Equatable {
 
 struct ArchiveConfig: Codable, Equatable {
     var enabled = true
+    var finderContextMenuEnabled = true
     var openShortcut: WinShortcut?
     var customEnginePath = ""
     var defaultCompressPresetID = ArchiveCompressPreset.standardZipID
@@ -810,6 +811,7 @@ struct ArchiveConfig: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = ArchiveConfig()
         enabled = c.value(.enabled, default: d.enabled)
+        finderContextMenuEnabled = c.value(.finderContextMenuEnabled, default: d.finderContextMenuEnabled)
         openShortcut = try? c.decodeIfPresent(WinShortcut.self, forKey: .openShortcut)
         customEnginePath = c.value(.customEnginePath, default: d.customEnginePath)
         defaultCompressPresetID = c.value(.defaultCompressPresetID, default: d.defaultCompressPresetID)

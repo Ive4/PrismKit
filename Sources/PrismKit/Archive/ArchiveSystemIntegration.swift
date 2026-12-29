@@ -87,9 +87,17 @@ struct ArchiveDefaultApplyResult {
 @MainActor
 enum ArchiveSystemIntegration {
     static let finderExtensionIdentifier = "io.github.lingcore.winshun.FinderSync"
+    static let finderExtensionStateDidChangeNotification = Notification.Name("PrismKitArchiveFinderExtensionStateDidChange")
     static let standardArchiveExtensions: [String] = ArchiveFormat.standardArchiveExtensions
     static let diskImageExtensions: [String] = ArchiveFormat.diskImageExtensions
     static var archiveExtensions: [String] { standardArchiveExtensions }
+
+    private static let pluginKitQueue = DispatchQueue(
+        label: "io.github.lingcore.winshun.archive.pluginkit",
+        qos: .userInitiated
+    )
+    private static var lastRequestedFinderExtensionEnabled: Bool?
+    private static var syncGeneration: UInt64 = 0
 
     private static let fallbackTypeIdentifierByExtension: [String: String] = [
         "zip": "public.zip-archive",
@@ -267,25 +275,74 @@ enum ArchiveSystemIntegration {
         }
     }
 
+    static func syncFinderExtensionIfNeeded(enabled: Bool) {
+        if lastRequestedFinderExtensionEnabled == nil && FIFinderSyncController.isExtensionEnabled == enabled {
+            lastRequestedFinderExtensionEnabled = enabled
+            return
+        }
+        if lastRequestedFinderExtensionEnabled == enabled {
+            return
+        }
+        lastRequestedFinderExtensionEnabled = enabled
+        Task { @MainActor in
+            _ = await setFinderExtensionEnabled(enabled)
+        }
+    }
+
     @discardableResult
-    static func registerAndEnableFinderExtension() -> Bool {
-        if let appURL = targetAppBundleURL() {
-            let extURL = appURL
-                .appendingPathComponent("Contents/PlugIns/PrismKitFinderSync.appex", isDirectory: true)
-            if FileManager.default.fileExists(atPath: extURL.path) {
-                runPluginKit(args: ["-a", extURL.path])
-                runPluginKit(args: ["-e", "use", "-i", finderExtensionIdentifier])
+    static func setFinderExtensionEnabled(_ enabled: Bool) async -> Bool {
+        lastRequestedFinderExtensionEnabled = enabled
+        syncGeneration &+= 1
+        let generation = syncGeneration
+        let extPath = targetAppBundleURL()?
+            .appendingPathComponent("Contents/PlugIns/PrismKitFinderSync.appex", isDirectory: true)
+            .path
+        let identifier = finderExtensionIdentifier
+
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            pluginKitQueue.async {
+                if enabled {
+                    if let extPath, FileManager.default.fileExists(atPath: extPath) {
+                        runPluginKitSync(args: ["-a", extPath])
+                    }
+                    runPluginKitSync(args: ["-e", "use", "-i", identifier])
+                } else {
+                    runPluginKitSync(args: ["-e", "ignore", "-i", identifier])
+                }
+                continuation.resume()
             }
         }
-        return FIFinderSyncController.isExtensionEnabled
+
+        var actual = FIFinderSyncController.isExtensionEnabled
+        if actual != enabled {
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            actual = FIFinderSyncController.isExtensionEnabled
+        }
+        if generation == syncGeneration {
+            NotificationCenter.default.post(name: finderExtensionStateDidChangeNotification, object: nil)
+        }
+        return actual
+    }
+
+    private static func registerFinderExtensionIfNeeded() {
+        guard let extPath = targetAppBundleURL()?
+            .appendingPathComponent("Contents/PlugIns/PrismKitFinderSync.appex", isDirectory: true)
+            .path,
+            FileManager.default.fileExists(atPath: extPath)
+        else {
+            return
+        }
+        pluginKitQueue.async {
+            runPluginKitSync(args: ["-a", extPath])
+        }
     }
 
     static func openFinderExtensionSettings() {
-        _ = registerAndEnableFinderExtension()
+        registerFinderExtensionIfNeeded()
         FIFinderSyncController.showExtensionManagementInterface()
     }
 
-    private static func runPluginKit(args: [String]) {
+    nonisolated private static func runPluginKitSync(args: [String]) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/pluginkit")
         process.arguments = args

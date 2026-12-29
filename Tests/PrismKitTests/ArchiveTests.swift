@@ -383,6 +383,13 @@ struct ArchiveTests {
         #expect(config.dmgOpenBehavior == .smartWorkbench)
         #expect(config.appArchiveBehavior == .promptInstall)
         #expect(config.associateDiskImages == false)
+        #expect(config.finderContextMenuEnabled == true)
+
+        let disabled = try JSONDecoder().decode(
+            ArchiveConfig.self,
+            from: Data(#"{"finderContextMenuEnabled": false}"#.utf8)
+        )
+        #expect(disabled.finderContextMenuEnabled == false)
     }
 
     @Test func excludedSoftwareAndContainersAreNeverDetectedAndFinderMenuRoutesCorrectly() {

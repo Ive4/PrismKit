@@ -2354,11 +2354,14 @@
 "一键设为默认" = "Set as Default";
 "已关联 %ld 种常见压缩包格式，双击即可用 PrismKit 打开。" = "Associated %ld archive formats. Double-click archives to open in PrismKit.";
 "已接管 %ld / %ld 种常规压缩格式（7z、ZIP、RAR、TAR、XZ、CAB、WIM 等）" = "%ld / %ld standard archive formats associated (7z, ZIP, RAR, TAR, XZ, CAB, WIM, etc.)";
-"访达右键菜单扩展" = "Finder Context Menu Extension";
+"访达右键菜单" = "Finder Context Menu";
 "压缩包显示压缩/解压/预览；DMG 仅显示压缩/预览安装；排除项仅显示压缩" = "Archives: Compress/Extract/Preview; DMGs: Compress/Preview & Install; Excluded: Compress only";
-"支持在访达右键直接显示压缩、解压与工作台入口，无需进入二级菜单" = "Adds top-level Compress, Extract, and Workbench actions to Finder's right-click menu";
+"已随压缩与解压总开关暂停；重新开启后自动恢复" = "Paused while Archive is off; restores automatically when re-enabled";
+"关闭后不在访达右键菜单显示压缩、解压与工作台入口" = "Hides Compress, Extract, and Workbench actions from Finder's right-click menu";
+"已在 PrismKit 关闭，若访达仍显示请点击右侧前往系统设置关闭" = "Turned off in PrismKit; if items still appear in Finder, disable the extension in System Settings";
+"已在 PrismKit 开启，请在系统设置「登录项与扩展」中勾选 PrismKit 访达扩展" = "Turned on in PrismKit; enable the PrismKit Finder extension under Login Items & Extensions in System Settings";
 "已启用" = "Enabled";
-"待启用" = "Inactive";
+"待系统启用" = "Enable in Settings";
 "请先将 PrismKit.app 安装到“应用程序”文件夹后重试。" = "Install PrismKit.app in /Applications and try again.";
 "选择 7zz 或 7z 可执行文件" = "Choose 7zz or 7z Executable";
 "选择默认解压文件夹" = "Choose Default Extract Folder";
@@ -2745,7 +2748,6 @@
 "卸载恢复" = "Uninstall";
 "去查看" = "View";
 "同意挂载" = "Agree";
-"启用扩展" = "Enable Ext";
 "填 HTTP" = "Use HTTP";
 "复制码" = "Copy Code";
 "复制诊断" = "Copy Info";

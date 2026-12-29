@@ -134,7 +134,6 @@ if [[ "${1:-}" == "--install" ]]; then
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$INSTALLED" >/dev/null 2>&1 || true
     /System/Library/CoreServices/pbs -flush >/dev/null 2>&1 || true
     pluginkit -a "$INSTALLED/Contents/PlugIns/PrismKitFinderSync.appex" >/dev/null 2>&1 || true
-    pluginkit -e use -i "io.github.lingcore.winshun.FinderSync" >/dev/null 2>&1 || true
     open "$INSTALLED"
     echo "已安装并启动：$INSTALLED"
 fi

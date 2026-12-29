@@ -245,6 +245,8 @@ struct SettingsSearchTests {
         #expect(SettingsItem.search("AlDente").contains { $0.id == .chargingMode && $0.tab == .battery })
         #expect(SettingsItem.search("航行模式").contains { $0.id == .chargingSailing && $0.tab == .battery })
         #expect(SettingsItem.search("高温暂停").contains { $0.id == .chargingHeatProtection && $0.tab == .battery })
+        #expect(SettingsItem.search("访达右键").contains { $0.id == .archiveFinderMenu && $0.tab == .archive })
+        #expect(SettingsItem.search("右键解压").contains { $0.id == .archiveFinderMenu && $0.tab == .archive })
     }
 
     @Test func selectionMoveAndOpenSwitchesSection() {

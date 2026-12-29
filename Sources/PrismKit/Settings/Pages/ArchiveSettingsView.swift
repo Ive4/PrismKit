@@ -8,11 +8,21 @@ private final class ArchiveIntegrationUIState: ObservableObject {
     @Published var status = ArchiveSystemIntegration.inspectStatus()
     @Published var isApplyingStandard = false
     @Published var isApplyingDiskImages = false
+    @Published var isUpdatingFinderExtension = false
     @Published var feedbackMessage: String?
     @Published var diskImageFeedback: String?
 
     func refresh() {
         status = ArchiveSystemIntegration.inspectStatus()
+    }
+
+    func setFinderExtensionEnabled(_ enabled: Bool) {
+        isUpdatingFinderExtension = true
+        Task { @MainActor in
+            _ = await ArchiveSystemIntegration.setFinderExtensionEnabled(enabled)
+            isUpdatingFinderExtension = false
+            refresh()
+        }
     }
 }
 
@@ -322,25 +332,47 @@ struct ArchiveSettingsPageView: View {
 
                 SettingsRow(
                     symbol: "cursorarrow.click.2",
-                    symbolColor: integration.status.finderExtensionEnabled ? .green : .orange,
-                    title: L("访达右键菜单扩展"),
-                    subtitle: integration.status.finderExtensionEnabled
-                        ? L("压缩包显示压缩/解压/预览；DMG 仅显示压缩/预览安装；排除项仅显示压缩")
-                        : L("支持在访达右键直接显示压缩、解压与工作台入口，无需进入二级菜单")
+                    symbolColor: finderContextMenuSymbolColor,
+                    title: L("访达右键菜单"),
+                    subtitle: finderContextMenuSubtitle
                 ) {
                     HStack(spacing: 8) {
-                        SettingsStatusPill(
-                            text: integration.status.finderExtensionEnabled ? L("已启用") : L("待启用"),
-                            dotColor: integration.status.finderExtensionEnabled ? .green : .orange,
-                            tint: integration.status.finderExtensionEnabled ? .green : .orange
-                        )
-                        Button(integration.status.finderExtensionEnabled ? L("管理扩展") : L("启用扩展")) {
-                            ArchiveSystemIntegration.openFinderExtensionSettings()
-                            integration.refresh()
+                        if integration.isUpdatingFinderExtension {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else if config.enabled && config.finderContextMenuEnabled {
+                            if integration.status.finderExtensionEnabled {
+                                SettingsStatusPill(text: L("已启用"), dotColor: .green, tint: .green)
+                            } else {
+                                SettingsStatusPill(text: L("待系统启用"), dotColor: .orange, tint: .orange)
+                                Button(L("系统设置")) {
+                                    ArchiveSystemIntegration.openFinderExtensionSettings()
+                                    integration.refresh()
+                                }
+                                .buttonStyle(.prism(.secondary, size: .small))
+                            }
+                        } else if integration.status.finderExtensionEnabled {
+                            Button(L("管理扩展")) {
+                                ArchiveSystemIntegration.openFinderExtensionSettings()
+                                integration.refresh()
+                            }
+                            .buttonStyle(.prism(.secondary, size: .small))
                         }
-                        .buttonStyle(.prism(.secondary, size: .small))
+
+                        Toggle("", isOn: Binding(
+                            get: { config.finderContextMenuEnabled },
+                            set: { enabled in
+                                config.finderContextMenuEnabled = enabled
+                                integration.setFinderExtensionEnabled(config.enabled && enabled)
+                            }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .disabled(!config.enabled || integration.isUpdatingFinderExtension)
+                        .accessibilityLabel(L("访达右键菜单"))
                     }
                 }
+                .settingsAnchor(.archiveFinderMenu)
 
                 SettingsCardDivider()
 
@@ -354,6 +386,28 @@ struct ArchiveSettingsPageView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             integration.refresh()
         }
+        .onReceive(NotificationCenter.default.publisher(for: ArchiveSystemIntegration.finderExtensionStateDidChangeNotification)) { _ in
+            integration.refresh()
+        }
+    }
+
+    private var finderContextMenuSymbolColor: Color {
+        guard config.enabled && config.finderContextMenuEnabled else { return .secondary }
+        return integration.status.finderExtensionEnabled ? .green : .orange
+    }
+
+    private var finderContextMenuSubtitle: String {
+        if !config.enabled {
+            return L("已随压缩与解压总开关暂停；重新开启后自动恢复")
+        }
+        if !config.finderContextMenuEnabled {
+            return integration.status.finderExtensionEnabled
+                ? L("已在 PrismKit 关闭，若访达仍显示请点击右侧前往系统设置关闭")
+                : L("关闭后不在访达右键菜单显示压缩、解压与工作台入口")
+        }
+        return integration.status.finderExtensionEnabled
+            ? L("压缩包显示压缩/解压/预览；DMG 仅显示压缩/预览安装；排除项仅显示压缩")
+            : L("已在 PrismKit 开启，请在系统设置「登录项与扩展」中勾选 PrismKit 访达扩展")
     }
 
     private var standardAssociationSubtitle: String {

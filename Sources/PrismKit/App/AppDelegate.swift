@@ -677,6 +677,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 guard archiveEnabled else { continue }
                 if let action = ArchiveActionURLParser.parse(url) {
+                    guard configStore.config.archive.finderContextMenuEnabled else { continue }
                     PrismKitServicesProvider.shared.handleActionRequest(action)
                 } else if url.isFileURL {
                     if ArchiveFormat.isExcludedSoftwareOrContainer(url) {
@@ -816,6 +817,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !config.archive.enabled {
             ArchiveWindowController.shared.closeIfVisible()
         }
+        ArchiveSystemIntegration.syncFinderExtensionIfNeeded(
+            enabled: config.archive.enabled && config.archive.finderContextMenuEnabled
+        )
         if !config.downloads.enabled {
             DownloadWorkbenchWindowController.shared.closeIfVisible()
         }
@@ -1082,6 +1086,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 final class PrismKitServicesProvider: NSObject {
     static let shared = PrismKitServicesProvider()
 
+    @MainActor
+    private static var isFinderArchiveMenuEnabled: Bool {
+        let archive = ConfigStore.shared.config.archive
+        return archive.enabled && archive.finderContextMenuEnabled
+    }
+
     @objc func translateSelectedText(
         _ pboard: NSPasteboard,
         userData: String?,
@@ -1121,13 +1131,14 @@ final class PrismKitServicesProvider: NSObject {
         let urls = extractURLs(from: pboard)
         guard !urls.isEmpty else { return }
         Task { @MainActor in
-            guard ConfigStore.shared.config.archive.enabled else { return }
+            guard Self.isFinderArchiveMenuEnabled else { return }
             ArchiveWindowController.shared.show(opening: urls)
         }
     }
 
     @MainActor
     func handleActionRequest(_ request: ArchiveActionRequest) {
+        guard Self.isFinderArchiveMenuEnabled else { return }
         switch request.operation {
         case .compress:
             performCompress(urls: request.urls)
@@ -1155,7 +1166,7 @@ final class PrismKitServicesProvider: NSObject {
 
     func performCompress(urls: [URL]) {
         Task { @MainActor in
-            guard ConfigStore.shared.config.archive.enabled else { return }
+            guard Self.isFinderArchiveMenuEnabled else { return }
             EnhancementHUD.shared.show(symbol: "doc.zipper", text: L("正在后台打包…"), duration: 1.5)
             let result = await ArchiveController.shared.runSilentCompress(items: urls, preset: nil)
             switch result {
@@ -1180,7 +1191,7 @@ final class PrismKitServicesProvider: NSObject {
 
     func performExtract(urls: [URL]) {
         Task { @MainActor in
-            guard ConfigStore.shared.config.archive.enabled else { return }
+            guard Self.isFinderArchiveMenuEnabled else { return }
             for url in urls {
                 let result = await ArchiveController.shared.runSilentExtract(archiveURL: url, preset: nil)
                 switch result {
