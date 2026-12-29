@@ -38,6 +38,11 @@ const (
 	iconWrench
 	iconUser
 	iconSparkles
+	iconDevices
+	iconRadar
+	iconTerminal
+	iconLink
+	iconDownload
 )
 
 type iconCacheKey struct {
@@ -290,6 +295,59 @@ func buildVecIconPath(p *clip.Path, icon vecIcon, s func(float32, float32) f32.P
 		p.CubeTo(s(11.4, 15.2), s(8.8, 12.6), s(3.5, 12))
 		p.CubeTo(s(8.8, 11.4), s(11.4, 8.8), s(12, 3.5))
 		p.Close()
+
+	case iconDevices:
+		// Desktop monitor + base stand
+		pathRoundedBox(p, 3.5, 4.5, 17, 11.5, 2.0, s)
+		p.MoveTo(s(9.5, 16))
+		p.LineTo(s(9.5, 19.5))
+		p.MoveTo(s(14.5, 16))
+		p.LineTo(s(14.5, 19.5))
+		p.MoveTo(s(7.5, 19.5))
+		p.LineTo(s(16.5, 19.5))
+
+	case iconRadar:
+		// Concentric discovery arcs + center node
+		pathCircle(p, 12, 12, 2.1, s)
+		pathArc(p, 12, 12, 5.6, -45, 45, 10, s)
+		pathArc(p, 12, 12, 5.6, 135, 225, 10, s)
+		pathArc(p, 12, 12, 9.0, -50, 50, 12, s)
+		pathArc(p, 12, 12, 9.0, 130, 230, 12, s)
+
+	case iconTerminal:
+		pathRoundedBox(p, 3.5, 4.5, 17, 15, 2.4, s)
+		p.MoveTo(s(7.5, 9.5))
+		p.LineTo(s(10.8, 12))
+		p.LineTo(s(7.5, 14.5))
+		p.MoveTo(s(12.8, 14.5))
+		p.LineTo(s(16.5, 14.5))
+
+	case iconLink:
+		p.MoveTo(s(10.2, 13.8))
+		p.LineTo(s(13.8, 10.2))
+		p.MoveTo(s(12.8, 7.6))
+		p.LineTo(s(14.7, 5.7))
+		p.CubeTo(s(16.2, 4.2), s(18.6, 4.2), s(20.0, 5.7))
+		p.CubeTo(s(21.4, 7.1), s(21.4, 9.5), s(20.0, 11.0))
+		p.LineTo(s(18.1, 12.9))
+		p.MoveTo(s(11.2, 16.4))
+		p.LineTo(s(9.3, 18.3))
+		p.CubeTo(s(7.8, 19.8), s(5.4, 19.8), s(4.0, 18.3))
+		p.CubeTo(s(2.6, 16.9), s(2.6, 14.5), s(4.0, 13.0))
+		p.LineTo(s(5.9, 11.1))
+
+	case iconDownload:
+		p.MoveTo(s(12, 4.5))
+		p.LineTo(s(12, 15.2))
+		p.MoveTo(s(8.0, 11.5))
+		p.LineTo(s(12, 15.5))
+		p.LineTo(s(16.0, 11.5))
+		p.MoveTo(s(4.5, 16.5))
+		p.LineTo(s(4.5, 18.5))
+		p.CubeTo(s(4.5, 19.3), s(5.2, 20.0), s(6.0, 20.0))
+		p.LineTo(s(18.0, 20.0))
+		p.CubeTo(s(18.8, 20.0), s(19.5, 19.3), s(19.5, 18.5))
+		p.LineTo(s(19.5, 16.5))
 	}
 }
 

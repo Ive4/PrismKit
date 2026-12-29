@@ -14,8 +14,8 @@ enum PrismKitMain {
             return
         }
         #endif
-        if AISessionCLI.isInvocation(CommandLine.arguments) {
-            AISessionCLI.run(CommandLine.arguments)
+        if AISessionShellController.isCLIInvocation(CommandLine.arguments) {
+            AISessionShellController.runCLI(CommandLine.arguments)
         }
         // 被自己启动来读 PDF、认图片文字的子进程：读完或空闲自动退出，不启动界面（见 ContentExtractor）
         if CommandLine.arguments.contains(ContentExtractor.workerArgument) {

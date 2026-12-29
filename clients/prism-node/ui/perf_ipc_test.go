@@ -3,7 +3,9 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -13,7 +15,9 @@ import (
 	"time"
 
 	"github.com/lingcore/prismkit/clients/prism-node/internal/config"
+	"github.com/lingcore/prismkit/clients/prism-node/internal/hub"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/protocol"
+	"github.com/lingcore/prismkit/clients/prism-node/internal/store"
 )
 
 func TestMarkdownCacheHitsAndEviction(t *testing.T) {
@@ -174,14 +178,21 @@ func TestUIIPCServerAndRemoteClient(t *testing.T) {
 
 	var quitCalled atomic.Bool
 	var ipc *uiIPCServer
-	app, err := NewNodeApp(dataDir, homeDir, func() {
-		if ipc != nil {
-			ipc.Broadcast("state")
-		}
+	app, err := NewNodeAppWithOptions(hub.Options{
+		DataDir:         dataDir,
+		HomeDir:         homeDir,
+		DisableUDP:      true,
+		DisableAutoSync: true,
+		OnChange: func() {
+			if ipc != nil {
+				ipc.Broadcast("state")
+			}
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer app.Close()
 	ipc, err = startUIIPCServer(app, func() {
 		quitCalled.Store(true)
 	})
@@ -322,14 +333,21 @@ func TestUIIPCNetworkInterfacesAndBinding(t *testing.T) {
 	homeDir := t.TempDir()
 
 	var ipc *uiIPCServer
-	app, err := NewNodeApp(dataDir, homeDir, func() {
-		if ipc != nil {
-			ipc.Broadcast("state")
-		}
+	app, err := NewNodeAppWithOptions(hub.Options{
+		DataDir:         dataDir,
+		HomeDir:         homeDir,
+		DisableUDP:      true,
+		DisableAutoSync: true,
+		OnChange: func() {
+			if ipc != nil {
+				ipc.Broadcast("state")
+			}
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer app.Close()
 	if err := app.UpdateConfig(func(c *config.NodeConfig) {
 		c.Port = 39423
 		c.AutoStartServer = true
@@ -425,5 +443,214 @@ func TestUIIPCNetworkInterfacesAndBinding(t *testing.T) {
 	boundIP, bindIface = client.BoundStatus()
 	if boundIP != "0.0.0.0" || bindIface != "" {
 		t.Fatalf("expected auto bound status after recovery, got (%q, %q)", boundIP, bindIface)
+	}
+}
+
+func TestUIIPCMasterMultiMasterDiscoveryQueryAndControlCallbacks(t *testing.T) {
+	ctx := context.Background()
+
+	// Setup a live Worker node with one CJK session
+	workerApp, err := NewNodeAppWithOptions(hub.Options{
+		DataDir:         t.TempDir(),
+		HomeDir:         t.TempDir(),
+		DisableUDP:      true,
+		DisableAutoSync: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer workerApp.Close()
+
+	seedCodexSession(t, workerApp.Hub().HomeDir(), "ipc-worker-1", "/repo/WorkerProj", "远端多机搜索测试", "来自远端节点响应", 1798446000000)
+	if err := workerApp.UpdateConfig(func(c *config.NodeConfig) {
+		c.NodeName = "IPC-Worker"
+		c.Port = 39441
+		c.HostOverride = "127.0.0.1"
+		c.RoleMode = config.RoleNode
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := workerApp.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := workerApp.Hub().SyncLocal(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Setup Master daemon + IPC server + control callbacks
+	var ipc *uiIPCServer
+	var openUICalled atomic.Bool
+	var shutdownCalled atomic.Bool
+
+	masterHome := t.TempDir()
+	masterLocalApp := t.TempDir()
+	seedCodexSession(t, masterHome, "ipc-master-1", "/repo/MasterProj", "本机主控工作台", "本机响应", 1798446100000)
+
+	masterApp, err := NewNodeAppWithOptions(hub.Options{
+		DataDir:         t.TempDir(),
+		HomeDir:         masterHome,
+		LocalAppData:    masterLocalApp,
+		DisableUDP:      true,
+		DisableAutoSync: true,
+		DiscoveryPort:   0,
+		OnChange: func() {
+			if ipc != nil {
+				ipc.Broadcast("state")
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer masterApp.Close()
+
+	masterApp.SetControlCallbacks(true, func() error {
+		openUICalled.Store(true)
+		return nil
+	}, func() {
+		shutdownCalled.Store(true)
+	})
+
+	if err := masterApp.UpdateConfig(func(c *config.NodeConfig) {
+		c.NodeName = "IPC-Master"
+		c.Port = 39442
+		c.GatewayPort = 39443
+		c.GatewayEnabled = true
+		c.RoleMode = config.RoleNode
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := masterApp.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := masterApp.Hub().SyncLocal(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+
+	ipc, err = startUIIPCServer(masterApp, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ipc.Close()
+
+	client, err := NewRemoteNodeClient(ipc.Addr(), ipc.Token(), nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	// 1. Role mode switching over IPC: node -> multi_master
+	if err := client.SetRoleMode(config.RoleMultiMaster); err != nil {
+		t.Fatalf("remote SetRoleMode(multi_master) failed: %v", err)
+	}
+	hs := client.HubStatus()
+	if hs.RoleMode != config.RoleMultiMaster || !hs.WorkerRunning || !hs.GatewayRunning {
+		t.Fatalf("expected multi_master running worker+gateway over IPC, got %+v", hs)
+	}
+
+	// Verify /v1/control/open-ui and /v1/control/shutdown callbacks on gateway
+	gwBase := fmt.Sprintf("http://127.0.0.1:%d", hs.GatewayPort)
+	respOpen, err := http.Post(gwBase+"/v1/control/open-ui", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /v1/control/open-ui failed: %v", err)
+	}
+	_ = respOpen.Body.Close()
+	if respOpen.StatusCode != http.StatusOK || !openUICalled.Load() {
+		t.Fatalf("expected open-ui 200 and callback invoked, got status=%d called=%v", respOpen.StatusCode, openUICalled.Load())
+	}
+	respShut, err := http.Post(gwBase+"/v1/control/shutdown", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /v1/control/shutdown failed: %v", err)
+	}
+	_ = respShut.Body.Close()
+	deadline := time.Now().Add(time.Second)
+	for !shutdownCalled.Load() && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if respShut.StatusCode != http.StatusOK || !shutdownCalled.Load() {
+		t.Fatalf("expected shutdown 200 and callback invoked, got status=%d called=%v", respShut.StatusCode, shutdownCalled.Load())
+	}
+
+	// 2. Sync mode switching over IPC
+	if err := client.SetSyncMode(config.SyncLiveQueryOnly); err != nil {
+		t.Fatalf("remote SetSyncMode failed: %v", err)
+	}
+	if client.Config().SyncMode != config.SyncLiveQueryOnly {
+		t.Fatalf("expected sync_mode=live_query_only, got %q", client.Config().SyncMode)
+	}
+	if err := client.SetSyncMode(config.SyncIncrementalMirror); err != nil {
+		t.Fatalf("remote SetSyncMode back to mirror failed: %v", err)
+	}
+
+	// 3. Opt-in discovery toggle over IPC (defaults OFF -> ON -> OFF)
+	if client.IsDiscoveryScanning() {
+		t.Fatalf("expected discovery OFF by default")
+	}
+	if err := client.SetDiscoveryScanning(true); err != nil {
+		t.Fatalf("remote SetDiscoveryScanning(true) failed: %v", err)
+	}
+	if !client.IsDiscoveryScanning() {
+		t.Fatalf("expected discovery ON after toggle")
+	}
+	client.TriggerDiscoveryRescan()
+	if err := client.SetDiscoveryScanning(false); err != nil {
+		t.Fatalf("remote SetDiscoveryScanning(false) failed: %v", err)
+	}
+	if client.IsDiscoveryScanning() {
+		t.Fatalf("expected discovery OFF after disabling")
+	}
+
+	// 4. PairByURI + SyncNode + multi-node CountsByNode + DistinctProjects + QuerySessions over IPC
+	code, uri, err := workerApp.GeneratePairingTicket()
+	if err != nil {
+		t.Fatal(err)
+	}
+	paired, err := client.PairByURI(uri, code)
+	if err != nil || paired == nil {
+		t.Fatalf("remote PairByURI failed: %v", err)
+	}
+	if len(client.PairedNodes()) != 1 {
+		t.Fatalf("expected 1 paired node over IPC, got %d", len(client.PairedNodes()))
+	}
+	if _, err := client.SyncAllNodes(false, false); err != nil {
+		t.Fatalf("remote SyncAllNodes failed: %v", err)
+	}
+	counts := client.CountsByNode()
+	if counts[masterApp.Identity().NodeID] != 1 || counts[workerApp.Identity().NodeID] != 1 {
+		t.Fatalf("unexpected remote CountsByNode: %+v", counts)
+	}
+	projs := client.DistinctProjects("")
+	if len(projs) < 2 {
+		t.Fatalf("expected >=2 DistinctProjects over IPC, got %+v", projs)
+	}
+	qRes, err := client.QuerySessions(store.QueryFilter{Query: "远端多机搜索", Limit: 20})
+	if err != nil || len(qRes.Items) != 1 || qRes.Items[0].Session.NodeID != workerApp.Identity().NodeID {
+		t.Fatalf("expected CJK QuerySessions hit over IPC, got res=%+v err=%v", qRes, err)
+	}
+
+	// ToggleNodeEnabled + UnpairNode over IPC
+	if err := client.ToggleNodeEnabled(paired.NodeID, false); err != nil {
+		t.Fatalf("remote ToggleNodeEnabled failed: %v", err)
+	}
+	if client.PairedNodes()[0].Enabled {
+		t.Fatalf("expected paired node disabled over IPC")
+	}
+	if err := client.UnpairNode(paired.NodeID); err != nil {
+		t.Fatalf("remote UnpairNode failed: %v", err)
+	}
+	if len(client.PairedNodes()) != 0 {
+		t.Fatalf("expected 0 paired nodes after remote UnpairNode")
+	}
+
+	// 5. CLI & Skill status + InstallCLIAndSkill over IPC
+	if client.IsCLIInstalled() || client.IsSkillInstalled() {
+		t.Fatalf("expected CLI/Skill initially uninstalled in isolated temp dirs")
+	}
+	cliPaths, skillPaths, err := client.InstallCLIAndSkill()
+	if err != nil || len(cliPaths) == 0 || len(skillPaths) == 0 {
+		t.Fatalf("remote InstallCLIAndSkill failed: cli=%v skill=%v err=%v", cliPaths, skillPaths, err)
+	}
+	if !client.IsCLIInstalled() || !client.IsSkillInstalled() {
+		t.Fatalf("expected CLI/Skill installed after remote InstallCLIAndSkill")
 	}
 }

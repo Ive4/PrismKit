@@ -136,14 +136,38 @@ func (s *CanonicalSession) NormalizeSlices() {
 
 // HealthResponse is returned by GET /v1/health.
 type HealthResponse struct {
-	OK          bool   `json:"ok"`
-	Proto       int    `json:"proto"`
-	NodeID      string `json:"node_id"`
-	NodeName    string `json:"node_name"`
-	Platform    string `json:"platform"`
-	PubKey      string `json:"pub_key"`
-	FP          string `json:"fp"`
-	PairingOpen bool   `json:"pairing_open"`
+	OK           bool   `json:"ok"`
+	Proto        int    `json:"proto"`
+	NodeID       string `json:"node_id"`
+	NodeName     string `json:"node_name"`
+	Platform     string `json:"platform"`
+	PubKey       string `json:"pub_key"`
+	FP           string `json:"fp"`
+	PairingOpen  bool   `json:"pairing_open"`
+	RoleMode     string `json:"role_mode,omitempty"`
+	RelayEnabled bool   `json:"relay_enabled,omitempty"`
+}
+
+// ParsedPairingURI holds fields extracted from a prism-node://pair URI or host[:port].
+type ParsedPairingURI struct {
+	HostPort    string `json:"host_port"`
+	NodeID      string `json:"node_id,omitempty"`
+	NodeName    string `json:"node_name,omitempty"`
+	Platform    string `json:"platform,omitempty"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+	Code        string `json:"code,omitempty"`
+}
+
+// PairedNodeInfo describes a remote node returned by a successful PairNode exchange.
+type PairedNodeInfo struct {
+	NodeID          string `json:"node_id"`
+	NodeName        string `json:"node_name"`
+	Platform        string `json:"platform"`
+	HostPort        string `json:"host_port"`
+	PublicKeyBase64 string `json:"public_key_base64"`
+	Fingerprint     string `json:"fingerprint"`
+	RoleMode        string `json:"role_mode,omitempty"`
+	RelayEnabled    bool   `json:"relay_enabled,omitempty"`
 }
 
 // PairExchangeRequest is sent to POST /v1/pair/exchange.

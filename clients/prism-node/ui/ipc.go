@@ -20,12 +20,15 @@ import (
 	"time"
 
 	"github.com/lingcore/prismkit/clients/prism-node/internal/config"
+	"github.com/lingcore/prismkit/clients/prism-node/internal/hub"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/protocol"
+	"github.com/lingcore/prismkit/clients/prism-node/internal/store"
 )
 
 const (
 	envUIAddr     = "PRISM_NODE_UI_ADDR"
 	envUIToken    = "PRISM_NODE_UI_TOKEN"
+	envUIManaged  = "PRISM_NODE_MANAGED"
 	headerUIToken = "X-Prism-UI-Token"
 )
 
@@ -36,26 +39,28 @@ type ipcPairingDTO struct {
 	RemainingSec int    `json:"remaining_sec"`
 }
 
-type ipcToolStatDTO struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	Count   int    `json:"count"`
-	Enabled bool   `json:"enabled"`
-}
-
 type ipcStateDTO struct {
-	Config          config.NodeConfig           `json:"config"`
-	Identity        protocol.NodeIdentity       `json:"identity"`
-	Status          StatusSnapshotData          `json:"status"`
-	Pairing         ipcPairingDTO               `json:"pairing"`
-	ToolStats       []ipcToolStatDTO            `json:"tool_stats"`
-	Masters         []protocol.AuthorizedMaster `json:"masters"`
-	SessionsVersion uint64                      `json:"sessions_version"`
-	SessionCount    int                         `json:"session_count"`
-	MasterCount     int                         `json:"master_count"`
-	IsScanning      bool                        `json:"is_scanning"`
-	Toast           string                      `json:"toast"`
-	ToastUntilMs    int64                       `json:"toast_until_ms"`
+	Config            config.NodeConfig               `json:"config"`
+	Identity          protocol.NodeIdentity           `json:"identity"`
+	Status            StatusSnapshotData              `json:"status"`
+	HubStatus         hub.StatusSnapshot              `json:"hub_status"`
+	Pairing           ipcPairingDTO                   `json:"pairing"`
+	ToolStats         []hub.ToolStat                  `json:"tool_stats"`
+	Masters           []protocol.AuthorizedMaster     `json:"masters"`
+	PairedNodes       []config.PairedNode             `json:"paired_nodes"`
+	NodeStates        map[string]hub.NodeRuntimeState `json:"node_states"`
+	CountsByNode      map[string]int                  `json:"counts_by_node"`
+	DiscoveryScanning bool                            `json:"discovery_scanning"`
+	DiscoveredNodes   []protocol.DiscoveredNode       `json:"discovered_nodes"`
+	SessionsVersion   uint64                          `json:"sessions_version"`
+	SessionCount      int                             `json:"session_count"`
+	MasterCount       int                             `json:"master_count"`
+	IsScanning        bool                            `json:"is_scanning"`
+	IsSyncing         bool                            `json:"is_syncing"`
+	CLIInstalled      bool                            `json:"cli_installed"`
+	SkillInstalled    bool                            `json:"skill_installed"`
+	Toast             string                          `json:"toast"`
+	ToastUntilMs      int64                           `json:"toast_until_ms"`
 }
 
 type ipcSessionsDTO struct {
@@ -66,6 +71,19 @@ type ipcSessionsDTO struct {
 type ipcPairGenerateResp struct {
 	Code string `json:"code"`
 	URI  string `json:"uri"`
+}
+
+type ipcSyncResp struct {
+	Synced int `json:"synced"`
+}
+
+type ipcInstallCLISkillResp struct {
+	CLIPaths   []string `json:"cli_paths"`
+	SkillPaths []string `json:"skill_paths"`
+}
+
+type ipcExportResp struct {
+	Path string `json:"path"`
 }
 
 type uiIPCServer struct {
@@ -111,16 +129,33 @@ func startUIIPCServer(app *NodeApp, onQuit func()) (*uiIPCServer, error) {
 	mux.HandleFunc("/ui/interfaces", s.auth(s.handleInterfaces))
 	mux.HandleFunc("/ui/interfaces/refresh", s.auth(s.handleInterfacesRefresh))
 	mux.HandleFunc("/ui/sessions", s.auth(s.handleSessions))
+	mux.HandleFunc("/ui/sessions/query", s.auth(s.handleSessionsQuery))
+	mux.HandleFunc("/ui/sessions/projects", s.auth(s.handleSessionsProjects))
 	mux.HandleFunc("/ui/sessions/detail", s.auth(s.handleSessionDetail))
+	mux.HandleFunc("/ui/sessions/export", s.auth(s.handleSessionExport))
 	mux.HandleFunc("/ui/events", s.auth(s.handleEvents))
 	mux.HandleFunc("/ui/server/start", s.auth(s.handleServerStart))
 	mux.HandleFunc("/ui/server/stop", s.auth(s.handleServerStop))
+	mux.HandleFunc("/ui/gateway/start", s.auth(s.handleGatewayStart))
+	mux.HandleFunc("/ui/gateway/stop", s.auth(s.handleGatewayStop))
+	mux.HandleFunc("/ui/role", s.auth(s.handleRole))
+	mux.HandleFunc("/ui/sync-mode", s.auth(s.handleSyncMode))
 	mux.HandleFunc("/ui/scan", s.auth(s.handleScan))
+	mux.HandleFunc("/ui/sync/all", s.auth(s.handleSyncAll))
+	mux.HandleFunc("/ui/sync/node", s.auth(s.handleSyncNode))
+	mux.HandleFunc("/ui/nodes/health", s.auth(s.handleNodesHealth))
+	mux.HandleFunc("/ui/nodes/pair", s.auth(s.handleNodesPair))
+	mux.HandleFunc("/ui/nodes/pair-discovered", s.auth(s.handleNodesPairDiscovered))
+	mux.HandleFunc("/ui/nodes/unpair", s.auth(s.handleNodesUnpair))
+	mux.HandleFunc("/ui/nodes/toggle", s.auth(s.handleNodesToggle))
+	mux.HandleFunc("/ui/discovery/toggle", s.auth(s.handleDiscoveryToggle))
+	mux.HandleFunc("/ui/discovery/rescan", s.auth(s.handleDiscoveryRescan))
 	mux.HandleFunc("/ui/pair/generate", s.auth(s.handlePairGenerate))
 	mux.HandleFunc("/ui/pair/revoke", s.auth(s.handlePairRevoke))
 	mux.HandleFunc("/ui/config", s.auth(s.handleConfig))
 	mux.HandleFunc("/ui/autostart", s.auth(s.handleAutoStart))
 	mux.HandleFunc("/ui/masters/revoke", s.auth(s.handleMastersRevoke))
+	mux.HandleFunc("/ui/cli-skill/install", s.auth(s.handleInstallCLISkill))
 	mux.HandleFunc("/ui/open-data-dir", s.auth(s.handleOpenDataDir))
 	mux.HandleFunc("/ui/toast", s.auth(s.handleToast))
 	mux.HandleFunc("/ui/quit", s.auth(s.handleQuit))
@@ -189,52 +224,63 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 }
 
 func (s *uiIPCServer) buildStateDTO() ipcStateDTO {
-	running, port, errMsg, tsIP, autoStart, stats := s.app.StatusSnapshot()
+	hubSnap := s.app.HubStatus()
 	boundIP, bindIface := s.app.BoundStatus()
 	code, uri, rem, _ := s.app.PairingSnapshot()
 	_, _, expiryMs := s.app.pairingExpiry()
-	ts := s.app.ToolStats()
-	toolDTOs := make([]ipcToolStatDTO, len(ts))
-	for i, item := range ts {
-		toolDTOs[i] = ipcToolStatDTO{
-			ID:      item.ID,
-			Name:    item.Name,
-			Count:   item.Count,
-			Enabled: item.Enabled,
-		}
-	}
 	toastMsg, toastUntil := s.app.toastState()
 	toastUntilMs := int64(0)
 	if toastMsg != "" {
 		toastUntilMs = toastUntil.UnixMilli()
 	}
+	countsByNode := s.app.CountsByNode()
+	if countsByNode == nil {
+		countsByNode = map[string]int{}
+	}
+	nodeStates := s.app.NodeStates()
+	if nodeStates == nil {
+		nodeStates = map[string]hub.NodeRuntimeState{}
+	}
+	discovered := s.app.DiscoveredNodes()
+	if discovered == nil {
+		discovered = []protocol.DiscoveredNode{}
+	}
 	return ipcStateDTO{
 		Config:   s.app.Config(),
 		Identity: s.app.Identity(),
 		Status: StatusSnapshotData{
-			Running:       running,
-			Port:          port,
-			ErrMsg:        errMsg,
-			TailscaleIP:   tsIP,
+			Running:       hubSnap.WorkerRunning,
+			Port:          hubSnap.WorkerPort,
+			ErrMsg:        hubSnap.WorkerErr,
+			TailscaleIP:   hubSnap.TailscaleIP,
 			BoundIP:       boundIP,
 			BindInterface: bindIface,
-			AutoStart:     autoStart,
-			Stats:         stats,
+			AutoStart:     hubSnap.AutoStart,
+			Stats:         hubSnap.Stats,
 		},
+		HubStatus: hubSnap,
 		Pairing: ipcPairingDTO{
 			Code:         code,
 			URI:          uri,
 			ExpiresAtMs:  expiryMs,
 			RemainingSec: rem,
 		},
-		ToolStats:       toolDTOs,
-		Masters:         s.app.Masters(),
-		SessionsVersion: s.app.SessionsVersion(),
-		SessionCount:    s.app.SessionCount(),
-		MasterCount:     s.app.MasterCount(),
-		IsScanning:      s.app.IsScanning(),
-		Toast:           toastMsg,
-		ToastUntilMs:    toastUntilMs,
+		ToolStats:         s.app.ToolStats(),
+		Masters:           s.app.Masters(),
+		PairedNodes:       s.app.PairedNodes(),
+		NodeStates:        nodeStates,
+		CountsByNode:      countsByNode,
+		DiscoveryScanning: s.app.IsDiscoveryScanning(),
+		DiscoveredNodes:   discovered,
+		SessionsVersion:   s.app.SessionsVersion(),
+		SessionCount:      hubSnap.TotalSessionCount,
+		MasterCount:       s.app.MasterCount(),
+		IsScanning:        s.app.IsScanning(),
+		IsSyncing:         s.app.IsSyncing(),
+		CLIInstalled:      hubSnap.CLIInstalled,
+		SkillInstalled:    hubSnap.SkillInstalled,
+		Toast:             toastMsg,
+		ToastUntilMs:      toastUntilMs,
 	}
 }
 
@@ -274,6 +320,33 @@ func (s *uiIPCServer) handleSessions(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *uiIPCServer) handleSessionsQuery(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var filter store.QueryFilter
+	if err := json.NewDecoder(r.Body).Decode(&filter); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	res, err := s.app.QuerySessions(filter)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *uiIPCServer) handleSessionsProjects(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	nodeID := strings.TrimSpace(r.URL.Query().Get("node"))
+	writeJSON(w, http.StatusOK, s.app.DistinctProjects(nodeID))
+}
+
 func (s *uiIPCServer) handleSessionDetail(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -290,6 +363,24 @@ func (s *uiIPCServer) handleSessionDetail(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, sess)
+}
+
+func (s *uiIPCServer) handleSessionExport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var sess protocol.CanonicalSession
+	if err := json.NewDecoder(r.Body).Decode(&sess); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	outPath, err := s.app.ExportSessionMarkdown(&sess)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, ipcExportResp{Path: outPath})
 }
 
 func (s *uiIPCServer) handleEvents(w http.ResponseWriter, r *http.Request) {
@@ -356,6 +447,65 @@ func (s *uiIPCServer) handleServerStop(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+func (s *uiIPCServer) handleGatewayStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if err := s.app.StartGatewayServer(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *uiIPCServer) handleGatewayStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	s.app.StopGatewayServer()
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *uiIPCServer) handleRole(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Role string `json:"role"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.app.SetRoleMode(req.Role); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *uiIPCServer) handleSyncMode(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		SyncMode string `json:"sync_mode"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.app.SetSyncMode(req.SyncMode); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
 func (s *uiIPCServer) handleScan(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -366,6 +516,166 @@ func (s *uiIPCServer) handleScan(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
 	s.app.ScanAsync(req.ForceClear)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *uiIPCServer) handleSyncAll(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		QuickFlush      bool `json:"quickFlush"`
+		ForceFullRescan bool `json:"forceFullRescan"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	n, err := s.app.SyncAllNodes(req.QuickFlush, req.ForceFullRescan)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "synced": n})
+		return
+	}
+	writeJSON(w, http.StatusOK, ipcSyncResp{Synced: n})
+}
+
+func (s *uiIPCServer) handleSyncNode(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		NodeID string `json:"nodeId"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	n, err := s.app.SyncNode(req.NodeID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "synced": n})
+		return
+	}
+	writeJSON(w, http.StatusOK, ipcSyncResp{Synced: n})
+}
+
+func (s *uiIPCServer) handleNodesHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		QuickBudget bool `json:"quickBudget"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	s.app.CheckNodesHealth(req.QuickBudget)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *uiIPCServer) handleNodesPair(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		URIOrHost string `json:"uriOrHost"`
+		Code      string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	paired, err := s.app.PairByURI(req.URIOrHost, req.Code)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, paired)
+}
+
+func (s *uiIPCServer) handleNodesPairDiscovered(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Node protocol.DiscoveredNode `json:"node"`
+		Code string                  `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	paired, err := s.app.PairDiscoveredNode(req.Node, req.Code)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, paired)
+}
+
+func (s *uiIPCServer) handleNodesUnpair(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		NodeID string `json:"nodeId"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.app.UnpairNode(req.NodeID); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *uiIPCServer) handleNodesToggle(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		NodeID  string `json:"nodeId"`
+		Enabled bool   `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.app.ToggleNodeEnabled(req.NodeID, req.Enabled); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *uiIPCServer) handleDiscoveryToggle(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.app.SetDiscoveryScanning(req.Enabled); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *uiIPCServer) handleDiscoveryRescan(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	s.app.TriggerDiscoveryRescan()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -455,6 +765,22 @@ func (s *uiIPCServer) handleMastersRevoke(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+func (s *uiIPCServer) handleInstallCLISkill(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	cliPaths, skillPaths, err := s.app.InstallCLIAndSkill()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, ipcInstallCLISkillResp{
+		CLIPaths:   cliPaths,
+		SkillPaths: skillPaths,
+	})
+}
+
 func (s *uiIPCServer) handleOpenDataDir(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -509,26 +835,35 @@ type RemoteNodeClient struct {
 	onFocus  func()
 	onQuit   func()
 
-	mu              sync.RWMutex
-	cfg             config.NodeConfig
-	identity        protocol.NodeIdentity
-	status          StatusSnapshotData
-	ifaces          []protocol.NetworkInterfaceInfo
-	pairCode        string
-	pairURI         string
-	pairExpiryMs    int64
-	pairQR          image.Image
-	pairQRURI       string
-	toolStats       []ToolStat
-	masters         []protocol.AuthorizedMaster
-	sessionsVersion uint64
-	sessionCount    int
-	masterCount     int
-	summaries       []protocol.CanonicalSession
-	loadedVersion   uint64
-	isScanning      bool
-	toastMsg        string
-	toastUntil      time.Time
+	mu                sync.RWMutex
+	cfg               config.NodeConfig
+	identity          protocol.NodeIdentity
+	status            StatusSnapshotData
+	hubStatus         hub.StatusSnapshot
+	ifaces            []protocol.NetworkInterfaceInfo
+	pairCode          string
+	pairURI           string
+	pairExpiryMs      int64
+	pairQR            image.Image
+	pairQRURI         string
+	toolStats         []ToolStat
+	masters           []protocol.AuthorizedMaster
+	pairedNodes       []config.PairedNode
+	nodeStates        map[string]hub.NodeRuntimeState
+	countsByNode      map[string]int
+	discoveryScanning bool
+	discoveredNodes   []protocol.DiscoveredNode
+	sessionsVersion   uint64
+	sessionCount      int
+	masterCount       int
+	summaries         []protocol.CanonicalSession
+	loadedVersion     uint64
+	isScanning        bool
+	isSyncing         bool
+	cliInstalled      bool
+	skillInstalled    bool
+	toastMsg          string
+	toastUntil        time.Time
 
 	detailCache   map[string]*protocol.CanonicalSession
 	detailOrder   []string
@@ -543,12 +878,14 @@ func NewRemoteNodeClient(addr, token string, onChange, onFocus, onQuit func()) (
 	c := &RemoteNodeClient{
 		baseURL:       "http://" + addr,
 		token:         token,
-		client:        &http.Client{Timeout: 8 * time.Second},
+		client:        &http.Client{Timeout: 20 * time.Second},
 		sseCtx:        ctx,
 		cancel:        cancel,
 		onChange:      onChange,
 		onFocus:       onFocus,
 		onQuit:        onQuit,
+		nodeStates:    make(map[string]hub.NodeRuntimeState),
+		countsByNode:  make(map[string]int),
 		detailCache:   make(map[string]*protocol.CanonicalSession),
 		detailLoading: make(map[string]bool),
 	}
@@ -622,10 +959,6 @@ func (c *RemoteNodeClient) refreshState() error {
 			qrImg = renderPairingQR(dto.Pairing.URI)
 		}
 	}
-	ts := make([]ToolStat, len(dto.ToolStats))
-	for i, item := range dto.ToolStats {
-		ts[i] = ToolStat{ID: item.ID, Name: item.Name, Count: item.Count, Enabled: item.Enabled}
-	}
 
 	c.mu.Lock()
 	needSessions := dto.SessionsVersion != c.loadedVersion
@@ -636,17 +969,34 @@ func (c *RemoteNodeClient) refreshState() error {
 	c.cfg = dto.Config
 	c.identity = dto.Identity
 	c.status = dto.Status
+	c.hubStatus = dto.HubStatus
 	c.pairCode = dto.Pairing.Code
 	c.pairURI = dto.Pairing.URI
 	c.pairExpiryMs = dto.Pairing.ExpiresAtMs
 	c.pairQR = qrImg
 	c.pairQRURI = dto.Pairing.URI
-	c.toolStats = ts
+	c.toolStats = dto.ToolStats
 	c.masters = dto.Masters
+	c.pairedNodes = dto.PairedNodes
+	if dto.NodeStates != nil {
+		c.nodeStates = dto.NodeStates
+	} else {
+		c.nodeStates = make(map[string]hub.NodeRuntimeState)
+	}
+	if dto.CountsByNode != nil {
+		c.countsByNode = dto.CountsByNode
+	} else {
+		c.countsByNode = make(map[string]int)
+	}
+	c.discoveryScanning = dto.DiscoveryScanning
+	c.discoveredNodes = dto.DiscoveredNodes
 	c.sessionsVersion = dto.SessionsVersion
 	c.sessionCount = dto.SessionCount
 	c.masterCount = dto.MasterCount
 	c.isScanning = dto.IsScanning
+	c.isSyncing = dto.IsSyncing
+	c.cliInstalled = dto.CLIInstalled
+	c.skillInstalled = dto.SkillInstalled
 	if dto.Toast != "" && dto.ToastUntilMs > 0 {
 		c.toastMsg = dto.Toast
 		c.toastUntil = time.UnixMilli(dto.ToastUntilMs)
@@ -753,6 +1103,7 @@ func (c *RemoteNodeClient) Config() config.NodeConfig {
 	cp.EnabledTools = append([]string{}, c.cfg.EnabledTools...)
 	cp.CustomDirs = append([]string{}, c.cfg.CustomDirs...)
 	cp.ExcludedPaths = append([]string{}, c.cfg.ExcludedPaths...)
+	cp.PairedNodes = append([]config.PairedNode{}, c.cfg.PairedNodes...)
 	return cp
 }
 
@@ -760,6 +1111,12 @@ func (c *RemoteNodeClient) Identity() protocol.NodeIdentity {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.identity
+}
+
+func (c *RemoteNodeClient) HubStatus() hub.StatusSnapshot {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.hubStatus
 }
 
 func (c *RemoteNodeClient) StatusSnapshot() (bool, int, string, string, bool, protocol.ServerStats) {
@@ -811,6 +1168,41 @@ func (c *RemoteNodeClient) StopServer() {
 	if c.onChange != nil {
 		c.onChange()
 	}
+}
+
+func (c *RemoteNodeClient) StartGatewayServer() error {
+	err := c.doJSON(http.MethodPost, "/ui/gateway/start", nil, nil)
+	_ = c.refreshState()
+	if c.onChange != nil {
+		c.onChange()
+	}
+	return err
+}
+
+func (c *RemoteNodeClient) StopGatewayServer() {
+	_ = c.doJSON(http.MethodPost, "/ui/gateway/stop", nil, nil)
+	_ = c.refreshState()
+	if c.onChange != nil {
+		c.onChange()
+	}
+}
+
+func (c *RemoteNodeClient) SetRoleMode(role string) error {
+	err := c.doJSON(http.MethodPost, "/ui/role", map[string]string{"role": role}, nil)
+	_ = c.refreshState()
+	if c.onChange != nil {
+		c.onChange()
+	}
+	return err
+}
+
+func (c *RemoteNodeClient) SetSyncMode(mode string) error {
+	err := c.doJSON(http.MethodPost, "/ui/sync-mode", map[string]string{"sync_mode": mode}, nil)
+	_ = c.refreshState()
+	if c.onChange != nil {
+		c.onChange()
+	}
+	return err
 }
 
 func (c *RemoteNodeClient) UpdateConfig(fn func(*config.NodeConfig)) error {
@@ -886,6 +1278,150 @@ func (c *RemoteNodeClient) ScanAsync(forceClear bool) {
 	}
 }
 
+func (c *RemoteNodeClient) SyncAllNodes(quickFlush, forceFullRescan bool) (int, error) {
+	var resp ipcSyncResp
+	err := c.doJSON(http.MethodPost, "/ui/sync/all", map[string]bool{
+		"quickFlush":      quickFlush,
+		"forceFullRescan": forceFullRescan,
+	}, &resp)
+	_ = c.refreshState()
+	_ = c.refreshSessions()
+	if c.onChange != nil {
+		c.onChange()
+	}
+	return resp.Synced, err
+}
+
+func (c *RemoteNodeClient) SyncNode(nodeID string) (int, error) {
+	var resp ipcSyncResp
+	err := c.doJSON(http.MethodPost, "/ui/sync/node", map[string]string{"nodeId": nodeID}, &resp)
+	_ = c.refreshState()
+	_ = c.refreshSessions()
+	if c.onChange != nil {
+		c.onChange()
+	}
+	return resp.Synced, err
+}
+
+func (c *RemoteNodeClient) CheckNodesHealth(quickBudget bool) {
+	_ = c.doJSON(http.MethodPost, "/ui/nodes/health", map[string]bool{"quickBudget": quickBudget}, nil)
+	_ = c.refreshState()
+	if c.onChange != nil {
+		c.onChange()
+	}
+}
+
+func (c *RemoteNodeClient) IsSyncing() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.isSyncing
+}
+
+func (c *RemoteNodeClient) PairedNodes() []config.PairedNode {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	cp := make([]config.PairedNode, len(c.pairedNodes))
+	copy(cp, c.pairedNodes)
+	return cp
+}
+
+func (c *RemoteNodeClient) NodeStates() map[string]hub.NodeRuntimeState {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make(map[string]hub.NodeRuntimeState, len(c.nodeStates))
+	for k, v := range c.nodeStates {
+		out[k] = v
+	}
+	return out
+}
+
+func (c *RemoteNodeClient) PairByURI(uriOrHost, code string) (*config.PairedNode, error) {
+	var paired config.PairedNode
+	err := c.doJSON(http.MethodPost, "/ui/nodes/pair", map[string]string{
+		"uriOrHost": uriOrHost,
+		"code":      code,
+	}, &paired)
+	_ = c.refreshState()
+	_ = c.refreshSessions()
+	if c.onChange != nil {
+		c.onChange()
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &paired, nil
+}
+
+func (c *RemoteNodeClient) PairDiscoveredNode(node protocol.DiscoveredNode, code string) (*config.PairedNode, error) {
+	var paired config.PairedNode
+	err := c.doJSON(http.MethodPost, "/ui/nodes/pair-discovered", map[string]any{
+		"node": node,
+		"code": code,
+	}, &paired)
+	_ = c.refreshState()
+	_ = c.refreshSessions()
+	if c.onChange != nil {
+		c.onChange()
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &paired, nil
+}
+
+func (c *RemoteNodeClient) UnpairNode(nodeID string) error {
+	err := c.doJSON(http.MethodPost, "/ui/nodes/unpair", map[string]string{"nodeId": nodeID}, nil)
+	_ = c.refreshState()
+	_ = c.refreshSessions()
+	if c.onChange != nil {
+		c.onChange()
+	}
+	return err
+}
+
+func (c *RemoteNodeClient) ToggleNodeEnabled(nodeID string, enabled bool) error {
+	err := c.doJSON(http.MethodPost, "/ui/nodes/toggle", map[string]any{
+		"nodeId":  nodeID,
+		"enabled": enabled,
+	}, nil)
+	_ = c.refreshState()
+	if c.onChange != nil {
+		c.onChange()
+	}
+	return err
+}
+
+func (c *RemoteNodeClient) IsDiscoveryScanning() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.discoveryScanning
+}
+
+func (c *RemoteNodeClient) SetDiscoveryScanning(enabled bool) error {
+	err := c.doJSON(http.MethodPost, "/ui/discovery/toggle", map[string]bool{"enabled": enabled}, nil)
+	_ = c.refreshState()
+	if c.onChange != nil {
+		c.onChange()
+	}
+	return err
+}
+
+func (c *RemoteNodeClient) TriggerDiscoveryRescan() {
+	_ = c.doJSON(http.MethodPost, "/ui/discovery/rescan", nil, nil)
+	_ = c.refreshState()
+	if c.onChange != nil {
+		c.onChange()
+	}
+}
+
+func (c *RemoteNodeClient) DiscoveredNodes() []protocol.DiscoveredNode {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	cp := make([]protocol.DiscoveredNode, len(c.discoveredNodes))
+	copy(cp, c.discoveredNodes)
+	return cp
+}
+
 func (c *RemoteNodeClient) IsScanning() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -914,6 +1450,34 @@ func (c *RemoteNodeClient) SessionSummaries() []protocol.CanonicalSession {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.summaries
+}
+
+func (c *RemoteNodeClient) QuerySessions(filter store.QueryFilter) (store.QueryResult, error) {
+	var res store.QueryResult
+	err := c.doJSON(http.MethodPost, "/ui/sessions/query", filter, &res)
+	return res, err
+}
+
+func (c *RemoteNodeClient) CountsByNode() map[string]int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make(map[string]int, len(c.countsByNode))
+	for k, v := range c.countsByNode {
+		out[k] = v
+	}
+	return out
+}
+
+func (c *RemoteNodeClient) DistinctProjects(nodeID string) []string {
+	var list []string
+	path := "/ui/sessions/projects"
+	if strings.TrimSpace(nodeID) != "" {
+		path += "?node=" + url.QueryEscape(nodeID)
+	}
+	if err := c.doJSON(http.MethodGet, path, nil, &list); err != nil {
+		return []string{}
+	}
+	return list
 }
 
 func (c *RemoteNodeClient) LoadSessionDetail(globalID string) (*protocol.CanonicalSession, bool) {
@@ -990,6 +1554,39 @@ func (c *RemoteNodeClient) RevokeAllMasters() error {
 		c.onChange()
 	}
 	return err
+}
+
+func (c *RemoteNodeClient) IsCLIInstalled() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.cliInstalled
+}
+
+func (c *RemoteNodeClient) IsSkillInstalled() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.skillInstalled
+}
+
+func (c *RemoteNodeClient) InstallCLIAndSkill() ([]string, []string, error) {
+	var resp ipcInstallCLISkillResp
+	err := c.doJSON(http.MethodPost, "/ui/cli-skill/install", nil, &resp)
+	_ = c.refreshState()
+	if c.onChange != nil {
+		c.onChange()
+	}
+	return resp.CLIPaths, resp.SkillPaths, err
+}
+
+func (c *RemoteNodeClient) ExportSessionMarkdown(sess *protocol.CanonicalSession) (string, error) {
+	if sess == nil {
+		return "", errors.New("empty session")
+	}
+	var resp ipcExportResp
+	if err := c.doJSON(http.MethodPost, "/ui/sessions/export", sess, &resp); err != nil {
+		return "", err
+	}
+	return resp.Path, nil
 }
 
 func (c *RemoteNodeClient) OpenDataDir() error {

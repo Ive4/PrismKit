@@ -273,7 +273,7 @@ struct PopoverLauncherCallbacks {
     var openDownloads: () -> Void = { DownloadWorkbenchWindowController.shared.show() }
     var openArchive: () -> Void = { ArchiveWindowController.shared.show() }
     var openLocalModels: () -> Void = { LocalModelWindowController.shared.show(section: .installed) }
-    var openAISessions: () -> Void = { AISessionWindowController.shared.show() }
+    var openAISessions: () -> Void = { AISessionShellController.shared.openWorkbench() }
     var openPhoneShare: () -> Void = { PhoneSharePresenter.showReceiveFromPhone() }
     var capture: (CaptureMode) -> Void = { _ in }
     var captureDelayed: (CaptureMode, Int) -> Void = { _, _ in }

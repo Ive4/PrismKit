@@ -3,7 +3,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -12,30 +14,41 @@ import (
 	"time"
 
 	"github.com/lingcore/prismkit/clients/prism-node/internal/config"
+	"github.com/lingcore/prismkit/clients/prism-node/internal/hub"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/protocol"
+	"github.com/lingcore/prismkit/clients/prism-node/internal/store"
 )
+
+func seedCodexSession(t *testing.T, homeDir, rawID, cwd, userText, assistantText string, tsMs int64) {
+	t.Helper()
+	cdx := filepath.Join(homeDir, ".codex", "sessions", "2026", rawID+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(cdx), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := fmt.Sprintf(`{"type":"session_meta","timestamp_ms":%d,"payload":{"id":%q,"cwd":%q}}`, tsMs, rawID, cwd) + "\n" +
+		fmt.Sprintf(`{"type":"response_item","timestamp_ms":%d,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":%q}]}}`, tsMs+1000, userText) + "\n" +
+		fmt.Sprintf(`{"type":"response_item","timestamp_ms":%d,"payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":%q}]}}`, tsMs+2000, assistantText) + "\n"
+	if err := os.WriteFile(cdx, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestNodeAppServerPairingConfigAndIcons(t *testing.T) {
 	dataDir := t.TempDir()
 	homeDir := t.TempDir()
+	seedCodexSession(t, homeDir, "ui-codex-1", "/demo/App", "测试 GUI 状态机", "运行正常", 1798444800000)
 
-	// Seed a Codex session fixture
-	cdx := filepath.Join(homeDir, ".codex", "sessions", "2026", "r1.jsonl")
-	if err := os.MkdirAll(filepath.Dir(cdx), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	content := `{"type":"session_meta","timestamp_ms":1798444800000,"payload":{"id":"ui-codex-1","cwd":"/demo/App"}}` + "\n" +
-		`{"type":"response_item","timestamp_ms":1798444801000,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"测试 GUI 状态机"}]}}` + "\n" +
-		`{"type":"response_item","timestamp_ms":1798444802000,"payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"运行正常"}]}}` + "\n"
-	if err := os.WriteFile(cdx, []byte(content), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	app, err := NewNodeApp(dataDir, homeDir, nil)
+	app, err := NewNodeAppWithOptions(hub.Options{
+		DataDir:         dataDir,
+		HomeDir:         homeDir,
+		DisableUDP:      true,
+		DisableAutoSync: true,
+	})
 	if err != nil {
 		t.Fatalf("NewNodeApp failed: %v", err)
 	}
-	// Use ephemeral port via UpdateConfig? Config clamps >=1024; pick a high port.
+	defer app.Close()
+
 	if err := app.UpdateConfig(func(c *config.NodeConfig) {
 		c.Port = 39421
 		c.NodeName = "Test-PC"
@@ -46,7 +59,7 @@ func TestNodeAppServerPairingConfigAndIcons(t *testing.T) {
 	if app.Identity().NodeName != "Test-PC" {
 		t.Fatalf("expected renamed NodeName=Test-PC, got %q", app.Identity().NodeName)
 	}
-	if !app.server.AllowLAN() {
+	if !app.Config().AllowLAN {
 		t.Fatalf("expected live AllowLAN=true")
 	}
 
@@ -74,23 +87,34 @@ func TestNodeAppServerPairingConfigAndIcons(t *testing.T) {
 		t.Fatalf("expected empty pairing code after revoke, got %q", c)
 	}
 
-	// Async scan + filter + Markdown formatting
+	// Async scan + full-text filter + Markdown formatting & export
 	app.ScanAsync(true)
-	deadline := time.Now().Add(3 * time.Second)
-	for app.IsScanning() && time.Now().Before(deadline) {
+	deadline := time.Now().Add(4 * time.Second)
+	for (app.IsScanning() || app.SessionCount() == 0) && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	hits := app.FilterSessions("GUI 状态机", "codex", 0)
 	if len(hits) != 1 {
 		t.Fatalf("expected 1 codex hit, got %d (total=%d)", len(hits), len(app.Sessions()))
 	}
-	md := formatSessionMarkdown(hits[0])
+	det, ok := app.LoadSessionDetail(hits[0].GlobalID)
+	if !ok || det == nil {
+		t.Fatalf("LoadSessionDetail failed for %q", hits[0].GlobalID)
+	}
+	md := formatSessionMarkdown(*det)
 	if len(md) == 0 {
 		t.Fatalf("expected non-empty markdown")
 	}
-	hf := formatHandoffMarkdown(hits[0], 2)
+	hf := formatHandoffMarkdown(*det, 2)
 	if len(hf) == 0 {
 		t.Fatalf("expected non-empty handoff")
+	}
+	expPath, err := app.ExportSessionMarkdown(det)
+	if err != nil || expPath == "" {
+		t.Fatalf("ExportSessionMarkdown failed: path=%q err=%v", expPath, err)
+	}
+	if _, err := os.Stat(expPath); err != nil {
+		t.Fatalf("exported markdown missing at %q: %v", expPath, err)
 	}
 
 	// Verify PNG & ICO headers
@@ -110,14 +134,185 @@ func TestNodeAppServerPairingConfigAndIcons(t *testing.T) {
 	}
 }
 
+func TestNodeAppMasterMultiMasterPairingDiscoveryAndCLISkill(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Setup Worker node with a CJK Codex session
+	workerData := t.TempDir()
+	workerHome := t.TempDir()
+	seedCodexSession(t, workerHome, "worker-sess-1", "/work/Alpha", "排查跨节点同步延迟", "已完成增量游标优化", 1798444900000)
+
+	workerApp, err := NewNodeAppWithOptions(hub.Options{
+		DataDir:         workerData,
+		HomeDir:         workerHome,
+		DisableUDP:      true,
+		DisableAutoSync: true,
+	})
+	if err != nil {
+		t.Fatalf("worker NewNodeApp failed: %v", err)
+	}
+	defer workerApp.Close()
+
+	if err := workerApp.UpdateConfig(func(c *config.NodeConfig) {
+		c.NodeName = "Worker-Box"
+		c.Port = 39431
+		c.HostOverride = "127.0.0.1"
+		c.RoleMode = config.RoleNode
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := workerApp.Start(ctx); err != nil {
+		t.Fatalf("worker Start failed: %v", err)
+	}
+	if _, err := workerApp.Hub().SyncLocal(ctx, true); err != nil {
+		t.Fatalf("worker SyncLocal failed: %v", err)
+	}
+
+	// 2. Setup Master node with local session + isolated temp home/localAppData for CLI/Skill test
+	masterData := t.TempDir()
+	masterHome := t.TempDir()
+	masterLocalApp := t.TempDir()
+	seedCodexSession(t, masterHome, "master-sess-1", "/work/Beta", "修复本地网关端口绑定", "已锁定 127.0.0.1", 1798445000000)
+
+	masterApp, err := NewNodeAppWithOptions(hub.Options{
+		DataDir:         masterData,
+		HomeDir:         masterHome,
+		LocalAppData:    masterLocalApp,
+		DisableUDP:      true,
+		DisableAutoSync: true,
+		DiscoveryPort:   0,
+	})
+	if err != nil {
+		t.Fatalf("master NewNodeApp failed: %v", err)
+	}
+	defer masterApp.Close()
+
+	if err := masterApp.UpdateConfig(func(c *config.NodeConfig) {
+		c.NodeName = "Master-Hub"
+		c.Port = 39432
+		c.GatewayPort = 39433
+		c.GatewayEnabled = true
+		c.RoleMode = config.RoleNode
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := masterApp.Start(ctx); err != nil {
+		t.Fatalf("master Start failed: %v", err)
+	}
+
+	// In node mode, discovery must be rejected and gateway must be stopped.
+	if masterApp.HubStatus().GatewayRunning {
+		t.Fatalf("expected gateway stopped in node mode")
+	}
+	if err := masterApp.SetDiscoveryScanning(true); err == nil {
+		t.Fatalf("expected discovery start error in node mode")
+	}
+
+	// Switch to master mode -> worker stops, gateway starts.
+	if err := masterApp.SetRoleMode(config.RoleMaster); err != nil {
+		t.Fatalf("SetRoleMode(master) failed: %v", err)
+	}
+	snap := masterApp.HubStatus()
+	if snap.RoleMode != config.RoleMaster || snap.WorkerRunning || !snap.GatewayRunning {
+		t.Fatalf("unexpected master status: %+v", snap)
+	}
+
+	// Switch to multi_master -> both worker and gateway run.
+	if err := masterApp.SetRoleMode(config.RoleMultiMaster); err != nil {
+		t.Fatalf("SetRoleMode(multi_master) failed: %v", err)
+	}
+	snap = masterApp.HubStatus()
+	if snap.RoleMode != config.RoleMultiMaster || !snap.WorkerRunning || !snap.GatewayRunning {
+		t.Fatalf("unexpected multi_master status: %+v", snap)
+	}
+
+	// Sync local sessions on master
+	if _, err := masterApp.Hub().SyncLocal(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pair Master -> Worker
+	code, uri, err := workerApp.GeneratePairingTicket()
+	if err != nil {
+		t.Fatalf("worker GeneratePairingTicket failed: %v", err)
+	}
+	paired, err := masterApp.PairByURI(uri, code)
+	if err != nil || paired == nil {
+		t.Fatalf("master PairByURI failed: %v", err)
+	}
+	if len(masterApp.PairedNodes()) != 1 {
+		t.Fatalf("expected 1 paired node, got %d", len(masterApp.PairedNodes()))
+	}
+
+	// Verify multi-node counts, projects, and CJK full-text QuerySessions
+	counts := masterApp.CountsByNode()
+	if counts[masterApp.Identity().NodeID] != 1 || counts[workerApp.Identity().NodeID] != 1 {
+		t.Fatalf("unexpected multi-node counts: %+v", counts)
+	}
+	projects := masterApp.DistinctProjects("")
+	if len(projects) < 2 {
+		t.Fatalf("expected >=2 distinct projects, got %+v", projects)
+	}
+	qRes, err := masterApp.QuerySessions(store.QueryFilter{Query: "增量游标", Limit: 20})
+	if err != nil || len(qRes.Items) != 1 || qRes.Items[0].Session.NodeID != workerApp.Identity().NodeID {
+		t.Fatalf("expected CJK FTS5 hit from worker node, got res=%+v err=%v", qRes, err)
+	}
+
+	// ToggleNodeEnabled + UnpairNode
+	if err := masterApp.ToggleNodeEnabled(paired.NodeID, false); err != nil {
+		t.Fatalf("ToggleNodeEnabled failed: %v", err)
+	}
+	if masterApp.PairedNodes()[0].Enabled {
+		t.Fatalf("expected paired node disabled")
+	}
+	if err := masterApp.UnpairNode(paired.NodeID); err != nil {
+		t.Fatalf("UnpairNode failed: %v", err)
+	}
+	if len(masterApp.PairedNodes()) != 0 {
+		t.Fatalf("expected 0 paired nodes after unpair")
+	}
+
+	// CLI & Skill install into isolated temp directories
+	if masterApp.IsCLIInstalled() || masterApp.IsSkillInstalled() {
+		t.Fatalf("expected CLI and Skill initially uninstalled in temp dirs")
+	}
+	cliPaths, skillPaths, err := masterApp.InstallCLIAndSkill()
+	if err != nil || len(cliPaths) == 0 || len(skillPaths) == 0 {
+		t.Fatalf("InstallCLIAndSkill failed: cli=%v skill=%v err=%v", cliPaths, skillPaths, err)
+	}
+	if !masterApp.IsCLIInstalled() || !masterApp.IsSkillInstalled() {
+		t.Fatalf("expected CLI and Skill installed after InstallCLIAndSkill")
+	}
+
+	// Verify PRISMNODE_* env overrides & flag precedence (used by PrismKit.app thin shell)
+	t.Setenv("PRISMNODE_ROLE", "multi_master")
+	t.Setenv("PRISMNODE_GATEWAY_PORT", "19436")
+	t.Setenv("PRISMNODE_WORKER_PORT", "39455")
+	role, gwPort, wkPort := resolveLaunchOverrides(launchOpts{})
+	if role != "multi_master" || gwPort != 19436 || wkPort != 39455 {
+		t.Fatalf("expected env overrides (multi_master, 19436, 39455), got (%q, %d, %d)", role, gwPort, wkPort)
+	}
+	role2, gwPort2, wkPort2 := resolveLaunchOverrides(launchOpts{role: "master", gatewayPort: 19437, workerPort: 39456})
+	if role2 != "master" || gwPort2 != 19437 || wkPort2 != 39456 {
+		t.Fatalf("expected explicit flag precedence (master, 19437, 39456), got (%q, %d, %d)", role2, gwPort2, wkPort2)
+	}
+}
+
 func TestNodeAppBindInterfaceSelectionAndErrors(t *testing.T) {
 	dataDir := t.TempDir()
 	homeDir := t.TempDir()
 
-	app, err := NewNodeApp(dataDir, homeDir, nil)
+	app, err := NewNodeAppWithOptions(hub.Options{
+		DataDir:         dataDir,
+		HomeDir:         homeDir,
+		DisableUDP:      true,
+		DisableAutoSync: true,
+	})
 	if err != nil {
 		t.Fatalf("NewNodeApp failed: %v", err)
 	}
+	defer app.Close()
+
 	if err := app.UpdateConfig(func(c *config.NodeConfig) {
 		c.Port = 39424
 		c.AutoStartServer = true
@@ -206,7 +401,6 @@ func TestNodeAppBindInterfaceSelectionAndErrors(t *testing.T) {
 			t.Fatalf("invalid pairing URI %q: %v", uri, err)
 		}
 		if !strings.HasPrefix(u.Query().Get("host"), routable.IPv4+":") && u.Host != "" && !strings.HasPrefix(u.Host, routable.IPv4+":") {
-			// Check both query param and raw URI string in case BuildPairingURI encodes host in query or authority
 			if !strings.Contains(uri, routable.IPv4) {
 				t.Fatalf("expected rebuilt pairing URI %q to contain bound IP %s", uri, routable.IPv4)
 			}
@@ -234,10 +428,17 @@ func TestNodeAppInitialBoundStatusAndRecoveryWithoutAutoStart(t *testing.T) {
 	if err := config.Save(missingDir, missingCfg); err != nil {
 		t.Fatal(err)
 	}
-	appMissing, err := NewNodeApp(missingDir, t.TempDir(), nil)
+	appMissing, err := NewNodeAppWithOptions(hub.Options{
+		DataDir:         missingDir,
+		HomeDir:         t.TempDir(),
+		DisableUDP:      true,
+		DisableAutoSync: true,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer appMissing.Close()
+
 	bIP, bIface := appMissing.BoundStatus()
 	if bIP != "" || bIface != "nonexistent-init-iface" {
 		t.Fatalf("expected ('', 'nonexistent-init-iface') on init, got (%q, %q)", bIP, bIface)
@@ -277,10 +478,16 @@ func TestNodeAppInitialBoundStatusAndRecoveryWithoutAutoStart(t *testing.T) {
 		if err := config.Save(validDir, validCfg); err != nil {
 			t.Fatal(err)
 		}
-		appValid, err := NewNodeApp(validDir, t.TempDir(), nil)
+		appValid, err := NewNodeAppWithOptions(hub.Options{
+			DataDir:         validDir,
+			HomeDir:         t.TempDir(),
+			DisableUDP:      true,
+			DisableAutoSync: true,
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer appValid.Close()
 		bIP, bIface = appValid.BoundStatus()
 		if bIP != routable.IPv4 || bIface != routable.Name {
 			t.Fatalf("expected canonical init bound (%q, %q), got (%q, %q)", routable.IPv4, routable.Name, bIP, bIface)

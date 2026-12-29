@@ -1,0 +1,462 @@
+// SPDX-License-Identifier: MIT
+package hub
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/lingcore/prismkit/clients/prism-node/internal/config"
+	"github.com/lingcore/prismkit/clients/prism-node/internal/gateway"
+	"github.com/lingcore/prismkit/clients/prism-node/internal/protocol"
+)
+
+func newTestHub(t *testing.T, name, roleMode string, relay bool, syncMode string, workerPort, gatewayPort int) *Hub {
+	t.Helper()
+	dataDir := t.TempDir()
+	homeDir := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.NodeName = name
+	cfg.RoleMode = roleMode
+	cfg.RelayRemoteSessions = relay
+	cfg.SyncMode = syncMode
+	cfg.Port = workerPort
+	cfg.GatewayPort = gatewayPort
+	cfg.GatewayEnabled = true
+	cfg.AllowLAN = true
+	cfg.HostOverride = "127.0.0.1"
+	cfg.AutoSyncIntervalMinutes = 0
+	if err := config.Save(dataDir, cfg); err != nil {
+		t.Fatalf("save config %s: %v", name, err)
+	}
+	h, err := New(Options{
+		DataDir:         dataDir,
+		HomeDir:         homeDir,
+		LocalAppData:    filepath.Join(homeDir, "LocalApp"),
+		DisableUDP:      true,
+		DisableAutoSync: true,
+	})
+	if err != nil {
+		t.Fatalf("New hub %s: %v", name, err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	return h
+}
+
+func seedSession(t *testing.T, h *Hub, rawID, tool, project, title, userText, assistantText string, updatedAtMs int64) protocol.CanonicalSession {
+	t.Helper()
+	id := h.Identity()
+	sess := protocol.CanonicalSession{
+		GlobalID:     fmt.Sprintf("%s:%s:%s", id.NodeID, tool, rawID),
+		RawSessionID: rawID,
+		NodeID:       id.NodeID,
+		NodeName:     id.NodeName,
+		Platform:     id.Platform,
+		Tool:         tool,
+		ProjectPath:  "/work/" + project,
+		ProjectName:  project,
+		GitBranch:    "main",
+		Title:        title,
+		Models:       []string{"gpt-5"},
+		TouchedFiles: []string{"internal/hub/hub.go"},
+		StartedAtMs:  updatedAtMs - 5000,
+		UpdatedAtMs:  updatedAtMs,
+		TurnCount:    2,
+		Turns: []protocol.CanonicalTurn{
+			{
+				TurnIndex:     1,
+				TimestampMs:   updatedAtMs - 3000,
+				UserText:      userText,
+				AssistantText: assistantText,
+				ToolSummary:   []string{"edit internal/hub/hub.go"},
+			},
+			{
+				TurnIndex:     2,
+				TimestampMs:   updatedAtMs,
+				UserText:      "verify convergence",
+				AssistantText: "all green",
+				ToolSummary:   []string{"go test ./..."},
+			},
+		},
+	}
+	if _, err := h.Store().UpsertSessions([]protocol.CanonicalSession{sess}, ""); err != nil {
+		t.Fatalf("seed session %s: %v", rawID, err)
+	}
+	return sess
+}
+
+func pickFreePort(t *testing.T) int {
+	t.Helper()
+	// Use ephemeral listener via gateway server pattern, then release.
+	srv := gateway.NewServer(gateway.ServerConfig{})
+	if err := srv.Start(0); err != nil {
+		t.Fatalf("pickFreePort: %v", err)
+	}
+	p := srv.BoundPort()
+	_ = srv.Stop(context.Background())
+	return p
+}
+
+func TestRoleModeServicesAndSwitching(t *testing.T) {
+	wPort := pickFreePort(t)
+	gPort := pickFreePort(t)
+	h := newTestHub(t, "mode-box", config.RoleNode, true, config.SyncIncrementalMirror, wPort, gPort)
+	ctx := context.Background()
+
+	// 1. node mode: worker running, NO gateway
+	if err := h.Start(ctx); err != nil {
+		t.Fatalf("Start node: %v", err)
+	}
+	st := h.StatusSnapshot()
+	if !st.WorkerRunning || st.GatewayRunning {
+		t.Fatalf("node mode expected worker=true gateway=false, got %+v", st)
+	}
+
+	// 2. switch to master mode: gateway running, NO worker
+	if err := h.SetRoleMode(config.RoleMaster); err != nil {
+		t.Fatalf("SetRoleMode master: %v", err)
+	}
+	st = h.StatusSnapshot()
+	if st.WorkerRunning || !st.GatewayRunning {
+		t.Fatalf("master mode expected worker=false gateway=true, got %+v", st)
+	}
+
+	// 3. switch to multi_master mode: BOTH running + relay enabled
+	if err := h.SetRoleMode(config.RoleMultiMaster); err != nil {
+		t.Fatalf("SetRoleMode multi_master: %v", err)
+	}
+	st = h.StatusSnapshot()
+	if !st.WorkerRunning || !st.GatewayRunning || !st.RelayEnabled {
+		t.Fatalf("multi_master mode expected worker=true gateway=true relay=true, got %+v", st)
+	}
+}
+
+func TestMultiMasterBidirectionalAndTransitiveRelayZeroLoops(t *testing.T) {
+	ctx := context.Background()
+
+	// Topology: Worker C -> Master A <-> Master B
+	workerC := newTestHub(t, "worker-c", config.RoleNode, false, config.SyncIncrementalMirror, pickFreePort(t), pickFreePort(t))
+	masterA := newTestHub(t, "master-a", config.RoleMultiMaster, true, config.SyncIncrementalMirror, pickFreePort(t), pickFreePort(t))
+	masterB := newTestHub(t, "master-b", config.RoleMultiMaster, true, config.SyncIncrementalMirror, pickFreePort(t), pickFreePort(t))
+
+	if err := workerC.Start(ctx); err != nil {
+		t.Fatalf("start workerC: %v", err)
+	}
+	if err := masterA.Start(ctx); err != nil {
+		t.Fatalf("start masterA: %v", err)
+	}
+	if err := masterB.Start(ctx); err != nil {
+		t.Fatalf("start masterB: %v", err)
+	}
+
+	nowMs := time.Now().UnixMilli()
+	sessC := seedSession(t, workerC, "c1", protocol.ToolCodex, "alpha-app", "部署流水线排查", "排查中文检索问题", "已使用 CJK bigram 修复", nowMs-3000)
+	sessA := seedSession(t, masterA, "a1", protocol.ToolClaude, "prismkit", "Master A Design", "design multi-master relay", "origin tracked relay ready", nowMs-2000)
+	sessB := seedSession(t, masterB, "b1", protocol.ToolCursor, "web-ui", "Master B Frontend", "build workbench cards", "cards implemented", nowMs-1000)
+
+	// Pair Master A -> Worker C
+	codeC, uriC, _, err := workerC.GeneratePairingTicket()
+	if err != nil {
+		t.Fatalf("workerC ticket: %v", err)
+	}
+	pairedC, err := masterA.PairByURI(ctx, uriC, codeC)
+	if err != nil {
+		t.Fatalf("masterA pair workerC: %v", err)
+	}
+	if pairedC.NodeID != workerC.Identity().NodeID {
+		t.Fatalf("unexpected pairedC nodeID: %s", pairedC.NodeID)
+	}
+	// Master A should already have A1 + C1
+	if _, ok := masterA.LoadSessionDetail(ctx, sessC.GlobalID); !ok {
+		t.Fatalf("masterA missing session C1 after pairing/sync")
+	}
+
+	// Pair Master B -> Master A
+	codeA, uriA, _, err := masterA.GeneratePairingTicket()
+	if err != nil {
+		t.Fatalf("masterA ticket: %v", err)
+	}
+	pairedA, err := masterB.PairByURI(ctx, uriA, codeA)
+	if err != nil {
+		t.Fatalf("masterB pair masterA: %v", err)
+	}
+	if !pairedA.RelayEnabled || pairedA.RoleMode != config.RoleMultiMaster {
+		t.Fatalf("expected pairedA multi_master relay=true, got %+v", pairedA)
+	}
+
+	// Pair Master A -> Master B (completes bidirectional link A <-> B)
+	codeB, uriB, _, err := masterB.GeneratePairingTicket()
+	if err != nil {
+		t.Fatalf("masterB ticket: %v", err)
+	}
+	pairedB, err := masterA.PairByURI(ctx, uriB, codeB)
+	if err != nil {
+		t.Fatalf("masterA pair masterB: %v", err)
+	}
+	if !pairedB.RelayEnabled || pairedB.RoleMode != config.RoleMultiMaster {
+		t.Fatalf("expected pairedB multi_master relay=true, got %+v", pairedB)
+	}
+
+	// Master B should now have B1, A1, AND transitive relayed C1!
+	for _, want := range []protocol.CanonicalSession{sessA, sessB, sessC} {
+		if _, ok := masterB.LoadSessionDetail(ctx, want.GlobalID); !ok {
+			t.Fatalf("masterB missing session %s (%s)", want.GlobalID, want.Title)
+		}
+	}
+	// Master A should also have A1, C1, AND B1!
+	for _, want := range []protocol.CanonicalSession{sessA, sessB, sessC} {
+		if _, ok := masterA.LoadSessionDetail(ctx, want.GlobalID); !ok {
+			t.Fatalf("masterA missing session %s (%s)", want.GlobalID, want.Title)
+		}
+	}
+
+	// Verify exact counts: zero duplicates!
+	cntA, _ := masterA.Store().TotalSessionCount()
+	cntB, _ := masterB.Store().TotalSessionCount()
+	if cntA != 3 || cntB != 3 {
+		t.Fatalf("expected exact count 3 on both masters, got A=%d B=%d", cntA, cntB)
+	}
+
+	// Run 3 more full bidirectional sync cycles — MUST converge with 0 changes (zero echo loops!).
+	for round := 1; round <= 3; round++ {
+		changedA, err := masterA.SyncAllNodes(ctx, false, false)
+		if err != nil {
+			t.Fatalf("round %d masterA sync err: %v", round, err)
+		}
+		changedB, err := masterB.SyncAllNodes(ctx, false, false)
+		if err != nil {
+			t.Fatalf("round %d masterB sync err: %v", round, err)
+		}
+		if changedA != 0 || changedB != 0 {
+			t.Fatalf("round %d expected 0 changes (anti-loop convergence), got A=%d B=%d", round, changedA, changedB)
+		}
+	}
+
+	// Query Master B via its live loopback HTTP Gateway (CJK FTS5 + 3-layer progressive disclosure).
+	gwBase := fmt.Sprintf("http://127.0.0.1:%d", masterB.GatewayPort())
+	httpClient := &http.Client{Timeout: 5 * time.Second}
+
+	resp, err := httpClient.Get(gwBase + "/v1/sessions/digest?q=中文检索&no_flush=1")
+	if err != nil {
+		t.Fatalf("GET gateway digest CJK: %v", err)
+	}
+	var dig gateway.DigestResponse
+	if err := json.NewDecoder(resp.Body).Decode(&dig); err != nil {
+		t.Fatalf("decode digest: %v", err)
+	}
+	resp.Body.Close()
+	if !dig.OK || len(dig.Items) != 1 || dig.Items[0].GlobalID != sessC.GlobalID {
+		t.Fatalf("expected relayed CJK session C1 in digest, got %+v", dig)
+	}
+
+	// L2 Outline
+	resp, err = httpClient.Get(gwBase + "/v1/sessions/outline?id=" + sessC.GlobalID)
+	if err != nil {
+		t.Fatalf("GET outline: %v", err)
+	}
+	var out gateway.OutlineResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decode outline: %v", err)
+	}
+	resp.Body.Close()
+	if !out.OK || len(out.Outline) != 2 || out.NodeID != workerC.Identity().NodeID {
+		t.Fatalf("unexpected outline: %+v", out)
+	}
+
+	// L3 Excerpt
+	resp, err = httpClient.Get(gwBase + "/v1/sessions/excerpt?id=" + sessC.GlobalID + "&from=1&to=1&max_chars=500")
+	if err != nil {
+		t.Fatalf("GET excerpt: %v", err)
+	}
+	var exc gateway.ExcerptResponse
+	if err := json.NewDecoder(resp.Body).Decode(&exc); err != nil {
+		t.Fatalf("decode excerpt: %v", err)
+	}
+	resp.Body.Close()
+	if !exc.OK || len(exc.Turns) != 1 || exc.Turns[0].TurnIndex != 1 {
+		t.Fatalf("unexpected excerpt: %+v", exc)
+	}
+
+	// L3 Handoff
+	resp, err = httpClient.Get(gwBase + "/v1/sessions/handoff?id=" + sessC.GlobalID + "&last_turns=2")
+	if err != nil {
+		t.Fatalf("GET handoff: %v", err)
+	}
+	var ho gateway.HandoffResponse
+	if err := json.NewDecoder(resp.Body).Decode(&ho); err != nil {
+		t.Fatalf("decode handoff: %v", err)
+	}
+	resp.Body.Close()
+	if !ho.OK || !strings.Contains(ho.Markdown, "# Session Handoff:") || !strings.Contains(ho.Markdown, "CJK bigram") {
+		t.Fatalf("unexpected handoff markdown: %+v", ho)
+	}
+}
+
+func TestLiveQueryOnlyMode(t *testing.T) {
+	ctx := context.Background()
+	worker := newTestHub(t, "live-worker", config.RoleNode, false, config.SyncIncrementalMirror, pickFreePort(t), pickFreePort(t))
+	master := newTestHub(t, "live-master", config.RoleMaster, false, config.SyncLiveQueryOnly, pickFreePort(t), pickFreePort(t))
+
+	if err := worker.Start(ctx); err != nil {
+		t.Fatalf("start worker: %v", err)
+	}
+	if err := master.Start(ctx); err != nil {
+		t.Fatalf("start master: %v", err)
+	}
+
+	nowMs := time.Now().UnixMilli()
+	sessW := seedSession(t, worker, "w-live-1", protocol.ToolClaude, "remote-proj", "Live Remote Debug", "inspect live query", "fetched on demand", nowMs)
+
+	code, uri, _, err := worker.GeneratePairingTicket()
+	if err != nil {
+		t.Fatalf("ticket: %v", err)
+	}
+	if _, err := master.PairByURI(ctx, uri, code); err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+
+	// Local SQLite on live_query_only master must remain empty (no mirroring).
+	cnt, _ := master.Store().TotalSessionCount()
+	if cnt != 0 {
+		t.Fatalf("live_query_only should not mirror into local sqlite, got count=%d", cnt)
+	}
+
+	// Digest via gateway must still return the remote session!
+	dig := master.GatewayDigest(ctx, gateway.QueryFilter{Query: "Live Remote", Limit: 10}, false)
+	if !dig.OK || len(dig.Items) != 1 || dig.Items[0].GlobalID != sessW.GlobalID {
+		t.Fatalf("expected live remote hit in digest, got %+v", dig)
+	}
+
+	// Outline & Handoff must fetch full detail on demand!
+	out, ok := master.GatewayOutline(ctx, sessW.GlobalID)
+	if !ok || out == nil || len(out.Outline) != 2 {
+		t.Fatalf("expected live remote outline, got ok=%v out=%+v", ok, out)
+	}
+	ho, ok := master.GatewayHandoff(ctx, sessW.GlobalID, 1)
+	if !ok || ho == nil || !strings.Contains(ho.Markdown, "Live Remote Debug") {
+		t.Fatalf("expected live remote handoff, got ok=%v ho=%+v", ok, ho)
+	}
+}
+
+func TestSyncLocalIncrementalFromRealJSONL(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHub(t, "local-scan", config.RoleMaster, false, config.SyncIncrementalMirror, pickFreePort(t), pickFreePort(t))
+
+	// Write a minimal Claude Code JSONL file in homeDir/.claude/projects/demo/s1.jsonl
+	projDir := filepath.Join(h.HomeDir(), ".claude", "projects", "demo")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	sessionFile := filepath.Join(projDir, "sess-1.jsonl")
+	lines := strings.Join([]string{
+		`{"type":"user","cwd":"/work/demo","sessionId":"sess-1","timestamp":"2026-12-28T10:00:00Z","message":{"role":"user","content":"Implement SQLite WAL FTS5"}}`,
+		`{"type":"assistant","cwd":"/work/demo","sessionId":"sess-1","timestamp":"2026-12-28T10:00:05Z","message":{"role":"assistant","model":"claude-sonnet-4","content":"Done implementing SQLite WAL FTS5."}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(sessionFile, []byte(lines), 0o644); err != nil {
+		t.Fatalf("write jsonl: %v", err)
+	}
+
+	changed, err := h.SyncLocal(ctx, false)
+	if err != nil {
+		t.Fatalf("SyncLocal #1: %v", err)
+	}
+	if changed != 1 {
+		t.Fatalf("expected 1 scanned session, got %d", changed)
+	}
+
+	// Second incremental scan with unchanged file should report 0 changes.
+	changed2, err := h.SyncLocal(ctx, false)
+	if err != nil {
+		t.Fatalf("SyncLocal #2: %v", err)
+	}
+	if changed2 != 0 {
+		t.Fatalf("expected 0 changes on unchanged rescan, got %d", changed2)
+	}
+
+	dig := h.GatewayDigest(ctx, gateway.QueryFilter{Query: "FTS5", Limit: 10}, false)
+	if !dig.OK || len(dig.Items) != 1 || dig.Items[0].Tool != protocol.ToolClaude {
+		t.Fatalf("expected scanned claude session in digest, got %+v", dig)
+	}
+}
+
+func TestRelayUpgradeCursorResetAndDetailIsolation(t *testing.T) {
+	ctx := context.Background()
+
+	// Peer B starts in node mode (relay disabled), Master A pairs and syncs B1.
+	workerC := newTestHub(t, "c-relay-test", config.RoleNode, false, config.SyncIncrementalMirror, pickFreePort(t), pickFreePort(t))
+	peerB := newTestHub(t, "b-relay-test", config.RoleNode, false, config.SyncIncrementalMirror, pickFreePort(t), pickFreePort(t))
+	masterA := newTestHub(t, "a-relay-test", config.RoleMaster, false, config.SyncIncrementalMirror, pickFreePort(t), pickFreePort(t))
+
+	if err := workerC.Start(ctx); err != nil {
+		t.Fatalf("start C: %v", err)
+	}
+	if err := peerB.Start(ctx); err != nil {
+		t.Fatalf("start B: %v", err)
+	}
+	if err := masterA.Start(ctx); err != nil {
+		t.Fatalf("start A: %v", err)
+	}
+
+	nowMs := time.Now().UnixMilli()
+	sessB := seedSession(t, peerB, "b-local", protocol.ToolCodex, "proj-b", "B Local", "hello b", "world b", nowMs)
+	// Also inject a cached remote session from C into peerB's store (with an earlier updated_at_ms than sessB).
+	sessC := seedSession(t, workerC, "c-remote", protocol.ToolClaude, "proj-c", "C Remote", "hello c", "world c", nowMs-5000)
+	if _, err := peerB.Store().UpsertSessions([]protocol.CanonicalSession{sessC}, workerC.Identity().NodeID); err != nil {
+		t.Fatalf("seed remote C into peerB: %v", err)
+	}
+
+	// Pair Master A -> Peer B while Peer B is still in `node` mode (relay=false).
+	codeB, uriB, _, err := peerB.GeneratePairingTicket()
+	if err != nil {
+		t.Fatalf("ticket B: %v", err)
+	}
+	if _, err := masterA.PairByURI(ctx, uriB, codeB); err != nil {
+		t.Fatalf("pair A->B: %v", err)
+	}
+
+	// While peerB has relay disabled:
+	// 1) Master A only receives sessB, NOT sessC.
+	if _, ok := masterA.LoadSessionDetail(ctx, sessB.GlobalID); !ok {
+		t.Fatalf("masterA missing sessB")
+	}
+	if _, ok := masterA.LoadSessionDetail(ctx, sessC.GlobalID); ok {
+		t.Fatalf("masterA should NOT receive sessC while peerB relay is disabled")
+	}
+	// 2) Direct /v1/sessions/detail request to peerB for cached remote sessC must be rejected (404).
+	if _, err := masterA.client.FetchDetail(ctx, fmt.Sprintf("127.0.0.1:%d", peerB.WorkerPort()), sessC.GlobalID); err == nil {
+		t.Fatalf("expected peerB /v1/sessions/detail to refuse remote session when relay is disabled")
+	}
+
+	// Now upgrade peerB to multi_master with relay enabled.
+	if err := peerB.UpdateConfig(func(c *config.NodeConfig) {
+		c.RoleMode = config.RoleMultiMaster
+		c.RelayRemoteSessions = true
+	}); err != nil {
+		t.Fatalf("upgrade peerB: %v", err)
+	}
+
+	// CheckNodesHealth must reset BOTH config cursor AND store node_cursors row to 0.
+	masterA.CheckNodesHealth(ctx, false)
+	cur, found, err := masterA.Store().GetNodeCursor(peerB.Identity().NodeID)
+	if err != nil || !found || cur.LastCursorMs != 0 {
+		t.Fatalf("expected store node_cursor reset to 0 after peer enabled relay, got found=%v cur=%+v err=%v", found, cur, err)
+	}
+
+	// Next SyncNode pulls from cursor 0 with include_remote=1 and receives relayed sessC!
+	if _, err := masterA.SyncNode(ctx, peerB.Identity().NodeID); err != nil {
+		t.Fatalf("SyncNode after relay upgrade: %v", err)
+	}
+	if _, ok := masterA.LoadSessionDetail(ctx, sessC.GlobalID); !ok {
+		t.Fatalf("expected masterA to receive relayed sessC after peerB upgraded to multi_master")
+	}
+	// And /v1/sessions/detail on peerB now serves sessC while relay is enabled.
+	if det, err := masterA.client.FetchDetail(ctx, fmt.Sprintf("127.0.0.1:%d", peerB.WorkerPort()), sessC.GlobalID); err != nil || det == nil {
+		t.Fatalf("expected peerB /v1/sessions/detail to serve sessC when relay is enabled, err=%v", err)
+	}
+}
