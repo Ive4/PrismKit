@@ -3653,6 +3653,8 @@
 "作为受控端点向主控 Mac 提供 Ed25519 加密只读会话同步" = "Acts as a managed endpoint serving Ed25519-signed read-only sync to your master Mac";
 "默认 %ld，供主控 Mac 配对与拉取增量会话" = "Default %ld, used by the master Mac to pair and pull incremental sessions";
 "一次性配对票据" = "One-Time Pairing Ticket";
+"已与 %@ 完成配对，已自动关闭配对" = "Paired with %@; pairing closed automatically";
+"配对完成，已自动关闭配对" = "Pairing completed; pairing closed automatically";
 "生成 5 分钟有效的 6 位配对码与 Ed25519 配对链接" = "Generate a 6-digit pairing code and Ed25519 URI valid for 5 minutes";
 "已切换为工作节点模式" = "Switched to Worker Node mode";
 "已切换为主控中心模式" = "Switched to Master Hub mode";

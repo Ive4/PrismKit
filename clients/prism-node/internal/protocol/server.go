@@ -92,6 +92,9 @@ type Server struct {
 	onMastersChangedMu sync.RWMutex
 	onMastersChanged   func()
 
+	onPairingClosedMu sync.RWMutex
+	onPairingClosed   func(pairedMaster string)
+
 	mastersCacheMu    sync.Mutex
 	mastersCacheValid bool
 	mastersCacheKey   fileStatKey
@@ -211,6 +214,25 @@ func (s *Server) notifyMastersChanged() {
 	s.onMastersChangedMu.RUnlock()
 	if fn != nil {
 		fn()
+	}
+}
+
+// SetOnPairingClosed registers a callback invoked whenever the one-time pairing
+// ticket is removed (completion, expiry, or lockout). When pairing completed
+// successfully, pairedMaster is the authorized master's display name; otherwise
+// it is empty. The callback is called without holding server locks.
+func (s *Server) SetOnPairingClosed(fn func(pairedMaster string)) {
+	s.onPairingClosedMu.Lock()
+	s.onPairingClosed = fn
+	s.onPairingClosedMu.Unlock()
+}
+
+func (s *Server) notifyPairingClosed(pairedMaster string) {
+	s.onPairingClosedMu.RLock()
+	fn := s.onPairingClosed
+	s.onPairingClosedMu.RUnlock()
+	if fn != nil {
+		fn(pairedMaster)
 	}
 }
 
@@ -336,7 +358,12 @@ func (s *Server) handlePairExchange(w http.ResponseWriter, r *http.Request) {
 	now := s.nowMs()
 
 	notify := false
+	pairingClosed := false
+	pairedMasterName := ""
 	defer func() {
+		if pairingClosed {
+			s.notifyPairingClosed(pairedMasterName)
+		}
 		if notify {
 			s.notifyMastersChanged()
 		}
@@ -350,6 +377,7 @@ func (s *Server) handlePairExchange(w http.ResponseWriter, r *http.Request) {
 		if ticket != nil && !ticket.IsActive(now) {
 			_ = DeletePairTicket(s.dataDir)
 			s.invalidateTicketCache()
+			pairingClosed = true
 		}
 		writeJSON(w, http.StatusForbidden, ErrorResponse{OK: false, Error: "pairing is not open"})
 		return
@@ -359,6 +387,7 @@ func (s *Server) handlePairExchange(w http.ResponseWriter, r *http.Request) {
 		ticket.FailedAttempts++
 		if ticket.FailedAttempts >= MaxPairAttempts {
 			_ = DeletePairTicket(s.dataDir)
+			pairingClosed = true
 		} else {
 			_ = SavePairTicket(s.dataDir, ticket)
 		}
@@ -437,6 +466,8 @@ func (s *Server) handlePairExchange(w http.ResponseWriter, r *http.Request) {
 	s.invalidateMastersCache()
 	_ = DeletePairTicket(s.dataDir)
 	s.invalidateTicketCache()
+	pairingClosed = true
+	pairedMasterName = masterName
 	notify = true
 
 	nodeMsg := BuildPairResponseMessage(req.MasterID, ticket.Code, req.TimestampMs)

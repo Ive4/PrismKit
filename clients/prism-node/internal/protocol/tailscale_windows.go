@@ -44,6 +44,10 @@ func platformTailscaleCLICandidates() []string {
 		}
 	}
 
+	if appData := os.Getenv("APPDATA"); appData != "" {
+		addJoin(appData, "com.follow", "clash", "bin", "tailscale.cmd")
+	}
+
 	return out
 }
 

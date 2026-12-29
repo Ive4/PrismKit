@@ -512,6 +512,7 @@ final class AISessionWorkerServer: @unchecked Sendable {
     let store: AISessionStore
     var allowLAN: Bool
     var onBeforeServeSessions: (() -> Void)?
+    var onPairingClosed: ((String?) -> Void)?
     private let queue = DispatchQueue(label: "io.github.lingcore.winshun.aisessions.worker", qos: .userInitiated)
     private let lock = NSLock()
     private var listener: NWListener?
@@ -678,6 +679,7 @@ final class AISessionWorkerServer: @unchecked Sendable {
         )
         let data = try JSONEncoder().encode(ticket)
         try PrismSessionCrypto.writeSecureFile(data, to: ticketURL)
+        updateDiscoveryAdvertising()
         let effectivePort = boundPort > 0 ? boundPort : port
         let host = "\(advertiseHost):\(effectivePort)"
         let uri = PrismSessionCrypto.buildPairingURI(
@@ -845,6 +847,38 @@ final class AISessionWorkerServer: @unchecked Sendable {
         return true
     }
 
+    func revokePairingTicket() {
+        deleteTicket()
+        updateDiscoveryAdvertising()
+    }
+
+    private func updateDiscoveryAdvertising() {
+        let pairingOpen = isPairingOpen()
+        queue.async { [weak self] in
+            guard let self else { return }
+            let snapshot = self.lock.withLock { (self.listener, self.boundPort) }
+            if let listener = snapshot.0,
+               listener.service != nil,
+               snapshot.1 > 0,
+               let id = try? self.workerIdentity() {
+                var txt = NWTXTRecord()
+                txt["v"] = "\(PrismSessionCrypto.protocolVersion)"
+                txt["id"] = id.nodeID
+                txt["name"] = String(id.nodeName.prefix(64))
+                txt["os"] = id.platform
+                txt["port"] = "\(snapshot.1)"
+                txt["fp"] = id.fingerprint
+                txt["pair"] = pairingOpen ? "1" : "0"
+                listener.service = NWListener.Service(
+                    name: id.nodeName,
+                    type: AISessionDiscovery.bonjourServiceType,
+                    txtRecord: txt
+                )
+            }
+        }
+        beaconResponder.triggerBroadcast()
+    }
+
     func stop() {
         beaconResponder.stop()
         let existing = lock.withLock { () -> NWListener? in
@@ -868,6 +902,8 @@ final class AISessionWorkerServer: @unchecked Sendable {
         }
         if nowMs > ticket.expiresAtMs || ticket.failedAttempts >= PrismSessionCrypto.maxPairFailures {
             deleteTicket()
+            updateDiscoveryAdvertising()
+            onPairingClosed?(nil)
             return (403, ["ok": false, "error": "ticket_expired"])
         }
         guard let req = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
@@ -886,6 +922,8 @@ final class AISessionWorkerServer: @unchecked Sendable {
             ticket.failedAttempts += 1
             if ticket.failedAttempts >= PrismSessionCrypto.maxPairFailures {
                 deleteTicket()
+                updateDiscoveryAdvertising()
+                onPairingClosed?(nil)
             } else if let encoded = try? JSONEncoder().encode(ticket) {
                 try? PrismSessionCrypto.writeSecureFile(encoded, to: ticketURL)
             }
@@ -899,6 +937,8 @@ final class AISessionWorkerServer: @unchecked Sendable {
             ticket.failedAttempts += 1
             if ticket.failedAttempts >= PrismSessionCrypto.maxPairFailures {
                 deleteTicket()
+                updateDiscoveryAdvertising()
+                onPairingClosed?(nil)
             } else if let encoded = try? JSONEncoder().encode(ticket) {
                 try? PrismSessionCrypto.writeSecureFile(encoded, to: ticketURL)
             }
@@ -909,6 +949,8 @@ final class AISessionWorkerServer: @unchecked Sendable {
             ticket.failedAttempts += 1
             if ticket.failedAttempts >= PrismSessionCrypto.maxPairFailures {
                 deleteTicket()
+                updateDiscoveryAdvertising()
+                onPairingClosed?(nil)
             } else if let encoded = try? JSONEncoder().encode(ticket) {
                 try? PrismSessionCrypto.writeSecureFile(encoded, to: ticketURL)
             }
@@ -919,6 +961,8 @@ final class AISessionWorkerServer: @unchecked Sendable {
             ticket.failedAttempts += 1
             if ticket.failedAttempts >= PrismSessionCrypto.maxPairFailures {
                 deleteTicket()
+                updateDiscoveryAdvertising()
+                onPairingClosed?(nil)
             } else if let encoded = try? JSONEncoder().encode(ticket) {
                 try? PrismSessionCrypto.writeSecureFile(encoded, to: ticketURL)
             }
@@ -938,6 +982,8 @@ final class AISessionWorkerServer: @unchecked Sendable {
             try? PrismSessionCrypto.writeSecureFile(encoded, to: mastersURL)
         }
         deleteTicket()
+        updateDiscoveryAdvertising()
+        onPairingClosed?(masterName)
 
         let ackMsg = PrismSessionCrypto.pairedAckMessage(masterID: masterID, code: code, timestampMs: tsVal)
         guard let nodeSig = try? PrismSessionCrypto.sign(privateKey: nodePriv, message: ackMsg) else {

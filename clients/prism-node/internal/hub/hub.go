@@ -87,8 +87,9 @@ type StatusSnapshot struct {
 	Syncing           bool                 `json:"syncing"`
 	LastSyncMs        int64                `json:"last_sync_ms,omitempty"`
 	LastScanErr       string               `json:"last_scan_err,omitempty"`
-	CLIInstalled      bool                 `json:"cli_installed"`
-	SkillInstalled    bool                 `json:"skill_installed"`
+	CLIInstalled      bool                           `json:"cli_installed"`
+	SkillInstalled    bool                           `json:"skill_installed"`
+	FlClashInbound    *protocol.FlClashInboundStatus `json:"flclash_inbound,omitempty"`
 }
 
 // Hub is the unified cross-platform PrismNode controller managing config,
@@ -119,9 +120,14 @@ type Hub struct {
 	gatewayErr       string
 	discoveryClient  *protocol.DiscoveryClient
 	discoveredNodes  []protocol.DiscoveredNode
-	tailscaleIP      string
-	ifaces           []protocol.NetworkInterfaceInfo
-	autoStartOn      bool
+	tailscaleIP       string
+	ifaces            []protocol.NetworkInterfaceInfo
+	flClashWatchInit  bool
+	flClashLastPath   string
+	flClashLastMod    int64
+	flClashLastSize   int64
+	flClashLastExists bool
+	autoStartOn       bool
 	nodeStates       map[string]NodeRuntimeState
 	masters          []protocol.AuthorizedMaster
 	activeCode       string
@@ -135,9 +141,10 @@ type Hub struct {
 	lastScanErr      string
 	started          bool
 
-	periodicCancel context.CancelFunc
-	scanMu         sync.Mutex
-	onChange       func()
+	periodicCancel     context.CancelFunc
+	scanMu             sync.Mutex
+	onChange           func()
+	onPairingCompleted func(masterName string)
 }
 
 // New initializes a Hub backed by <DataDir>/config.json, node_identity.json, and hub.sqlite.
@@ -222,8 +229,31 @@ func New(opts Options) (*Hub, error) {
 		RoleMode:     cfg.RoleMode,
 		RelayEnabled: cfg.EffectiveRelayEnabled(),
 	})
-	h.workerServer.SetOnMastersChanged(func() {
-		h.RefreshMasters()
+	h.workerServer.SetOnPairingClosed(func(pairedMaster string) {
+		cleared := h.syncPairingTicketFromDisk()
+		if pairedMaster != "" {
+			if masters, err := protocol.LoadAuthorizedMasters(h.dataDir); err == nil {
+				h.mu.Lock()
+				h.masters = masters
+				cb := h.onPairingCompleted
+				h.mu.Unlock()
+				if cb != nil {
+					cb(pairedMaster)
+				}
+			} else {
+				h.mu.RLock()
+				cb := h.onPairingCompleted
+				h.mu.RUnlock()
+				if cb != nil {
+					cb(pairedMaster)
+				}
+			}
+			h.notify()
+			return
+		}
+		if cleared {
+			h.notify()
+		}
 	})
 
 	h.gatewayServer = gateway.NewServer(gateway.ServerConfig{
@@ -256,6 +286,14 @@ func New(opts Options) (*Hub, error) {
 func (h *Hub) SetOnChange(fn func()) {
 	h.mu.Lock()
 	h.onChange = fn
+	h.mu.Unlock()
+}
+
+// SetOnPairingCompleted registers a listener invoked when a one-time pairing
+// exchange succeeds and the pairing window has been automatically closed.
+func (h *Hub) SetOnPairingCompleted(fn func(masterName string)) {
+	h.mu.Lock()
+	h.onPairingCompleted = fn
 	h.mu.Unlock()
 }
 
@@ -799,6 +837,39 @@ func (h *Hub) NetworkInterfaces() []protocol.NetworkInterfaceInfo {
 	return cp
 }
 
+func flClashUserspaceTailnet(bindIface string, ifaces []protocol.NetworkInterfaceInfo) (tailnetName string, relevant bool) {
+	if target := strings.TrimSpace(bindIface); target != "" {
+		for _, info := range ifaces {
+			if strings.EqualFold(info.Name, target) {
+				if info.IsUserspace && info.IsTailscale {
+					return info.DisplayName, true
+				}
+				return "", false
+			}
+		}
+		return "", false
+	}
+
+	var userspace *protocol.NetworkInterfaceInfo
+	for i := range ifaces {
+		info := &ifaces[i]
+		if !info.IsTailscale || !info.IsUp || info.IsLinkLocal {
+			continue
+		}
+		if !info.IsUserspace {
+			// Native kernel Tailscale is active; no FlClash userspace inbound needed.
+			return "", false
+		}
+		if userspace == nil {
+			userspace = info
+		}
+	}
+	if userspace != nil {
+		return userspace.DisplayName, true
+	}
+	return "", false
+}
+
 // RefreshNetworkInterfaces refreshes detected network interfaces and Tailscale IP.
 func (h *Hub) RefreshNetworkInterfaces() []protocol.NetworkInterfaceInfo {
 	fresh := protocol.ListNetworkInterfacesFresh()
@@ -806,11 +877,62 @@ func (h *Hub) RefreshNetworkInterfaces() []protocol.NetworkInterfaceInfo {
 	h.mu.Lock()
 	h.ifaces = fresh
 	h.tailscaleIP = ts
+	bindIface := h.cfg.BindInterface
+	port := h.workerBoundPort
+	if port == 0 {
+		port = h.cfg.Port
+	}
 	h.mu.Unlock()
+	if tailnetName, relevant := flClashUserspaceTailnet(bindIface, fresh); relevant {
+		_ = protocol.CheckFlClashInboundPort(port, tailnetName, true)
+	}
 	h.notify()
 	cp := make([]protocol.NetworkInterfaceInfo, len(fresh))
 	copy(cp, fresh)
 	return cp
+}
+
+// PollFlClashInboundChange checks whether FlClash's accepted.json has changed
+// since the previous poll. Returns true when a change occurred and refreshes
+// the cached inbound status.
+func (h *Hub) PollFlClashInboundChange() bool {
+	h.mu.RLock()
+	bindIface := h.cfg.BindInterface
+	port := h.workerBoundPort
+	if port == 0 {
+		port = h.cfg.Port
+	}
+	ifacesCopy := append([]protocol.NetworkInterfaceInfo(nil), h.ifaces...)
+	h.mu.RUnlock()
+
+	tailnetName, relevant := flClashUserspaceTailnet(bindIface, ifacesCopy)
+	if !relevant {
+		return false
+	}
+
+	path, mod, size, exists := protocol.FlClashAcceptedFingerprint()
+	h.mu.Lock()
+	if !h.flClashWatchInit {
+		h.flClashWatchInit = true
+		h.flClashLastPath = path
+		h.flClashLastMod = mod
+		h.flClashLastSize = size
+		h.flClashLastExists = exists
+		h.mu.Unlock()
+		return false
+	}
+	if h.flClashLastPath == path && h.flClashLastMod == mod && h.flClashLastSize == size && h.flClashLastExists == exists {
+		h.mu.Unlock()
+		return false
+	}
+	h.flClashLastPath = path
+	h.flClashLastMod = mod
+	h.flClashLastSize = size
+	h.flClashLastExists = exists
+	h.mu.Unlock()
+
+	_ = protocol.CheckFlClashInboundPort(port, tailnetName, true)
+	return true
 }
 
 // NodeStates returns a snapshot map of paired node runtime states.
@@ -848,7 +970,16 @@ func (h *Hub) StatusSnapshot() StatusSnapshot {
 	syncing := h.syncing
 	lastSyncMs := h.lastSyncMs
 	lastScanErr := h.lastScanErr
+	ifacesCopy := append([]protocol.NetworkInterfaceInfo(nil), h.ifaces...)
 	h.mu.RUnlock()
+
+	var flClash *protocol.FlClashInboundStatus
+	if tailnetName, relevant := flClashUserspaceTailnet(cfg.BindInterface, ifacesCopy); relevant {
+		st := protocol.CheckFlClashInboundPort(workerPort, tailnetName, false)
+		if st.Detected {
+			flClash = &st
+		}
+	}
 
 	gwRunning := h.gatewayServer != nil && h.gatewayServer.IsRunning()
 	gwPort := cfg.GatewayPort
@@ -879,6 +1010,7 @@ func (h *Hub) StatusSnapshot() StatusSnapshot {
 		LastScanErr:       lastScanErr,
 		CLIInstalled:      h.IsCLIInstalled(),
 		SkillInstalled:    h.IsSkillInstalled(),
+		FlClashInbound:    flClash,
 	}
 }
 
@@ -1592,6 +1724,34 @@ func (h *Hub) loadExistingTicket() {
 	h.activeURI = uri
 	h.activeExpiryMs = t.ExpiresAtMs
 	h.mu.Unlock()
+}
+
+func (h *Hub) syncPairingTicketFromDisk() bool {
+	t, err := protocol.LoadPairTicket(h.dataDir)
+	if err != nil || t == nil || !t.IsActive(time.Now().UnixMilli()) {
+		h.mu.Lock()
+		changed := h.activeCode != "" || h.activeURI != "" || h.activeExpiryMs != 0
+		if changed {
+			h.activeCode = ""
+			h.activeURI = ""
+			h.activeExpiryMs = 0
+		}
+		h.mu.Unlock()
+		if changed && h.udpResponder != nil {
+			h.udpResponder.TriggerBroadcast()
+		}
+		return changed
+	}
+	uri := h.buildPairingURI(t.Code)
+	h.mu.Lock()
+	changed := h.activeCode != t.Code || h.activeURI != uri || h.activeExpiryMs != t.ExpiresAtMs
+	if changed {
+		h.activeCode = t.Code
+		h.activeURI = uri
+		h.activeExpiryMs = t.ExpiresAtMs
+	}
+	h.mu.Unlock()
+	return changed
 }
 
 func (h *Hub) resolvePairingHost(cfg config.NodeConfig) string {

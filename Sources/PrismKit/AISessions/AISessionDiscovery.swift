@@ -1139,6 +1139,7 @@ final class AISessionUDPBeaconResponder: @unchecked Sendable {
     private var timer: DispatchSourceTimer?
     private var provider: (() -> AISessionDiscoveryBeaconPacket?)?
     private var boundInterface: String?
+    private var udpPort: UInt16 = AISessionDiscovery.udpDiscoveryPort
     private var running = false
 
     deinit {
@@ -1155,6 +1156,7 @@ final class AISessionUDPBeaconResponder: @unchecked Sendable {
             let trimmed = bindInterface?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let newBound: String? = trimmed.isEmpty ? nil : trimmed
             self.provider = provider
+            self.udpPort = udpPort
             if self.running {
                 if self.boundInterface == newBound {
                     return
@@ -1218,6 +1220,13 @@ final class AISessionUDPBeaconResponder: @unchecked Sendable {
             self.timer = t
             self.boundInterface = newBound
             self.running = true
+        }
+    }
+
+    func triggerBroadcast() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.broadcastBeacon(udpPort: self.udpPort)
         }
     }
 

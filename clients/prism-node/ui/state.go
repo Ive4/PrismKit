@@ -88,7 +88,9 @@ func NewNodeAppWithOptions(opts hub.Options) (*NodeApp, error) {
 	}
 	app.reloadMastersSilent()
 
+	h.SetOnPairingCompleted(app.handlePairingCompleted)
 	h.SetOnChange(func() {
+		app.syncPairingCache()
 		app.reloadMastersSilent()
 		app.notify()
 	})
@@ -249,6 +251,10 @@ func (a *NodeApp) RefreshNetworkInterfaces() []protocol.NetworkInterfaceInfo {
 	return a.hub.RefreshNetworkInterfaces()
 }
 
+func (a *NodeApp) PollFlClashInboundChange() bool {
+	return a.hub.PollFlClashInboundChange()
+}
+
 func (a *NodeApp) StartServer() error {
 	return a.hub.StartWorkerServer()
 }
@@ -345,12 +351,38 @@ func (a *NodeApp) GeneratePairingTicket() (string, string, error) {
 }
 
 func (a *NodeApp) RevokePairingTicket() {
-	a.hub.RevokePairingTicket()
 	a.mu.Lock()
 	a.pairCode = ""
 	a.pairExpiryMs = 0
 	a.qrURI = ""
 	a.qrImg = nil
+	a.mu.Unlock()
+	a.hub.RevokePairingTicket()
+}
+
+func (a *NodeApp) syncPairingCache() {
+	code, _, rem := a.hub.PairingTicketSnapshot()
+	if code == "" || rem <= 0 {
+		a.mu.Lock()
+		a.pairCode = ""
+		a.pairExpiryMs = 0
+		a.qrURI = ""
+		a.qrImg = nil
+		a.mu.Unlock()
+	}
+}
+
+func (a *NodeApp) handlePairingCompleted(masterName string) {
+	a.syncPairingCache()
+	name := strings.TrimSpace(masterName)
+	msg := "配对完成，已自动关闭配对"
+	if name != "" {
+		msg = fmt.Sprintf("已与 %s 完成配对，已自动关闭配对", name)
+	}
+	a.mu.Lock()
+	a.toastMsg = msg
+	a.toastUntil = time.Now().Add(3 * time.Second)
+	a.toastWasActive = true
 	a.mu.Unlock()
 }
 
