@@ -155,6 +155,7 @@ struct AISessionConfig: Codable, Equatable, Sendable {
     var gatewayAutoStart = true
     var gatewayPort = AISessionConfig.defaultGatewayPort
     var workerPort = AISessionConfig.defaultWorkerPort
+    var bindInterface = ""
     var autoSyncIntervalMinutes = 15
     var redactSecrets = true
     var deduplicateOrchestrators = true
@@ -168,6 +169,7 @@ struct AISessionConfig: Codable, Equatable, Sendable {
         var copy = self
         copy.gatewayPort = min(max(copy.gatewayPort, 1024), 65535)
         copy.workerPort = min(max(copy.workerPort, 1024), 65535)
+        copy.bindInterface = copy.bindInterface.trimmingCharacters(in: .whitespacesAndNewlines)
         copy.autoSyncIntervalMinutes = min(max(copy.autoSyncIntervalMinutes, 0), 1440)
         return copy
     }
@@ -185,6 +187,8 @@ struct AISessionConfig: Codable, Equatable, Sendable {
         gatewayPort = min(max(rawGatewayPort, 1024), 65535)
         let rawWorkerPort = (try? c.decodeIfPresent(Int.self, forKey: .workerPort)) ?? d.workerPort
         workerPort = min(max(rawWorkerPort, 1024), 65535)
+        bindInterface = ((try? c.decodeIfPresent(String.self, forKey: .bindInterface)) ?? d.bindInterface)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let rawInterval = (try? c.decodeIfPresent(Int.self, forKey: .autoSyncIntervalMinutes)) ?? d.autoSyncIntervalMinutes
         autoSyncIntervalMinutes = min(max(rawInterval, 0), 1440)
         redactSecrets = (try? c.decodeIfPresent(Bool.self, forKey: .redactSecrets)) ?? d.redactSecrets

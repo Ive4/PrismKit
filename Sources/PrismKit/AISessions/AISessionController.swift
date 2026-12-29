@@ -27,10 +27,14 @@ final class AISessionController: ObservableObject {
     @Published var tailscaleAvailable: Bool = false
     @Published var isDiscoveryScanning: Bool = false
     @Published var discoveredNodes: [DiscoveredSessionNode] = []
+    @Published var availableInterfaces: [AISessionNetworkInterface] = []
+    @Published var pendingOpenDeviceManager: Bool = false
     @Published var gatewayRunning: Bool = false
     @Published var gatewayBoundPort: Int = 0
     @Published var gatewayError: String? = nil
     @Published var workerServerRunning: Bool = false
+    @Published var workerServerError: String? = nil
+    @Published var workerBoundAddress: String? = nil
     @Published var activeWorkerPairURI: String? = nil
     @Published var activeWorkerPairCode: String? = nil
     @Published var cliInstalled: Bool = false
@@ -56,11 +60,72 @@ final class AISessionController: ObservableObject {
     private var periodicSyncTask: Task<Void, Never>?
     private var toastClearTask: Task<Void, Never>?
     private var inFlightScanTask: Task<Void, Never>?
+    private var interfaceRefreshTask: Task<Void, Never>?
     private var pendingForceRescan = false
     var onConfigMutated: ((AISessionConfig) -> Void)?
 
     var currentConfig: AISessionConfig { configBox.get() }
     var localNodeID: String { adapters.nodeID }
+    var normalizedBindInterface: String {
+        configBox.get().bindInterface.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func refreshAvailableInterfaces(forceRefreshCLI: Bool = false) {
+        let kernel = AISessionDiscovery.availableNetworkInterfaces(includeUserspaceTailscale: false)
+        let cached = AISessionDiscovery.cachedUserspaceTailscaleInterfaces()
+        availableInterfaces = AISessionDiscovery.mergeUserspaceTailscaleInterfaces(kernel: kernel, userspace: cached)
+
+        interfaceRefreshTask?.cancel()
+        interfaceRefreshTask = Task { [weak self] in
+            let updated = await Task.detached(priority: .utility) {
+                AISessionDiscovery.availableNetworkInterfaces(includeUserspaceTailscale: true, forceRefreshCLI: forceRefreshCLI)
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            let changed = self.availableInterfaces != updated
+            self.availableInterfaces = updated
+            if changed {
+                let cfg = self.configBox.get()
+                if self.started && cfg.enabled && cfg.roleMode == .workerNode && (!self.workerServerRunning || self.workerServerError != nil) {
+                    self.applyRuntimeServices(cfg)
+                }
+            }
+        }
+    }
+
+    func refreshAvailableInterfacesAndRebindIfNeeded() {
+        refreshAvailableInterfaces(forceRefreshCLI: true)
+    }
+
+    func selectBindInterface(_ interfaceName: String, showFeedbackToast: Bool = true) {
+        let trimmed = interfaceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        var updated = configBox.get()
+        let current = updated.bindInterface.trimmingCharacters(in: .whitespacesAndNewlines)
+        if current == trimmed {
+            return
+        }
+        updated.bindInterface = trimmed
+        applyConfig(updated)
+        onConfigMutated?(configBox.get())
+        guard showFeedbackToast else { return }
+        if trimmed.isEmpty {
+            showToast(L("已切换为自动监听全部网卡 (0.0.0.0)"), symbol: "network")
+            return
+        }
+        if configBox.get().roleMode == .workerNode, let error = workerServerError {
+            showToast(error, symbol: "exclamationmark.triangle.fill", isError: true)
+            return
+        }
+        switch AISessionDiscovery.resolveInterface(named: trimmed, in: availableInterfaces) {
+        case .success(let info):
+            if let info {
+                showToast(L("已绑定网卡 %@ (%@)", info.name, info.ipv4), symbol: "network")
+            } else {
+                showToast(L("已切换为自动监听全部网卡 (0.0.0.0)"), symbol: "network")
+            }
+        case .failure(let error):
+            showToast(error.localizedDescription, symbol: "exclamationmark.triangle.fill", isError: true)
+        }
+    }
 
     init(
         config: AISessionConfig = AISessionConfigStore.load(),
@@ -105,6 +170,7 @@ final class AISessionController: ObservableObject {
         guard !started else { return }
         started = true
         let cfg = configBox.get()
+        refreshAvailableInterfaces()
         applyRuntimeServices(cfg)
         schedulePeriodicSync(minutes: cfg.autoSyncIntervalMinutes, enabled: cfg.enabled)
         Task { [weak self] in
@@ -126,9 +192,25 @@ final class AISessionController: ObservableObject {
             previous.redactSecrets != clamped.redactSecrets ||
             previous.customSources != clamped.customSources
 
+        let bindChanged =
+            previous.bindInterface.trimmingCharacters(in: .whitespacesAndNewlines)
+            != clamped.bindInterface.trimmingCharacters(in: .whitespacesAndNewlines)
+        let workerPortChanged = previous.workerPort != clamped.workerPort
+        if bindChanged || workerPortChanged || previous.roleMode != clamped.roleMode {
+            activeWorkerPairURI = nil
+            activeWorkerPairCode = nil
+        }
+
         if started {
             applyRuntimeServices(clamped)
             schedulePeriodicSync(minutes: clamped.autoSyncIntervalMinutes, enabled: clamped.enabled)
+            if isDiscoveryScanning && (bindChanged || workerPortChanged) {
+                discovery.start(
+                    workerPort: clamped.workerPort,
+                    localNodeID: adapters.nodeID,
+                    bindInterface: clamped.bindInterface
+                )
+            }
         }
         Task { [weak self] in
             await self?.refreshLocalAndQuery(forceFullRescan: scanRelevantChanged)
@@ -152,6 +234,8 @@ final class AISessionController: ObservableObject {
         toastClearTask = nil
         inFlightScanTask?.cancel()
         inFlightScanTask = nil
+        interfaceRefreshTask?.cancel()
+        interfaceRefreshTask = nil
         gatewayServer.stop()
         workerServer?.stop()
         discovery.stop()
@@ -160,6 +244,8 @@ final class AISessionController: ObservableObject {
         gatewayRunning = false
         gatewayBoundPort = 0
         workerServerRunning = false
+        workerBoundAddress = nil
+        workerServerError = nil
     }
 
     private func applyRuntimeServices(_ config: AISessionConfig) {
@@ -183,16 +269,36 @@ final class AISessionController: ObservableObject {
         }
 
         if config.enabled && config.roleMode == .workerNode, let workerServer {
+            if availableInterfaces.isEmpty {
+                let kernel = AISessionDiscovery.availableNetworkInterfaces(includeUserspaceTailscale: false)
+                let cached = AISessionDiscovery.cachedUserspaceTailscaleInterfaces()
+                availableInterfaces = AISessionDiscovery.mergeUserspaceTailscaleInterfaces(kernel: kernel, userspace: cached)
+            }
             do {
-                try workerServer.start(port: config.workerPort)
+                try workerServer.start(port: config.workerPort, bindInterface: config.bindInterface)
                 workerServerRunning = workerServer.isRunning
+                workerServerError = nil
+                if workerServer.isRunning && workerServer.boundPort > 0 {
+                    let host = workerServer.boundIP
+                        ?? AISessionWorkerServer.resolveAdvertiseHost(
+                            bindingInterface: config.bindInterface,
+                            in: availableInterfaces
+                        )
+                    workerBoundAddress = host.map { "\($0):\(workerServer.boundPort)" }
+                } else {
+                    workerBoundAddress = nil
+                }
             } catch {
                 workerServerRunning = false
+                workerBoundAddress = nil
+                workerServerError = error.localizedDescription
                 Log.sync.error("AI Sessions worker server start failed: \(error.localizedDescription, privacy: .public)")
             }
         } else {
             workerServer?.stop()
             workerServerRunning = false
+            workerBoundAddress = nil
+            workerServerError = nil
         }
     }
 
@@ -648,8 +754,12 @@ final class AISessionController: ObservableObject {
     func setDiscoveryScanning(_ enabled: Bool) {
         if enabled {
             isDiscoveryScanning = true
-            let port = configBox.get().workerPort
-            discovery.start(workerPort: port, localNodeID: adapters.nodeID)
+            let cfg = configBox.get()
+            discovery.start(
+                workerPort: cfg.workerPort,
+                localNodeID: adapters.nodeID,
+                bindInterface: cfg.bindInterface
+            )
         } else {
             isDiscoveryScanning = false
             discovery.stop()
@@ -747,12 +857,29 @@ final class AISessionController: ObservableObject {
         guard let workerServer else {
             throw NSError(domain: "AISessionController", code: -1, userInfo: [NSLocalizedDescriptionKey: L("工作节点服务未就绪。")])
         }
-        let port = configBox.get().workerPort
-        if !workerServer.isRunning {
-            try workerServer.start(port: port)
+        let cfg = configBox.get()
+        let port = cfg.workerPort
+        do {
+            try workerServer.start(port: port, bindInterface: cfg.bindInterface)
             workerServerRunning = workerServer.isRunning
+            workerServerError = nil
+            if workerServer.isRunning && workerServer.boundPort > 0 {
+                let host = workerServer.boundIP
+                    ?? AISessionWorkerServer.resolveAdvertiseHost(
+                        bindingInterface: cfg.bindInterface,
+                        in: availableInterfaces
+                    )
+                workerBoundAddress = host.map { "\($0):\(workerServer.boundPort)" }
+            } else {
+                workerBoundAddress = nil
+            }
+        } catch {
+            workerServerRunning = false
+            workerBoundAddress = nil
+            workerServerError = error.localizedDescription
+            throw error
         }
-        let ticket = try workerServer.generatePairingTicket(port: port)
+        let ticket = try workerServer.generatePairingTicket(port: port, bindInterface: cfg.bindInterface)
         activeWorkerPairURI = ticket.uri
         activeWorkerPairCode = ticket.code
         showToast(L("已生成 5 分钟有效的配对码。"), symbol: "qrcode")
@@ -829,6 +956,7 @@ extension AISessionController: AISessionGatewayDelegate {
             "roleMode": cfg.roleMode.rawValue,
             "syncMode": cfg.syncMode.rawValue,
             "gatewayPort": cfg.gatewayPort,
+            "bindInterface": cfg.bindInterface,
             "localNodeID": adapters.nodeID,
             "totalSessionCount": total,
             "countsByTool": counts,

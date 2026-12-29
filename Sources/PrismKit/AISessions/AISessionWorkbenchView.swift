@@ -171,6 +171,18 @@ struct AISessionWorkbenchView: View {
         return L("已关闭 · 仅管理已注册")
     }
 
+    private var boundInterfaceSummaryText: String {
+        let trimmed = config.bindInterface.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return L("自动（全部网卡）")
+        }
+        if case .success(let info) = AISessionDiscovery.resolveInterface(named: trimmed, in: controller.availableInterfaces),
+           let info {
+            return "\(info.name) · \(info.ipv4)"
+        }
+        return L("%@ · 当前离线", trimmed)
+    }
+
     var body: some View {
         ZStack(alignment: .bottomLeading) {
             HStack(spacing: 0) {
@@ -225,6 +237,19 @@ struct AISessionWorkbenchView: View {
         .frame(minWidth: 940, idealWidth: 1120, minHeight: 580, idealHeight: 720)
         .animation(PrismMotion.toast, value: controller.toast?.id)
         .animation(PrismMotion.hover, value: ui.isStatusCardVisible)
+        .onAppear {
+            controller.refreshAvailableInterfaces()
+            if controller.pendingOpenDeviceManager {
+                ui.activeMode = .devices
+                controller.pendingOpenDeviceManager = false
+            }
+        }
+        .onChange(of: controller.pendingOpenDeviceManager) {
+            if controller.pendingOpenDeviceManager {
+                ui.activeMode = .devices
+                controller.pendingOpenDeviceManager = false
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: AISessionWindowController.focusSearchNotification)) { _ in
             ui.activeMode = .sessions
             searchFocused = true
@@ -475,6 +500,12 @@ struct AISessionWorkbenchView: View {
                     label: L("设备在线"),
                     value: L("%ld / %ld 远端在线", onlineEnabledNodeCount, enabledPairedNodes.count),
                     monospaced: true
+                )
+
+                statusPopoverRow(
+                    label: L("绑定网卡"),
+                    value: boundInterfaceSummaryText,
+                    monospaced: !config.bindInterface.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 )
 
                 statusPopoverRow(

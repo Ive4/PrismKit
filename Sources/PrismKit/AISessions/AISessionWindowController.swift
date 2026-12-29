@@ -83,6 +83,11 @@ final class AISessionWindowController: NSObject, NSWindowDelegate {
         }
     }
 
+    func showDeviceManager(at pointer: CGPoint = NSEvent.mouseLocation) {
+        AISessionController.shared.pendingOpenDeviceManager = true
+        show(at: pointer)
+    }
+
     func closeIfVisible() {
         window?.close()
     }

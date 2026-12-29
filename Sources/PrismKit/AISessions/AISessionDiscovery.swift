@@ -3,6 +3,105 @@
 import Darwin
 import Foundation
 import Network
+import SystemConfiguration
+
+struct AISessionNetworkInterface: Identifiable, Equatable, Hashable, Sendable {
+    enum Kind: String, Equatable, Hashable, Sendable {
+        case tailscale
+        case lan
+        case vpn
+        case other
+    }
+
+    let name: String
+    let displayName: String
+    let ipv4: String
+    let ipv4Addrs: [String]
+    let broadcast: String?
+    let kind: Kind
+    let isUp: Bool
+    let isTailscale: Bool
+    let isLinkLocal: Bool
+    let isUserspace: Bool
+
+    init(
+        name: String,
+        displayName: String,
+        ipv4: String,
+        ipv4Addrs: [String],
+        broadcast: String?,
+        kind: Kind,
+        isUp: Bool,
+        isTailscale: Bool,
+        isLinkLocal: Bool,
+        isUserspace: Bool = false
+    ) {
+        self.name = name
+        self.displayName = displayName
+        self.ipv4 = ipv4
+        self.ipv4Addrs = ipv4Addrs
+        self.broadcast = broadcast
+        self.kind = kind
+        self.isUp = isUp
+        self.isTailscale = isTailscale
+        self.isLinkLocal = isLinkLocal
+        self.isUserspace = isUserspace
+    }
+
+    var id: String { name }
+    var isVirtual: Bool { kind == .tailscale || kind == .vpn }
+    var titleLabel: String {
+        if isUserspace {
+            return (!displayName.isEmpty && displayName != name) ? "Tailscale · \(displayName)" : "Tailscale"
+        }
+        if !displayName.isEmpty && displayName != name && !isTailscale {
+            return "\(displayName) · \(name)"
+        }
+        return name
+    }
+}
+
+struct RawAISessionNetworkInterface: Equatable, Sendable {
+    let name: String
+    let displayName: String
+    let isUp: Bool
+    let isLoopback: Bool
+    let ipv4Addrs: [String]
+    let broadcast: String?
+
+    init(
+        name: String,
+        displayName: String = "",
+        isUp: Bool,
+        isLoopback: Bool = false,
+        ipv4Addrs: [String],
+        broadcast: String? = nil
+    ) {
+        self.name = name
+        self.displayName = displayName
+        self.isUp = isUp
+        self.isLoopback = isLoopback
+        self.ipv4Addrs = ipv4Addrs
+        self.broadcast = broadcast
+    }
+}
+
+enum AISessionInterfaceBindError: LocalizedError, Equatable, Sendable {
+    case notFound(String)
+    case interfaceDown(String)
+    case linkLocalOnly(String, String)
+
+    var errorDescription: String? {
+        switch self {
+        case .notFound(let name):
+            return L("已绑定的网卡“%@”当前不可用，请检查网络连接或切换为自动", name)
+        case .interfaceDown(let name):
+            return L("网卡“%@”当前未启用，请检查网络连接或切换为自动", name)
+        case .linkLocalOnly(let name, let ip):
+            return L("网卡“%@”仅有链路本地地址 %@（169.254.x.x），请检查 Tailscale 或 DHCP 是否已连接", name, ip)
+        }
+    }
+}
 
 struct AISessionDiscoveryBeaconPacket: Codable, Equatable, Sendable {
     var proto: Int
@@ -46,6 +145,7 @@ final class AISessionDiscovery: @unchecked Sendable {
     private var running = false
     private var workerPort: Int = AISessionConfig.defaultWorkerPort
     private var localNodeID: String = ""
+    private var boundInterface: String?
     private var browser: NWBrowser?
     private var udpFD: Int32 = -1
     private var udpReadSource: DispatchSourceRead?
@@ -72,16 +172,30 @@ final class AISessionDiscovery: @unchecked Sendable {
         queue.sync { running }
     }
 
-    func start(workerPort: Int, localNodeID: String) {
+    func start(workerPort: Int, localNodeID: String, bindInterface: String = "") {
         queue.async { [weak self] in
             guard let self else { return }
+            let trimmed = bindInterface.trimmingCharacters(in: .whitespacesAndNewlines)
+            let newBound: String? = trimmed.isEmpty ? nil : trimmed
             self.workerPort = workerPort
             self.localNodeID = localNodeID
-            guard !self.running else {
-                self.sendUDPProbeNow()
-                self.runTailscaleProbe()
+            if self.running {
+                if self.boundInterface != newBound {
+                    self.stopLocked(clearPeers: true)
+                    self.boundInterface = newBound
+                    self.running = true
+                    self.startBonjourBrowser()
+                    self.startUDPSocket()
+                    self.startTimers()
+                    self.sendUDPProbeNow()
+                    self.runTailscaleProbe()
+                } else {
+                    self.sendUDPProbeNow()
+                    self.runTailscaleProbe()
+                }
                 return
             }
+            self.boundInterface = newBound
             self.running = true
             self.peers.removeAll()
             self.startBonjourBrowser()
@@ -103,23 +217,30 @@ final class AISessionDiscovery: @unchecked Sendable {
     func stop() {
         queue.async { [weak self] in
             guard let self else { return }
-            self.running = false
-            self.browser?.cancel()
-            self.browser = nil
-            self.probeTimer?.cancel()
-            self.probeTimer = nil
-            self.tailscaleTimer?.cancel()
-            self.tailscaleTimer = nil
-            self.tailscaleTask?.cancel()
-            self.tailscaleTask = nil
-            self.udpReadSource?.cancel()
-            self.udpReadSource = nil
-            if self.udpFD >= 0 {
-                close(self.udpFD)
-                self.udpFD = -1
-            }
-            self.probingBonjourIDs.removeAll()
-            self.resolvedBonjourHosts.removeAll()
+            self.stopLocked(clearPeers: true)
+            self.boundInterface = nil
+        }
+    }
+
+    private func stopLocked(clearPeers: Bool) {
+        self.running = false
+        self.browser?.cancel()
+        self.browser = nil
+        self.probeTimer?.cancel()
+        self.probeTimer = nil
+        self.tailscaleTimer?.cancel()
+        self.tailscaleTimer = nil
+        self.tailscaleTask?.cancel()
+        self.tailscaleTask = nil
+        self.udpReadSource?.cancel()
+        self.udpReadSource = nil
+        if self.udpFD >= 0 {
+            close(self.udpFD)
+            self.udpFD = -1
+        }
+        self.probingBonjourIDs.removeAll()
+        self.resolvedBonjourHosts.removeAll()
+        if clearPeers {
             self.peers.removeAll()
         }
     }
@@ -216,6 +337,14 @@ final class AISessionDiscovery: @unchecked Sendable {
     // MARK: - Bonjour Browser
 
     private func startBonjourBrowser() {
+        if let bound = boundInterface {
+            switch Self.resolveInterface(named: bound) {
+            case .success(let iface):
+                guard let iface, !iface.isVirtual else { return }
+            case .failure:
+                return
+            }
+        }
         let params = NWParameters()
         params.includePeerToPeer = false
         let descriptor = NWBrowser.Descriptor.bonjourWithTXTRecord(
@@ -374,6 +503,22 @@ final class AISessionDiscovery: @unchecked Sendable {
             }
         }
 
+        if let bound = boundInterface {
+            if case .success(let iface) = Self.resolveInterface(named: bound), iface?.isUserspace == true {
+                close(fd)
+                return
+            }
+            var ifIndex = if_nametoindex(bound)
+            guard ifIndex != 0 else {
+                Log.sync.warning("AI Session discovery bound interface \(bound, privacy: .public) does not exist")
+                close(fd)
+                return
+            }
+            if setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifIndex, socklen_t(MemoryLayout<UInt32>.size)) != 0 {
+                Log.sync.warning("AI Session discovery IP_BOUND_IF failed for \(bound, privacy: .public): errno=\(errno)")
+            }
+        }
+
         let flags = fcntl(fd, F_GETFL, 0)
         if flags >= 0 {
             _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
@@ -431,7 +576,7 @@ final class AISessionDiscovery: @unchecked Sendable {
     private func sendUDPProbeNow() {
         guard running, udpFD >= 0 else { return }
         let payload = Data(#"{"proto":1,"type":"prism-node-probe"}"#.utf8)
-        for targetIP in Self.ipv4BroadcastTargets() {
+        for targetIP in Self.ipv4BroadcastTargets(boundInterface: boundInterface) {
             var addr = sockaddr_in()
             addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
             addr.sin_family = sa_family_t(AF_INET)
@@ -452,6 +597,14 @@ final class AISessionDiscovery: @unchecked Sendable {
 
     private func runTailscaleProbe() {
         guard running else { return }
+        if let bound = boundInterface {
+            switch Self.resolveInterface(named: bound) {
+            case .success(let iface):
+                guard let iface, iface.isTailscale && !iface.isLinkLocal else { return }
+            case .failure:
+                return
+            }
+        }
         let port = workerPort
         let myID = localNodeID
         tailscaleTask?.cancel()
@@ -515,37 +668,420 @@ final class AISessionDiscovery: @unchecked Sendable {
 
     // MARK: - Helpers
 
-    static func ipv4BroadcastTargets() -> [String] {
-        var targets: Set<String> = ["255.255.255.255"]
+    // MARK: - Network Interface Enumeration & Classification (PrismNode Parity)
+
+    private static let vpnNameKeywords: [String] = [
+        "wg", "utun", "tun", "tap", "clash", "mihomo",
+        "zerotier", "wireguard", "easytier", "headscale",
+        "sing-box", "v2ray", "zt",
+    ]
+
+    private static func isIgnoredSystemInterface(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower.hasPrefix("awdl")
+            || lower.hasPrefix("llw")
+            || lower.hasPrefix("anpi")
+            || lower.hasPrefix("ap")
+    }
+
+    private static func localizedInterfaceNames() -> [String: String] {
+        var result: [String: String] = [:]
+        let cfArray = SCNetworkInterfaceCopyAll() as NSArray
+        for ref in cfArray {
+            let cf = ref as CFTypeRef
+            guard CFGetTypeID(cf) == SCNetworkInterfaceGetTypeID() else { continue }
+            let iface = unsafeBitCast(cf, to: SCNetworkInterface.self)
+            guard let bsd = SCNetworkInterfaceGetBSDName(iface) as String?, !bsd.isEmpty else { continue }
+            if let localized = (SCNetworkInterfaceGetLocalizedDisplayName(iface) as String?)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !localized.isEmpty {
+                result[bsd] = localized
+            }
+        }
+        return result
+    }
+
+    private static let userspaceTailscaleCache = Locked<(interfaces: [AISessionNetworkInterface], updatedAt: Date)?>(nil)
+
+    static func tailscaleCLICandidates() -> [String] {
+        let candidates = [
+            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+            "/opt/homebrew/bin/tailscale",
+            "/usr/local/bin/tailscale",
+        ]
+        return candidates.filter { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    static func cachedUserspaceTailscaleInterfaces() -> [AISessionNetworkInterface] {
+        userspaceTailscaleCache.withLock { $0?.interfaces ?? [] }
+    }
+
+    static func parseTailscaleStatusJSON(_ data: Data) -> [AISessionNetworkInterface] {
+        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return []
+        }
+        let backendState = ((json["BackendState"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let isUp = backendState.lowercased() == "running"
+        let selfObj = json["Self"] as? [String: Any]
+
+        var rawIPs: [String] = []
+        if let topIPs = json["TailscaleIPs"] as? [String] {
+            rawIPs.append(contentsOf: topIPs)
+        }
+        if let selfIPs = selfObj?["TailscaleIPs"] as? [String] {
+            rawIPs.append(contentsOf: selfIPs)
+        }
+        var seen = Set<String>()
+        let ipv4List = rawIPs
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { isTailscaleIP($0) && seen.insert($0).inserted }
+        guard !ipv4List.isEmpty else { return [] }
+
+        let currentTailnet = ((json["CurrentTailnet"] as? [String: Any])?["Name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let selfTailnet = (selfObj?["TailnetName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let tailnetName = !currentTailnet.isEmpty ? currentTailnet : selfTailnet
+
+        return ipv4List.enumerated().map { idx, ip in
+            let ifaceName = ipv4List.count == 1 ? "tailscale" : "tailscale-\(idx + 1)"
+            return AISessionNetworkInterface(
+                name: ifaceName,
+                displayName: tailnetName,
+                ipv4: ip,
+                ipv4Addrs: ipv4List,
+                broadcast: nil,
+                kind: .tailscale,
+                isUp: isUp,
+                isTailscale: true,
+                isLinkLocal: false,
+                isUserspace: true
+            )
+        }
+    }
+
+    static func runTailscaleStatusJSON(executable: String, timeoutSeconds: TimeInterval = 1.5) -> Data? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = ["status", "--json"]
+        let stdout = Pipe()
+        process.standardOutput = stdout
+        process.standardError = FileHandle.nullDevice
+
+        let finished = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in finished.signal() }
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+
+        let readDone = DispatchSemaphore(value: 0)
+        var data = Data()
+        DispatchQueue.global(qos: .utility).async {
+            data = stdout.fileHandleForReading.readDataToEndOfFile()
+            readDone.signal()
+        }
+
+        if finished.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+            process.terminate()
+            _ = readDone.wait(timeout: .now() + 0.5)
+            return nil
+        }
+        _ = readDone.wait(timeout: .now() + 0.8)
+        return data.isEmpty ? nil : data
+    }
+
+    static func detectUserspaceTailscaleInterfaces(forceRefresh: Bool = false) -> [AISessionNetworkInterface] {
+        if !forceRefresh, let cached = userspaceTailscaleCache.withLock({ $0 }),
+           Date().timeIntervalSince(cached.updatedAt) < 5.0 {
+            return cached.interfaces
+        }
+
+        var collected: [AISessionNetworkInterface] = []
+        var seenIPs = Set<String>()
+        for executable in tailscaleCLICandidates() {
+            guard let data = runTailscaleStatusJSON(executable: executable) else { continue }
+            let parsed = parseTailscaleStatusJSON(data)
+            for item in parsed {
+                if let existingIdx = collected.firstIndex(where: { $0.ipv4 == item.ipv4 }) {
+                    if !collected[existingIdx].isUp && item.isUp {
+                        collected[existingIdx] = item
+                    }
+                    continue
+                }
+                if seenIPs.insert(item.ipv4).inserted {
+                    collected.append(item)
+                }
+            }
+            if collected.contains(where: { $0.isUp }) {
+                break
+            }
+        }
+        collected.sort { lhs, rhs in
+            if lhs.isUp != rhs.isUp { return lhs.isUp && !rhs.isUp }
+            return lhs.ipv4 < rhs.ipv4
+        }
+        if collected.count > 1 {
+            collected = collected.enumerated().map { idx, item in
+                AISessionNetworkInterface(
+                    name: "tailscale-\(idx + 1)",
+                    displayName: item.displayName,
+                    ipv4: item.ipv4,
+                    ipv4Addrs: item.ipv4Addrs,
+                    broadcast: nil,
+                    kind: .tailscale,
+                    isUp: item.isUp,
+                    isTailscale: true,
+                    isLinkLocal: false,
+                    isUserspace: true
+                )
+            }
+        }
+        userspaceTailscaleCache.set((collected, Date()))
+        return collected
+    }
+
+    static func mergeUserspaceTailscaleInterfaces(
+        kernel: [AISessionNetworkInterface],
+        userspace: [AISessionNetworkInterface]
+    ) -> [AISessionNetworkInterface] {
+        let kernelIPs = Set(kernel.flatMap { $0.ipv4Addrs + [$0.ipv4] })
+        let extras = userspace.filter { !kernelIPs.contains($0.ipv4) }
+        return (kernel + extras).sorted { lhs, rhs in
+            let lRank = interfaceSortRank(lhs)
+            let rRank = interfaceSortRank(rhs)
+            if lRank != rRank { return lRank < rRank }
+            let lLower = lhs.name.lowercased()
+            let rLower = rhs.name.lowercased()
+            if lLower != rLower { return lLower < rLower }
+            return lhs.name < rhs.name
+        }
+    }
+
+    static func availableNetworkInterfaces(
+        includeUserspaceTailscale: Bool = true,
+        forceRefreshCLI: Bool = false
+    ) -> [AISessionNetworkInterface] {
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddr) == 0, let first = ifaddr else {
-            return Array(targets)
+            return includeUserspaceTailscale ? detectUserspaceTailscaleInterfaces(forceRefresh: forceRefreshCLI) : []
         }
-        defer { freeifaddrs(ifaddr) }
+        defer { freeifaddrs(first) }
+
+        let displayNames = localizedInterfaceNames()
+        var order: [String] = []
+        var grouped: [String: (isUp: Bool, isLoopback: Bool, addrs: [String], broadcast: String?)] = [:]
 
         var ptr: UnsafeMutablePointer<ifaddrs>? = first
         while let current = ptr {
             defer { ptr = current.pointee.ifa_next }
+            let name = String(cString: current.pointee.ifa_name)
+            guard !isIgnoredSystemInterface(name) else { continue }
             let flags = Int32(current.pointee.ifa_flags)
-            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0, (flags & IFF_BROADCAST) != 0,
-                  let addr = current.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET),
-                  let mask = current.pointee.ifa_netmask, mask.pointee.sa_family == UInt8(AF_INET) else {
+            let isUp = (flags & IFF_UP) != 0
+            let isLoopback = (flags & IFF_LOOPBACK) != 0
+            guard !isLoopback,
+                  let addr = current.pointee.ifa_addr,
+                  addr.pointee.sa_family == sa_family_t(AF_INET) else {
                 continue
             }
-            let ipVal = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
-            let maskVal = mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
-            var bcast = in_addr(s_addr: ipVal | ~maskVal)
+
+            var sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
             var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-            if let str = inet_ntop(AF_INET, &bcast, &buf, socklen_t(buf.count)).map({ String(cString: $0) }) {
-                targets.insert(str)
+            guard inet_ntop(AF_INET, &sin, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else { continue }
+            let ip = String(cString: buf)
+            guard !ip.isEmpty, ip != "0.0.0.0", !ip.hasPrefix("127.") else { continue }
+
+            var broadcast: String?
+            if (flags & IFF_BROADCAST) != 0,
+               let dst = current.pointee.ifa_dstaddr,
+               dst.pointee.sa_family == sa_family_t(AF_INET) {
+                var dstSin = dst.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+                var dstBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                if inet_ntop(AF_INET, &dstSin, &dstBuf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                    let bcast = String(cString: dstBuf)
+                    if !bcast.isEmpty && bcast != "0.0.0.0" {
+                        broadcast = bcast
+                    }
+                }
+            }
+
+            if var entry = grouped[name] {
+                entry.isUp = entry.isUp || isUp
+                entry.addrs.append(ip)
+                if entry.broadcast == nil { entry.broadcast = broadcast }
+                grouped[name] = entry
+            } else {
+                order.append(name)
+                grouped[name] = (isUp: isUp, isLoopback: isLoopback, addrs: [ip], broadcast: broadcast)
+            }
+        }
+
+        let raws = order.compactMap { name -> RawAISessionNetworkInterface? in
+            guard let entry = grouped[name] else { return nil }
+            return RawAISessionNetworkInterface(
+                name: name,
+                displayName: displayNames[name] ?? "",
+                isUp: entry.isUp,
+                isLoopback: entry.isLoopback,
+                ipv4Addrs: entry.addrs,
+                broadcast: entry.broadcast
+            )
+        }
+        let kernel = classifyNetworkInterfaces(raws)
+        guard includeUserspaceTailscale else { return kernel }
+        let userspace = detectUserspaceTailscaleInterfaces(forceRefresh: forceRefreshCLI)
+        return mergeUserspaceTailscaleInterfaces(kernel: kernel, userspace: userspace)
+    }
+
+    static func classifyNetworkInterfaces(_ raws: [RawAISessionNetworkInterface]) -> [AISessionNetworkInterface] {
+        var out: [AISessionNetworkInterface] = []
+        for raw in raws {
+            guard !raw.isLoopback, !raw.ipv4Addrs.isEmpty else { continue }
+            var seen = Set<String>()
+            var unique: [String] = []
+            for addr in raw.ipv4Addrs {
+                let trimmed = addr.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, ipv4Octets(trimmed) != nil else { continue }
+                if seen.insert(trimmed).inserted {
+                    unique.append(trimmed)
+                }
+            }
+            guard let primary = pickPrimaryIPv4(unique) else { continue }
+            let isLinkLocal = isLinkLocalIPv4(primary)
+            let lowerName = raw.name.lowercased()
+            let isTailscale = isTailscaleIP(primary) || lowerName.contains("tailscale")
+            let isVPNName = vpnNameKeywords.contains { lowerName.contains($0) }
+
+            let kind: AISessionNetworkInterface.Kind
+            if isTailscale {
+                kind = .tailscale
+            } else if isRFC1918IPv4(primary) && !isVPNName {
+                kind = .lan
+            } else if isVPNName || isBenchmarkIPv4(primary) {
+                kind = .vpn
+            } else {
+                kind = .other
+            }
+
+            out.append(AISessionNetworkInterface(
+                name: raw.name,
+                displayName: raw.displayName,
+                ipv4: primary,
+                ipv4Addrs: unique,
+                broadcast: raw.broadcast,
+                kind: kind,
+                isUp: raw.isUp,
+                isTailscale: isTailscale,
+                isLinkLocal: isLinkLocal
+            ))
+        }
+
+        return out.sorted { lhs, rhs in
+            let lRank = interfaceSortRank(lhs)
+            let rRank = interfaceSortRank(rhs)
+            if lRank != rRank { return lRank < rRank }
+            let lLower = lhs.name.lowercased()
+            let rLower = rhs.name.lowercased()
+            if lLower != rLower { return lLower < rLower }
+            return lhs.name < rhs.name
+        }
+    }
+
+    private static func pickPrimaryIPv4(_ addrs: [String]) -> String? {
+        var first: String?
+        var nonLinkLocal: String?
+        for ip in addrs {
+            if first == nil { first = ip }
+            if isTailscaleIP(ip) { return ip }
+            if nonLinkLocal == nil && !isLinkLocalIPv4(ip) {
+                nonLinkLocal = ip
+            }
+        }
+        return nonLinkLocal ?? first
+    }
+
+    private static func interfaceSortRank(_ info: AISessionNetworkInterface) -> Int {
+        if info.isUp && !info.isLinkLocal {
+            if info.isTailscale { return 0 }
+            if info.kind == .vpn { return 1 }
+            if info.kind == .lan { return 2 }
+        }
+        return 3
+    }
+
+    private static func ipv4Octets(_ ip: String) -> [Int]? {
+        let parts = ip.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4, parts.allSatisfy({ (0...255).contains($0) }) else { return nil }
+        return parts
+    }
+
+    static func isLinkLocalIPv4(_ ip: String) -> Bool {
+        guard let p = ipv4Octets(ip) else { return false }
+        return p[0] == 169 && p[1] == 254
+    }
+
+    static func isBenchmarkIPv4(_ ip: String) -> Bool {
+        guard let p = ipv4Octets(ip) else { return false }
+        return p[0] == 198 && (p[1] == 18 || p[1] == 19)
+    }
+
+    static func isRFC1918IPv4(_ ip: String) -> Bool {
+        guard let p = ipv4Octets(ip) else { return false }
+        return p[0] == 10 || (p[0] == 172 && (16...31).contains(p[1])) || (p[0] == 192 && p[1] == 168)
+    }
+
+    static func resolveInterface(
+        named name: String,
+        in interfaces: [AISessionNetworkInterface]? = nil
+    ) -> Result<AISessionNetworkInterface?, AISessionInterfaceBindError> {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .success(nil) }
+        let list = interfaces ?? availableNetworkInterfaces()
+        let matched = list.first(where: { $0.name == trimmed })
+            ?? list.first(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame })
+        guard let matched else {
+            return .failure(.notFound(trimmed))
+        }
+        guard matched.isUp else {
+            return .failure(.interfaceDown(matched.name))
+        }
+        guard !matched.isLinkLocal else {
+            return .failure(.linkLocalOnly(matched.name, matched.ipv4))
+        }
+        return .success(matched)
+    }
+
+    static func ipv4BroadcastTargets(
+        from interfaces: [AISessionNetworkInterface],
+        boundInterface: String?
+    ) -> [String] {
+        let trimmed = boundInterface?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmed.isEmpty {
+            guard case .success(let iface) = resolveInterface(named: trimmed, in: interfaces),
+                  let iface,
+                  let bcast = iface.broadcast, !bcast.isEmpty else {
+                return []
+            }
+            return [bcast]
+        }
+        var targets: Set<String> = ["255.255.255.255"]
+        for iface in interfaces where iface.isUp && !iface.isLinkLocal && !iface.isVirtual {
+            if let bcast = iface.broadcast, !bcast.isEmpty {
+                targets.insert(bcast)
             }
         }
         return Array(targets)
     }
 
+    static func ipv4BroadcastTargets(boundInterface: String? = nil) -> [String] {
+        let trimmed = boundInterface?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmed.isEmpty {
+            return ipv4BroadcastTargets(from: availableNetworkInterfaces(), boundInterface: trimmed)
+        }
+        return ipv4BroadcastTargets(from: availableNetworkInterfaces(), boundInterface: nil)
+    }
+
     static func isTailscaleIP(_ ip: String) -> Bool {
-        let parts = ip.split(separator: ".").compactMap { Int($0) }
-        guard parts.count == 4 else { return false }
+        guard let parts = ipv4Octets(ip) else { return false }
         return parts[0] == 100 && parts[1] >= 64 && parts[1] <= 127
     }
 }
@@ -557,17 +1093,29 @@ final class AISessionUDPBeaconResponder: @unchecked Sendable {
     private var readSource: DispatchSourceRead?
     private var timer: DispatchSourceTimer?
     private var provider: (() -> AISessionDiscoveryBeaconPacket?)?
+    private var boundInterface: String?
     private var running = false
 
     deinit {
         stop()
     }
 
-    func start(udpPort: UInt16 = AISessionDiscovery.udpDiscoveryPort, provider: @escaping () -> AISessionDiscoveryBeaconPacket?) {
+    func start(
+        udpPort: UInt16 = AISessionDiscovery.udpDiscoveryPort,
+        bindInterface: String? = nil,
+        provider: @escaping () -> AISessionDiscoveryBeaconPacket?
+    ) {
         queue.async { [weak self] in
             guard let self else { return }
+            let trimmed = bindInterface?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let newBound: String? = trimmed.isEmpty ? nil : trimmed
             self.provider = provider
-            guard !self.running else { return }
+            if self.running {
+                if self.boundInterface == newBound {
+                    return
+                }
+                self.stopLocked(clearProvider: false)
+            }
             let sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
             guard sock >= 0 else { return }
             var one: Int32 = 1
@@ -589,6 +1137,21 @@ final class AISessionUDPBeaconResponder: @unchecked Sendable {
                 close(sock)
                 return
             }
+            if let bound = newBound {
+                if case .success(let iface) = AISessionDiscovery.resolveInterface(named: bound), iface?.isUserspace == true {
+                    close(sock)
+                    return
+                }
+                var ifIndex = if_nametoindex(bound)
+                guard ifIndex != 0 else {
+                    Log.sync.warning("AI Session beacon bound interface \(bound, privacy: .public) does not exist")
+                    close(sock)
+                    return
+                }
+                if setsockopt(sock, IPPROTO_IP, IP_BOUND_IF, &ifIndex, socklen_t(MemoryLayout<UInt32>.size)) != 0 {
+                    Log.sync.warning("AI Session beacon IP_BOUND_IF failed for \(bound, privacy: .public): errno=\(errno)")
+                }
+            }
             let flags = fcntl(sock, F_GETFL, 0)
             if flags >= 0 { _ = fcntl(sock, F_SETFL, flags | O_NONBLOCK) }
 
@@ -608,22 +1171,36 @@ final class AISessionUDPBeaconResponder: @unchecked Sendable {
             self.fd = sock
             self.readSource = src
             self.timer = t
+            self.boundInterface = newBound
             self.running = true
         }
     }
 
     func stop() {
         queue.async { [weak self] in
-            guard let self, self.running else { return }
-            self.running = false
-            self.readSource?.cancel()
-            self.readSource = nil
-            self.timer?.cancel()
-            self.timer = nil
-            if self.fd >= 0 {
-                close(self.fd)
-                self.fd = -1
+            self?.stopLocked(clearProvider: true)
+        }
+    }
+
+    private func stopLocked(clearProvider: Bool) {
+        guard self.running else {
+            if clearProvider {
+                self.provider = nil
+                self.boundInterface = nil
             }
+            return
+        }
+        self.running = false
+        self.readSource?.cancel()
+        self.readSource = nil
+        self.timer?.cancel()
+        self.timer = nil
+        if self.fd >= 0 {
+            close(self.fd)
+            self.fd = -1
+        }
+        self.boundInterface = nil
+        if clearProvider {
             self.provider = nil
         }
     }
@@ -661,7 +1238,7 @@ final class AISessionUDPBeaconResponder: @unchecked Sendable {
 
     private func broadcastBeacon(udpPort: UInt16) {
         guard running, fd >= 0, let pkt = provider?(), let encoded = try? JSONEncoder().encode(pkt) else { return }
-        for targetIP in AISessionDiscovery.ipv4BroadcastTargets() {
+        for targetIP in AISessionDiscovery.ipv4BroadcastTargets(boundInterface: boundInterface) {
             var addr = sockaddr_in()
             addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
             addr.sin_family = sa_family_t(AF_INET)

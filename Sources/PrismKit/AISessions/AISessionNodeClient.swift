@@ -448,47 +448,28 @@ final class AISessionNodeClient: @unchecked Sendable {
     static func discoverTailscalePeers(workerPort: Int = AISessionConfig.defaultWorkerPort) async -> (available: Bool, peers: [TailscaleDiscoveredPeer]) {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
-                let candidates = [
-                    "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-                    "/usr/local/bin/tailscale",
-                    "/opt/homebrew/bin/tailscale",
-                ]
-                guard let executable = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+                let candidates = AISessionDiscovery.tailscaleCLICandidates()
+                guard !candidates.isEmpty else {
                     continuation.resume(returning: (false, []))
                     return
                 }
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: executable)
-                process.arguments = ["status", "--json"]
-                let stdout = Pipe()
-                process.standardOutput = stdout
-                process.standardError = FileHandle.nullDevice
-
-                let finished = DispatchSemaphore(value: 0)
-                process.terminationHandler = { _ in finished.signal() }
-                do {
-                    try process.run()
-                } catch {
-                    continuation.resume(returning: (false, []))
-                    return
+                var chosenJSON: [String: Any]?
+                for executable in candidates {
+                    guard let data = AISessionDiscovery.runTailscaleStatusJSON(executable: executable, timeoutSeconds: 2.5),
+                          let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                        continue
+                    }
+                    let backendState = ((json["BackendState"] as? String) ?? "").lowercased()
+                    let peersDict = json["Peer"] as? [String: [String: Any]]
+                    if chosenJSON == nil {
+                        chosenJSON = json
+                    }
+                    if backendState == "running" || (peersDict?.isEmpty == false) {
+                        chosenJSON = json
+                        break
+                    }
                 }
-
-                // Drain stdout asynchronously before waiting to prevent pipe deadlock when JSON > 64KB
-                let readDone = DispatchSemaphore(value: 0)
-                var data = Data()
-                DispatchQueue.global(qos: .utility).async {
-                    data = stdout.fileHandleForReading.readDataToEndOfFile()
-                    readDone.signal()
-                }
-
-                if finished.wait(timeout: .now() + 2.5) == .timedOut {
-                    process.terminate()
-                    _ = readDone.wait(timeout: .now() + 0.5)
-                    continuation.resume(returning: (true, []))
-                    return
-                }
-                _ = readDone.wait(timeout: .now() + 1.0)
-                guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                guard let json = chosenJSON,
                       let peersDict = json["Peer"] as? [String: [String: Any]] else {
                     continuation.resume(returning: (true, []))
                     return
@@ -536,6 +517,9 @@ final class AISessionWorkerServer: @unchecked Sendable {
     private var listener: NWListener?
     private let beaconResponder = AISessionUDPBeaconResponder()
     private(set) var boundPort: Int = 0
+    private(set) var boundInterface: String = ""
+    private(set) var boundIP: String? = nil
+    private var boundRestrictToTailscaleOnly = false
     private(set) var isRunning = false
     private var nonceCache: [String: Int64] = [:]
     private var lastRefreshMs: Int64 = 0
@@ -592,7 +576,44 @@ final class AISessionWorkerServer: @unchecked Sendable {
                 if lanIP == nil || name == "en0" { lanIP = ip }
             }
         }
-        return tailscaleIP ?? lanIP ?? "127.0.0.1"
+        if let tailscaleIP {
+            return tailscaleIP
+        }
+        if let userspaceTS = AISessionDiscovery.detectUserspaceTailscaleInterfaces()
+            .first(where: { $0.isUp && !$0.isLinkLocal })?.ipv4 {
+            return userspaceTS
+        }
+        return lanIP ?? "127.0.0.1"
+    }
+
+    static func resolveAdvertiseHost(
+        bindingInterface: String = "",
+        in interfaces: [AISessionNetworkInterface]? = nil
+    ) -> String? {
+        let trimmed = bindingInterface.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            if case .success(let iface) = AISessionDiscovery.resolveInterface(named: trimmed, in: interfaces) {
+                return iface?.ipv4
+            }
+            return nil
+        }
+        guard let interfaces else {
+            return detectPreferredAdvertiseHost()
+        }
+        let routable = interfaces.filter { $0.isUp && !$0.isLinkLocal }
+        if let ts = routable.first(where: { $0.isTailscale }) {
+            return ts.ipv4
+        }
+        if let en0 = routable.first(where: { $0.name == "en0" }) {
+            return en0.ipv4
+        }
+        if let lan = routable.first(where: { $0.kind == .lan }) {
+            return lan.ipv4
+        }
+        if let nonVirtual = routable.first(where: { !$0.isVirtual }) {
+            return nonVirtual.ipv4
+        }
+        return routable.first?.ipv4 ?? "127.0.0.1"
     }
 
     static func isAllowedSourceEndpoint(_ endpoint: NWEndpoint, allowLAN: Bool) -> Bool {
@@ -622,8 +643,31 @@ final class AISessionWorkerServer: @unchecked Sendable {
         return false
     }
 
-    func generatePairingTicket(port: Int) throws -> (uri: String, code: String) {
+    func generatePairingTicket(port: Int, bindInterface: String? = nil) throws -> (uri: String, code: String) {
         let identity = try workerIdentity()
+        let effectiveBind = (bindInterface ?? lock.withLock { self.boundInterface })
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let advertiseHost: String
+        if !effectiveBind.isEmpty {
+            let cachedIP = lock.withLock {
+                self.boundInterface.caseInsensitiveCompare(effectiveBind) == .orderedSame ? self.boundIP : nil
+            }
+            if let cachedIP {
+                advertiseHost = cachedIP
+            } else {
+                switch AISessionDiscovery.resolveInterface(named: effectiveBind) {
+                case .success(let iface):
+                    guard let iface else {
+                        throw AISessionInterfaceBindError.notFound(effectiveBind)
+                    }
+                    advertiseHost = iface.ipv4
+                case .failure(let error):
+                    throw error
+                }
+            }
+        } else {
+            advertiseHost = Self.detectPreferredAdvertiseHost()
+        }
         let code = PrismSessionCrypto.randomPairCode()
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let ticket = PrismPairTicket(
@@ -635,7 +679,6 @@ final class AISessionWorkerServer: @unchecked Sendable {
         let data = try JSONEncoder().encode(ticket)
         try PrismSessionCrypto.writeSecureFile(data, to: ticketURL)
         let effectivePort = boundPort > 0 ? boundPort : port
-        let advertiseHost = Self.detectPreferredAdvertiseHost()
         let host = "\(advertiseHost):\(effectivePort)"
         let uri = PrismSessionCrypto.buildPairingURI(
             hostPort: host,
@@ -648,19 +691,50 @@ final class AISessionWorkerServer: @unchecked Sendable {
         return (uri, code)
     }
 
-    func start(port: Int = AISessionConfig.defaultWorkerPort) throws {
-        if port > 0, lock.withLock({ isRunning && boundPort == port && listener != nil }) {
+    func start(port: Int = AISessionConfig.defaultWorkerPort, bindInterface: String = "") throws {
+        var resolvedName = bindInterface.trimmingCharacters(in: .whitespacesAndNewlines)
+        var resolvedIface: AISessionNetworkInterface?
+        var resolvedIP: String?
+        if !resolvedName.isEmpty {
+            switch AISessionDiscovery.resolveInterface(named: resolvedName) {
+            case .success(let iface):
+                guard let iface, IPv4Address(iface.ipv4) != nil else {
+                    stop()
+                    throw AISessionInterfaceBindError.notFound(resolvedName)
+                }
+                resolvedName = iface.name
+                resolvedIface = iface
+                resolvedIP = iface.ipv4
+            case .failure(let error):
+                stop()
+                throw error
+            }
+        }
+
+        if port > 0, lock.withLock({
+            isRunning && boundPort == port && boundInterface == resolvedName && boundIP == resolvedIP && listener != nil
+        }) {
             return
         }
         stop()
         _ = try workerIdentity()
-        guard let nwPort = NWEndpoint.Port(rawValue: UInt16(clamping: max(0, min(65535, port)))) else {
+        guard port == 0 || (1...65535).contains(port) else {
             throw NSError(domain: "AISessionWorkerServer", code: -1, userInfo: [NSLocalizedDescriptionKey: L("节点监听端口无效。")])
         }
+        let restrictTailscaleOnly = resolvedIface?.isUserspace == true
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
-        let created = try NWListener(using: params, on: nwPort)
-        if let id = try? workerIdentity() {
+        let created: NWListener
+        if !resolvedName.isEmpty, !restrictTailscaleOnly, let ip = resolvedIP, let ipv4 = IPv4Address(ip) {
+            let targetPort: NWEndpoint.Port = (port > 0 ? NWEndpoint.Port(rawValue: UInt16(port)) : nil) ?? .any
+            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(ipv4), port: targetPort)
+            created = try NWListener(using: params)
+        } else if port > 0, let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) {
+            created = try NWListener(using: params, on: nwPort)
+        } else {
+            created = try NWListener(using: params)
+        }
+        if port > 0, (resolvedName.isEmpty || resolvedIface?.isVirtual == false), let id = try? workerIdentity() {
             var txt = NWTXTRecord()
             txt["v"] = "\(PrismSessionCrypto.protocolVersion)"
             txt["id"] = id.nodeID
@@ -688,6 +762,9 @@ final class AISessionWorkerServer: @unchecked Sendable {
                 let actual = Int(created.port?.rawValue ?? UInt16(clamping: port))
                 self.lock.withLock {
                     self.boundPort = actual
+                    self.boundInterface = resolvedName
+                    self.boundIP = resolvedIP
+                    self.boundRestrictToTailscaleOnly = restrictTailscaleOnly
                     self.isRunning = true
                 }
                 readySem.signal()
@@ -696,12 +773,18 @@ final class AISessionWorkerServer: @unchecked Sendable {
                 self.lock.withLock {
                     self.isRunning = false
                     self.boundPort = 0
+                    self.boundInterface = ""
+                    self.boundIP = nil
+                    self.boundRestrictToTailscaleOnly = false
                 }
                 readySem.signal()
             case .cancelled:
                 self.lock.withLock {
                     self.isRunning = false
                     self.boundPort = 0
+                    self.boundInterface = ""
+                    self.boundIP = nil
+                    self.boundRestrictToTailscaleOnly = false
                 }
             default:
                 break
@@ -712,14 +795,32 @@ final class AISessionWorkerServer: @unchecked Sendable {
         _ = readySem.wait(timeout: .now() + 3.0)
         if let startupError = errLock.withLock({ startupError }) {
             stop()
+            if !resolvedName.isEmpty {
+                throw NSError(
+                    domain: "AISessionWorkerServer",
+                    code: -3,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: L("无法在网卡“%@”上启动监听，请检查该网卡状态或切换为自动", resolvedName),
+                        NSUnderlyingErrorKey: startupError,
+                    ]
+                )
+            }
             throw startupError
         }
-        beaconResponder.start { [weak self] in
+        beaconResponder.start(bindInterface: resolvedName.isEmpty ? nil : resolvedName) { [weak self] in
             guard let self, let id = try? self.workerIdentity() else { return nil }
-            let actualPort = self.lock.withLock { self.boundPort }
+            let snapshot = self.lock.withLock { (self.boundPort, self.boundInterface, self.boundIP) }
+            let actualPort = snapshot.0
+            let activeBoundIface = snapshot.1
+            let activeBoundIP = snapshot.2
             guard actualPort > 0 else { return nil }
-            let preferred = Self.detectPreferredAdvertiseHost()
-            let tsIP = AISessionDiscovery.isTailscaleIP(preferred) ? preferred : nil
+            let tsIP: String?
+            if !activeBoundIface.isEmpty {
+                tsIP = activeBoundIP.flatMap { AISessionDiscovery.isTailscaleIP($0) ? $0 : nil }
+            } else {
+                let preferred = Self.detectPreferredAdvertiseHost()
+                tsIP = AISessionDiscovery.isTailscaleIP(preferred) ? preferred : nil
+            }
             return AISessionDiscoveryBeaconPacket(
                 proto: PrismSessionCrypto.protocolVersion,
                 type: AISessionDiscovery.beaconType,
@@ -751,6 +852,9 @@ final class AISessionWorkerServer: @unchecked Sendable {
             listener = nil
             isRunning = false
             boundPort = 0
+            boundInterface = ""
+            boundIP = nil
+            boundRestrictToTailscaleOnly = false
             return l
         }
         existing?.cancel()
@@ -895,7 +999,8 @@ final class AISessionWorkerServer: @unchecked Sendable {
 
     private func handleConnection(_ conn: NWConnection) {
         conn.start(queue: queue)
-        if !Self.isAllowedSourceEndpoint(conn.endpoint, allowLAN: allowLAN) {
+        let effectiveAllowLAN = lock.withLock { self.boundRestrictToTailscaleOnly ? false : self.allowLAN }
+        if !Self.isAllowedSourceEndpoint(conn.endpoint, allowLAN: effectiveAllowLAN) {
             sendJSON(conn, status: 403, obj: ["ok": false, "error": "source_ip_not_allowed"])
             return
         }

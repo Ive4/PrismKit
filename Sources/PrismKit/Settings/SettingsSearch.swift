@@ -23,7 +23,7 @@ struct SettingsItem: Identifiable {
         case archiveEnabled, archiveShortcut, archiveEngine, archivePresets, archiveDMGPolicy, archiveFinderMenu
         case downloadsEnabled, downloadsShortcut, downloadsEngine, downloadsDirectory, downloadsProxy, downloadsClipboard
         case localModelsEnabled, localModelsShortcut, localModelsGateway, localModelsRuntimes, localModelsMemory, localModelsAlma, localModelsDirectory
-        case aiSessionsEnabled, aiSessionsShortcut, aiSessionsSkillGateway, aiSessionsNodes, aiSessionsToolsPrivacy
+        case aiSessionsEnabled, aiSessionsShortcut, aiSessionsSkillGateway, aiSessionsNodes, aiSessionsBindInterface, aiSessionsToolsPrivacy
         case lockMicrophone, toggleMicMute, autoSwitchInputSource, inputSourceIndicator, keepAwake, presentationMode, presentationModeShortcut, quitGuard
         case clipboardEnabled, clipboardPhoneShare, clipboardShortcuts, maxItems, clipboardMaxDays, recordImages, clipboardKeepDuplicates, clipboardStripTracking, clipboardSnippetVariables, clipboardSnippetExpansion
         case clipboardHoverPreview, clipboardDefaultFilter, clipboardBatchSeparator
@@ -305,6 +305,8 @@ extension SettingsItem {
               keywords: "skill cli gateway 11436 prism-sessions 网关 接口 agent"),
         .init(id: .aiSessionsNodes, tab: .aiSessions, title: "多机节点与服务发现",
               keywords: "tailscale bonjour lan 局域网 服务发现 蓝牙 节点 多机 多设备 配对 prism-node 同步 sync node pair discovery"),
+        .init(id: .aiSessionsBindInterface, tab: .aiSessions, title: "绑定网卡",
+              keywords: "ai 会话 节点 worker 网卡 接口 绑定 tailscale vpn wifi 以太网 en0 utun bind interface network adapter"),
         .init(id: .aiSessionsToolsPrivacy, tab: .aiSessions, title: "采集数据源与隐私脱敏",
               keywords: "codex claude t3code alma antigravity gemini opencode cursor windsurf pi amp hermes aider 去重 脱敏 redact secret api key"),
         .init(id: .lockMicrophone, tab: .microphone, title: "锁定默认麦克风",

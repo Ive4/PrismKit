@@ -178,4 +178,219 @@ final class AISessionDiscoveryAndMarkdownTests: XCTestCase {
         XCTAssertNotNil(controller.lastSyncAt)
         controller.shutdownSync()
     }
+
+    func testBindInterfaceConfigBackwardCompatibilityAndRoundTrip() throws {
+        let oldJSON = Data(#"{"enabled":true,"workerPort":37225}"#.utf8)
+        let decodedOld = try JSONDecoder().decode(AISessionConfig.self, from: oldJSON)
+        XCTAssertEqual(decodedOld.bindInterface, "")
+
+        var cfg = AISessionConfig()
+        cfg.bindInterface = "  en0  "
+        let encoded = try JSONEncoder().encode(cfg)
+        let decoded = try JSONDecoder().decode(AISessionConfig.self, from: encoded)
+        XCTAssertEqual(decoded.bindInterface, "en0")
+        XCTAssertEqual(cfg.clampedPorts().bindInterface, "en0")
+    }
+
+    func testResolveAdvertiseHostAndBroadcastTargetsRespectBindInterface() {
+        let en0 = AISessionNetworkInterface(
+            name: "en0", displayName: "Wi-Fi", ipv4: "192.168.1.20", ipv4Addrs: ["192.168.1.20"],
+            broadcast: "192.168.1.255", kind: .lan, isUp: true, isTailscale: false, isLinkLocal: false
+        )
+        let en5 = AISessionNetworkInterface(
+            name: "en5", displayName: "Ethernet", ipv4: "10.0.0.12", ipv4Addrs: ["10.0.0.12"],
+            broadcast: "10.0.0.255", kind: .lan, isUp: true, isTailscale: false, isLinkLocal: false
+        )
+        let utunTS = AISessionNetworkInterface(
+            name: "utun6", displayName: "Tailscale", ipv4: "100.64.9.9", ipv4Addrs: ["100.64.9.9"],
+            broadcast: nil, kind: .tailscale, isUp: true, isTailscale: true, isLinkLocal: false
+        )
+        let list = [en5, en0, utunTS]
+
+        // Auto prefers Tailscale > en0 > other LAN
+        XCTAssertEqual(AISessionWorkerServer.resolveAdvertiseHost(bindingInterface: "", in: list), "100.64.9.9")
+        XCTAssertEqual(AISessionWorkerServer.resolveAdvertiseHost(bindingInterface: "", in: [en5, en0]), "192.168.1.20")
+        XCTAssertEqual(AISessionWorkerServer.resolveAdvertiseHost(bindingInterface: "", in: [en5]), "10.0.0.12")
+        XCTAssertEqual(AISessionWorkerServer.resolveAdvertiseHost(bindingInterface: "", in: []), "127.0.0.1")
+
+        // Explicit binding strictly resolves that interface or nil
+        XCTAssertEqual(AISessionWorkerServer.resolveAdvertiseHost(bindingInterface: "en5", in: list), "10.0.0.12")
+        XCTAssertEqual(AISessionWorkerServer.resolveAdvertiseHost(bindingInterface: "  UTUN6  ", in: list), "100.64.9.9")
+        XCTAssertNil(AISessionWorkerServer.resolveAdvertiseHost(bindingInterface: "nonexistent99", in: list))
+
+        // Broadcast targets never fall back when bound interface does not exist
+        XCTAssertTrue(AISessionDiscovery.ipv4BroadcastTargets(boundInterface: "nonexistent99").isEmpty)
+        XCTAssertTrue(AISessionDiscovery.ipv4BroadcastTargets(from: list, boundInterface: "utun6").isEmpty)
+        XCTAssertEqual(AISessionDiscovery.ipv4BroadcastTargets(from: list, boundInterface: "en5"), ["10.0.0.255"])
+        XCTAssertTrue(AISessionDiscovery.ipv4BroadcastTargets(from: list, boundInterface: nil).contains("255.255.255.255"))
+    }
+
+    func testClassifyAndResolveNetworkInterfacesMatchesPrismNodeSemantics() {
+        let raws = [
+            RawAISessionNetworkInterface(name: "en0", displayName: "Wi-Fi", isUp: true, ipv4Addrs: ["192.168.11.72"], broadcast: "192.168.11.255"),
+            RawAISessionNetworkInterface(name: "utun9", displayName: "", isUp: true, ipv4Addrs: ["198.18.0.1"]),
+            RawAISessionNetworkInterface(name: "Tailscale-Corp", displayName: "", isUp: true, ipv4Addrs: ["169.254.12.34"]),
+            RawAISessionNetworkInterface(name: "utun6", displayName: "", isUp: true, ipv4Addrs: ["169.254.1.2", "100.64.8.9"]),
+            RawAISessionNetworkInterface(name: "en7", displayName: "USB LAN", isUp: false, ipv4Addrs: ["10.2.3.4"]),
+            RawAISessionNetworkInterface(name: "lo0", displayName: "Loopback", isUp: true, isLoopback: true, ipv4Addrs: ["127.0.0.1"]),
+        ]
+        let classified = AISessionDiscovery.classifyNetworkInterfaces(raws)
+        // Loopback excluded; sort order: Tailscale (up, routable) > VPN > LAN > others/link-local/down
+        XCTAssertEqual(classified.map(\.name), ["utun6", "utun9", "en0", "en7", "Tailscale-Corp"])
+
+        XCTAssertEqual(classified[0].kind, .tailscale)
+        XCTAssertEqual(classified[0].ipv4, "100.64.8.9")
+        XCTAssertFalse(classified[0].isLinkLocal)
+
+        XCTAssertEqual(classified[1].kind, .vpn)
+        XCTAssertEqual(classified[2].kind, .lan)
+        XCTAssertEqual(classified[2].titleLabel, "Wi-Fi · en0")
+
+        let disconnectedTS = classified.first(where: { $0.name == "Tailscale-Corp" })
+        XCTAssertEqual(disconnectedTS?.isTailscale, true)
+        XCTAssertEqual(disconnectedTS?.isLinkLocal, true)
+
+        // Case-insensitive resolve succeeds for routable NIC
+        if case .success(let resolved) = AISessionDiscovery.resolveInterface(named: "UTUN6", in: classified) {
+            XCTAssertEqual(resolved?.name, "utun6")
+            XCTAssertEqual(resolved?.ipv4, "100.64.8.9")
+        } else {
+            XCTFail("Expected UTUN6 to resolve case-insensitively")
+        }
+
+        // Missing, down, and link-local interfaces must fail cleanly
+        XCTAssertEqual(
+            AISessionDiscovery.resolveInterface(named: "missing0", in: classified),
+            .failure(.notFound("missing0"))
+        )
+        XCTAssertEqual(
+            AISessionDiscovery.resolveInterface(named: "en7", in: classified),
+            .failure(.interfaceDown("en7"))
+        )
+        XCTAssertEqual(
+            AISessionDiscovery.resolveInterface(named: "Tailscale-Corp", in: classified),
+            .failure(.linkLocalOnly("Tailscale-Corp", "169.254.12.34"))
+        )
+    }
+
+    func testParseAndMergeUserspaceTailscaleStatusJSON() {
+        let runningJSON = """
+        {
+          "Version": "1.104.7",
+          "TUN": true,
+          "BackendState": "Running",
+          "TailscaleIPs": ["100.125.1.62", "fd7a:115c:a1e0::d735:140"],
+          "Self": {
+            "HostName": "ive4demacbook-pro",
+            "TailscaleIPs": ["100.125.1.62", "fd7a:115c:a1e0::d735:140"],
+            "TailnetName": "yyg0504@gmail.com"
+          },
+          "CurrentTailnet": {
+            "Name": "yyg0504@gmail.com"
+          }
+        }
+        """.data(using: .utf8)!
+
+        let parsed = AISessionDiscovery.parseTailscaleStatusJSON(runningJSON)
+        XCTAssertEqual(parsed.count, 1)
+        XCTAssertEqual(parsed[0].name, "tailscale")
+        XCTAssertEqual(parsed[0].ipv4, "100.125.1.62")
+        XCTAssertEqual(parsed[0].kind, .tailscale)
+        XCTAssertTrue(parsed[0].isTailscale)
+        XCTAssertTrue(parsed[0].isUserspace)
+        XCTAssertTrue(parsed[0].isUp)
+        XCTAssertFalse(parsed[0].isLinkLocal)
+        XCTAssertEqual(parsed[0].titleLabel, "Tailscale · yyg0504@gmail.com")
+
+        let en0 = AISessionNetworkInterface(
+            name: "en0", displayName: "Wi-Fi", ipv4: "192.168.11.72", ipv4Addrs: ["192.168.11.72"],
+            broadcast: "192.168.11.255", kind: .lan, isUp: true, isTailscale: false, isLinkLocal: false
+        )
+        // Userspace Tailscale ranks ahead of LAN when absent from kernel interfaces
+        let merged = AISessionDiscovery.mergeUserspaceTailscaleInterfaces(kernel: [en0], userspace: parsed)
+        XCTAssertEqual(merged.map(\.name), ["tailscale", "en0"])
+
+        // Deduplicated when a real kernel utun already carries the same Tailscale IPv4
+        let kernelTS = AISessionNetworkInterface(
+            name: "utun6", displayName: "", ipv4: "100.125.1.62", ipv4Addrs: ["100.125.1.62"],
+            broadcast: nil, kind: .tailscale, isUp: true, isTailscale: true, isLinkLocal: false
+        )
+        let deduped = AISessionDiscovery.mergeUserspaceTailscaleInterfaces(kernel: [en0, kernelTS], userspace: parsed)
+        XCTAssertEqual(deduped.map(\.name), ["utun6", "en0"])
+
+        // Stopped with no IPs yields empty list
+        let stoppedEmptyJSON = #"{"BackendState":"Stopped","TailscaleIPs":null,"Self":null}"#.data(using: .utf8)!
+        XCTAssertTrue(AISessionDiscovery.parseTailscaleStatusJSON(stoppedEmptyJSON).isEmpty)
+
+        // Stopped with an IP marks isUp=false and fails resolveInterface cleanly
+        let stoppedWithIPJSON = #"{"BackendState":"Stopped","TailscaleIPs":["100.125.1.62"]}"#.data(using: .utf8)!
+        let stoppedParsed = AISessionDiscovery.parseTailscaleStatusJSON(stoppedWithIPJSON)
+        XCTAssertEqual(stoppedParsed.count, 1)
+        XCTAssertFalse(stoppedParsed[0].isUp)
+        XCTAssertEqual(
+            AISessionDiscovery.resolveInterface(named: "tailscale", in: stoppedParsed),
+            .failure(.interfaceDown("tailscale"))
+        )
+    }
+
+    @MainActor
+    func testWorkerServerAndControllerRespectBoundInterface() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let store = try AISessionStore(databaseURL: tmp.appendingPathComponent("hub.sqlite"))
+        let server = AISessionWorkerServer(dataDirectory: tmp, store: store)
+        defer { server.stop() }
+
+        // 1) Direct worker server rejects nonexistent interface without fallback
+        XCTAssertThrowsError(try server.start(port: 0, bindInterface: "nonexistent99"))
+        XCTAssertFalse(server.isRunning)
+        XCTAssertEqual(server.boundPort, 0)
+        XCTAssertNil(server.boundIP)
+        XCTAssertThrowsError(try server.generatePairingTicket(port: 37225, bindInterface: "nonexistent99"))
+
+        // 2) Controller in worker mode exposes error for missing interface
+        var cfg = AISessionConfig()
+        cfg.enabled = true
+        cfg.roleMode = .workerNode
+        cfg.gatewayAutoStart = false
+        cfg.workerPort = 47225
+        cfg.bindInterface = "nonexistent99"
+        let controller = AISessionController(config: cfg, dataDirectory: tmp.appendingPathComponent("ctrl"), homeDirectory: tmp, nodeIDOverride: "test-local")
+        defer { controller.shutdownSync() }
+        controller.startIfNeeded()
+        XCTAssertFalse(controller.workerServerRunning)
+        XCTAssertNil(controller.workerBoundAddress)
+        XCTAssertTrue(controller.workerServerError?.contains("nonexistent99") == true)
+
+        guard let target = AISessionDiscovery.availableNetworkInterfaces().first(where: { $0.isUp && !$0.isLinkLocal }) else { return }
+
+        // 3) Binding to an active interface succeeds and embeds that IP in pairing URI
+        try server.start(port: 0, bindInterface: target.name)
+        XCTAssertTrue(server.isRunning)
+        XCTAssertEqual(server.boundInterface, target.name)
+        XCTAssertEqual(server.boundIP, target.ipv4)
+        XCTAssertGreaterThan(server.boundPort, 0)
+        let ticket = try server.generatePairingTicket(port: server.boundPort, bindInterface: target.name)
+        XCTAssertTrue(ticket.uri.contains("\(target.ipv4):\(server.boundPort)"))
+
+        // Switching back to Auto rebinds cleanly
+        try server.start(port: 0, bindInterface: "")
+        XCTAssertTrue(server.isRunning)
+        XCTAssertEqual(server.boundInterface, "")
+        XCTAssertNil(server.boundIP)
+        XCTAssertGreaterThan(server.boundPort, 0)
+
+        // Controller binding to active interface via selectBindInterface and back to Auto
+        controller.selectBindInterface(target.name)
+        XCTAssertTrue(controller.workerServerRunning)
+        XCTAssertNil(controller.workerServerError)
+        XCTAssertTrue(controller.workerBoundAddress?.hasPrefix("\(target.ipv4):") == true)
+        XCTAssertEqual(controller.currentConfig.bindInterface, target.name)
+
+        controller.selectBindInterface("")
+        XCTAssertTrue(controller.workerServerRunning)
+        XCTAssertNil(controller.workerServerError)
+        XCTAssertNotNil(controller.workerBoundAddress)
+        XCTAssertEqual(controller.currentConfig.bindInterface, "")
+    }
 }

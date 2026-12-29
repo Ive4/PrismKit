@@ -32,6 +32,7 @@ struct AISessionDeviceManagerView: View {
 
                 registeredDevicesCard
                 discoveryCard
+                bindInterfaceCard
                 manualPairingCard
             }
             .frame(maxWidth: 720, alignment: .leading)
@@ -41,6 +42,9 @@ struct AISessionDeviceManagerView: View {
             .frame(maxWidth: .infinity)
         }
         .background(PrismColors.surfaceBase)
+        .onAppear {
+            controller.refreshAvailableInterfaces()
+        }
     }
 
     // MARK: - Borderless Header
@@ -122,6 +126,7 @@ struct AISessionDeviceManagerView: View {
     private var localDeviceRow: some View {
         let port = controller.gatewayBoundPort > 0 ? controller.gatewayBoundPort : config.gatewayPort
         let roleIsMaster = config.roleMode == .masterHub
+        let trimmedBound = config.bindInterface.trimmingCharacters(in: .whitespacesAndNewlines)
         return HStack(spacing: PrismSpacing.small) {
             deviceIconBox(symbol: "laptopcomputer")
 
@@ -143,6 +148,24 @@ struct AISessionDeviceManagerView: View {
                         textColor: roleIsMaster ? PrismColors.statusSafeText : PrismColors.statusInfoText,
                         bgTint: roleIsMaster ? .green : .blue
                     )
+
+                    if !trimmedBound.isEmpty {
+                        let resolved = AISessionDiscovery.resolveInterface(named: trimmedBound, in: controller.availableInterfaces)
+                        if case .success(let info) = resolved, let info {
+                            PrismBadgePill(
+                                text: "\(info.name) · \(info.ipv4)",
+                                textColor: info.isTailscale ? PrismColors.statusSafeText : PrismColors.statusInfoText,
+                                bgTint: info.isTailscale ? .green : .blue,
+                                monospacedDigits: true
+                            )
+                        } else {
+                            PrismBadgePill(
+                                text: L("%@ · 当前离线", trimmedBound),
+                                textColor: PrismColors.statusCheckText,
+                                bgTint: .orange
+                            )
+                        }
+                    }
                 }
 
                 Text(verbatim: "127.0.0.1:\(port) · \(L("%ld 条本机会话", controller.localSessionCount))")
@@ -494,7 +517,246 @@ struct AISessionDeviceManagerView: View {
         }
     }
 
-    // MARK: - Card 3: Manual Pairing (Collapsed by Default)
+    // MARK: - Card 3: Network Interface Binding (PrismNode-Style Radio Cards)
+
+    private var bindInterfaceCard: some View {
+        let trimmedBound = config.bindInterface.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ifaces = controller.availableInterfaces
+        let selectedInfo = trimmedBound.isEmpty
+            ? nil
+            : ifaces.first(where: { $0.name.caseInsensitiveCompare(trimmedBound) == .orderedSame })
+        let foundConfigured = trimmedBound.isEmpty || selectedInfo != nil
+        let warningDetail: String? = {
+            if config.roleMode == .workerNode, let err = controller.workerServerError, !trimmedBound.isEmpty {
+                return err
+            }
+            if let info = selectedInfo {
+                if !info.isUp {
+                    return AISessionInterfaceBindError.interfaceDown(info.name).errorDescription
+                }
+                if info.isLinkLocal {
+                    return AISessionInterfaceBindError.linkLocalOnly(info.name, info.ipv4).errorDescription
+                }
+            } else if !trimmedBound.isEmpty {
+                return AISessionInterfaceBindError.notFound(trimmedBound).errorDescription
+            }
+            return nil
+        }()
+
+        return SettingsCard {
+            cardHeaderRow {
+                HStack(alignment: .top, spacing: PrismSpacing.xSmall) {
+                    Image(systemName: "network")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(warningDetail != nil ? PrismColors.statusCheckText : PrismColors.textSecondary)
+                        .padding(.top, 2)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L("绑定网卡"))
+                            .font(PrismTypography.headline)
+                            .foregroundStyle(PrismColors.textPrimary)
+                        Text(L("指定监听、配对与服务发现使用的网卡（支持在多张 Tailscale / 局域网网卡间手动选择）"))
+                            .font(PrismTypography.callout)
+                            .foregroundStyle(PrismColors.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            } trailing: {
+                Button {
+                    controller.refreshAvailableInterfacesAndRebindIfNeeded()
+                    controller.showToast(L("已刷新本机网卡列表"), symbol: "arrow.clockwise")
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text(L("刷新网卡"))
+                    }
+                }
+                .buttonStyle(.prism(.quiet, size: .small))
+                .accessibilityLabel(L("刷新网卡列表"))
+            }
+
+            SettingsCardDivider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                bindInterfaceOptionRow(
+                    selected: trimmedBound.isEmpty,
+                    title: L("自动（全部网卡）"),
+                    badgeText: "0.0.0.0",
+                    badgeTextColor: PrismColors.statusNeutralText,
+                    badgeBgTint: .secondary,
+                    badgeMonospaced: true,
+                    rightText: L("优先 Tailscale"),
+                    rightMonospaced: false
+                ) {
+                    controller.selectBindInterface("")
+                    if config.bindInterface != "" { config.bindInterface = "" }
+                }
+
+                ForEach(ifaces) { iface in
+                    let badge = interfaceBadge(for: iface)
+                    bindInterfaceOptionRow(
+                        selected: !trimmedBound.isEmpty && trimmedBound.caseInsensitiveCompare(iface.name) == .orderedSame,
+                        title: iface.titleLabel,
+                        badgeText: badge.text,
+                        badgeTextColor: badge.textColor,
+                        badgeBgTint: badge.bgTint,
+                        badgeMonospaced: false,
+                        rightText: iface.ipv4,
+                        rightMonospaced: true
+                    ) {
+                        controller.selectBindInterface(iface.name)
+                        if config.bindInterface != iface.name { config.bindInterface = iface.name }
+                    }
+                }
+
+                if !foundConfigured {
+                    bindInterfaceOptionRow(
+                        selected: true,
+                        title: trimmedBound,
+                        badgeText: L("当前离线"),
+                        badgeTextColor: PrismColors.statusCheckText,
+                        badgeBgTint: .orange,
+                        badgeMonospaced: false,
+                        rightText: L("未检测到"),
+                        rightMonospaced: false
+                    ) {
+                        controller.selectBindInterface(trimmedBound)
+                    }
+                }
+
+                if let warningDetail {
+                    SettingsBanner(
+                        tone: .warning,
+                        symbol: "exclamationmark.triangle.fill",
+                        title: L("当前绑定网卡未就绪"),
+                        detail: warningDetail
+                    )
+                    .padding(.top, 2)
+                }
+            }
+            .padding(.horizontal, PrismSpacing.medium)
+            .padding(.vertical, 12)
+        }
+    }
+
+    private func interfaceBadge(for iface: AISessionNetworkInterface) -> (text: String, textColor: Color, bgTint: Color) {
+        if iface.isTailscale && (!iface.isUp || iface.isLinkLocal) {
+            return (L("Tailscale · 未连接"), PrismColors.statusCheckText, .orange)
+        }
+        if iface.isTailscale {
+            return ("Tailscale", PrismColors.statusSafeText, .green)
+        }
+        if !iface.isUp {
+            return (L("当前离线"), PrismColors.statusCheckText, .orange)
+        }
+        if iface.kind == .lan {
+            return (L("局域网"), PrismColors.statusInfoText, .blue)
+        }
+        if iface.kind == .vpn {
+            return ("VPN", PrismColors.statusNeutralText, .secondary)
+        }
+        return (L("其他"), PrismColors.statusNeutralText, .secondary)
+    }
+
+    private func bindInterfaceOptionRow(
+        selected: Bool,
+        title: String,
+        badgeText: String,
+        badgeTextColor: Color,
+        badgeBgTint: Color,
+        badgeMonospaced: Bool,
+        rightText: String,
+        rightMonospaced: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        return Button(action: action) {
+            HoverReader { hovering in
+                let bg: Color = selected
+                    ? PrismColors.fillSecondary
+                    : (hovering ? PrismColors.surfaceCardHover : PrismColors.surfaceBase)
+                let border: Color = selected ? PrismColors.borderStrong : PrismColors.borderSubtle
+                HStack(spacing: 0) {
+                    radioIndicator(selected: selected)
+                        .padding(.trailing, 10)
+
+                    Text(title)
+                        .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
+                        .foregroundStyle(PrismColors.textPrimary)
+                        .lineLimit(1)
+
+                    if !badgeText.isEmpty {
+                        if badgeMonospaced {
+                            Text(verbatim: badgeText)
+                                .font(PrismTypography.monospaced(10.5, weight: .medium))
+                                .foregroundStyle(badgeTextColor)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(
+                                    RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous)
+                                        .fill(PrismColors.statusNeutralFill)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous)
+                                        .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                                )
+                                .padding(.leading, 8)
+                        } else {
+                            PrismBadgePill(
+                                text: badgeText,
+                                textColor: badgeTextColor,
+                                bgTint: badgeBgTint
+                            )
+                            .padding(.leading, 8)
+                        }
+                    }
+
+                    Spacer(minLength: 10)
+
+                    if !rightText.isEmpty {
+                        Text(verbatim: rightText)
+                            .font(rightMonospaced ? PrismTypography.monospaced(11) : .system(size: 11))
+                            .foregroundStyle(selected && rightMonospaced ? PrismColors.textPrimary : PrismColors.textTertiary)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .frame(minHeight: 40)
+                .background(shape.fill(bg))
+                .overlay(
+                    shape.strokeBorder(border, lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                )
+                .contentShape(shape)
+                .animation(.easeOut(duration: 0.12), value: hovering)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func radioIndicator(selected: Bool) -> some View {
+        ZStack {
+            if selected {
+                Circle()
+                    .fill(PrismColors.actionPrimary)
+                    .frame(width: 16, height: 16)
+                Circle()
+                    .fill(PrismColors.onActionPrimary)
+                    .frame(width: 6, height: 6)
+            } else {
+                Circle()
+                    .fill(PrismColors.surfaceCard)
+                    .frame(width: 16, height: 16)
+                Circle()
+                    .strokeBorder(PrismColors.borderStrong, lineWidth: 1)
+                    .frame(width: 16, height: 16)
+            }
+        }
+    }
+
+    // MARK: - Card 4: Manual Pairing (Collapsed by Default)
 
     private var manualPairingCard: some View {
         SettingsCard {

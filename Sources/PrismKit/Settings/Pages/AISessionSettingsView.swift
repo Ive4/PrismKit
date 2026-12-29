@@ -117,6 +117,7 @@ struct AISessionSettingsView: View {
             if config.enabled {
                 controller.startIfNeeded()
             }
+            controller.refreshAvailableInterfaces()
             controller.refreshInstallStatus()
         }
     }
@@ -189,11 +190,9 @@ struct AISessionSettingsView: View {
 
                 SettingsRow(
                     symbol: "qrcode",
-                    symbolColor: controller.workerServerRunning ? .green : .orange,
+                    symbolColor: controller.workerServerError != nil ? .red : (controller.workerServerRunning ? .green : .orange),
                     title: L("生成 5 分钟配对码"),
-                    subtitle: controller.workerServerRunning
-                        ? L("Worker 监听端口 %ld · 供主控 Mac 配对验证", config.workerPort)
-                        : L("开启子节点监听后可生成一次性 Ed25519 配对票据")
+                    subtitle: workerPairingSubtitle
                 ) {
                     Button(L("生成 5 分钟配对码")) {
                         do {
@@ -382,6 +381,56 @@ struct AISessionSettingsView: View {
         }
     }
 
+    private var workerPairingSubtitle: String {
+        if let err = controller.workerServerError {
+            return err
+        }
+        if controller.workerServerRunning {
+            let trimmedBound = config.bindInterface.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedBound.isEmpty, let addr = controller.workerBoundAddress {
+                return L("Worker 监听 %@ · 供主控 Mac 配对验证", addr)
+            }
+            return L("Worker 监听端口 %ld · 供主控 Mac 配对验证", config.workerPort)
+        }
+        return L("开启子节点监听后可生成一次性 Ed25519 配对票据")
+    }
+
+    private var bindInterfaceRow: some View {
+        let trimmedBound = config.bindInterface.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolved: Result<AISessionNetworkInterface?, AISessionInterfaceBindError> = trimmedBound.isEmpty
+            ? .success(nil)
+            : AISessionDiscovery.resolveInterface(named: trimmedBound, in: controller.availableInterfaces)
+        let isUnavailable: Bool = {
+            if case .failure = resolved { return true }
+            return false
+        }()
+        let subtitle: String = {
+            if trimmedBound.isEmpty {
+                return L("自动（全部网卡） · 默认优先 Tailscale")
+            }
+            switch resolved {
+            case .success(let info?):
+                return L("已绑定 %@ (%@)", info.name, info.ipv4)
+            case .success(nil):
+                return L("自动（全部网卡） · 默认优先 Tailscale")
+            case .failure(let error):
+                return error.localizedDescription
+            }
+        }()
+        return SettingsRow(
+            symbol: "network",
+            symbolColor: isUnavailable ? .orange : (trimmedBound.isEmpty ? .secondary : .green),
+            title: L("绑定网卡"),
+            subtitle: subtitle
+        ) {
+            Button(L("在设备管理中设置…")) {
+                AISessionWindowController.shared.showDeviceManager()
+            }
+            .buttonStyle(.prism(.secondary, size: .small))
+        }
+        .settingsAnchor(.aiSessionsBindInterface)
+    }
+
     private func commandCopyRow(_ command: String) -> some View {
         HStack(spacing: 8) {
             Text(verbatim: command)
@@ -489,6 +538,10 @@ struct AISessionSettingsView: View {
                 .padding(.horizontal, PrismSpacing.medium)
                 .padding(.vertical, PrismSpacing.small)
             }
+
+            SettingsCardDivider()
+
+            bindInterfaceRow
 
             SettingsCardDivider()
 
