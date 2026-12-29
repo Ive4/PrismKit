@@ -1,0 +1,412 @@
+// SPDX-License-Identifier: MIT
+
+import Foundation
+import SwiftUI
+
+enum AISessionMarkdownBlock: Equatable, Sendable {
+    case heading(level: Int, text: String)
+    case codeBlock(language: String?, code: String)
+    case blockquote(text: String)
+    case bulletList(items: [String])
+    case numberedList(items: [NumberedItem])
+    case table(headers: [String], rows: [[String]])
+    case divider
+    case paragraph(text: String)
+
+    struct NumberedItem: Equatable, Sendable {
+        var marker: String
+        var text: String
+    }
+}
+
+enum AISessionMarkdownParser {
+    static func parse(_ raw: String) -> [AISessionMarkdownBlock] {
+        let normalized = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let lines = normalized.components(separatedBy: "\n")
+
+        var blocks: [AISessionMarkdownBlock] = []
+        var paragraphBuffer: [String] = []
+
+        func flushParagraph() {
+            guard !paragraphBuffer.isEmpty else { return }
+            let joined = paragraphBuffer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            paragraphBuffer.removeAll()
+            if !joined.isEmpty {
+                blocks.append(.paragraph(text: joined))
+            }
+        }
+
+        var i = 0
+        while i < lines.count {
+            let line = lines[i]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+
+            // Fenced code blocks (``` or ~~~)
+            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+                flushParagraph()
+                let fence = String(trimmed.prefix(3))
+                let info = trimmed.dropFirst(3).trimmingCharacters(in: .whitespaces)
+                let lang = info.split(whereSeparator: { $0 == " " || $0 == "\t" }).first.map(String.init)
+                i += 1
+                var codeLines: [String] = []
+                while i < lines.count {
+                    if lines[i].trimmingCharacters(in: .whitespaces).hasPrefix(fence) {
+                        i += 1
+                        break
+                    }
+                    codeLines.append(lines[i])
+                    i += 1
+                }
+                blocks.append(.codeBlock(language: (lang?.isEmpty == false) ? lang : nil, code: codeLines.joined(separator: "\n")))
+                continue
+            }
+
+            if trimmed.isEmpty {
+                flushParagraph()
+                i += 1
+                continue
+            }
+
+            if isDivider(trimmed) {
+                flushParagraph()
+                blocks.append(.divider)
+                i += 1
+                continue
+            }
+
+            if let heading = parseHeading(trimmed) {
+                flushParagraph()
+                blocks.append(heading)
+                i += 1
+                continue
+            }
+
+            if trimmed.hasPrefix(">") {
+                flushParagraph()
+                var quoteLines: [String] = []
+                while i < lines.count {
+                    let qt = lines[i].trimmingCharacters(in: .whitespaces)
+                    guard qt.hasPrefix(">") else { break }
+                    var content = qt.dropFirst()
+                    if content.hasPrefix(" ") { content = content.dropFirst() }
+                    quoteLines.append(String(content))
+                    i += 1
+                }
+                blocks.append(.blockquote(text: quoteLines.joined(separator: "\n")))
+                continue
+            }
+
+            // GFM Table: header row + separator row (| --- | --- |)
+            if trimmed.contains("|"), i + 1 < lines.count, isTableSeparator(lines[i + 1]) {
+                flushParagraph()
+                let headers = splitTableRow(trimmed)
+                i += 2
+                var rows: [[String]] = []
+                while i < lines.count {
+                    let rt = lines[i].trimmingCharacters(in: .whitespaces)
+                    guard rt.contains("|"), !rt.isEmpty else { break }
+                    rows.append(splitTableRow(rt))
+                    i += 1
+                }
+                blocks.append(.table(headers: headers, rows: rows))
+                continue
+            }
+
+            if let bulletText = parseBulletItem(trimmed) {
+                flushParagraph()
+                var items = [bulletText]
+                i += 1
+                while i < lines.count {
+                    let bt = lines[i].trimmingCharacters(in: .whitespaces)
+                    guard let next = parseBulletItem(bt) else { break }
+                    items.append(next)
+                    i += 1
+                }
+                blocks.append(.bulletList(items: items))
+                continue
+            }
+
+            if let ordered = parseNumberedItem(trimmed) {
+                flushParagraph()
+                var items = [ordered]
+                i += 1
+                while i < lines.count {
+                    let ot = lines[i].trimmingCharacters(in: .whitespaces)
+                    guard let next = parseNumberedItem(ot) else { break }
+                    items.append(next)
+                    i += 1
+                }
+                blocks.append(.numberedList(items: items))
+                continue
+            }
+
+            paragraphBuffer.append(line)
+            i += 1
+        }
+        flushParagraph()
+        return blocks
+    }
+
+    static func inlineAttributedString(_ text: String) -> AttributedString {
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace,
+            failurePolicy: .returnPartiallyParsedIfPossible
+        )
+        if let attr = try? AttributedString(markdown: text, options: options) {
+            return attr
+        }
+        return AttributedString(text)
+    }
+
+    private static func isDivider(_ trimmed: String) -> Bool {
+        let chars = trimmed.filter { !$0.isWhitespace }
+        guard chars.count >= 3, let first = chars.first, first == "-" || first == "*" || first == "_" else {
+            return false
+        }
+        return chars.allSatisfy { $0 == first }
+    }
+
+    private static func parseHeading(_ trimmed: String) -> AISessionMarkdownBlock? {
+        guard trimmed.hasPrefix("#") else { return nil }
+        var level = 0
+        for ch in trimmed {
+            if ch == "#" && level < 6 { level += 1 } else { break }
+        }
+        let rest = trimmed.dropFirst(level)
+        guard level > 0, rest.hasPrefix(" ") else { return nil }
+        return .heading(level: level, text: rest.trimmingCharacters(in: .whitespaces))
+    }
+
+    private static func parseBulletItem(_ trimmed: String) -> String? {
+        if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") {
+            return String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+        }
+        return nil
+    }
+
+    private static func parseNumberedItem(_ trimmed: String) -> AISessionMarkdownBlock.NumberedItem? {
+        guard let dotRange = trimmed.range(of: #"^\d+[.)]\s+"#, options: .regularExpression) else {
+            return nil
+        }
+        let marker = trimmed[..<dotRange.upperBound].trimmingCharacters(in: .whitespaces)
+        let body = trimmed[dotRange.upperBound...].trimmingCharacters(in: .whitespaces)
+        return AISessionMarkdownBlock.NumberedItem(marker: marker, text: body)
+    }
+
+    private static func isTableSeparator(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard trimmed.contains("|") && trimmed.contains("-") else { return false }
+        let cells = splitTableRow(trimmed)
+        guard !cells.isEmpty else { return false }
+        return cells.allSatisfy { cell in
+            let cleaned = cell.trimmingCharacters(in: .whitespaces)
+            guard !cleaned.isEmpty else { return false }
+            return cleaned.allSatisfy { $0 == "-" || $0 == ":" } && cleaned.contains("-")
+        }
+    }
+
+    private static func splitTableRow(_ line: String) -> [String] {
+        var s = line.trimmingCharacters(in: .whitespaces)
+        if s.hasPrefix("|") { s.removeFirst() }
+        if s.hasSuffix("|") { s.removeLast() }
+        return s.split(separator: "|", omittingEmptySubsequences: false).map {
+            $0.trimmingCharacters(in: .whitespaces)
+        }
+    }
+}
+
+/// Stateless Warm Graphite Markdown renderer for AI session turns (zero `@State`).
+struct AISessionMarkdownView: View {
+    let markdown: String
+    var onCopyCode: ((String) -> Void)? = nil
+
+    private var blocks: [AISessionMarkdownBlock] {
+        AISessionMarkdownParser.parse(markdown)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                blockView(block)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func blockView(_ block: AISessionMarkdownBlock) -> some View {
+        switch block {
+        case .heading(let level, let text):
+            Text(AISessionMarkdownParser.inlineAttributedString(text))
+                .font(headingFont(level))
+                .foregroundStyle(PrismColors.textPrimary)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, level <= 2 ? 4 : 2)
+
+        case .codeBlock(let language, let code):
+            codeBlockView(language: language, code: code)
+
+        case .blockquote(let text):
+            HStack(alignment: .top, spacing: 10) {
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(PrismColors.borderStrong)
+                    .frame(width: 3)
+                Text(AISessionMarkdownParser.inlineAttributedString(text))
+                    .font(PrismTypography.callout)
+                    .foregroundStyle(PrismColors.textSecondary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.vertical, 2)
+
+        case .bulletList(let items):
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    HStack(alignment: .top, spacing: 8) {
+                        Text("•")
+                            .font(PrismTypography.body.weight(.semibold))
+                            .foregroundStyle(PrismColors.textTertiary)
+                            .frame(width: 12, alignment: .center)
+                        Text(AISessionMarkdownParser.inlineAttributedString(item))
+                            .font(PrismTypography.body)
+                            .foregroundStyle(PrismColors.textPrimary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
+        case .numberedList(let items):
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    HStack(alignment: .top, spacing: 6) {
+                        Text(verbatim: item.marker)
+                            .font(PrismTypography.numbers(11.5, weight: .semibold))
+                            .foregroundStyle(PrismColors.textTertiary)
+                            .frame(minWidth: 18, alignment: .trailing)
+                        Text(AISessionMarkdownParser.inlineAttributedString(item.text))
+                            .font(PrismTypography.body)
+                            .foregroundStyle(PrismColors.textPrimary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
+        case .table(let headers, let rows):
+            tableView(headers: headers, rows: rows)
+
+        case .divider:
+            Rectangle()
+                .fill(PrismColors.borderSubtle)
+                .frame(height: 0.5)
+                .padding(.vertical, 4)
+
+        case .paragraph(let text):
+            Text(AISessionMarkdownParser.inlineAttributedString(text))
+                .font(PrismTypography.body)
+                .foregroundStyle(PrismColors.textPrimary)
+                .lineSpacing(3)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func codeBlockView(language: String?, code: String) -> some View {
+        let shape = RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Text(verbatim: language ?? "code")
+                    .font(PrismTypography.monospaced(10.5, weight: .semibold))
+                    .foregroundStyle(PrismColors.textTertiary)
+                Spacer()
+                if let onCopyCode {
+                    Button {
+                        onCopyCode(code)
+                    } label: {
+                        Label(L("复制代码"), systemImage: "doc.on.doc")
+                            .font(PrismTypography.metadata)
+                    }
+                    .buttonStyle(.prism(.quiet, size: .small))
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(PrismColors.fillSecondary)
+
+            Rectangle()
+                .fill(PrismColors.borderSubtle)
+                .frame(height: 0.5)
+
+            ScrollView(.horizontal, showsIndicators: true) {
+                Text(verbatim: code)
+                    .font(PrismTypography.monospaced(11.5))
+                    .foregroundStyle(PrismColors.textPrimary)
+                    .textSelection(.enabled)
+                    .lineSpacing(2)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .background(shape.fill(PrismColors.surfaceBase))
+        .clipShape(shape)
+        .overlay(
+            shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                .allowsHitTesting(false)
+        )
+    }
+
+    private func tableView(headers: [String], rows: [[String]]) -> some View {
+        let shape = RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+        let colCount = max(headers.count, rows.map(\.count).max() ?? 0)
+        return ScrollView(.horizontal, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 0) {
+                    ForEach(0..<colCount, id: \.self) { col in
+                        let cell = col < headers.count ? headers[col] : ""
+                        Text(AISessionMarkdownParser.inlineAttributedString(cell))
+                            .font(PrismTypography.metadataEmphasis)
+                            .foregroundStyle(PrismColors.textPrimary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .frame(minWidth: 96, alignment: .leading)
+                    }
+                }
+                .background(PrismColors.fillSecondary)
+
+                ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
+                    Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+                    HStack(spacing: 0) {
+                        ForEach(0..<colCount, id: \.self) { col in
+                            let cell = col < row.count ? row[col] : ""
+                            Text(AISessionMarkdownParser.inlineAttributedString(cell))
+                                .font(PrismTypography.callout)
+                                .foregroundStyle(PrismColors.textSecondary)
+                                .textSelection(.enabled)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .frame(minWidth: 96, alignment: .leading)
+                        }
+                    }
+                    .background(rIdx.isMultiple(of: 2) ? PrismColors.surfaceBase : PrismColors.surfaceCard)
+                }
+            }
+            .clipShape(shape)
+            .overlay(
+                shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            )
+        }
+    }
+
+    private func headingFont(_ level: Int) -> Font {
+        switch level {
+        case 1: return PrismTypography.sectionTitle.weight(.bold)
+        case 2: return PrismTypography.sectionTitle
+        default: return PrismTypography.headline
+        }
+    }
+}

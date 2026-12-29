@@ -1148,7 +1148,7 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
             },
             openAISessions: { [weak self] in
                 guard self?.configStore.config.aiSessions.enabled == true else { return }
-                AISessionShellController.shared.openWorkbench()
+                AISessionWindowController.shared.show()
             },
             openPhoneShare: { [weak self] in
                 guard self?.configStore.config.clipboard.phoneShareEnabled == true else { return }
@@ -2098,17 +2098,17 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
     private static func buildAISessionsSubmenu(snapshot: ContextMenuSnapshot, target: AnyObject?) -> NSMenu {
         let submenu = NSMenu()
         submenu.autoenablesItems = false
-        let state = MainActor.assumeIsolated { () -> (running: Bool, port: Int, total: Int, syncing: Bool) in
-            guard AISessionShellController.isInstantiated else {
+        let state = MainActor.assumeIsolated { () -> (gw: Bool, port: Int, total: Int, syncing: Bool) in
+            guard AISessionController.isInstantiated else {
                 return (false, snapshot.config.aiSessions.gatewayPort, 0, false)
             }
-            let c = AISessionShellController.shared
+            let c = AISessionController.shared
             let port = c.gatewayBoundPort > 0 ? c.gatewayBoundPort : snapshot.config.aiSessions.gatewayPort
-            return (c.daemonRunning, port, c.sessionCount, c.isSyncing)
+            return (c.gatewayRunning, port, c.totalSessionCount, c.isSyncing)
         }
         let statusTitle = state.syncing
             ? L("正在同步节点…")
-            : (state.running
+            : (state.gw
                 ? L("网关 127.0.0.1:%ld · %ld 条会话", state.port, state.total)
                 : L("网关未启动"))
         let statusRow = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
@@ -2143,13 +2143,13 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
     }
     @objc private func menuOpenAISessionsWorkbench() {
         guard configStore.config.aiSessions.enabled else { return }
-        MainActor.assumeIsolated { AISessionShellController.shared.openWorkbench() }
+        MainActor.assumeIsolated { AISessionWindowController.shared.show() }
     }
     @objc private func menuSyncAISessions() {
         guard configStore.config.aiSessions.enabled else { return }
         MainActor.assumeIsolated {
-            AISessionShellController.shared.startIfNeeded()
-            Task { await AISessionShellController.shared.syncNow() }
+            AISessionController.shared.startIfNeeded()
+            Task { await AISessionController.shared.syncAllNodes() }
         }
     }
     @objc private func menuCopyAISessionsDigestCommand() {
