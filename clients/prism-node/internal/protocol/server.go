@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,6 +29,31 @@ type ServerStats struct {
 // SessionProvider supplies canonical sessions to the HTTP server.
 type SessionProvider interface {
 	ListSessions(identity *NodeIdentity) ([]CanonicalSession, error)
+}
+
+// SummaryProvider is optionally implemented by SessionProvider to serve low-memory
+// summaries (for empty-query search) and single-session on-demand detail loading.
+type SummaryProvider interface {
+	ScanSummaries(identity *NodeIdentity) []CanonicalSession
+	LoadSessionDetail(identity *NodeIdentity, globalOrRawID string) (*CanonicalSession, bool)
+}
+
+type fileStatKey struct {
+	exists  bool
+	modNano int64
+	size    int64
+}
+
+func statFileKey(path string) fileStatKey {
+	st, err := os.Stat(path)
+	if err != nil {
+		return fileStatKey{exists: false}
+	}
+	return fileStatKey{
+		exists:  true,
+		modNano: st.ModTime().UnixNano(),
+		size:    st.Size(),
+	}
 }
 
 // ServerConfig configures the PrismSessionSync v1 HTTP server.
@@ -50,7 +77,19 @@ type Server struct {
 	requestsServed atomic.Int64
 	lastRequestMs  atomic.Int64
 
-	pairMu     sync.Mutex
+	onMastersChangedMu sync.RWMutex
+	onMastersChanged   func()
+
+	mastersCacheMu    sync.Mutex
+	mastersCacheValid bool
+	mastersCacheKey   fileStatKey
+	mastersCache      []AuthorizedMaster
+
+	pairMu           sync.Mutex
+	ticketCacheValid bool
+	ticketCacheKey   fileStatKey
+	ticketCache      *PairTicket
+
 	nonceMu    sync.Mutex
 	nonceCache map[string]int64 // nonce -> seenAtMs
 
@@ -108,11 +147,77 @@ func (s *Server) getIdentity() *NodeIdentity {
 	return id
 }
 
-// Stats returns a snapshot of live server metrics.
+// SetOnMastersChanged registers a callback invoked after a pairing exchange
+// persists a new authorized master. The callback is called without holding server locks.
+func (s *Server) SetOnMastersChanged(fn func()) {
+	s.onMastersChangedMu.Lock()
+	s.onMastersChanged = fn
+	s.onMastersChangedMu.Unlock()
+}
+
+func (s *Server) notifyMastersChanged() {
+	s.onMastersChangedMu.RLock()
+	fn := s.onMastersChanged
+	s.onMastersChangedMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (s *Server) loadAuthorizedMastersCached() ([]AuthorizedMaster, error) {
+	path := filepath.Join(s.dataDir, mastersFileName)
+	key := statFileKey(path)
+
+	s.mastersCacheMu.Lock()
+	defer s.mastersCacheMu.Unlock()
+	if s.mastersCacheValid && s.mastersCacheKey == key {
+		return s.mastersCache, nil
+	}
+	masters, err := LoadAuthorizedMasters(s.dataDir)
+	if err != nil {
+		return nil, err
+	}
+	s.mastersCache = masters
+	s.mastersCacheKey = key
+	s.mastersCacheValid = true
+	return masters, nil
+}
+
+func (s *Server) invalidateMastersCache() {
+	s.mastersCacheMu.Lock()
+	s.mastersCacheValid = false
+	s.mastersCache = nil
+	s.mastersCacheMu.Unlock()
+}
+
+// loadPairTicketCached must be called with s.pairMu held.
+func (s *Server) loadPairTicketCached() (*PairTicket, error) {
+	path := filepath.Join(s.dataDir, ticketFileName)
+	key := statFileKey(path)
+	if s.ticketCacheValid && s.ticketCacheKey == key {
+		return s.ticketCache, nil
+	}
+	ticket, err := LoadPairTicket(s.dataDir)
+	if err != nil {
+		return nil, err
+	}
+	s.ticketCache = ticket
+	s.ticketCacheKey = key
+	s.ticketCacheValid = true
+	return ticket, nil
+}
+
+// invalidateTicketCache must be called with s.pairMu held.
+func (s *Server) invalidateTicketCache() {
+	s.ticketCacheValid = false
+	s.ticketCache = nil
+}
+
+// Stats returns a snapshot of live server metrics using stat-keyed file caches.
 func (s *Server) Stats() ServerStats {
-	masters, _ := LoadAuthorizedMasters(s.dataDir)
+	masters, _ := s.loadAuthorizedMastersCached()
 	s.pairMu.Lock()
-	ticket, _ := LoadPairTicket(s.dataDir)
+	ticket, _ := s.loadPairTicketCached()
 	pairingOpen := ticket.IsActive(s.nowMs())
 	s.pairMu.Unlock()
 	return ServerStats{
@@ -148,7 +253,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.pairMu.Lock()
-	ticket, _ := LoadPairTicket(s.dataDir)
+	ticket, _ := s.loadPairTicketCached()
 	pairingOpen := ticket.IsActive(s.nowMs())
 	s.pairMu.Unlock()
 
@@ -177,13 +282,21 @@ func (s *Server) handlePairExchange(w http.ResponseWriter, r *http.Request) {
 
 	now := s.nowMs()
 
+	notify := false
+	defer func() {
+		if notify {
+			s.notifyMastersChanged()
+		}
+	}()
+
 	s.pairMu.Lock()
 	defer s.pairMu.Unlock()
 
-	ticket, err := LoadPairTicket(s.dataDir)
+	ticket, err := s.loadPairTicketCached()
 	if err != nil || !ticket.IsActive(now) {
 		if ticket != nil && !ticket.IsActive(now) {
 			_ = DeletePairTicket(s.dataDir)
+			s.invalidateTicketCache()
 		}
 		writeJSON(w, http.StatusForbidden, ErrorResponse{OK: false, Error: "pairing is not open"})
 		return
@@ -196,6 +309,7 @@ func (s *Server) handlePairExchange(w http.ResponseWriter, r *http.Request) {
 		} else {
 			_ = SavePairTicket(s.dataDir, ticket)
 		}
+		s.invalidateTicketCache()
 	}
 
 	if !ConstantTimeCodeEqual(strings.TrimSpace(req.Code), ticket.Code) {
@@ -267,7 +381,10 @@ func (s *Server) handlePairExchange(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{OK: false, Error: "failed to save authorized master"})
 		return
 	}
+	s.invalidateMastersCache()
 	_ = DeletePairTicket(s.dataDir)
+	s.invalidateTicketCache()
+	notify = true
 
 	nodeMsg := BuildPairResponseMessage(req.MasterID, ticket.Code, req.TimestampMs)
 	nodeSig := ed25519.Sign(nodePriv, nodeMsg)
@@ -314,7 +431,7 @@ func (s *Server) requireMasterAuth(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 
-		masters, err := LoadAuthorizedMasters(s.dataDir)
+		masters, err := s.loadAuthorizedMastersCached()
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, ErrorResponse{OK: false, Error: "failed to load masters"})
 			return
@@ -500,7 +617,17 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		limit = 200
 	}
 
-	sessions, err := s.listSessions()
+	var sessions []CanonicalSession
+	var err error
+	if queryText == "" {
+		if sp, ok := s.provider.(SummaryProvider); ok {
+			sessions = sp.ScanSummaries(s.getIdentity())
+		} else {
+			sessions, err = s.listSessions()
+		}
+	} else {
+		sessions, err = s.listSessions()
+	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{OK: false, Error: err.Error()})
 		return
@@ -555,12 +682,26 @@ func (s *Server) handleDetail(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{OK: false, Error: "missing id parameter"})
 		return
 	}
+	idObj := s.getIdentity()
+	if sp, ok := s.provider.(SummaryProvider); ok {
+		if sess, found := sp.LoadSessionDetail(idObj, id); found {
+			sess.NormalizeSlices()
+			writeJSONNegotiated(w, r, http.StatusOK, DetailResponse{
+				OK:       true,
+				NodeID:   idObj.NodeID,
+				NodeName: idObj.NodeName,
+				Session:  *sess,
+			})
+			return
+		}
+		writeJSON(w, http.StatusNotFound, ErrorResponse{OK: false, Error: "session not found"})
+		return
+	}
 	sessions, err := s.listSessions()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{OK: false, Error: err.Error()})
 		return
 	}
-	idObj := s.getIdentity()
 	for _, sess := range sessions {
 		if sess.GlobalID == id || sess.RawSessionID == id {
 			sess.NormalizeSlices()

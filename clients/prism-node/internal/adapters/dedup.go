@@ -12,6 +12,15 @@ import (
 
 const dedupStartWindowMs = 15_000
 
+type dedupMeta struct {
+	idx          int
+	normPath     string
+	firstHash    string
+	rawLower     string
+	titleLower   string
+	toolSumLower string
+}
+
 // DeduplicateOrchestrators merges t3code/alma orchestrator sessions with their
 // underlying codex/claude worker sessions on the same node_id.
 func DeduplicateOrchestrators(sessions []protocol.CanonicalSession) []protocol.CanonicalSession {
@@ -19,14 +28,27 @@ func DeduplicateOrchestrators(sessions []protocol.CanonicalSession) []protocol.C
 		return sessions
 	}
 
-	orchestrators := make([]int, 0)
-	workers := make([]int, 0)
+	orchestrators := make([]dedupMeta, 0)
+	workers := make([]dedupMeta, 0)
 	for i := range sessions {
-		switch sessions[i].Tool {
+		s := &sessions[i]
+		switch s.Tool {
 		case protocol.ToolT3Code, protocol.ToolAlma:
-			orchestrators = append(orchestrators, i)
+			orchestrators = append(orchestrators, dedupMeta{
+				idx:          i,
+				normPath:     normalizeProjectPath(s.ProjectPath),
+				firstHash:    firstPromptHash(s),
+				rawLower:     strings.ToLower(s.RawSessionID),
+				titleLower:   strings.ToLower(s.Title),
+				toolSumLower: joinToolSummaryLower(s.Turns),
+			})
 		case protocol.ToolCodex, protocol.ToolClaude, protocol.ToolAntigravity:
-			workers = append(workers, i)
+			workers = append(workers, dedupMeta{
+				idx:       i,
+				normPath:  normalizeProjectPath(s.ProjectPath),
+				firstHash: firstPromptHash(s),
+				rawLower:  strings.ToLower(s.RawSessionID),
+			})
 		}
 	}
 	if len(orchestrators) == 0 || len(workers) == 0 {
@@ -34,28 +56,28 @@ func DeduplicateOrchestrators(sessions []protocol.CanonicalSession) []protocol.C
 	}
 
 	drop := make(map[int]bool)
-	for _, oi := range orchestrators {
-		orch := &sessions[oi]
+	for _, om := range orchestrators {
+		orch := &sessions[om.idx]
 		bestWI := -1
-		for _, wi := range workers {
-			if drop[wi] {
+		for _, wm := range workers {
+			if drop[wm.idx] {
 				continue
 			}
-			w := &sessions[wi]
+			w := &sessions[wm.idx]
 			if w.NodeID != orch.NodeID {
 				continue
 			}
 			// Rule 1: explicit child session ID match (e.g., orchestrator stores raw ID matching child).
-			if orch.RawSessionID != "" && w.RawSessionID != "" &&
-				(orch.RawSessionID == w.RawSessionID ||
-					strings.Contains(strings.ToLower(orch.Title), strings.ToLower(w.RawSessionID)) ||
-					sessionMentionsID(orch, w.RawSessionID)) {
-				bestWI = wi
+			if om.rawLower != "" && wm.rawLower != "" &&
+				(om.rawLower == wm.rawLower ||
+					strings.Contains(om.titleLower, wm.rawLower) ||
+					(len(wm.rawLower) >= 8 && strings.Contains(om.toolSumLower, wm.rawLower))) {
+				bestWI = wm.idx
 				break
 			}
 			// Rule 2: same normalized project path, matching first prompt hash, started within 15s.
-			if matchHeuristic(orch, w) {
-				bestWI = wi
+			if matchHeuristicPrecomp(om, wm, orch.StartedAtMs, w.StartedAtMs) {
+				bestWI = wm.idx
 				break
 			}
 		}
@@ -63,7 +85,7 @@ func DeduplicateOrchestrators(sessions []protocol.CanonicalSession) []protocol.C
 			continue
 		}
 		mergeIntoWorker(&sessions[bestWI], orch)
-		drop[oi] = true
+		drop[om.idx] = true
 	}
 
 	out := make([]protocol.CanonicalSession, 0, len(sessions)-len(drop))
@@ -76,33 +98,107 @@ func DeduplicateOrchestrators(sessions []protocol.CanonicalSession) []protocol.C
 	return out
 }
 
-func sessionMentionsID(orch *protocol.CanonicalSession, childID string) bool {
-	if len(childID) < 8 {
-		return false
+// deduplicateCached merges compact cachedSession summaries using precomputed
+// normPath, firstHash, and toolSumLower without requiring full Turns in memory.
+// Returns the deduplicated slice and a map from result index -> merged orchestrator input index.
+func deduplicateCached(items []cachedSession) ([]cachedSession, map[int]int) {
+	if len(items) <= 1 {
+		return items, nil
 	}
-	lower := strings.ToLower(childID)
-	for _, t := range orch.Turns {
-		for _, ts := range t.ToolSummary {
-			if strings.Contains(strings.ToLower(ts), lower) {
-				return true
-			}
+
+	orchestrators := make([]dedupMeta, 0)
+	workers := make([]dedupMeta, 0)
+	for i := range items {
+		it := &items[i]
+		switch it.summary.Tool {
+		case protocol.ToolT3Code, protocol.ToolAlma:
+			orchestrators = append(orchestrators, dedupMeta{
+				idx:          i,
+				normPath:     it.normPath,
+				firstHash:    it.firstHash,
+				rawLower:     strings.ToLower(it.summary.RawSessionID),
+				titleLower:   strings.ToLower(it.summary.Title),
+				toolSumLower: it.toolSumLower,
+			})
+		case protocol.ToolCodex, protocol.ToolClaude, protocol.ToolAntigravity:
+			workers = append(workers, dedupMeta{
+				idx:       i,
+				normPath:  it.normPath,
+				firstHash: it.firstHash,
+				rawLower:  strings.ToLower(it.summary.RawSessionID),
+			})
 		}
 	}
-	return false
+	if len(orchestrators) == 0 || len(workers) == 0 {
+		return items, nil
+	}
+
+	drop := make(map[int]bool)
+	mergedOrch := make(map[int]int) // worker input idx -> orchestrator input idx
+	for _, om := range orchestrators {
+		orch := &items[om.idx]
+		bestWI := -1
+		for _, wm := range workers {
+			if drop[wm.idx] {
+				continue
+			}
+			w := &items[wm.idx]
+			if w.summary.NodeID != orch.summary.NodeID {
+				continue
+			}
+			if om.rawLower != "" && wm.rawLower != "" &&
+				(om.rawLower == wm.rawLower ||
+					strings.Contains(om.titleLower, wm.rawLower) ||
+					(len(wm.rawLower) >= 8 && strings.Contains(om.toolSumLower, wm.rawLower))) {
+				bestWI = wm.idx
+				break
+			}
+			if matchHeuristicPrecomp(om, wm, orch.summary.StartedAtMs, w.summary.StartedAtMs) {
+				bestWI = wm.idx
+				break
+			}
+		}
+		if bestWI < 0 {
+			continue
+		}
+		mergeCachedIntoWorker(&items[bestWI], orch)
+		mergedOrch[bestWI] = om.idx
+		drop[om.idx] = true
+	}
+
+	out := make([]cachedSession, 0, len(items)-len(drop))
+	outMerged := make(map[int]int, len(mergedOrch))
+	for i, it := range items {
+		if drop[i] {
+			continue
+		}
+		if oi, ok := mergedOrch[i]; ok {
+			outMerged[len(out)] = oi
+		}
+		out = append(out, it)
+	}
+	return out, outMerged
 }
 
-func matchHeuristic(a, b *protocol.CanonicalSession) bool {
-	pa := normalizeProjectPath(a.ProjectPath)
-	pb := normalizeProjectPath(b.ProjectPath)
-	if pa == "" || pb == "" || pa != pb {
+func joinToolSummaryLower(turns []protocol.CanonicalTurn) string {
+	var b strings.Builder
+	for _, t := range turns {
+		for _, ts := range t.ToolSummary {
+			b.WriteString(strings.ToLower(ts))
+			b.WriteByte(0)
+		}
+	}
+	return b.String()
+}
+
+func matchHeuristicPrecomp(a, b dedupMeta, aStart, bStart int64) bool {
+	if a.normPath == "" || b.normPath == "" || a.normPath != b.normPath {
 		return false
 	}
-	ha := firstPromptHash(a)
-	hb := firstPromptHash(b)
-	if ha == "" || hb == "" || ha != hb {
+	if a.firstHash == "" || b.firstHash == "" || a.firstHash != b.firstHash {
 		return false
 	}
-	diff := a.StartedAtMs - b.StartedAtMs
+	diff := aStart - bStart
 	if diff < 0 {
 		diff = -diff
 	}
@@ -162,6 +258,34 @@ func mergeIntoWorker(worker, orch *protocol.CanonicalSession) {
 		worker.UpdatedAtMs = orch.UpdatedAtMs
 	}
 	worker.NormalizeSlices()
+}
+
+func mergeCachedIntoWorker(worker, orch *cachedSession) {
+	worker.summary.ViaOrchestrator = orch.summary.Tool
+	if strings.TrimSpace(orch.summary.Title) != "" {
+		worker.summary.Title = orch.summary.Title
+	}
+	if worker.summary.ProjectPath == "" && orch.summary.ProjectPath != "" {
+		worker.summary.ProjectPath = orch.summary.ProjectPath
+		worker.summary.ProjectName = orch.summary.ProjectName
+		worker.normPath = orch.normPath
+	}
+	if worker.summary.GitBranch == "" && orch.summary.GitBranch != "" {
+		worker.summary.GitBranch = orch.summary.GitBranch
+	}
+	if orch.summary.TurnCount > worker.summary.TurnCount || orch.turnChars > worker.turnChars {
+		worker.summary.TurnCount = orch.summary.TurnCount
+		worker.turnChars = orch.turnChars
+	}
+	worker.summary.Models = unionStrings(worker.summary.Models, orch.summary.Models)
+	worker.summary.TouchedFiles = unionStrings(worker.summary.TouchedFiles, orch.summary.TouchedFiles)
+	if orch.summary.StartedAtMs > 0 && (worker.summary.StartedAtMs == 0 || orch.summary.StartedAtMs < worker.summary.StartedAtMs) {
+		worker.summary.StartedAtMs = orch.summary.StartedAtMs
+	}
+	if orch.summary.UpdatedAtMs > worker.summary.UpdatedAtMs {
+		worker.summary.UpdatedAtMs = orch.summary.UpdatedAtMs
+	}
+	worker.summary.Turns = nil
 }
 
 func turnCharCount(turns []protocol.CanonicalTurn) int {

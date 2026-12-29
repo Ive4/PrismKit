@@ -61,7 +61,9 @@ func IsInstalled() bool {
 		_, err := os.Stat(systemdUnitPath())
 		return err == nil
 	case "windows":
-		err := exec.Command("schtasks", "/Query", "/TN", winTaskName).Run()
+		cmd := exec.Command("schtasks", "/Query", "/TN", winTaskName)
+		hideWindow(cmd)
+		err := cmd.Run()
 		return err == nil
 	default:
 		return false
@@ -103,7 +105,9 @@ func Status() (string, error) {
 		out, _ := exec.Command("systemctl", "--user", "is-active", linuxUnitName).CombinedOutput()
 		return fmt.Sprintf("installed (%s): %s", strings.TrimSpace(string(out)), p), nil
 	case "windows":
-		out, err := exec.Command("schtasks", "/Query", "/TN", winTaskName).CombinedOutput()
+		cmd := exec.Command("schtasks", "/Query", "/TN", winTaskName)
+		hideWindow(cmd)
+		out, err := cmd.CombinedOutput()
 		if err != nil {
 			return "not installed (" + winTaskName + ")", nil
 		}
@@ -227,7 +231,9 @@ func installWindowsTask(binPath string, args []string) (string, error) {
 		}
 	}
 	tr := strings.Join(cmdParts, " ")
-	out, err := exec.Command("schtasks", "/Create", "/SC", "ONLOGON", "/TN", winTaskName, "/TR", tr, "/F").CombinedOutput()
+	cmd := exec.Command("schtasks", "/Create", "/SC", "ONLOGON", "/TN", winTaskName, "/TR", tr, "/F")
+	hideWindow(cmd)
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("schtasks failed: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
@@ -235,7 +241,9 @@ func installWindowsTask(binPath string, args []string) (string, error) {
 }
 
 func uninstallWindowsTask() (string, error) {
-	out, err := exec.Command("schtasks", "/Delete", "/TN", winTaskName, "/F").CombinedOutput()
+	cmd := exec.Command("schtasks", "/Delete", "/TN", winTaskName, "/F")
+	hideWindow(cmd)
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("schtasks delete failed: %v (%s)", err, strings.TrimSpace(string(out)))
 	}

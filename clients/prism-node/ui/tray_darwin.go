@@ -10,7 +10,7 @@ import "errors"
 // menu bar residency is provided by the native Swift PrismKit.app client.
 type TrayController struct{}
 
-func startSystemTray(_ *NodeApp, _, _ func()) (*TrayController, error) {
+func startSystemTray(_ UIController, _, _ func()) (*TrayController, error) {
 	return nil, errors.New("system tray disabled on macOS Gio preview (use PrismKit.app)")
 }
 

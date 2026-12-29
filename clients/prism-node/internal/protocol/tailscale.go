@@ -118,7 +118,9 @@ func detectTailscaleFromCLI() string {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		out, err := exec.CommandContext(ctx, path, "ip", "-4").Output()
+		cmd := exec.CommandContext(ctx, path, "ip", "-4")
+		hideWindow(cmd)
+		out, err := cmd.Output()
 		cancel()
 		if err != nil {
 			continue

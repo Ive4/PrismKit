@@ -14,13 +14,62 @@ import (
 	"github.com/lingcore/prismkit/clients/prism-node/internal/protocol"
 )
 
-type cacheEntry struct {
+type parserKind uint8
+
+const (
+	parseKindJSONL parserKind = iota
+	parseKindJSON
+	parseKindAiderMD
+	parseKindSQLiteOrch
+	parseKindVSCodeDB
+)
+
+type fileStatSig struct {
 	modTimeUnixNano int64
 	size            int64
-	sessions        []protocol.CanonicalSession
+	walExists       bool
+	walModTimeNano  int64
+	walSize         int64
 }
 
-// Scanner scans local AI coding tool session stores incrementally using an mtime+size cache.
+type cachedSession struct {
+	summary       protocol.CanonicalSession // Turns is always nil; TurnCount is accurate
+	sourcePath    string
+	sourceTool    string
+	kind          parserKind
+	normPath      string
+	firstHash     string
+	toolSumLower  string
+	turnChars     int
+	searchSnippet string
+}
+
+type cacheEntry struct {
+	sig      fileStatSig
+	sessions []cachedSession
+}
+
+type scanJob struct {
+	path string
+	tool string
+	kind parserKind
+	info os.FileInfo
+	sig  fileStatSig
+}
+
+type sessionLocator struct {
+	workerPath  string
+	workerTool  string
+	workerKind  parserKind
+	workerRawID string
+	orchPath    string
+	orchTool    string
+	orchKind    parserKind
+	orchRawID   string
+}
+
+// Scanner scans local AI coding tool session stores incrementally using an mtime+size
+// (+ companion -wal for SQLite) cache that stores compact summaries only.
 type Scanner struct {
 	HomeDir       string
 	Tools         map[string]bool // nil/empty = all tools
@@ -32,6 +81,8 @@ type Scanner struct {
 	ExcludedPaths []string
 	mu            sync.Mutex
 	fileCache     map[string]cacheEntry
+	sessionIndex  map[string]sessionLocator
+	indexBuilt    bool
 	lastScanCount int
 }
 
@@ -47,13 +98,16 @@ func NewScanner(homeDir string) *Scanner {
 		DedupEnabled:  true,
 		RedactSecrets: true,
 		fileCache:     make(map[string]cacheEntry),
+		sessionIndex:  make(map[string]sessionLocator),
 	}
 }
 
-// ClearCache drops the incremental mtime+size cache so the next Scan rereads all files.
+// ClearCache drops the incremental mtime+size cache so the next scan rereads all files.
 func (s *Scanner) ClearCache() {
 	s.mu.Lock()
 	clear(s.fileCache)
+	clear(s.sessionIndex)
+	s.indexBuilt = false
 	s.mu.Unlock()
 }
 
@@ -75,6 +129,8 @@ func (s *Scanner) ApplyConfig(cfg *config.NodeConfig) {
 	s.CustomDirs = append([]string{}, cfg.CustomDirs...)
 	s.ExcludedPaths = append([]string{}, cfg.ExcludedPaths...)
 	clear(s.fileCache)
+	clear(s.sessionIndex)
+	s.indexBuilt = false
 }
 
 // ListSessions implements protocol.SessionProvider.
@@ -82,7 +138,196 @@ func (s *Scanner) ListSessions(id *protocol.NodeIdentity) ([]protocol.CanonicalS
 	return s.Scan(id), nil
 }
 
-// Scan scans all enabled tool directories and returns deduplicated canonical sessions.
+// ScanSummaries scans all enabled tool directories using the compact summary cache
+// and returns deduplicated CanonicalSessions with Turns == nil and accurate TurnCount.
+// Full conversation turns are never retained in memory.
+func (s *Scanner) ScanSummaries(id *protocol.NodeIdentity) []protocol.CanonicalSession {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	jobs := s.discoverJobs()
+	seenPaths := make(map[string]bool, len(jobs))
+	var uncached []int
+	results := make([][]cachedSession, len(jobs))
+
+	for i, job := range jobs {
+		seenPaths[job.path] = true
+		if cached, ok := s.fileCache[job.path]; ok && cached.sig == job.sig {
+			results[i] = cached.sessions
+		} else {
+			uncached = append(uncached, i)
+		}
+	}
+
+	redact := s.RedactSecrets
+	runParallel(len(uncached), func(k int) {
+		i := uncached[k]
+		job := jobs[i]
+		parsed, err := parseByKind(job.path, job.tool, job.kind, id, job.info, redact)
+		if err != nil {
+			return
+		}
+		compact := make([]cachedSession, 0, len(parsed))
+		for _, sess := range parsed {
+			compact = append(compact, makeCachedSession(sess, job.path, job.tool, job.kind))
+		}
+		results[i] = compact
+	})
+
+	for _, i := range uncached {
+		job := jobs[i]
+		if results[i] != nil {
+			s.fileCache[job.path] = cacheEntry{
+				sig:      job.sig,
+				sessions: results[i],
+			}
+		}
+	}
+	for cachedPath := range s.fileCache {
+		if !seenPaths[cachedPath] {
+			delete(s.fileCache, cachedPath)
+		}
+	}
+
+	collected := make([]cachedSession, 0, len(jobs))
+	for _, list := range results {
+		collected = append(collected, list...)
+	}
+
+	// Snapshot original slice before dedup mutates merged workers in place.
+	orig := make([]cachedSession, len(collected))
+	copy(orig, collected)
+	for i := range orig {
+		orig[i].summary.Models = append([]string(nil), orig[i].summary.Models...)
+		orig[i].summary.TouchedFiles = append([]string(nil), orig[i].summary.TouchedFiles...)
+	}
+
+	var mergedOrch map[int]int
+	deduped := orig
+	if s.DedupEnabled {
+		deduped, mergedOrch = deduplicateCached(orig)
+	}
+
+	// Rebuild O(1) session locator index for LoadSessionDetail.
+	clear(s.sessionIndex)
+	for i := range deduped {
+		cs := &deduped[i]
+		loc := sessionLocator{
+			workerPath:  cs.sourcePath,
+			workerTool:  cs.sourceTool,
+			workerKind:  cs.kind,
+			workerRawID: cs.summary.RawSessionID,
+		}
+		if oi, ok := mergedOrch[i]; ok {
+			o := &collected[oi]
+			loc.orchPath = o.sourcePath
+			loc.orchTool = o.sourceTool
+			loc.orchKind = o.kind
+			loc.orchRawID = o.summary.RawSessionID
+		}
+		if cs.summary.GlobalID != "" {
+			s.sessionIndex[cs.summary.GlobalID] = loc
+		}
+		if cs.summary.RawSessionID != "" {
+			if _, exists := s.sessionIndex[cs.summary.RawSessionID]; !exists {
+				s.sessionIndex[cs.summary.RawSessionID] = loc
+			}
+		}
+	}
+	s.indexBuilt = true
+
+	var cutoffMs int64
+	if s.Days > 0 {
+		cutoffMs = time.Now().UnixMilli() - int64(s.Days)*86_400_000
+	}
+	excludedNorm := s.normalizedExcludedPaths()
+
+	out := make([]protocol.CanonicalSession, 0, len(deduped))
+	for _, cs := range deduped {
+		sess := cs.summary
+		if cutoffMs > 0 && sess.UpdatedAtMs < cutoffMs {
+			continue
+		}
+		if isExcludedProject(sess.ProjectPath, excludedNorm) {
+			continue
+		}
+		sess.Turns = nil
+		if sess.Models == nil {
+			sess.Models = []string{}
+		}
+		if sess.TouchedFiles == nil {
+			sess.TouchedFiles = []string{}
+		}
+		out = append(out, sess)
+	}
+	s.lastScanCount = len(out)
+	return out
+}
+
+// LoadSessionDetail re-parses only the single backing file (plus its merged orchestrator
+// file, if any) for globalOrRawID and returns the full CanonicalSession with populated Turns.
+func (s *Scanner) LoadSessionDetail(id *protocol.NodeIdentity, globalOrRawID string) (*protocol.CanonicalSession, bool) {
+	if strings.TrimSpace(globalOrRawID) == "" {
+		return nil, false
+	}
+	s.mu.Lock()
+	needBuild := !s.indexBuilt
+	s.mu.Unlock()
+	if needBuild {
+		s.ScanSummaries(id)
+	}
+
+	s.mu.Lock()
+	loc, ok := s.sessionIndex[globalOrRawID]
+	redact := s.RedactSecrets
+	dedupEnabled := s.DedupEnabled
+	s.mu.Unlock()
+	if !ok {
+		return nil, false
+	}
+
+	info, err := os.Stat(loc.workerPath)
+	if err != nil || info.IsDir() {
+		return nil, false
+	}
+	parsed, err := parseByKind(loc.workerPath, loc.workerTool, loc.workerKind, id, info, redact)
+	if err != nil || len(parsed) == 0 {
+		return nil, false
+	}
+
+	var worker *protocol.CanonicalSession
+	for i := range parsed {
+		if parsed[i].GlobalID == globalOrRawID || (loc.workerRawID != "" && parsed[i].RawSessionID == loc.workerRawID) {
+			worker = &parsed[i]
+			break
+		}
+	}
+	if worker == nil && len(parsed) == 1 {
+		worker = &parsed[0]
+	}
+	if worker == nil {
+		return nil, false
+	}
+
+	if dedupEnabled && loc.orchPath != "" {
+		if oi, oerr := os.Stat(loc.orchPath); oerr == nil && !oi.IsDir() {
+			if oparsed, perr := parseByKind(loc.orchPath, loc.orchTool, loc.orchKind, id, oi, redact); perr == nil {
+				for i := range oparsed {
+					if oparsed[i].RawSessionID == loc.orchRawID {
+						mergeIntoWorker(worker, &oparsed[i])
+						break
+					}
+				}
+			}
+		}
+	}
+
+	worker.NormalizeSlices()
+	return worker, true
+}
+
+// Scan scans all enabled tool directories and returns full deduplicated canonical sessions
+// with populated Turns. Compact summaries are stored in fileCache (full turns are NOT kept in RAM).
 func (s *Scanner) Scan(id *protocol.NodeIdentity) []protocol.CanonicalSession {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -92,52 +337,143 @@ func (s *Scanner) Scan(id *protocol.NodeIdentity) []protocol.CanonicalSession {
 		cutoffMs = time.Now().UnixMilli() - int64(s.Days)*86_400_000
 	}
 
-	seenPaths := make(map[string]bool)
-	var collected []protocol.CanonicalSession
+	jobs := s.discoverJobs()
+	seenPaths := make(map[string]bool, len(jobs))
+	parsedPerJob := make([][]protocol.CanonicalSession, len(jobs))
 	redact := s.RedactSecrets
 
-	addFromFile := func(path, tool string, parse func(string, string, *protocol.NodeIdentity, os.FileInfo, bool) ([]protocol.CanonicalSession, error)) {
+	for _, job := range jobs {
+		seenPaths[job.path] = true
+	}
+
+	runParallel(len(jobs), func(i int) {
+		job := jobs[i]
+		parsed, err := parseByKind(job.path, job.tool, job.kind, id, job.info, redact)
+		if err != nil {
+			return
+		}
+		parsedPerJob[i] = parsed
+	})
+
+	var collected []protocol.CanonicalSession
+	var collectedMeta []cachedSession
+	for i, job := range jobs {
+		parsed := parsedPerJob[i]
+		if parsed == nil {
+			continue
+		}
+		compact := make([]cachedSession, 0, len(parsed))
+		for _, sess := range parsed {
+			compact = append(compact, makeCachedSession(sess, job.path, job.tool, job.kind))
+		}
+		s.fileCache[job.path] = cacheEntry{
+			sig:      job.sig,
+			sessions: compact,
+		}
+		collected = append(collected, parsed...)
+		collectedMeta = append(collectedMeta, compact...)
+	}
+
+	// Prune deleted files from cache.
+	for cachedPath := range s.fileCache {
+		if !seenPaths[cachedPath] {
+			delete(s.fileCache, cachedPath)
+		}
+	}
+
+	// Also refresh sessionIndex from compact summaries so LoadSessionDetail works immediately after Scan.
+	orig := make([]cachedSession, len(collectedMeta))
+	copy(orig, collectedMeta)
+	var mergedOrch map[int]int
+	dedupedMeta := orig
+	if s.DedupEnabled {
+		dedupedMeta, mergedOrch = deduplicateCached(orig)
+	}
+	clear(s.sessionIndex)
+	for i := range dedupedMeta {
+		cs := &dedupedMeta[i]
+		loc := sessionLocator{
+			workerPath:  cs.sourcePath,
+			workerTool:  cs.sourceTool,
+			workerKind:  cs.kind,
+			workerRawID: cs.summary.RawSessionID,
+		}
+		if oi, ok := mergedOrch[i]; ok {
+			o := &collectedMeta[oi]
+			loc.orchPath = o.sourcePath
+			loc.orchTool = o.sourceTool
+			loc.orchKind = o.kind
+			loc.orchRawID = o.summary.RawSessionID
+		}
+		if cs.summary.GlobalID != "" {
+			s.sessionIndex[cs.summary.GlobalID] = loc
+		}
+		if cs.summary.RawSessionID != "" {
+			if _, exists := s.sessionIndex[cs.summary.RawSessionID]; !exists {
+				s.sessionIndex[cs.summary.RawSessionID] = loc
+			}
+		}
+	}
+	s.indexBuilt = true
+
+	if s.DedupEnabled {
+		collected = DeduplicateOrchestrators(collected)
+	}
+
+	excludedNorm := s.normalizedExcludedPaths()
+
+	out := make([]protocol.CanonicalSession, 0, len(collected))
+	for _, sess := range collected {
+		if cutoffMs > 0 && sess.UpdatedAtMs < cutoffMs {
+			continue
+		}
+		if isExcludedProject(sess.ProjectPath, excludedNorm) {
+			continue
+		}
+		sess.NormalizeSlices()
+		out = append(out, sess)
+	}
+	s.lastScanCount = len(out)
+	return out
+}
+
+func (s *Scanner) discoverJobs() []scanJob {
+	var jobs []scanJob
+	addJob := func(path, tool string, kind parserKind) {
 		info, err := os.Stat(path)
 		if err != nil || info.IsDir() || info.Size() == 0 {
 			return
 		}
-		seenPaths[path] = true
-		if cached, ok := s.fileCache[path]; ok && cached.modTimeUnixNano == info.ModTime().UnixNano() && cached.size == info.Size() {
-			collected = append(collected, cached.sessions...)
-			return
-		}
-		parsed, err := parse(path, tool, id, info, redact)
-		if err != nil {
-			return
-		}
-		s.fileCache[path] = cacheEntry{
+		sig := fileStatSig{
 			modTimeUnixNano: info.ModTime().UnixNano(),
 			size:            info.Size(),
-			sessions:        parsed,
 		}
-		collected = append(collected, parsed...)
-	}
-
-	wrapSingle := func(fn func(string, string, *protocol.NodeIdentity, os.FileInfo, bool) (*protocol.CanonicalSession, error)) func(string, string, *protocol.NodeIdentity, os.FileInfo, bool) ([]protocol.CanonicalSession, error) {
-		return func(p, tool string, id *protocol.NodeIdentity, info os.FileInfo, r bool) ([]protocol.CanonicalSession, error) {
-			one, err := fn(p, tool, id, info, r)
-			if err != nil || one == nil {
-				return nil, err
+		if kind == parseKindSQLiteOrch || kind == parseKindVSCodeDB {
+			if wi, werr := os.Stat(path + "-wal"); werr == nil && !wi.IsDir() {
+				sig.walExists = true
+				sig.walModTimeNano = wi.ModTime().UnixNano()
+				sig.walSize = wi.Size()
 			}
-			return []protocol.CanonicalSession{*one}, nil
 		}
+		jobs = append(jobs, scanJob{
+			path: path,
+			tool: tool,
+			kind: kind,
+			info: info,
+			sig:  sig,
+		})
 	}
 
 	// JSONL & JSON based tools.
 	if s.enabled(protocol.ToolAntigravity) {
 		pattern := filepath.Join(s.HomeDir, ".gemini", "antigravity", "brain", "*", ".system_generated", "logs", "transcript.jsonl")
 		for _, p := range safeGlob(pattern) {
-			addFromFile(p, protocol.ToolAntigravity, wrapSingle(parseJSONLFile))
+			addJob(p, protocol.ToolAntigravity, parseKindJSONL)
 		}
 	}
 	if s.enabled(protocol.ToolClaude) {
 		for _, p := range walkByExt(filepath.Join(s.HomeDir, ".claude", "projects"), ".jsonl") {
-			addFromFile(p, protocol.ToolClaude, wrapSingle(parseJSONLFile))
+			addJob(p, protocol.ToolClaude, parseKindJSONL)
 		}
 	}
 	if s.enabled(protocol.ToolCodex) {
@@ -146,39 +482,39 @@ func (s *Scanner) Scan(id *protocol.NodeIdentity) []protocol.CanonicalSession {
 			filepath.Join(s.HomeDir, ".codex", "archived_sessions"),
 		} {
 			for _, p := range walkByExt(root, ".jsonl") {
-				addFromFile(p, protocol.ToolCodex, wrapSingle(parseJSONLFile))
+				addJob(p, protocol.ToolCodex, parseKindJSONL)
 			}
 		}
 	}
 	if s.enabled(protocol.ToolGemini) {
 		pattern := filepath.Join(s.HomeDir, ".gemini", "tmp", "*", "chats", "session-*.json")
 		for _, p := range safeGlob(pattern) {
-			addFromFile(p, protocol.ToolGemini, wrapSingle(parseJSONSessionFile))
+			addJob(p, protocol.ToolGemini, parseKindJSON)
 		}
 	}
 	if s.enabled(protocol.ToolOpenCode) {
 		for _, root := range s.openCodeRoots() {
 			for _, p := range walkByExt(root, ".json", ".jsonl") {
 				if strings.HasSuffix(p, ".jsonl") {
-					addFromFile(p, protocol.ToolOpenCode, wrapSingle(parseJSONLFile))
+					addJob(p, protocol.ToolOpenCode, parseKindJSONL)
 				} else {
-					addFromFile(p, protocol.ToolOpenCode, wrapSingle(parseJSONSessionFile))
+					addJob(p, protocol.ToolOpenCode, parseKindJSON)
 				}
 			}
 		}
 	}
 	if s.enabled(protocol.ToolPi) {
 		for _, p := range walkByExt(filepath.Join(s.HomeDir, ".pi", "agent", "sessions"), ".jsonl") {
-			addFromFile(p, protocol.ToolPi, wrapSingle(parseJSONLFile))
+			addJob(p, protocol.ToolPi, parseKindJSONL)
 		}
 	}
 	if s.enabled(protocol.ToolAmp) {
 		for _, root := range s.ampRoots() {
 			for _, p := range walkByExt(root, ".json", ".jsonl") {
 				if strings.HasSuffix(p, ".jsonl") {
-					addFromFile(p, protocol.ToolAmp, wrapSingle(parseJSONLFile))
+					addJob(p, protocol.ToolAmp, parseKindJSONL)
 				} else {
-					addFromFile(p, protocol.ToolAmp, wrapSingle(parseJSONSessionFile))
+					addJob(p, protocol.ToolAmp, parseKindJSON)
 				}
 			}
 		}
@@ -186,9 +522,9 @@ func (s *Scanner) Scan(id *protocol.NodeIdentity) []protocol.CanonicalSession {
 	if s.enabled(protocol.ToolHermes) {
 		for _, p := range walkByExt(filepath.Join(s.HomeDir, ".hermes", "sessions"), ".jsonl", ".json") {
 			if strings.HasSuffix(p, ".jsonl") {
-				addFromFile(p, protocol.ToolHermes, wrapSingle(parseJSONLFile))
+				addJob(p, protocol.ToolHermes, parseKindJSONL)
 			} else {
-				addFromFile(p, protocol.ToolHermes, wrapSingle(parseJSONSessionFile))
+				addJob(p, protocol.ToolHermes, parseKindJSON)
 			}
 		}
 	}
@@ -199,15 +535,9 @@ func (s *Scanner) Scan(id *protocol.NodeIdentity) []protocol.CanonicalSession {
 			for _, name := range []string{".aider.chat.history.md", ".aider.chat.history.jsonl"} {
 				p := filepath.Join(root, name)
 				if strings.HasSuffix(p, ".jsonl") {
-					addFromFile(p, protocol.ToolAider, wrapSingle(parseJSONLFile))
+					addJob(p, protocol.ToolAider, parseKindJSONL)
 				} else {
-					addFromFile(p, protocol.ToolAider, func(fp, tool string, nid *protocol.NodeIdentity, fi os.FileInfo, r bool) ([]protocol.CanonicalSession, error) {
-						one, err := parseAiderMarkdown(fp, nid, fi, r)
-						if err != nil || one == nil {
-							return nil, err
-						}
-						return []protocol.CanonicalSession{*one}, nil
-					})
+					addJob(p, protocol.ToolAider, parseKindAiderMD)
 				}
 			}
 		}
@@ -220,9 +550,9 @@ func (s *Scanner) Scan(id *protocol.NodeIdentity) []protocol.CanonicalSession {
 				continue
 			}
 			if strings.HasSuffix(p, ".jsonl") {
-				addFromFile(p, protocol.ToolCustom, wrapSingle(parseJSONLFile))
+				addJob(p, protocol.ToolCustom, parseKindJSONL)
 			} else {
-				addFromFile(p, protocol.ToolCustom, wrapSingle(parseJSONSessionFile))
+				addJob(p, protocol.ToolCustom, parseKindJSON)
 			}
 		}
 	}
@@ -230,71 +560,194 @@ func (s *Scanner) Scan(id *protocol.NodeIdentity) []protocol.CanonicalSession {
 	// SQLite-backed tools.
 	if s.enabled(protocol.ToolT3Code) {
 		for _, p := range s.t3CodeDBs() {
-			addFromFile(p, protocol.ToolT3Code, parseSQLiteOrchestratorDB)
+			addJob(p, protocol.ToolT3Code, parseKindSQLiteOrch)
 		}
 	}
 	if s.enabled(protocol.ToolAlma) {
 		for _, root := range s.almaRoots() {
 			for _, p := range walkByExt(root, ".sqlite", ".db", ".sqlite3") {
-				addFromFile(p, protocol.ToolAlma, parseSQLiteOrchestratorDB)
+				addJob(p, protocol.ToolAlma, parseKindSQLiteOrch)
 			}
 			for _, p := range walkByExt(root, ".jsonl") {
-				addFromFile(p, protocol.ToolAlma, wrapSingle(parseJSONLFile))
+				addJob(p, protocol.ToolAlma, parseKindJSONL)
 			}
 		}
 	}
 	if s.enabled(protocol.ToolCursor) {
 		for _, p := range s.vsCodeStateDBs("Cursor") {
-			addFromFile(p, protocol.ToolCursor, parseVSCodeStateDB)
+			addJob(p, protocol.ToolCursor, parseKindVSCodeDB)
 		}
 	}
 	if s.enabled(protocol.ToolWindsurf) {
 		for _, p := range s.vsCodeStateDBs("Windsurf") {
-			addFromFile(p, protocol.ToolWindsurf, parseVSCodeStateDB)
+			addJob(p, protocol.ToolWindsurf, parseKindVSCodeDB)
 		}
 	}
+	return jobs
+}
 
-	// Prune deleted files from cache.
-	for cachedPath := range s.fileCache {
-		if !seenPaths[cachedPath] {
-			delete(s.fileCache, cachedPath)
+func parseByKind(path, tool string, kind parserKind, id *protocol.NodeIdentity, info os.FileInfo, redact bool) ([]protocol.CanonicalSession, error) {
+	switch kind {
+	case parseKindJSONL:
+		one, err := parseJSONLFile(path, tool, id, info, redact)
+		if err != nil || one == nil {
+			return nil, err
+		}
+		return []protocol.CanonicalSession{*one}, nil
+	case parseKindJSON:
+		one, err := parseJSONSessionFile(path, tool, id, info, redact)
+		if err != nil || one == nil {
+			return nil, err
+		}
+		return []protocol.CanonicalSession{*one}, nil
+	case parseKindAiderMD:
+		one, err := parseAiderMarkdown(path, id, info, redact)
+		if err != nil || one == nil {
+			return nil, err
+		}
+		return []protocol.CanonicalSession{*one}, nil
+	case parseKindSQLiteOrch:
+		return parseSQLiteOrchestratorDB(path, tool, id, info, redact)
+	case parseKindVSCodeDB:
+		return parseVSCodeStateDB(path, tool, id, info, redact)
+	default:
+		return nil, nil
+	}
+}
+
+func makeCachedSession(sess protocol.CanonicalSession, path, tool string, kind parserKind) cachedSession {
+	turnChars := turnCharCount(sess.Turns)
+	fhash := firstPromptHash(&sess)
+	var toolSumLower string
+	if sess.Tool == protocol.ToolT3Code || sess.Tool == protocol.ToolAlma {
+		toolSumLower = joinToolSummaryLower(sess.Turns)
+	}
+	snippet := buildSearchSnippet(sess.Turns, 512)
+	turnCount := sess.TurnCount
+	if turnCount == 0 {
+		turnCount = len(sess.Turns)
+	}
+	summary := sess
+	summary.TurnCount = turnCount
+	summary.Turns = nil
+	if summary.Models == nil {
+		summary.Models = []string{}
+	}
+	if summary.TouchedFiles == nil {
+		summary.TouchedFiles = []string{}
+	}
+	return cachedSession{
+		summary:       summary,
+		sourcePath:    path,
+		sourceTool:    tool,
+		kind:          kind,
+		normPath:      normalizeProjectPath(sess.ProjectPath),
+		firstHash:     fhash,
+		toolSumLower:  toolSumLower,
+		turnChars:     turnChars,
+		searchSnippet: snippet,
+	}
+}
+
+func buildSearchSnippet(turns []protocol.CanonicalTurn, maxRunes int) string {
+	var b strings.Builder
+	remaining := maxRunes
+	for _, t := range turns {
+		if remaining <= 0 {
+			break
+		}
+		if u := strings.TrimSpace(t.UserText); u != "" {
+			if b.Len() > 0 {
+				b.WriteByte(' ')
+			}
+			r := []rune(strings.ToLower(u))
+			if len(r) > remaining {
+				r = r[:remaining]
+			}
+			b.WriteString(string(r))
+			remaining -= len(r)
+		}
+		if remaining <= 0 {
+			break
+		}
+		if a := strings.TrimSpace(t.AssistantText); a != "" {
+			if b.Len() > 0 {
+				b.WriteByte(' ')
+			}
+			r := []rune(strings.ToLower(a))
+			if len(r) > remaining {
+				r = r[:remaining]
+			}
+			b.WriteString(string(r))
+			remaining -= len(r)
 		}
 	}
+	return b.String()
+}
 
-	if s.DedupEnabled {
-		collected = DeduplicateOrchestrators(collected)
+func runParallel(n int, fn func(i int)) {
+	if n <= 0 {
+		return
 	}
+	if n == 1 {
+		fn(0)
+		return
+	}
+	workers := runtime.NumCPU()
+	if workers > 4 {
+		workers = 4
+	}
+	if workers > n {
+		workers = n
+	}
+	if workers <= 1 {
+		for i := 0; i < n; i++ {
+			fn(i)
+		}
+		return
+	}
+	jobs := make(chan int, n)
+	for i := 0; i < n; i++ {
+		jobs <- i
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				fn(idx)
+			}
+		}()
+	}
+	wg.Wait()
+}
 
-	excludedNorm := make([]string, 0, len(s.ExcludedPaths))
+func (s *Scanner) normalizedExcludedPaths() []string {
+	if len(s.ExcludedPaths) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(s.ExcludedPaths))
 	for _, p := range s.ExcludedPaths {
 		if n := normalizeProjectPath(p); n != "" {
-			excludedNorm = append(excludedNorm, n)
+			out = append(out, n)
 		}
 	}
-
-	out := make([]protocol.CanonicalSession, 0, len(collected))
-	for _, sess := range collected {
-		if cutoffMs > 0 && sess.UpdatedAtMs < cutoffMs {
-			continue
-		}
-		if len(excludedNorm) > 0 && sess.ProjectPath != "" {
-			normProj := normalizeProjectPath(sess.ProjectPath)
-			skip := false
-			for _, pre := range excludedNorm {
-				if normProj == pre || strings.HasPrefix(normProj, pre+"/") {
-					skip = true
-					break
-				}
-			}
-			if skip {
-				continue
-			}
-		}
-		sess.NormalizeSlices()
-		out = append(out, sess)
-	}
-	s.lastScanCount = len(out)
 	return out
+}
+
+func isExcludedProject(projPath string, excludedNorm []string) bool {
+	if len(excludedNorm) == 0 || projPath == "" {
+		return false
+	}
+	normProj := normalizeProjectPath(projPath)
+	for _, pre := range excludedNorm {
+		if normProj == pre || strings.HasPrefix(normProj, pre+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Scanner) enabled(tool string) bool {

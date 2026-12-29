@@ -51,4 +51,26 @@ func TestParseMarkdownBlocks(t *testing.T) {
 	if blocks[7].kind != mdListItem || blocks[7].marker != "1." {
 		t.Fatalf("unexpected numbered list block: %+v", blocks[7])
 	}
+	if !strings.Contains(blocks[1].cleanText, "`code`") {
+		t.Fatalf("expected inline backticks preserved in cleanText, got %q", blocks[1].cleanText)
+	}
+}
+
+func TestParseMarkdownTable(t *testing.T) {
+	input := strings.Join([]string{
+		"| 指标 | Before | After |",
+		"| --- | :---: | ---: |",
+		"| 扫描耗时 | 9.6s | `2.3s` |",
+		"| 内存 | 500MB | 25MB |",
+	}, "\n")
+	blocks := parseMarkdownBlocks(input)
+	if len(blocks) != 1 || blocks[0].kind != mdTable {
+		t.Fatalf("expected 1 table block, got %+v", blocks)
+	}
+	if len(blocks[0].headers) != 3 || blocks[0].headers[0] != "指标" {
+		t.Fatalf("unexpected headers: %+v", blocks[0].headers)
+	}
+	if len(blocks[0].rows) != 2 || blocks[0].rows[0][2] != "`2.3s`" {
+		t.Fatalf("unexpected rows: %+v", blocks[0].rows)
+	}
 }

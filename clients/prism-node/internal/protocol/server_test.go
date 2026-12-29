@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -181,7 +182,7 @@ func TestHealthAndPairingExchange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mastersInfo.Mode().Perm() != 0o600 {
+	if runtime.GOOS != "windows" && mastersInfo.Mode().Perm() != 0o600 {
 		t.Fatalf("expected 0600 perms on authorized_masters.json, got %o", mastersInfo.Mode().Perm())
 	}
 }
@@ -482,5 +483,129 @@ func TestChangesPaginationKeepsTimestampTies(t *testing.T) {
 	}
 	if len(out.Sessions) != 5 || out.HasMore {
 		t.Fatalf("expected all 5 tied sessions with hasMore=false, got len=%d hasMore=%v", len(out.Sessions), out.HasMore)
+	}
+}
+
+type summaryStubProvider struct {
+	listCalls    int
+	summaryCalls int
+	detailCalls  int
+	sessions     []CanonicalSession
+}
+
+func (p *summaryStubProvider) ListSessions(_ *NodeIdentity) ([]CanonicalSession, error) {
+	p.listCalls++
+	return p.sessions, nil
+}
+
+func (p *summaryStubProvider) ScanSummaries(_ *NodeIdentity) []CanonicalSession {
+	p.summaryCalls++
+	out := make([]CanonicalSession, len(p.sessions))
+	for i, s := range p.sessions {
+		out[i] = s.Summary()
+	}
+	return out
+}
+
+func (p *summaryStubProvider) LoadSessionDetail(_ *NodeIdentity, id string) (*CanonicalSession, bool) {
+	p.detailCalls++
+	for i := range p.sessions {
+		if p.sessions[i].GlobalID == id || p.sessions[i].RawSessionID == id {
+			cp := p.sessions[i]
+			return &cp, true
+		}
+	}
+	return nil, false
+}
+
+func TestStatsCacheOnMastersChangedAndSummaryProvider(t *testing.T) {
+	now := time.UnixMilli(1_766_900_200_000)
+	dir := t.TempDir()
+	id, err := LoadOrCreateIdentity(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := &summaryStubProvider{
+		sessions: []CanonicalSession{{
+			GlobalID:     "n:codex:s1",
+			RawSessionID: "s1",
+			NodeID:       id.NodeID,
+			Tool:         ToolCodex,
+			Title:        "Alpha",
+			UpdatedAtMs:  now.UnixMilli(),
+			TurnCount:    1,
+			Turns:        []CanonicalTurn{{TurnIndex: 1, UserText: "deep needle", AssistantText: "ok"}},
+		}},
+	}
+	srv := NewServer(ServerConfig{
+		DataDir:  dir,
+		Identity: id,
+		Provider: provider,
+		NowFunc:  func() time.Time { return now },
+	})
+
+	var callbackCount int
+	var callbackActiveMasters int
+	srv.SetOnMastersChanged(func() {
+		callbackCount++
+		// Calling Stats() inside the callback must NOT deadlock.
+		callbackActiveMasters = srv.Stats().ActiveMasters
+	})
+
+	if st := srv.Stats(); st.ActiveMasters != 0 || st.PairingOpen {
+		t.Fatalf("unexpected initial stats: %+v", st)
+	}
+	ticket, err := CreatePairTicket(dir, "127.0.0.1:37225", 300)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// External disk write picked up by Stats()
+	if st := srv.Stats(); !st.PairingOpen {
+		t.Fatalf("expected PairingOpen=true after creating ticket externally")
+	}
+
+	master := newTestMaster(t)
+	pairRec := doPair(t, srv, id, master, ticket.Code, now.UnixMilli())
+	if pairRec.Code != http.StatusOK {
+		t.Fatalf("pair failed: %d %s", pairRec.Code, pairRec.Body.String())
+	}
+	if callbackCount != 1 || callbackActiveMasters != 1 {
+		t.Fatalf("unexpected callback state: count=%d activeMasters=%d", callbackCount, callbackActiveMasters)
+	}
+	if st := srv.Stats(); st.ActiveMasters != 1 || st.PairingOpen {
+		t.Fatalf("unexpected post-pair stats: %+v", st)
+	}
+
+	// Empty-query search uses ScanSummaries (never ListSessions).
+	sReq := httptest.NewRequest(http.MethodGet, "/v1/sessions/search?limit=10", nil)
+	sReq.RemoteAddr = "127.0.0.1:9999"
+	sReq.RequestURI = "/v1/sessions/search?limit=10"
+	master.signRequest(sReq, now.UnixMilli(), randomNonce(t))
+	sRec := httptest.NewRecorder()
+	srv.ServeHTTP(sRec, sReq)
+	if sRec.Code != http.StatusOK || provider.summaryCalls != 1 || provider.listCalls != 0 {
+		t.Fatalf("expected ScanSummaries path: code=%d summaryCalls=%d listCalls=%d", sRec.Code, provider.summaryCalls, provider.listCalls)
+	}
+
+	// Detail uses LoadSessionDetail (never ListSessions).
+	dReq := httptest.NewRequest(http.MethodGet, "/v1/sessions/detail?id=n:codex:s1", nil)
+	dReq.RemoteAddr = "127.0.0.1:9999"
+	dReq.RequestURI = "/v1/sessions/detail?id=n:codex:s1"
+	master.signRequest(dReq, now.UnixMilli(), randomNonce(t))
+	dRec := httptest.NewRecorder()
+	srv.ServeHTTP(dRec, dReq)
+	if dRec.Code != http.StatusOK || provider.detailCalls != 1 || provider.listCalls != 0 {
+		t.Fatalf("expected LoadSessionDetail path: code=%d detailCalls=%d listCalls=%d", dRec.Code, provider.detailCalls, provider.listCalls)
+	}
+
+	// Non-empty query falls back to full ListSessions.
+	qReq := httptest.NewRequest(http.MethodGet, "/v1/sessions/search?q=needle", nil)
+	qReq.RemoteAddr = "127.0.0.1:9999"
+	qReq.RequestURI = "/v1/sessions/search?q=needle"
+	master.signRequest(qReq, now.UnixMilli(), randomNonce(t))
+	qRec := httptest.NewRecorder()
+	srv.ServeHTTP(qRec, qReq)
+	if qRec.Code != http.StatusOK || provider.listCalls != 1 {
+		t.Fatalf("expected full ListSessions for non-empty query: code=%d listCalls=%d", qRec.Code, provider.listCalls)
 	}
 }

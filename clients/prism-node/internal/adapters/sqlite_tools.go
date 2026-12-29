@@ -15,12 +15,34 @@ import (
 // parseSQLiteOrchestratorDB inspects T3 Code / Alma SQLite databases dynamically
 // without hardcoding a single table schema version.
 func parseSQLiteOrchestratorDB(dbPath, tool string, id *protocol.NodeIdentity, info os.FileInfo, redactSecrets bool) ([]protocol.CanonicalSession, error) {
-	tables, err := sqlitelite.ListTables(dbPath)
-	if err != nil {
-		return nil, err
+	db, openErr := sqlitelite.Open(dbPath)
+	if db != nil {
+		defer db.Close()
+	}
+
+	var tables []sqlitelite.TableInfo
+	var err error
+	if db != nil {
+		tables, err = db.ListTables()
+	}
+	if db == nil || err != nil {
+		tables, err = sqlitelite.ListTables(dbPath)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if len(tables) == 0 {
 		return nil, nil
+	}
+
+	readRows := func(tableName string, limit int) ([]sqlitelite.Row, error) {
+		if db != nil {
+			rows, rerr := db.ReadTableRows(tableName, limit)
+			if rerr == nil {
+				return rows, nil
+			}
+		}
+		return sqlitelite.ReadTableRows(dbPath, tableName, limit)
 	}
 
 	tableMap := make(map[string]sqlitelite.TableInfo, len(tables))
@@ -31,7 +53,7 @@ func parseSQLiteOrchestratorDB(dbPath, tool string, id *protocol.NodeIdentity, i
 	// Collect lookup metadata (T3 Code v2 projects, Alma workspaces, provider sessions/threads).
 	projectsByID := make(map[string]string)
 	if ti, ok := tableMap["projection_projects"]; ok {
-		if rows, rerr := sqlitelite.ReadTableRows(dbPath, ti.Name, 2000); rerr == nil {
+		if rows, rerr := readRows(ti.Name, 2000); rerr == nil {
 			for _, r := range rows {
 				pid := firstRowString(r, "project_id", "id")
 				root := firstRowString(r, "workspace_root", "project_path", "path")
@@ -47,7 +69,7 @@ func parseSQLiteOrchestratorDB(dbPath, tool string, id *protocol.NodeIdentity, i
 	}
 	workspacesByID := make(map[string]wsInfo)
 	if ti, ok := tableMap["workspaces"]; ok {
-		if rows, rerr := sqlitelite.ReadTableRows(dbPath, ti.Name, 2000); rerr == nil {
+		if rows, rerr := readRows(ti.Name, 2000); rerr == nil {
 			for _, r := range rows {
 				wid := firstRowString(r, "id", "workspace_id")
 				wpath := firstRowString(r, "path", "workspace_root", "project_path")
@@ -66,7 +88,7 @@ func parseSQLiteOrchestratorDB(dbPath, tool string, id *protocol.NodeIdentity, i
 	}
 	providerByThread := make(map[string]providerInfo)
 	if ti, ok := tableMap["orchestration_v2_projection_provider_sessions"]; ok {
-		if rows, rerr := sqlitelite.ReadTableRows(dbPath, ti.Name, 5000); rerr == nil {
+		if rows, rerr := readRows(ti.Name, 5000); rerr == nil {
 			for _, r := range rows {
 				tid := firstRowString(r, "thread_id", "threadId")
 				psid := firstRowString(r, "provider_session_id", "id")
@@ -79,7 +101,7 @@ func parseSQLiteOrchestratorDB(dbPath, tool string, id *protocol.NodeIdentity, i
 	}
 	providerNativeByThread := make(map[string]string)
 	if ti, ok := tableMap["orchestration_v2_projection_provider_threads"]; ok {
-		if rows, rerr := sqlitelite.ReadTableRows(dbPath, ti.Name, 10000); rerr == nil {
+		if rows, rerr := readRows(ti.Name, 10000); rerr == nil {
 			for _, r := range rows {
 				tid := firstRowString(r, "thread_id", "threadId")
 				ptid := firstRowString(r, "provider_thread_id", "id")
@@ -103,7 +125,7 @@ func parseSQLiteOrchestratorDB(dbPath, tool string, id *protocol.NodeIdentity, i
 	msgByThread := make(map[string][]rawMsg)
 	for _, name := range []string{"orchestration_v2_projection_messages", "chat_messages", "messages", "thread_messages", "turns"} {
 		if ti, ok := tableMap[name]; ok {
-			rows, rerr := sqlitelite.ReadTableRows(dbPath, ti.Name, 50000)
+			rows, rerr := readRows(ti.Name, 50000)
 			if rerr != nil || len(rows) == 0 {
 				continue
 			}
@@ -175,7 +197,7 @@ func parseSQLiteOrchestratorDB(dbPath, tool string, id *protocol.NodeIdentity, i
 		if !ok {
 			continue
 		}
-		rows, rerr := sqlitelite.ReadTableRows(dbPath, ti.Name, 10000)
+		rows, rerr := readRows(ti.Name, 10000)
 		if rerr != nil || len(rows) == 0 {
 			continue
 		}
@@ -302,6 +324,10 @@ func parseSQLiteOrchestratorDB(dbPath, tool string, id *protocol.NodeIdentity, i
 		}
 	}
 
+	if openErr != nil && db == nil {
+		// Unused branch kept clear; openErr was already handled by ListTables fallback.
+		_ = openErr
+	}
 	return sessions, nil
 }
 
@@ -310,7 +336,38 @@ func parseVSCodeStateDB(dbPath, tool string, id *protocol.NodeIdentity, info os.
 	var sessions []protocol.CanonicalSession
 	mtimeMs := info.ModTime().UnixMilli()
 
-	if rows, err := sqlitelite.ReadTableRows(dbPath, "ItemTable", 2000); err == nil {
+	db, _ := sqlitelite.Open(dbPath)
+	if db != nil {
+		defer db.Close()
+	}
+
+	tableMap := make(map[string]sqlitelite.TableInfo)
+	if db != nil {
+		if tables, err := db.ListTables(); err == nil {
+			for _, t := range tables {
+				tableMap[strings.ToLower(t.Name)] = t
+			}
+		}
+	}
+	readRows := func(tableName string, limit int) ([]sqlitelite.Row, error) {
+		if db != nil {
+			ti, ok := tableMap[strings.ToLower(tableName)]
+			if len(tableMap) > 0 && !ok {
+				return nil, nil
+			}
+			name := tableName
+			if ok {
+				name = ti.Name
+			}
+			rows, rerr := db.ReadTableRows(name, limit)
+			if rerr == nil {
+				return rows, nil
+			}
+		}
+		return sqlitelite.ReadTableRows(dbPath, tableName, limit)
+	}
+
+	if rows, err := readRows("ItemTable", 2000); err == nil {
 		for _, r := range rows {
 			key := r.String("key")
 			if !strings.Contains(key, "composer") && !strings.Contains(key, "aichat.chatdata") && !strings.Contains(key, "chat.ChatSessionStore") {
@@ -377,7 +434,7 @@ func parseVSCodeStateDB(dbPath, tool string, id *protocol.NodeIdentity, info os.
 		}
 	}
 
-	if kvRows, err := sqlitelite.ReadTableRows(dbPath, "cursorDiskKV", 20000); err == nil && len(kvRows) > 0 {
+	if kvRows, err := readRows("cursorDiskKV", 20000); err == nil && len(kvRows) > 0 {
 		type kvMeta struct {
 			title   string
 			ts      int64

@@ -398,3 +398,166 @@ func keys[V any](m map[string]V) []string {
 	}
 	return out
 }
+
+func TestScanSummariesAndLoadSessionDetail(t *testing.T) {
+	sqliteBin, err := exec.LookPath("sqlite3")
+	if err != nil {
+		t.Skip("sqlite3 binary not available")
+	}
+
+	home := t.TempDir()
+	tsMs := time.Now().Truncate(time.Second).UnixMilli()
+
+	// Codex worker paired with T3 Code orchestrator
+	tsISO := func(ms int64) string { return time.UnixMilli(ms).UTC().Format(time.RFC3339) }
+	codexPath := filepath.Join(home, ".codex", "sessions", "2026", "codex-sum.jsonl")
+	writeFile(t, codexPath, strings.Join([]string{
+		fmt.Sprintf(`{"timestamp":"%s","type":"session_meta","payload":{"id":"cdx-sum-1","cwd":"/repo/app","model":"gpt-5.3-codex"}}`, tsISO(tsMs)),
+		fmt.Sprintf(`{"timestamp":"%s","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Optimize scanner memory"}]}}`, tsISO(tsMs+1000)),
+		fmt.Sprintf(`{"timestamp":"%s","type":"response_item","payload":{"type":"reasoning","summary":[],"encrypted_content":"huge-blob"}}`, tsISO(tsMs+2000)),
+		fmt.Sprintf(`{"timestamp":"%s","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"massive output"}}`, tsISO(tsMs+3000)),
+		fmt.Sprintf(`{"timestamp":"%s","type":"event_msg","payload":{"type":"token_count","info":{}}}`, tsISO(tsMs+4000)),
+		fmt.Sprintf(`{"timestamp":"%s","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done optimizing memory!"}]}}`, tsISO(tsMs+5000)),
+	}, "\n")+"\n")
+
+	t3Path := filepath.Join(home, ".t3", "userdata", "statev2.sqlite")
+	if err := os.MkdirAll(filepath.Dir(t3Path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t3SQL := fmt.Sprintf(`
+PRAGMA journal_mode = WAL;
+CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, project_path TEXT, created_at_ms INTEGER, updated_at_ms INTEGER);
+CREATE TABLE messages (id INTEGER PRIMARY KEY, thread_id TEXT, role TEXT, content TEXT, created_at_ms INTEGER);
+INSERT INTO threads VALUES ('t3-sum-1', 'T3: Memory Optimization', '/repo/app', %d, %d);
+INSERT INTO messages VALUES (1, 't3-sum-1', 'user', 'Optimize scanner memory', %d);
+INSERT INTO messages VALUES (2, 't3-sum-1', 'assistant', 'Done.', %d);
+`, tsMs, tsMs+5000, tsMs, tsMs+5000)
+	cmd := exec.Command(sqliteBin, t3Path)
+	cmd.Stdin = strings.NewReader(t3SQL)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("t3 sqlite setup failed: %v\n%s", err, string(out))
+	}
+
+	// Standalone Antigravity session
+	agPath := filepath.Join(home, ".gemini", "antigravity", "brain", "ag-sum-1", ".system_generated", "logs", "transcript.jsonl")
+	writeFile(t, agPath, strings.Join([]string{
+		`{"type":"GENERIC","created_at":"2026-12-28T08:00:00Z","content":"noise"}`,
+		`{"type":"SYSTEM_MESSAGE","created_at":"2026-12-28T08:00:01Z","content":"Active Workspaces:\n- /repo/ag\n"}`,
+		`{"type":"USER_INPUT","created_at":"2026-12-28T08:00:02Z","content":"<USER_REQUEST>\nHello summary\n</USER_REQUEST>"}`,
+		`{"type":"PLANNER_RESPONSE","created_at":"2026-12-28T08:00:03Z","content":"Hi summary!"}`,
+	}, "\n")+"\n")
+
+	scanner := NewScanner(home)
+	id := testIdentity()
+	summaries := scanner.ScanSummaries(id)
+	if len(summaries) != 2 {
+		t.Fatalf("expected 2 summaries (codex+t3 merged, ag standalone), got %d: %+v", len(summaries), summaries)
+	}
+	var codexSum, agSum *protocol.CanonicalSession
+	for i := range summaries {
+		if summaries[i].Turns != nil {
+			t.Fatalf("expected summary Turns to be nil, got len=%d for %s", len(summaries[i].Turns), summaries[i].GlobalID)
+		}
+		if summaries[i].TurnCount != 1 {
+			t.Fatalf("expected TurnCount=1 for %s, got %d", summaries[i].GlobalID, summaries[i].TurnCount)
+		}
+		switch summaries[i].Tool {
+		case protocol.ToolCodex:
+			codexSum = &summaries[i]
+		case protocol.ToolAntigravity:
+			agSum = &summaries[i]
+		}
+	}
+	if codexSum == nil || agSum == nil {
+		t.Fatalf("missing expected summaries: codex=%v ag=%v", codexSum, agSum)
+	}
+	if codexSum.Title != "T3: Memory Optimization" || codexSum.ViaOrchestrator != protocol.ToolT3Code {
+		t.Fatalf("unexpected codex summary merge: %+v", codexSum)
+	}
+
+	// Ensure fileCache stores zero full Turns.
+	for path, entry := range scanner.fileCache {
+		for _, cs := range entry.sessions {
+			if cs.summary.Turns != nil {
+				t.Fatalf("fileCache retained full Turns for %s", path)
+			}
+		}
+	}
+
+	// LoadSessionDetail on merged Codex+T3 session re-parses only its backing files and applies dedup merge.
+	detail, ok := scanner.LoadSessionDetail(id, codexSum.GlobalID)
+	if !ok || detail == nil {
+		t.Fatalf("LoadSessionDetail failed for %s", codexSum.GlobalID)
+	}
+	if detail.Title != "T3: Memory Optimization" || detail.ViaOrchestrator != protocol.ToolT3Code {
+		t.Fatalf("expected merged detail metadata, got %+v", detail)
+	}
+	if len(detail.Turns) != 1 || !strings.Contains(detail.Turns[0].AssistantText, "Done optimizing memory!") {
+		t.Fatalf("unexpected codex detail turns: %+v", detail.Turns)
+	}
+
+	// LoadSessionDetail on standalone Antigravity session.
+	agDetail, ok := scanner.LoadSessionDetail(id, agSum.RawSessionID)
+	if !ok || agDetail == nil || len(agDetail.Turns) != 1 || agDetail.Turns[0].AssistantText != "Hi summary!" {
+		t.Fatalf("unexpected ag detail: ok=%v detail=%+v", ok, agDetail)
+	}
+
+	// WAL update invalidates SQLite cache entry.
+	upd := fmt.Sprintf(`INSERT INTO threads VALUES ('t3-sum-2', 'T3: Brand New Thread', '/repo/other', %d, %d);
+INSERT INTO messages VALUES (3, 't3-sum-2', 'user', 'Second thread', %d);
+INSERT INTO messages VALUES (4, 't3-sum-2', 'assistant', 'Second reply', %d);`, tsMs+9000, tsMs+10000, tsMs+9000, tsMs+10000)
+	cmd2 := exec.Command(sqliteBin, t3Path)
+	cmd2.Stdin = strings.NewReader(upd)
+	if out, err := cmd2.CombinedOutput(); err != nil {
+		t.Fatalf("t3 wal update failed: %v\n%s", err, string(out))
+	}
+	summaries2 := scanner.ScanSummaries(id)
+	if len(summaries2) != 3 {
+		t.Fatalf("expected WAL update to invalidate cache and yield 3 summaries, got %d", len(summaries2))
+	}
+}
+
+func TestFastSkipJSONLLineParity(t *testing.T) {
+	codexSkips := []string{
+		`{"timestamp":"2026-12-28T08:00:01Z","type":"response_item","payload":{"type":"function_call_output","call_id":"1","output":"big"}}`,
+		`{"timestamp":"2026-12-28T08:00:01Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"2","output":"big"}}`,
+		`{"timestamp":"2026-12-28T08:00:01Z","type":"response_item","payload":{"type":"reasoning","encrypted_content":"abc"}}`,
+		`{"timestamp":"2026-12-28T08:00:01Z","type":"response_item","payload":{"type":"ghost_snapshot","data":{}}}`,
+		`{"timestamp":"2026-12-28T08:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{}}}`,
+		`{"timestamp":"2026-12-28T08:00:01Z","type":"event_msg","payload":{"type":"agent_reasoning","text":"hmm"}}`,
+	}
+	for _, line := range codexSkips {
+		if !fastSkipJSONLLine([]byte(line), protocol.ToolCodex, false, true) {
+			t.Errorf("expected codex line to be skipped: %s", line)
+		}
+		if ts := fastExtractTimestampMs([]byte(line)); ts == 0 {
+			t.Errorf("expected fastExtractTimestampMs to extract timestamp from: %s", line)
+		}
+	}
+
+	codexKeeps := []string{
+		`{"timestamp":"2026-12-28T08:00:00Z","type":"session_meta","payload":{"id":"s1","cwd":"/a"}}`,
+		`{"timestamp":"2026-12-28T08:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":"function_call_output mentioned"}}`,
+		`{"timestamp":"2026-12-28T08:00:02Z","type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{}"}}`,
+		`{"timestamp":"2026-12-28T08:00:03Z","type":"response_item","payload":{"type":"custom_tool_call","name":"patch","arguments":"{}"}}`,
+		`{"timestamp":"2026-12-28T08:00:04Z","type":"event_msg","payload":{"type":"user_message","message":"hi"}}`,
+	}
+	for _, line := range codexKeeps {
+		if fastSkipJSONLLine([]byte(line), protocol.ToolCodex, false, true) {
+			t.Errorf("expected codex line to be KEPT: %s", line)
+		}
+	}
+
+	if !fastSkipJSONLLine([]byte(`{"type":"GENERIC","content":"x"}`), protocol.ToolAntigravity, false, false) {
+		t.Errorf("expected AG GENERIC to be skipped")
+	}
+	if !fastSkipJSONLLine([]byte(`{"type":"SYSTEM_MESSAGE","content":"no workspace here"}`), protocol.ToolAntigravity, false, false) {
+		t.Errorf("expected AG SYSTEM_MESSAGE without Active Workspaces to be skipped")
+	}
+	if fastSkipJSONLLine([]byte(`{"type":"SYSTEM_MESSAGE","content":"Active Workspaces:\n- /repo"}`), protocol.ToolAntigravity, false, false) {
+		t.Errorf("expected AG SYSTEM_MESSAGE with Active Workspaces to be KEPT when project path empty")
+	}
+	if fastSkipJSONLLine([]byte(`{"type":"USER_INPUT","content":"hi"}`), protocol.ToolAntigravity, false, false) {
+		t.Errorf("expected AG USER_INPUT to be KEPT")
+	}
+}

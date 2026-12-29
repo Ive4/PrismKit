@@ -2,12 +2,14 @@
 package sqlitelite
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"os/exec"
@@ -106,32 +108,70 @@ func ReadTableRows(dbPath, tableName string, limit int) ([]Row, error) {
 	return nil, fmt.Errorf("pure-go: %w; cli fallback: %v", err, cerr)
 }
 
-// ListTablesPureGo reads sqlite_schema directly from page 1 (with optional WAL overlay).
-func ListTablesPureGo(dbPath string) ([]TableInfo, error) {
-	db, err := openDB(dbPath)
-	if err != nil {
-		return nil, err
-	}
-	defer db.close()
-	return db.readSchema()
+// DB holds an open read-only pure-Go SQLite database handle (including any WAL overlay).
+// Call Close when finished to release the underlying file descriptor and WAL pages.
+type DB struct {
+	inner  *sqliteDB
+	tables []TableInfo
 }
 
-// ReadTableRowsPureGo reads rows from tableName purely in Go without CGO or sqlite3.
-func ReadTableRowsPureGo(dbPath, tableName string, limit int) ([]Row, error) {
-	db, err := openDB(dbPath)
+// Open opens dbPath read-only purely in Go, loading any companion -wal overlay once.
+func Open(dbPath string) (*DB, error) {
+	inner, err := openDB(dbPath)
 	if err != nil {
 		return nil, err
 	}
-	defer db.close()
+	return &DB{inner: inner}, nil
+}
 
-	tables, err := db.readSchema()
-	if err != nil {
-		return nil, err
+// Close releases the underlying file handle and cached WAL pages.
+func (d *DB) Close() error {
+	if d == nil || d.inner == nil {
+		return nil
+	}
+	var err error
+	if d.inner.file != nil {
+		err = d.inner.file.Close()
+		d.inner.file = nil
+	}
+	d.inner.walPages = nil
+	d.tables = nil
+	return err
+}
+
+// ListTables returns table metadata from sqlite_schema (cached on the DB handle).
+func (d *DB) ListTables() ([]TableInfo, error) {
+	if d == nil || d.inner == nil {
+		return nil, errors.New("database is closed")
+	}
+	if d.tables == nil {
+		tables, err := d.inner.readSchema()
+		if err != nil {
+			return nil, err
+		}
+		d.tables = tables
+	}
+	out := make([]TableInfo, len(d.tables))
+	copy(out, d.tables)
+	return out, nil
+}
+
+// ReadTableRows reads rows from tableName purely in Go without reopening the DB or WAL.
+func (d *DB) ReadTableRows(tableName string, limit int) ([]Row, error) {
+	if d == nil || d.inner == nil {
+		return nil, errors.New("database is closed")
+	}
+	if d.tables == nil {
+		tables, err := d.inner.readSchema()
+		if err != nil {
+			return nil, err
+		}
+		d.tables = tables
 	}
 	var target *TableInfo
-	for i := range tables {
-		if strings.EqualFold(tables[i].Name, tableName) {
-			target = &tables[i]
+	for i := range d.tables {
+		if strings.EqualFold(d.tables[i].Name, tableName) {
+			target = &d.tables[i]
 			break
 		}
 	}
@@ -145,7 +185,7 @@ func ReadTableRowsPureGo(dbPath, tableName string, limit int) ([]Row, error) {
 		return nil, errors.New("virtual tables require sqlite3 fallback")
 	}
 
-	rawRows, err := db.readTableBTree(target.RootPage, limit)
+	rawRows, err := d.inner.readTableBTree(target.RootPage, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -172,6 +212,26 @@ func ReadTableRowsPureGo(dbPath, tableName string, limit int) ([]Row, error) {
 		rows = append(rows, row)
 	}
 	return rows, nil
+}
+
+// ListTablesPureGo reads sqlite_schema directly from page 1 (with optional WAL overlay).
+func ListTablesPureGo(dbPath string) ([]TableInfo, error) {
+	db, err := Open(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	return db.ListTables()
+}
+
+// ReadTableRowsPureGo reads rows from tableName purely in Go without CGO or sqlite3.
+func ReadTableRowsPureGo(dbPath, tableName string, limit int) ([]Row, error) {
+	db, err := Open(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	return db.ReadTableRows(tableName, limit)
 }
 
 type sqliteDB struct {
@@ -272,27 +332,42 @@ func (db *sqliteDB) readPage(pageNum uint32) ([]byte, error) {
 }
 
 func readWALOverlay(walPath string, expectedPageSize int) map[uint32][]byte {
-	data, err := os.ReadFile(walPath)
-	if err != nil || len(data) < 32 {
+	f, err := os.Open(walPath)
+	if err != nil {
 		return nil
 	}
-	magic := binary.BigEndian.Uint32(data[0:4])
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil || st.Size() < 32 {
+		return nil
+	}
+
+	r := bufio.NewReaderSize(f, 256*1024)
+	var hdr [32]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return nil
+	}
+	magic := binary.BigEndian.Uint32(hdr[0:4])
 	if magic != walMagicLE && magic != walMagicBE {
 		return nil
 	}
-	walPageSize := int(binary.BigEndian.Uint32(data[8:12]))
+	walPageSize := int(binary.BigEndian.Uint32(hdr[8:12]))
 	if walPageSize != expectedPageSize {
 		return nil
 	}
-	salt1 := binary.BigEndian.Uint32(data[16:20])
-	salt2 := binary.BigEndian.Uint32(data[20:24])
+	salt1 := binary.BigEndian.Uint32(hdr[16:20])
+	salt2 := binary.BigEndian.Uint32(hdr[20:24])
 
-	frameSize := 24 + walPageSize
 	committed := make(map[uint32][]byte)
 	pending := make(map[uint32][]byte)
+	var fh [24]byte
+	var spare []byte
 
-	for off := 32; off+frameSize <= len(data); off += frameSize {
-		fh := data[off : off+24]
+	for {
+		if _, err := io.ReadFull(r, fh[:]); err != nil {
+			break
+		}
 		pageNum := binary.BigEndian.Uint32(fh[0:4])
 		dbSizeAfterCommit := binary.BigEndian.Uint32(fh[4:8])
 		fsalt1 := binary.BigEndian.Uint32(fh[8:12])
@@ -301,11 +376,23 @@ func readWALOverlay(walPath string, expectedPageSize int) map[uint32][]byte {
 			// Reached frames from an older WAL generation.
 			break
 		}
+		var pageData []byte
+		if spare != nil {
+			pageData = spare
+			spare = nil
+		} else {
+			pageData = make([]byte, walPageSize)
+		}
+		if _, err := io.ReadFull(r, pageData); err != nil {
+			break
+		}
 		if pageNum == 0 {
+			spare = pageData
 			continue
 		}
-		pageData := make([]byte, walPageSize)
-		copy(pageData, data[off+24:off+frameSize])
+		if prev, exists := pending[pageNum]; exists {
+			spare = prev
+		}
 		pending[pageNum] = pageData
 		if dbSizeAfterCommit > 0 {
 			for p, b := range pending {
@@ -824,6 +911,7 @@ func listTablesCLI(dbPath string) ([]TableInfo, error) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, sqliteBin, "-readonly", "-json", dbPath,
 		"SELECT name, rootpage, sql FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%';")
+	hideWindow(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, err
@@ -868,6 +956,7 @@ func readTableRowsCLI(dbPath, tableName string, limit int) ([]Row, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, sqliteBin, "-readonly", "-json", dbPath, query)
+	hideWindow(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, err

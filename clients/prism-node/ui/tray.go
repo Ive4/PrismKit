@@ -12,17 +12,20 @@ import (
 )
 
 type TrayController struct {
-	app      *NodeApp
-	onShow   func()
-	onQuit   func()
-	mu       sync.Mutex
-	tray     *systray.SystemTray
-	statusEl *systray.MenuItem
-	toggleEl *systray.MenuItem
-	closed   bool
+	app         UIController
+	onShow      func()
+	onQuit      func()
+	mu          sync.Mutex
+	tray        *systray.SystemTray
+	statusEl    *systray.MenuItem
+	toggleEl    *systray.MenuItem
+	lastInit    bool
+	lastRunning bool
+	lastPort    int
+	closed      bool
 }
 
-func startSystemTray(app *NodeApp, onShow func(), onQuit func()) (*TrayController, error) {
+func startSystemTray(app UIController, onShow func(), onQuit func()) (*TrayController, error) {
 	tc := &TrayController{
 		app:    app,
 		onShow: onShow,
@@ -101,7 +104,7 @@ func startSystemTray(app *NodeApp, onShow func(), onQuit func()) (*TrayControlle
 				}
 			}).
 			OnMenuOpen(func() {
-				tc.refreshMenuItems()
+				tc.refreshMenuItems(true)
 			}).
 			Show()
 
@@ -116,7 +119,7 @@ func startSystemTray(app *NodeApp, onShow func(), onQuit func()) (*TrayControlle
 	return tc, nil
 }
 
-func (tc *TrayController) refreshMenuItems() {
+func (tc *TrayController) refreshMenuItems(force bool) {
 	if tc == nil {
 		return
 	}
@@ -124,6 +127,9 @@ func (tc *TrayController) refreshMenuItems() {
 	tc.mu.Lock()
 	defer tc.mu.Unlock()
 	if tc.closed {
+		return
+	}
+	if !force && tc.lastInit && tc.lastRunning == running && tc.lastPort == port {
 		return
 	}
 	if tc.statusEl != nil {
@@ -146,13 +152,35 @@ func (tc *TrayController) Refresh() {
 	if tc == nil {
 		return
 	}
-	tc.refreshMenuItems()
 	running, port, _, _, _, _ := tc.app.StatusSnapshot()
 	tc.mu.Lock()
+	if tc.closed || (tc.lastInit && tc.lastRunning == running && tc.lastPort == port) {
+		tc.mu.Unlock()
+		return
+	}
+	tc.lastInit = true
+	tc.lastRunning = running
+	tc.lastPort = port
 	tray := tc.tray
-	closed := tc.closed
+	statusEl := tc.statusEl
+	toggleEl := tc.toggleEl
 	tc.mu.Unlock()
-	if tray != nil && !closed {
+
+	if statusEl != nil {
+		if running {
+			statusEl.SetLabel(fmt.Sprintf("运行中 · :%d", port))
+		} else {
+			statusEl.SetLabel("服务已停止")
+		}
+	}
+	if toggleEl != nil {
+		if running {
+			toggleEl.SetLabel("停止节点服务")
+		} else {
+			toggleEl.SetLabel("启动节点服务")
+		}
+	}
+	if tray != nil {
 		if running {
 			tray.SetTooltip(fmt.Sprintf("PrismNode · 运行中 :%d", port))
 		} else {

@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: MIT
+package main
+
+import (
+	"bufio"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/lingcore/prismkit/clients/prism-node/internal/config"
+	"github.com/lingcore/prismkit/clients/prism-node/internal/protocol"
+)
+
+func TestMarkdownCacheHitsAndEviction(t *testing.T) {
+	c := newMarkdownCache()
+	md := "# 标题\n\n包含 **加粗** 和 `inline`"
+
+	b1 := c.getOrParse("s1", 0, "a", md)
+	if c.misses != 1 || c.hits != 0 {
+		t.Fatalf("expected 1 miss / 0 hits, got %d / %d", c.misses, c.hits)
+	}
+	if len(b1) != 2 || b1[1].cleanText != "包含 加粗 和 `inline`" {
+		t.Fatalf("expected pre-cleaned text preserving inline backticks, got %+v", b1)
+	}
+
+	b2 := c.getOrParse("s1", 0, "a", md)
+	if c.misses != 1 || c.hits != 1 || len(b2) != 2 {
+		t.Fatalf("expected cache hit, got misses=%d hits=%d", c.misses, c.hits)
+	}
+
+	// Same key, changed content -> miss
+	_ = c.getOrParse("s1", 0, "a", md+"!")
+	if c.misses != 2 {
+		t.Fatalf("expected miss on content change, got %d", c.misses)
+	}
+
+	// Switch session -> bounded eviction clears old session entries
+	_ = c.getOrParse("s2", 0, "a", md)
+	if len(c.entries) != 1 || c.activeSession != "s2" {
+		t.Fatalf("expected evicted cache with 1 entry for s2, got len=%d active=%q", len(c.entries), c.activeSession)
+	}
+}
+
+func TestSessionFilterCacheMemoization(t *testing.T) {
+	now := time.Now()
+	oldMs := now.Add(-10 * 24 * time.Hour).UnixMilli()
+	freshMs := now.Add(-2 * time.Hour).UnixMilli()
+
+	sessions := []protocol.CanonicalSession{
+		{GlobalID: "g1", Title: "Fix Win32 Clipboard", ProjectName: "PrismKit", Tool: "codex", UpdatedAtMs: freshMs},
+		{GlobalID: "g2", Title: "Old Linux Build", ProjectName: "Tools", Tool: "claude", UpdatedAtMs: oldMs},
+		{GlobalID: "g3", Title: "T3 Orchestrated Task", ProjectName: "PrismKit", Tool: "codex", ViaOrchestrator: "t3code", UpdatedAtMs: freshMs},
+	}
+
+	var calls int
+	getSummaries := func() []protocol.CanonicalSession {
+		calls++
+		return sessions
+	}
+
+	var fc SessionFilterCache
+	r1 := fc.Filter(1, getSummaries, "prism", "all", 7, now)
+	if len(r1) != 2 || calls != 1 || fc.misses != 1 || fc.hits != 0 {
+		t.Fatalf("unexpected first filter: len=%d calls=%d hits=%d misses=%d", len(r1), calls, fc.hits, fc.misses)
+	}
+
+	// Identical params -> zero copy, zero rebuild, cache hit
+	r2 := fc.Filter(1, getSummaries, "PRISM", "ALL", 7, now)
+	if len(r2) != 2 || calls != 1 || fc.hits != 1 {
+		t.Fatalf("expected cache hit: len=%d calls=%d hits=%d", len(r2), calls, fc.hits)
+	}
+
+	// Filter by orchestrator
+	r3 := fc.Filter(1, getSummaries, "", "t3code", 0, now)
+	if len(r3) != 1 || r3[0].GlobalID != "g3" {
+		t.Fatalf("expected orchestrator match g3, got %+v", r3)
+	}
+
+	// Version bump forces re-index
+	_ = fc.Filter(2, getSummaries, "", "all", 0, now)
+	if calls != 2 {
+		t.Fatalf("expected re-index on version bump, got calls=%d", calls)
+	}
+}
+
+func TestSystemDarkModeCache(t *testing.T) {
+	sysDarkCache.mu.Lock()
+	origInit := sysDarkCache.initialized
+	origVal := sysDarkCache.value
+	origChecked := sysDarkCache.checkedAt
+	origProbe := sysDarkCache.probeFn
+	origFast := sysDarkCache.fastProbe
+	sysDarkCache.mu.Unlock()
+	defer func() {
+		sysDarkCache.mu.Lock()
+		sysDarkCache.initialized = origInit
+		sysDarkCache.value = origVal
+		sysDarkCache.checkedAt = origChecked
+		sysDarkCache.refreshing = false
+		sysDarkCache.probeFn = origProbe
+		sysDarkCache.fastProbe = origFast
+		sysDarkCache.mu.Unlock()
+	}()
+
+	var probes atomic.Int32
+	sysDarkCache.mu.Lock()
+	sysDarkCache.initialized = false
+	sysDarkCache.value = false
+	sysDarkCache.checkedAt = time.Time{}
+	sysDarkCache.refreshing = false
+	sysDarkCache.fastProbe = true
+	sysDarkCache.probeFn = func() bool {
+		return probes.Add(1)%2 == 1
+	}
+	sysDarkCache.mu.Unlock()
+
+	if !detectSystemDarkMode() {
+		t.Fatalf("expected first probe true")
+	}
+	if !detectSystemDarkMode() {
+		t.Fatalf("expected cached true within TTL")
+	}
+	if probes.Load() != 1 {
+		t.Fatalf("expected 1 probe within TTL, got %d", probes.Load())
+	}
+
+	// Expire TTL -> re-probe in fast mode
+	sysDarkCache.mu.Lock()
+	sysDarkCache.checkedAt = time.Now().Add(-systemDarkModeTTL - time.Second)
+	sysDarkCache.mu.Unlock()
+	if detectSystemDarkMode() {
+		t.Fatalf("expected second probe false after TTL")
+	}
+	if probes.Load() != 2 {
+		t.Fatalf("expected 2 probes after TTL, got %d", probes.Load())
+	}
+
+	// Slow mode returns cached immediately and refreshes async
+	sysDarkCache.mu.Lock()
+	sysDarkCache.fastProbe = false
+	sysDarkCache.checkedAt = time.Now().Add(-systemDarkModeTTL - time.Second)
+	sysDarkCache.mu.Unlock()
+	if detectSystemDarkMode() {
+		t.Fatalf("expected cached false immediately in slow mode")
+	}
+	deadline := time.Now().Add(time.Second)
+	for probes.Load() < 3 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if probes.Load() != 3 {
+		t.Fatalf("expected async refresh probe=3, got %d", probes.Load())
+	}
+}
+
+func TestUIIPCServerAndRemoteClient(t *testing.T) {
+	dataDir := t.TempDir()
+	homeDir := t.TempDir()
+
+	cdx := filepath.Join(homeDir, ".codex", "sessions", "2026", "ipc1.jsonl")
+	if err := os.MkdirAll(filepath.Dir(cdx), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := `{"type":"session_meta","timestamp_ms":1798444800000,"payload":{"id":"ipc-codex-1","cwd":"/demo/IPC"}}` + "\n" +
+		`{"type":"response_item","timestamp_ms":1798444801000,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"IPC 测试消息"}]}}` + "\n" +
+		`{"type":"response_item","timestamp_ms":1798444802000,"payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"IPC 正常响应"}]}}` + "\n"
+	if err := os.WriteFile(cdx, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var quitCalled atomic.Bool
+	var ipc *uiIPCServer
+	app, err := NewNodeApp(dataDir, homeDir, func() {
+		if ipc != nil {
+			ipc.Broadcast("state")
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ipc, err = startUIIPCServer(app, func() {
+		quitCalled.Store(true)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ipc.Close()
+
+	// Unauthorized request must return 401
+	resp, err := http.Get("http://" + ipc.Addr() + "/ui/state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", resp.StatusCode)
+	}
+
+	// Scan so we have a real summary + detail
+	app.ScanAsync(true)
+	deadline := time.Now().Add(3 * time.Second)
+	for app.IsScanning() && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if app.SessionCount() != 1 {
+		t.Fatalf("expected 1 scanned session, got %d", app.SessionCount())
+	}
+
+	focusCh := make(chan struct{}, 1)
+	client, err := NewRemoteNodeClient(ipc.Addr(), ipc.Token(), nil, func() {
+		select {
+		case focusCh <- struct{}{}:
+		default:
+		}
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewRemoteNodeClient failed: %v", err)
+	}
+	defer client.Close()
+
+	if client.SessionCount() != 1 {
+		t.Fatalf("expected remote SessionCount=1, got %d", client.SessionCount())
+	}
+	sums := client.SessionSummaries()
+	if len(sums) != 1 || len(sums[0].Turns) != 0 {
+		t.Fatalf("expected lightweight summary with empty turns, got %+v", sums)
+	}
+
+	// On-demand detail load (async fetch)
+	gid := sums[0].GlobalID
+	_, _ = client.LoadSessionDetail(gid)
+	var detail *protocol.CanonicalSession
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if d, ok := client.LoadSessionDetail(gid); ok {
+			detail = d
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if detail == nil || len(detail.Turns) == 0 {
+		t.Fatalf("expected loaded detail with turns, got %+v", detail)
+	}
+
+	// Rescan bumps sessionsVersion and must invalidate cached session detail.
+	prevVer := client.SessionsVersion()
+	client.ScanAsync(true)
+	deadline = time.Now().Add(3 * time.Second)
+	for (app.IsScanning() || client.SessionsVersion() == prevVer) && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	client.mu.RLock()
+	cachedLen := len(client.detailCache)
+	client.mu.RUnlock()
+	if cachedLen != 0 {
+		t.Fatalf("expected detailCache cleared on version bump (%d -> %d), got len=%d", prevVer, client.SessionsVersion(), cachedLen)
+	}
+
+	// Config update round-trip
+	if err := client.UpdateConfig(func(c *config.NodeConfig) {
+		c.Theme = "dark"
+		c.NodeName = "IPC-Node"
+	}); err != nil {
+		t.Fatalf("remote UpdateConfig failed: %v", err)
+	}
+	if app.Config().Theme != "dark" || app.Identity().NodeName != "IPC-Node" {
+		t.Fatalf("daemon did not apply remote config: theme=%s name=%s", app.Config().Theme, app.Identity().NodeName)
+	}
+
+	// Pairing generate + local QR + revoke
+	code, uri, err := client.GeneratePairingTicket()
+	if err != nil || len(code) != 6 || uri == "" {
+		t.Fatalf("remote GeneratePairingTicket failed: code=%q uri=%q err=%v", code, uri, err)
+	}
+	gotCode, _, rem, qr := client.PairingSnapshot()
+	if gotCode != code || rem <= 0 || qr == nil {
+		t.Fatalf("unexpected remote pairing snapshot: code=%q rem=%d qr=%v", gotCode, rem, qr != nil)
+	}
+	client.RevokePairingTicket()
+	if c, _, _, _ := client.PairingSnapshot(); c != "" {
+		t.Fatalf("expected revoked pairing code, got %q", c)
+	}
+
+	// SSE focus broadcast reaches client
+	ipc.Broadcast("focus")
+	select {
+	case <-focusCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for SSE focus event")
+	}
+
+	// Verify SSE stream header/content directly as well
+	req, _ := http.NewRequest(http.MethodGet, "http://"+ipc.Addr()+"/ui/events", nil)
+	req.Header.Set(headerUIToken, ipc.Token())
+	sseResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line, _ := bufio.NewReader(sseResp.Body).ReadString('\n')
+	_ = sseResp.Body.Close()
+	if !strings.Contains(line, "state") {
+		t.Fatalf("expected initial SSE state line, got %q", line)
+	}
+
+	// Quit request invokes daemon callback
+	client.RequestQuit()
+	deadline = time.Now().Add(time.Second)
+	for !quitCalled.Load() && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !quitCalled.Load() {
+		t.Fatalf("expected daemon onQuit callback to run")
+	}
+}
