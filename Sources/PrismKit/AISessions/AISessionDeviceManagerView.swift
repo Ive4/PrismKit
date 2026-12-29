@@ -418,6 +418,7 @@ struct AISessionDeviceManagerView: View {
                         ))
                         .textFieldStyle(.plain)
                         .font(PrismTypography.monospaced(13, weight: .semibold))
+                        .foregroundStyle(PrismColors.textPrimary)
                         .multilineTextAlignment(.center)
                         .frame(width: 116, height: 30)
                         .background(
@@ -522,6 +523,7 @@ struct AISessionDeviceManagerView: View {
                         TextField(L("prism-node://pair?... 或 100.x.y.z:37225"), text: $ui.manualURI)
                             .textFieldStyle(.plain)
                             .font(PrismTypography.monospaced(12))
+                            .foregroundStyle(PrismColors.textPrimary)
                             .padding(.horizontal, 10)
                             .frame(height: 32)
                             .background(
@@ -557,6 +559,7 @@ struct AISessionDeviceManagerView: View {
                         ))
                         .textFieldStyle(.plain)
                         .font(PrismTypography.monospaced(13, weight: .semibold))
+                        .foregroundStyle(PrismColors.textPrimary)
                         .multilineTextAlignment(.center)
                         .frame(width: 116, height: 30)
                         .background(

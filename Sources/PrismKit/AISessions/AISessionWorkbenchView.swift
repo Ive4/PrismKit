@@ -13,6 +13,7 @@ private final class AISessionWorkbenchUIState: ObservableObject {
     @Published var activeMode: MainMode = .sessions
     @Published var isStatusButtonHovered = false
     @Published var isStatusCardHovered = false
+    @Published var isStatusHoverVisible = false
     @Published var isStatusPinned = false
     @Published var renderMarkdown = true
     @Published var expandedTurnIndices: Set<Int> = []
@@ -21,54 +22,50 @@ private final class AISessionWorkbenchUIState: ObservableObject {
     var statusHoverHideTask: Task<Void, Never>?
 
     var isStatusCardVisible: Bool {
-        isStatusButtonHovered || isStatusCardHovered || isStatusPinned
+        isStatusHoverVisible || isStatusPinned
     }
 
     func setStatusButtonHovered(_ hovering: Bool) {
-        if hovering {
-            statusHoverHideTask?.cancel()
-            statusHoverHideTask = nil
-            isStatusButtonHovered = true
-        } else {
-            scheduleStatusHoverHide(forButton: true)
-        }
+        isStatusButtonHovered = hovering
+        updateStatusHoverVisibility()
     }
 
     func setStatusCardHovered(_ hovering: Bool) {
-        if hovering {
-            statusHoverHideTask?.cancel()
-            statusHoverHideTask = nil
-            isStatusCardHovered = true
-        } else {
-            scheduleStatusHoverHide(forButton: false)
-        }
+        isStatusCardHovered = hovering
+        updateStatusHoverVisibility()
     }
 
     func toggleStatusPinned() {
-        statusHoverHideTask?.cancel()
-        statusHoverHideTask = nil
         isStatusPinned.toggle()
+        if !isStatusPinned {
+            updateStatusHoverVisibility()
+        }
     }
 
     func dismissStatusPopover() {
         statusHoverHideTask?.cancel()
         statusHoverHideTask = nil
         isStatusPinned = false
+        isStatusHoverVisible = false
         isStatusButtonHovered = false
         isStatusCardHovered = false
     }
 
-    private func scheduleStatusHoverHide(forButton: Bool) {
-        statusHoverHideTask?.cancel()
-        statusHoverHideTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 180_000_000)
-            guard let self, !Task.isCancelled else { return }
-            if forButton {
-                self.isStatusButtonHovered = false
-            } else {
-                self.isStatusCardHovered = false
+    private func updateStatusHoverVisibility() {
+        if isStatusButtonHovered || isStatusCardHovered {
+            statusHoverHideTask?.cancel()
+            statusHoverHideTask = nil
+            isStatusHoverVisible = true
+        } else {
+            statusHoverHideTask?.cancel()
+            statusHoverHideTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 180_000_000)
+                guard let self, !Task.isCancelled else { return }
+                if !self.isStatusButtonHovered && !self.isStatusCardHovered {
+                    self.isStatusHoverVisible = false
+                }
+                self.statusHoverHideTask = nil
             }
-            self.statusHoverHideTask = nil
         }
     }
 }

@@ -153,6 +153,13 @@ final class AISessionDiscoveryAndMarkdownTests: XCTestCase {
         // Unknown node ID is a no-op.
         controller.setNodeEnabled("missing-node", enabled: false)
         XCTAssertEqual(mutated.count, 2)
+
+        // Removing a different node preserves selectedNodeFilter; removing the filtered node resets it to "all".
+        controller.selectedNodeFilter = "win-node-1"
+        controller.removePairedNode("other-node")
+        XCTAssertEqual(controller.selectedNodeFilter, "win-node-1")
+        controller.removePairedNode("win-node-1")
+        XCTAssertEqual(controller.selectedNodeFilter, "all")
         controller.shutdownSync()
     }
 

@@ -734,6 +734,9 @@ final class AISessionController: ObservableObject {
         persistConfig(cfg)
         nodeStates.removeValue(forKey: nodeID)
         try? store?.deleteNodeSessions(nodeID: nodeID)
+        if selectedNodeFilter == nodeID {
+            selectedNodeFilter = "all"
+        }
         showToast(L("已移除节点。"), symbol: "trash")
         Task { [weak self] in
             await self?.queryOnly()
