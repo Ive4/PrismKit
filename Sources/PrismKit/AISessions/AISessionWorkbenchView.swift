@@ -8,9 +8,11 @@ private final class AISessionWorkbenchUIState: ObservableObject {
     enum MainMode {
         case sessions
         case devices
+        case settings
     }
 
     @Published var activeMode: MainMode = .sessions
+    @Published var activeSettingsTab: AISessionInWindowSettingsTab = .sources
     @Published var isStatusButtonHovered = false
     @Published var isStatusCardHovered = false
     @Published var isStatusHoverVisible = false
@@ -239,7 +241,12 @@ struct AISessionWorkbenchView: View {
         .animation(PrismMotion.hover, value: ui.isStatusCardVisible)
         .onAppear {
             controller.refreshAvailableInterfaces()
-            if controller.pendingOpenDeviceManager {
+            ui.renderMarkdown = config.defaultRenderMarkdown
+            if let tab = controller.pendingOpenSettingsTab {
+                ui.activeMode = .settings
+                ui.activeSettingsTab = tab
+                controller.pendingOpenSettingsTab = nil
+            } else if controller.pendingOpenDeviceManager {
                 ui.activeMode = .devices
                 controller.pendingOpenDeviceManager = false
             }
@@ -249,6 +256,24 @@ struct AISessionWorkbenchView: View {
                 ui.activeMode = .devices
                 controller.pendingOpenDeviceManager = false
             }
+        }
+        .onChange(of: controller.pendingOpenSettingsTab) {
+            if let tab = controller.pendingOpenSettingsTab {
+                ui.dismissStatusPopover()
+                ui.activeMode = .settings
+                ui.activeSettingsTab = tab
+                controller.pendingOpenSettingsTab = nil
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AISessionWindowController.toggleSettingsNotification)) { _ in
+            ui.dismissStatusPopover()
+            ui.activeMode = (ui.activeMode == .settings) ? .sessions : .settings
+        }
+        .onChange(of: config.defaultRenderMarkdown) {
+            ui.renderMarkdown = config.defaultRenderMarkdown
+        }
+        .onChange(of: config.defaultExpandToolSummary) {
+            ui.expandedTurnIndices = []
         }
         .onReceive(NotificationCenter.default.publisher(for: AISessionWindowController.focusSearchNotification)) { _ in
             ui.activeMode = .sessions
@@ -299,7 +324,22 @@ struct AISessionWorkbenchView: View {
                 controller: controller,
                 config: $config,
                 onBackToSessions: { ui.activeMode = .sessions },
-                onOpenSettings: onOpenSettings
+                onOpenNetworkSettings: {
+                    ui.activeSettingsTab = .network
+                    ui.activeMode = .settings
+                }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(PrismColors.surfaceBase)
+
+        case .settings:
+            AISessionInWindowSettingsView(
+                controller: controller,
+                config: $config,
+                selectedTab: $ui.activeSettingsTab,
+                onBackToSessions: { ui.activeMode = .sessions },
+                onOpenDevices: { ui.activeMode = .devices },
+                onOpenHostSettings: onOpenSettings
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(PrismColors.surfaceBase)
@@ -352,13 +392,7 @@ struct AISessionWorkbenchView: View {
                 }
                 .disabled(controller.isSyncing)
 
-                PrismIconButton(
-                    symbol: "gearshape",
-                    size: .row,
-                    helpText: L("打开设置")
-                ) {
-                    onOpenSettings(nil)
-                }
+                settingsToolbarButton
             }
             .padding(.leading, PrismSpacing.small)
             .padding(.trailing, 10)
@@ -434,6 +468,32 @@ struct AISessionWorkbenchView: View {
         .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 
+    private var settingsToolbarButton: some View {
+        let isActive = ui.activeMode == .settings
+        let shape = RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+        return Button {
+            ui.dismissStatusPopover()
+            ui.activeMode = isActive ? .sessions : .settings
+        } label: {
+            HoverReader { hovering in
+                ZStack {
+                    shape.fill(isActive || hovering ? PrismColors.fillSecondary : Color.clear)
+                    shape.strokeBorder(isActive ? PrismColors.borderStrong : Color.clear, lineWidth: 1)
+                        .allowsHitTesting(false)
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(isActive || hovering ? PrismColors.textPrimary : PrismColors.textSecondary)
+                }
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+            }
+        }
+        .buttonStyle(.plain)
+        .help(L("AI 会话设置 (⌘,)"))
+        .accessibilityLabel(L("AI 会话设置 (⌘,)"))
+        .accessibilityAddTraits(isActive ? .isSelected : [])
+    }
+
     private var statusPopoverCard: some View {
         let level = gatewayStatusLevel
         let shape = RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
@@ -503,6 +563,12 @@ struct AISessionWorkbenchView: View {
                 )
 
                 statusPopoverRow(
+                    label: L("节点角色"),
+                    value: config.roleMode.title,
+                    monospaced: false
+                )
+
+                statusPopoverRow(
                     label: L("绑定网卡"),
                     value: boundInterfaceSummaryText,
                     monospaced: !config.bindInterface.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -537,16 +603,24 @@ struct AISessionWorkbenchView: View {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 6)
-                Button(L("设备管理 ›")) {
-                    ui.dismissStatusPopover()
-                    ui.activeMode = .devices
+                HStack(spacing: 6) {
+                    Button(L("设备管理 ›")) {
+                        ui.dismissStatusPopover()
+                        ui.activeMode = .devices
+                    }
+                    .buttonStyle(.prism(.secondary, size: .small))
+
+                    Button(L("设置 ›")) {
+                        ui.dismissStatusPopover()
+                        ui.activeMode = .settings
+                    }
+                    .buttonStyle(.prism(.quiet, size: .small))
                 }
-                .buttonStyle(.prism(.secondary, size: .small))
             }
             .padding(.top, 9)
         }
         .padding(12)
-        .frame(width: 286, alignment: .leading)
+        .frame(width: 320, alignment: .leading)
         .background(shape.fill(PrismColors.surfaceRaised))
         .overlay(
             shape.strokeBorder(PrismColors.borderStrong, lineWidth: 1)
@@ -698,7 +772,8 @@ struct AISessionWorkbenchView: View {
                 countPill("\(controller.totalSessionCount)")
             }
 
-            ForEach(controller.toolStats.filter { $0.detected || $0.sessionCount > 0 }) { stat in
+            let enabledToolIDs = Set(config.enabledTools.map { $0.lowercased() })
+            ForEach(controller.toolStats.filter { enabledToolIDs.contains($0.tool.lowercased()) && ($0.detected || $0.sessionCount > 0) }) { stat in
                 PrismSidebarRow(
                     symbol: AISessionToolCatalog.symbolName(for: stat.tool),
                     tint: .secondary,
@@ -1047,10 +1122,10 @@ struct AISessionWorkbenchView: View {
                 .buttonStyle(.prism(.primary, size: .small))
 
                 Button {
-                    let handoff = controller.exportHandoffMarkdown(for: session, lastTurns: 5)
+                    let handoff = controller.exportHandoffMarkdown(for: session)
                     copyToPasteboard(handoff, toast: L("已复制跨机接力 Prompt"))
                 } label: {
-                    Label(L("复制跨机接力 Prompt"), systemImage: "arrow.triangle.2.circlepath")
+                    Label(handoffButtonTitle, systemImage: "arrow.triangle.2.circlepath")
                 }
                 .buttonStyle(.prism(.secondary, size: .small))
 
@@ -1172,9 +1247,17 @@ struct AISessionWorkbenchView: View {
         }
     }
 
+    private var handoffButtonTitle: String {
+        config.handoffDefaultTurns == 0
+            ? L("复制跨机接力（全部回合）")
+            : L("复制跨机接力（近 %ld 轮）", config.handoffDefaultTurns)
+    }
+
     private func turnCard(_ turn: CanonicalTurn) -> some View {
         let shape = RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
-        let isToolsExpanded = ui.expandedTurnIndices.contains(turn.turnIndex)
+        let isToolsExpanded = config.defaultExpandToolSummary
+            ? !ui.expandedTurnIndices.contains(turn.turnIndex)
+            : ui.expandedTurnIndices.contains(turn.turnIndex)
 
         return VStack(alignment: .leading, spacing: PrismSpacing.xSmall) {
             HStack(spacing: 6) {
@@ -1238,7 +1321,7 @@ struct AISessionWorkbenchView: View {
             if !turn.toolSummary.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     Button {
-                        if isToolsExpanded {
+                        if ui.expandedTurnIndices.contains(turn.turnIndex) {
                             ui.expandedTurnIndices.remove(turn.turnIndex)
                         } else {
                             ui.expandedTurnIndices.insert(turn.turnIndex)

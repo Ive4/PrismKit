@@ -975,30 +975,36 @@ final class AISessionStore: @unchecked Sendable {
         return Self.formatHandoffMarkdown(session: detail, lastTurns: lastTurns)
     }
 
-    static func formatMarkdown(session: CanonicalSession) -> String {
+    static func formatMarkdown(
+        session: CanonicalSession,
+        includeMetadataHeader: Bool = true,
+        includeToolSummary: Bool = true
+    ) -> String {
         var lines: [String] = []
         lines.append("# \(session.title.isEmpty ? session.rawSessionID : session.title)")
         lines.append("")
-        lines.append("- **Global ID**: `\(session.globalID)`")
-        lines.append("- **Node**: \(session.nodeName) (`\(session.nodeID)`, \(session.platform))")
-        if let via = session.viaOrchestrator, !via.isEmpty {
-            lines.append("- **Tool**: \(AISessionToolCatalog.displayName(for: session.tool)) via \(AISessionToolCatalog.displayName(for: via))")
-        } else {
-            lines.append("- **Tool**: \(AISessionToolCatalog.displayName(for: session.tool))")
+        if includeMetadataHeader {
+            lines.append("- **Global ID**: `\(session.globalID)`")
+            lines.append("- **Node**: \(session.nodeName) (`\(session.nodeID)`, \(session.platform))")
+            if let via = session.viaOrchestrator, !via.isEmpty {
+                lines.append("- **Tool**: \(AISessionToolCatalog.displayName(for: session.tool)) via \(AISessionToolCatalog.displayName(for: via))")
+            } else {
+                lines.append("- **Tool**: \(AISessionToolCatalog.displayName(for: session.tool))")
+            }
+            if !session.projectPath.isEmpty {
+                lines.append("- **Project**: `\(session.projectPath)`")
+            }
+            if !session.gitBranch.isEmpty {
+                lines.append("- **Branch**: `\(session.gitBranch)`")
+            }
+            if !session.models.isEmpty {
+                lines.append("- **Models**: \(session.models.joined(separator: ", "))")
+            }
+            if !session.touchedFiles.isEmpty {
+                lines.append("- **Touched Files**: \(session.touchedFiles.prefix(30).map { "`\($0)`" }.joined(separator: ", "))")
+            }
+            lines.append("")
         }
-        if !session.projectPath.isEmpty {
-            lines.append("- **Project**: `\(session.projectPath)`")
-        }
-        if !session.gitBranch.isEmpty {
-            lines.append("- **Branch**: `\(session.gitBranch)`")
-        }
-        if !session.models.isEmpty {
-            lines.append("- **Models**: \(session.models.joined(separator: ", "))")
-        }
-        if !session.touchedFiles.isEmpty {
-            lines.append("- **Touched Files**: \(session.touchedFiles.prefix(30).map { "`\($0)`" }.joined(separator: ", "))")
-        }
-        lines.append("")
 
         for turn in session.turns {
             lines.append("## Turn \(turn.turnIndex)")
@@ -1012,7 +1018,7 @@ final class AISessionStore: @unchecked Sendable {
                 lines.append(turn.assistantText)
                 lines.append("")
             }
-            if !turn.toolSummary.isEmpty {
+            if includeToolSummary && !turn.toolSummary.isEmpty {
                 lines.append("### Tools")
                 for summary in turn.toolSummary {
                     lines.append("- `\(summary)`")
@@ -1023,9 +1029,8 @@ final class AISessionStore: @unchecked Sendable {
         return lines.joined(separator: "\n")
     }
 
-    static func formatHandoffMarkdown(session: CanonicalSession, lastTurns: Int = 4) -> String {
-        let count = max(1, lastTurns)
-        let tail = Array(session.turns.suffix(count))
+    static func formatHandoffMarkdown(session: CanonicalSession, lastTurns: Int = 5) -> String {
+        let tail = lastTurns <= 0 ? session.turns : Array(session.turns.suffix(lastTurns))
         var lines: [String] = []
         lines.append("# Session Handoff: \(session.title.isEmpty ? session.rawSessionID : session.title)")
         lines.append("")
@@ -1036,7 +1041,8 @@ final class AISessionStore: @unchecked Sendable {
         if !session.gitBranch.isEmpty {
             lines.append("- **Branch**: `\(session.gitBranch)`")
         }
-        lines.append("- **Total Turns**: \(max(session.turnCount, session.turns.count)) (showing last \(tail.count))")
+        let showingText = lastTurns <= 0 ? "(showing all \(tail.count))" : "(showing last \(tail.count))"
+        lines.append("- **Total Turns**: \(max(session.turnCount, session.turns.count)) \(showingText)")
         if !session.touchedFiles.isEmpty {
             lines.append("")
             lines.append("## Touched Files")

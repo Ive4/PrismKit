@@ -29,6 +29,8 @@ final class AISessionController: ObservableObject {
     @Published var discoveredNodes: [DiscoveredSessionNode] = []
     @Published var availableInterfaces: [AISessionNetworkInterface] = []
     @Published var pendingOpenDeviceManager: Bool = false
+    @Published var pendingOpenSettingsTab: AISessionInWindowSettingsTab? = nil
+    @Published var isRebuildingIndex: Bool = false
     @Published var gatewayRunning: Bool = false
     @Published var gatewayBoundPort: Int = 0
     @Published var gatewayError: String? = nil
@@ -66,6 +68,14 @@ final class AISessionController: ObservableObject {
 
     var currentConfig: AISessionConfig { configBox.get() }
     var localNodeID: String { adapters.nodeID }
+    var databaseURL: URL { store?.databaseURL ?? AISessionConfigStore.defaultDatabaseURL }
+    var databaseFileSizeBytes: Int64 {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: databaseURL.path),
+              let size = attrs[.size] as? NSNumber else {
+            return 0
+        }
+        return size.int64Value
+    }
     var normalizedBindInterface: String {
         configBox.get().bindInterface.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -196,13 +206,22 @@ final class AISessionController: ObservableObject {
             previous.bindInterface.trimmingCharacters(in: .whitespacesAndNewlines)
             != clamped.bindInterface.trimmingCharacters(in: .whitespacesAndNewlines)
         let workerPortChanged = previous.workerPort != clamped.workerPort
+        let runtimeRelevantChanged =
+            previous.enabled != clamped.enabled ||
+            previous.gatewayAutoStart != clamped.gatewayAutoStart ||
+            previous.gatewayPort != clamped.gatewayPort ||
+            previous.roleMode != clamped.roleMode ||
+            workerPortChanged ||
+            bindChanged
         if bindChanged || workerPortChanged || previous.roleMode != clamped.roleMode {
             activeWorkerPairURI = nil
             activeWorkerPairCode = nil
         }
 
         if started {
-            applyRuntimeServices(clamped)
+            if runtimeRelevantChanged {
+                applyRuntimeServices(clamped)
+            }
             schedulePeriodicSync(minutes: clamped.autoSyncIntervalMinutes, enabled: clamped.enabled)
             if isDiscoveryScanning && (bindChanged || workerPortChanged) {
                 discovery.start(
@@ -246,6 +265,31 @@ final class AISessionController: ObservableObject {
         workerServerRunning = false
         workerBoundAddress = nil
         workerServerError = nil
+    }
+
+    func setGatewayManuallyRunning(_ shouldRun: Bool) {
+        if shouldRun {
+            let port = configBox.get().gatewayPort
+            do {
+                try gatewayServer.start(port: port)
+                gatewayRunning = gatewayServer.isRunning
+                gatewayBoundPort = gatewayServer.boundPort
+                gatewayError = nil
+                let displayedPort = gatewayBoundPort > 0 ? gatewayBoundPort : port
+                showToast(L("已启动本地检索网关 (:%ld)", displayedPort), symbol: "bolt.circle")
+            } catch {
+                gatewayRunning = false
+                gatewayBoundPort = 0
+                gatewayError = error.localizedDescription
+                showToast(error.localizedDescription, symbol: "exclamationmark.triangle.fill", isError: true)
+            }
+        } else {
+            gatewayServer.stop()
+            gatewayRunning = false
+            gatewayBoundPort = 0
+            gatewayError = nil
+            showToast(L("已停止本地检索网关"), symbol: "stop.circle")
+        }
     }
 
     private func applyRuntimeServices(_ config: AISessionConfig) {
@@ -410,6 +454,14 @@ final class AISessionController: ObservableObject {
         if forceFullRescan {
             showToast(L("已重建本地索引（%ld 条会话）", localSessionCount), symbol: "arrow.triangle.2.circlepath")
         }
+    }
+
+    func rebuildLocalIndex() async {
+        guard !isRebuildingIndex else { return }
+        isRebuildingIndex = true
+        defer { isRebuildingIndex = false }
+        await refreshLocalAndQuery(forceFullRescan: true)
+        showToast(L("已完成本地索引重建"), symbol: "arrow.triangle.2.circlepath")
     }
 
     func queryOnly() async {
@@ -912,12 +964,18 @@ final class AISessionController: ObservableObject {
 
     func exportMarkdown(for session: CanonicalSession) -> String {
         let hydrated = (session.turns.isEmpty ? store?.sessionDetail(globalID: session.globalID) : nil) ?? session
-        return AISessionStore.formatMarkdown(session: hydrated)
+        let cfg = configBox.get()
+        return AISessionStore.formatMarkdown(
+            session: hydrated,
+            includeMetadataHeader: cfg.exportIncludeMetadataHeader,
+            includeToolSummary: cfg.exportIncludeToolSummary
+        )
     }
 
-    func exportHandoffMarkdown(for session: CanonicalSession, lastTurns: Int = 4) -> String {
+    func exportHandoffMarkdown(for session: CanonicalSession, lastTurns: Int? = nil) -> String {
         let hydrated = (session.turns.isEmpty ? store?.sessionDetail(globalID: session.globalID) : nil) ?? session
-        return AISessionStore.formatHandoffMarkdown(session: hydrated, lastTurns: lastTurns)
+        let effectiveTurns = lastTurns ?? configBox.get().handoffDefaultTurns
+        return AISessionStore.formatHandoffMarkdown(session: hydrated, lastTurns: effectiveTurns)
     }
 
     // MARK: - CLI & Skill Installation

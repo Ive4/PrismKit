@@ -32,6 +32,24 @@ enum AISessionRoleMode: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum AISessionInWindowSettingsTab: String, CaseIterable, Identifiable, Sendable {
+    case sources
+    case gateway
+    case network
+    case reading
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .sources: L("采集与隐私")
+        case .gateway: L("网关与 CLI")
+        case .network: L("同步与网络")
+        case .reading: L("阅读与导出")
+        }
+    }
+}
+
 struct PairedSessionNode: Codable, Equatable, Identifiable, Sendable {
     var nodeID: String
     var nodeName: String
@@ -164,6 +182,12 @@ struct AISessionConfig: Codable, Equatable, Sendable {
     var customSources: [AISessionCustomSource] = []
     var pairedNodes: [PairedSessionNode] = []
     var openShortcut: WinShortcut? = nil
+    var showInMenuBar: Bool = true
+    var defaultRenderMarkdown: Bool = true
+    var defaultExpandToolSummary: Bool = false
+    var handoffDefaultTurns: Int = 5
+    var exportIncludeMetadataHeader: Bool = true
+    var exportIncludeToolSummary: Bool = true
 
     func clampedPorts() -> AISessionConfig {
         var copy = self
@@ -171,6 +195,7 @@ struct AISessionConfig: Codable, Equatable, Sendable {
         copy.workerPort = min(max(copy.workerPort, 1024), 65535)
         copy.bindInterface = copy.bindInterface.trimmingCharacters(in: .whitespacesAndNewlines)
         copy.autoSyncIntervalMinutes = min(max(copy.autoSyncIntervalMinutes, 0), 1440)
+        copy.handoffDefaultTurns = max(copy.handoffDefaultTurns, 0)
         return copy
     }
 
@@ -198,6 +223,13 @@ struct AISessionConfig: Codable, Equatable, Sendable {
         customSources = (try? c.decodeIfPresent([AISessionCustomSource].self, forKey: .customSources)) ?? d.customSources
         pairedNodes = (try? c.decodeIfPresent([PairedSessionNode].self, forKey: .pairedNodes)) ?? d.pairedNodes
         openShortcut = try? c.decodeIfPresent(WinShortcut.self, forKey: .openShortcut)
+        showInMenuBar = (try? c.decodeIfPresent(Bool.self, forKey: .showInMenuBar)) ?? d.showInMenuBar
+        defaultRenderMarkdown = (try? c.decodeIfPresent(Bool.self, forKey: .defaultRenderMarkdown)) ?? d.defaultRenderMarkdown
+        defaultExpandToolSummary = (try? c.decodeIfPresent(Bool.self, forKey: .defaultExpandToolSummary)) ?? d.defaultExpandToolSummary
+        let rawHandoffTurns = (try? c.decodeIfPresent(Int.self, forKey: .handoffDefaultTurns)) ?? d.handoffDefaultTurns
+        handoffDefaultTurns = max(rawHandoffTurns, 0)
+        exportIncludeMetadataHeader = (try? c.decodeIfPresent(Bool.self, forKey: .exportIncludeMetadataHeader)) ?? d.exportIncludeMetadataHeader
+        exportIncludeToolSummary = (try? c.decodeIfPresent(Bool.self, forKey: .exportIncludeToolSummary)) ?? d.exportIncludeToolSummary
     }
 }
 

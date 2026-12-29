@@ -9,6 +9,7 @@ final class AISessionWindowController: NSObject, NSWindowDelegate {
     static let windowID = NSUserInterfaceItemIdentifier("PrismKitAISessionWorkbench")
     static let focusSearchNotification = Notification.Name("PrismKitAISessionFocusSearch")
     static let syncNowNotification = Notification.Name("PrismKitAISessionSyncNow")
+    static let toggleSettingsNotification = Notification.Name("PrismKitAISessionToggleSettings")
 
     private var window: NSWindow?
     private var keyMonitor: Any?
@@ -88,6 +89,11 @@ final class AISessionWindowController: NSObject, NSWindowDelegate {
         show(at: pointer)
     }
 
+    func showSettings(tab: AISessionInWindowSettingsTab = .sources, at pointer: CGPoint = NSEvent.mouseLocation) {
+        AISessionController.shared.pendingOpenSettingsTab = tab
+        show(at: pointer)
+    }
+
     func closeIfVisible() {
         window?.close()
     }
@@ -115,6 +121,9 @@ final class AISessionWindowController: NSObject, NSWindowDelegate {
                 return nil
             case "w":
                 window.performClose(nil)
+                return nil
+            case ",":
+                NotificationCenter.default.post(name: Self.toggleSettingsNotification, object: nil)
                 return nil
             default:
                 return event

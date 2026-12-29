@@ -1473,7 +1473,7 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
             lmItem.submenu = buildLocalModelsSubmenu(snapshot: snapshot, target: target)
             productivityItems.append(lmItem)
         }
-        if config.aiSessions.enabled {
+        if config.aiSessions.enabled && config.aiSessions.showInMenuBar {
             let aiItem = NSMenuItem(title: L("AI 会话汇聚"), action: nil, keyEquivalent: "")
             aiItem.image = NSImage(systemSymbolName: "bubble.left.and.text.bubble.right", accessibilityDescription: nil)
             aiItem.submenu = buildAISessionsSubmenu(snapshot: snapshot, target: target)
@@ -2157,7 +2157,9 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         pb.clearContents()
         pb.setString("prism-sessions digest --days 1", forType: .string)
     }
-    @objc private func menuOpenAISessionsSettings() { openSettings(.aiSessions) }
+    @objc private func menuOpenAISessionsSettings() {
+        MainActor.assumeIsolated { AISessionWindowController.shared.showSettings(tab: .sources) }
+    }
     @objc private func menuOpenActivityMonitor() {
         NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))
     }
