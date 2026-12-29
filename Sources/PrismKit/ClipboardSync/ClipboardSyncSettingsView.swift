@@ -161,8 +161,14 @@ struct ClipboardSyncSettingsSections: View {
                     }
                 }
                 .disabled(!clipboardEnabled)
-                .onAppear { expandAdvancedIfNeeded(selection.highlight) }
+                .onAppear {
+                    expandAdvancedIfNeeded(selection.highlight)
+                    if ui.showAdvanced { sync.refreshAvailableInterfaces() }
+                }
                 .onChange(of: selection.highlight) { expandAdvancedIfNeeded(selection.highlight) }
+                .onChange(of: ui.showAdvanced) {
+                    if ui.showAdvanced { sync.refreshAvailableInterfaces() }
+                }
             }
         }
     }
@@ -367,6 +373,10 @@ struct ClipboardSyncSettingsSections: View {
 
         SettingsCardDivider()
 
+        bindInterfaceRow
+
+        SettingsCardDivider()
+
         SettingsRow(title: L("本机地址")) {
             HStack(spacing: 8) {
                 Text(sync.localAddressDisplay ?? L("端口 %ld", Int(sync.listenPort)))
@@ -513,9 +523,44 @@ struct ClipboardSyncSettingsSections: View {
 
     // MARK: - 交互逻辑
 
+    private var bindInterfaceRow: some View {
+        let trimmedBound = config.bindInterface.trimmingCharacters(in: .whitespacesAndNewlines)
+        let missingBound = !trimmedBound.isEmpty && !sync.availableInterfaces.contains(where: { $0.name == trimmedBound })
+        return SettingsRow(
+            title: L("绑定网卡"),
+            subtitle: L("默认监听全部可用网卡；指定网卡后仅在该网卡监听与广播，可用于固定 Wi-Fi、有线网或 Tailscale")
+        ) {
+            HStack(spacing: 6) {
+                Picker(L("绑定网卡"), selection: $config.bindInterface) {
+                    Text(L("自动（全部网卡）")).tag("")
+                    ForEach(sync.availableInterfaces) { iface in
+                        Text(iface.menuLabel).tag(iface.name)
+                    }
+                    if missingBound {
+                        Text(L("%@（当前未就绪）", trimmedBound)).tag(trimmedBound)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .fixedSize()
+
+                Button {
+                    sync.refreshAvailableInterfaces()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .buttonStyle(.prism(.secondary, size: .small))
+                .help(L("刷新网卡列表"))
+                .accessibilityLabel(L("刷新网卡列表"))
+            }
+        }
+        .settingsAnchor(.clipboardSyncBindInterface)
+    }
+
     private func expandAdvancedIfNeeded(_ id: SettingsItem.ID?) {
         switch id {
-        case .clipboardSyncAutoWrite, .clipboardSyncFiles, .clipboardSyncManualPeers:
+        case .clipboardSyncBindInterface, .clipboardSyncAutoWrite, .clipboardSyncFiles, .clipboardSyncManualPeers:
             if !ui.showAdvanced { ui.showAdvanced = true }
         default:
             break

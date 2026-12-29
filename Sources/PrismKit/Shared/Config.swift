@@ -61,6 +61,8 @@ struct ClipboardSyncConfig: Codable, Equatable {
     var maxCacheMB = 2048
     /// 监听的 TCP 端口（默认 37219；0 表示自动分配）。
     var listenPort: UInt16 = SyncProtocol.defaultTCPPort
+    /// 绑定监听与局域网广播的网卡 BSD 名称（例如 `en0`、`utun5`）；留空表示自动/全部网卡。
+    var bindInterface = ""
     /// 手动添加的对端地址（`IP:端口` 或主机名），便于 Tailscale / 跨网段直连。
     var manualPeers: [String] = []
     /// 按设备 ID 单独覆盖是否自动写入系统剪贴板。
@@ -82,6 +84,7 @@ struct ClipboardSyncConfig: Codable, Equatable {
         autoDownloadFileLimitMB = min(max(c.value(.autoDownloadFileLimitMB, default: d.autoDownloadFileLimitMB), 0), 500)
         maxCacheMB = min(max(c.value(.maxCacheMB, default: d.maxCacheMB), 128), 20_480)
         listenPort = c.value(.listenPort, default: d.listenPort)
+        bindInterface = c.value(.bindInterface, default: d.bindInterface).trimmingCharacters(in: .whitespacesAndNewlines)
         manualPeers = c.value(.manualPeers, default: d.manualPeers)
         deviceAutoWriteOverrides = c.value(.deviceAutoWriteOverrides, default: d.deviceAutoWriteOverrides)
     }

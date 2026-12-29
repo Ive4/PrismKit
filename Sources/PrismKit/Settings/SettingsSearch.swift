@@ -28,7 +28,7 @@ struct SettingsItem: Identifiable {
         case clipboardEnabled, clipboardPhoneShare, clipboardShortcuts, maxItems, clipboardMaxDays, recordImages, clipboardKeepDuplicates, clipboardStripTracking, clipboardSnippetVariables, clipboardSnippetExpansion
         case clipboardHoverPreview, clipboardDefaultFilter, clipboardBatchSeparator
         case clipboardPastePlain, clipboardClickToPaste, clipboardKeepPlace, clipboardOpenPinned, clipboardRestorePreview
-        case clipboardSyncEnabled, clipboardSyncDevices, clipboardSyncAutoWrite, clipboardSyncFiles, clipboardSyncManualPeers
+        case clipboardSyncEnabled, clipboardSyncDevices, clipboardSyncBindInterface, clipboardSyncAutoWrite, clipboardSyncFiles, clipboardSyncManualPeers
         case clipboardPrivacy, clipboardExcludedApps, clipboardBackup, showInFinder, clearHistory
         case grantAll, accessibility, inputMonitoring, pasteboardPermission, relaunch, quitApp, launchAtLogin, language, hideMenuBarIcon, openSettingsShortcut, configBackup, version
         case autoUpdate, stats
@@ -80,7 +80,7 @@ struct SettingsItem: Identifiable {
     /// 剪贴板设置页内的分段映射，跳到共享项时自动切到“跨设备共享”分段。
     static func clipboardSection(for id: ID) -> ClipboardSettingsSection? {
         switch id {
-        case .clipboardSyncEnabled, .clipboardSyncDevices, .clipboardSyncAutoWrite,
+        case .clipboardSyncEnabled, .clipboardSyncDevices, .clipboardSyncBindInterface, .clipboardSyncAutoWrite,
              .clipboardSyncFiles, .clipboardSyncManualPeers:
             return .sync
         case .clipboardEnabled, .clipboardPhoneShare, .clipboardShortcuts, .maxItems, .clipboardMaxDays,
@@ -360,6 +360,8 @@ extension SettingsItem {
               keywords: "同步 共享 多设备 windows winshun macshun prismkit 局域网 传文件 sync share cross device lan"),
         .init(id: .clipboardSyncDevices, tab: .clipboard, title: "我的设备",
               keywords: "配对 邀请码 设备 群组 密钥 连接 pair invite code group devices connect"),
+        .init(id: .clipboardSyncBindInterface, tab: .clipboard, title: "绑定网卡",
+              keywords: "网卡 接口 绑定 tailscale vpn wifi 以太网 en0 utun bind interface network adapter"),
         .init(id: .clipboardSyncAutoWrite, tab: .clipboard, title: "收到内容时自动写入系统剪贴板",
               keywords: "自动粘贴 覆盖 剪贴板 历史 auto write pasteboard"),
         .init(id: .clipboardSyncFiles, tab: .clipboard, title: "小文件自动预取",

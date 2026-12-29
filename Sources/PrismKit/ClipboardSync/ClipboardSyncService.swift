@@ -102,6 +102,7 @@ final class ClipboardSyncService: ObservableObject {
     @Published private(set) var connectedPeers: [ConnectedSyncPeer] = []
     @Published private(set) var discoveredPeers: [DiscoveredSyncPeer] = []
     @Published private(set) var knownPeers: [KnownSyncPeer] = []
+    @Published private(set) var availableInterfaces: [SyncNetworkInterface] = []
     @Published private(set) var activePairing: ActivePairingSession?
     @Published private(set) var pairingWindowUntil: Date?
     @Published private(set) var activeTransfers: [UUID: SyncTransferProgress] = [:]
@@ -246,9 +247,20 @@ final class ClipboardSyncService: ObservableObject {
     var groupID: String { identity.groupID }
     var shortGroupID: String { String(identity.groupID.prefix(8)) }
 
+    var normalizedBindInterface: String {
+        config.bindInterface.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func refreshAvailableInterfaces() {
+        availableInterfaces = SyncDiscovery.availableInterfaces()
+    }
+
     /// 本机局域网直连地址（例如 `192.168.1.8:37219`），便于和 Win顺 核对或手动填写。
     var localAddressDisplay: String? {
-        guard listenPort > 0, let ip = SyncDiscovery.preferredLocalIPv4() else { return nil }
+        let interfaces = availableInterfaces.isEmpty ? SyncDiscovery.availableInterfaces() : availableInterfaces
+        guard listenPort > 0,
+              let ip = SyncDiscovery.selectPreferredIPv4(from: interfaces, bindingInterface: normalizedBindInterface)
+        else { return nil }
         return "\(ip):\(listenPort)"
     }
 
@@ -278,7 +290,7 @@ final class ClipboardSyncService: ObservableObject {
     /// 生成可复制到 Win顺 / 其他 PrismKit 的群组邀请码。
     func makeInviteCode() -> String {
         let hint: String?
-        if listenPort > 0, let ip = SyncDiscovery.preferredLocalIPv4() {
+        if listenPort > 0, let ip = SyncDiscovery.preferredLocalIPv4(bindingInterface: normalizedBindInterface) {
             hint = "\(ip):\(listenPort)"
         } else {
             hint = nil
@@ -296,9 +308,12 @@ final class ClipboardSyncService: ObservableObject {
             return
         }
         let portChanged = isRunning && previous.listenPort != newConfig.listenPort
+        let interfaceChanged = isRunning
+            && previous.bindInterface.trimmingCharacters(in: .whitespacesAndNewlines)
+                != newConfig.bindInterface.trimmingCharacters(in: .whitespacesAndNewlines)
         if !isRunning {
             start()
-        } else if portChanged {
+        } else if portChanged || interfaceChanged {
             stop()
             start()
         } else {
@@ -335,6 +350,10 @@ final class ClipboardSyncService: ObservableObject {
     func handleDidWake() {
         asleep = false
         guard isRunning else { return }
+        refreshAvailableInterfaces()
+        if listener == nil {
+            startListener(port: config.listenPort)
+        }
         discovery?.start()
         startMaintenanceLoop()
         connectConfiguredPeers()
@@ -344,11 +363,14 @@ final class ClipboardSyncService: ObservableObject {
         guard !isRunning else { return }
         isRunning = true
         statusMessage = nil
+        refreshAvailableInterfaces()
         startListener(port: config.listenPort)
         if enableDiscovery && !asleep {
+            let bound = normalizedBindInterface
             let disc = SyncDiscovery(
                 queue: netQueue,
                 localDeviceID: identity.deviceID,
+                boundInterface: bound.isEmpty ? nil : bound,
                 beaconProvider: { [weak self] in
                     // 从主线程原子快照读取会阻塞，这里改用同步维护的快照。
                     self?.currentBeaconSnapshot()
@@ -425,9 +447,27 @@ final class ClipboardSyncService: ObservableObject {
             tcp.noDelay = true
             tcp.enableKeepalive = true
         }
+        let boundName = normalizedBindInterface
+        let failureMessage = boundName.isEmpty
+            ? L("本地网络监听失败，请检查系统“本地网络”权限")
+            : L("无法在网卡“%@”上启动监听，请检查该网卡状态或切换为自动", boundName)
         do {
             let nwListener: NWListener
-            if port > 0, let nwPort = NWEndpoint.Port(rawValue: port) {
+            if !boundName.isEmpty {
+                guard let iface = SyncDiscovery.interface(named: boundName, in: availableInterfaces)
+                        ?? SyncDiscovery.interface(named: boundName),
+                      let ipv4 = IPv4Address(iface.ip)
+                else {
+                    listener = nil
+                    listenPort = 0
+                    statusMessage = L("已绑定的网卡“%@”当前不可用，请检查网络连接或切换为自动", boundName)
+                    refreshBeaconSnapshot()
+                    return
+                }
+                let targetPort: NWEndpoint.Port = (port > 0 ? NWEndpoint.Port(rawValue: port) : nil) ?? .any
+                params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(ipv4), port: targetPort)
+                nwListener = try NWListener(using: params)
+            } else if port > 0, let nwPort = NWEndpoint.Port(rawValue: port) {
                 nwListener = try NWListener(using: params, on: nwPort)
             } else {
                 nwListener = try NWListener(using: params)
@@ -450,7 +490,9 @@ final class ClipboardSyncService: ObservableObject {
                         if allowFallback && port != 0 {
                             self.startListener(port: 0, allowFallback: false)
                         } else {
-                            self.statusMessage = L("本地网络监听失败，请检查系统“本地网络”权限")
+                            self.listenPort = 0
+                            self.refreshBeaconSnapshot()
+                            self.statusMessage = failureMessage
                         }
                     default:
                         break
@@ -475,7 +517,9 @@ final class ClipboardSyncService: ObservableObject {
             if allowFallback && port != 0 {
                 startListener(port: 0, allowFallback: false)
             } else {
-                statusMessage = L("本地网络监听失败，请检查系统“本地网络”权限")
+                listenPort = 0
+                refreshBeaconSnapshot()
+                statusMessage = failureMessage
             }
         }
     }
@@ -1020,6 +1064,10 @@ final class ClipboardSyncService: ObservableObject {
     /// 立刻补发发现信标并重连所有已知与手动配置的设备。
     func refreshDiscoveryAndReconnect() {
         guard isRunning else { return }
+        refreshAvailableInterfaces()
+        if listener == nil {
+            startListener(port: config.listenPort)
+        }
         updateBonjourService()
         discovery?.triggerBroadcast()
         connectConfiguredPeers()
@@ -1416,7 +1464,7 @@ final class ClipboardSyncService: ObservableObject {
 
     private func currentPeerHintsIncludingSelf(remoteSeenHost: String?) -> [PeerHint] {
         var hints = currentPeerHints()
-        if listenPort > 0, let ip = SyncDiscovery.preferredLocalIPv4() {
+        if listenPort > 0, let ip = SyncDiscovery.preferredLocalIPv4(bindingInterface: normalizedBindInterface) {
             hints.append(PeerHint(
                 deviceId: identity.deviceID,
                 deviceName: effectiveDeviceName,
@@ -1486,6 +1534,10 @@ final class ClipboardSyncService: ObservableObject {
                 // 清理超过 45 秒没再发信标的发现记录（与 15 秒稳态信标匹配，容忍单帧 UDP 丢包）。
                 let cutoff = Date().addingTimeInterval(-45)
                 self.discoveredPeers.removeAll { $0.lastSeen < cutoff }
+                self.refreshAvailableInterfaces()
+                if self.listener == nil {
+                    self.startListener(port: self.config.listenPort)
+                }
                 self.connectConfiguredPeers()
             }
         }

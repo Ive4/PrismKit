@@ -557,4 +557,86 @@ struct ClipboardSyncTests {
         #expect(SyncProtocol.parseUUID("  {\(id.uuidString)}  ") == id)
         #expect(SyncProtocol.parseUUID("not-a-uuid") == nil)
     }
+
+    @Test func bindInterfaceConfigBackwardCompatibilityAndRoundTrip() throws {
+        // 旧版配置不含 bindInterface 字段时默认为空（自动/全部网卡）。
+        let oldJSON = Data(#"{"enabled":true,"listenPort":37219}"#.utf8)
+        let decodedOld = try JSONDecoder().decode(ClipboardSyncConfig.self, from: oldJSON)
+        #expect(decodedOld.bindInterface == "")
+
+        var cfg = ClipboardSyncConfig()
+        cfg.bindInterface = "  en0  "
+        let encoded = try JSONEncoder().encode(cfg)
+        let decoded = try JSONDecoder().decode(ClipboardSyncConfig.self, from: encoded)
+        #expect(decoded.bindInterface == "en0")
+    }
+
+    @Test func interfaceSortingSelectionAndBroadcastTargets() {
+        let bridge = SyncNetworkInterface(name: "bridge100", displayName: "bridge100", ip: "192.168.64.1", broadcast: "192.168.64.255", isVirtual: false)
+        let utunOther = SyncNetworkInterface(name: "utun4", displayName: "虚拟隧道", ip: "28.0.0.0", broadcast: nil, isVirtual: true)
+        let utunTS = SyncNetworkInterface(name: "utun6", displayName: "Tailscale", ip: "100.64.1.9", broadcast: nil, isVirtual: true)
+        let en5 = SyncNetworkInterface(name: "en5", displayName: "USB LAN", ip: "172.16.10.8", broadcast: "172.16.10.255", isVirtual: false)
+        let en0 = SyncNetworkInterface(name: "en0", displayName: "Wi-Fi", ip: "192.168.11.72", broadcast: "192.168.11.255", isVirtual: false)
+
+        let unsorted = [bridge, utunOther, utunTS, en5, en0]
+        let sorted = SyncDiscovery.sortInterfaces(unsorted)
+        #expect(sorted.map(\.name) == ["en0", "en5", "utun6", "utun4", "bridge100"])
+
+        // 自动模式按优先级返回首选 IP；绑定模式严格返回目标网卡或 nil。
+        #expect(SyncDiscovery.selectPreferredIPv4(from: unsorted, bindingInterface: "") == "192.168.11.72")
+        #expect(SyncDiscovery.selectPreferredIPv4(from: unsorted, bindingInterface: "en5") == "172.16.10.8")
+        #expect(SyncDiscovery.selectPreferredIPv4(from: unsorted, bindingInterface: "utun6") == "100.64.1.9")
+        #expect(SyncDiscovery.selectPreferredIPv4(from: unsorted, bindingInterface: "missing0") == nil)
+
+        // 自动模式聚合所有非虚拟网卡广播地址；绑定模式仅发往指定网卡（P2P 隧道或缺失网卡返回空列表）。
+        let autoTargets = Set(SyncDiscovery.broadcastTargets(from: unsorted, boundInterface: nil))
+        #expect(autoTargets == Set(["192.168.11.255", "172.16.10.255", "192.168.64.255"]))
+        #expect(SyncDiscovery.broadcastTargets(from: unsorted, boundInterface: "en5") == ["172.16.10.255"])
+        #expect(SyncDiscovery.broadcastTargets(from: unsorted, boundInterface: "utun6").isEmpty)
+        #expect(SyncDiscovery.broadcastTargets(from: unsorted, boundInterface: "missing0").isEmpty)
+    }
+
+    @Test @MainActor func serviceRespectsBoundInterfaceAndRebindsOnChange() async throws {
+        let root = tempDir("bind-iface")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let node = makeNode(name: "BindTest", platform: .macos, root: root)
+        defer { node.stop() }
+
+        // 1) 绑定不存在的网卡：不回退到其他网卡，给出明确状态提示。
+        var missingCfg = ClipboardSyncConfig()
+        missingCfg.enabled = true
+        missingCfg.listenPort = 0
+        missingCfg.bindInterface = "nonexistent99"
+        node.apply(config: missingCfg)
+
+        #expect(node.listenPort == 0)
+        #expect(node.localAddressDisplay == nil)
+        #expect(node.statusMessage != nil)
+        #expect(node.statusMessage?.contains("nonexistent99") == true)
+
+        // 2) 若当前环境有活跃 IPv4 网卡，实测绑定监听、邀请码提示与动态切换。
+        guard let target = SyncDiscovery.availableInterfaces().first else { return }
+        var boundCfg = ClipboardSyncConfig()
+        boundCfg.enabled = true
+        boundCfg.listenPort = 0
+        boundCfg.bindInterface = target.name
+        node.apply(config: boundCfg)
+
+        #expect(await waitUntil { node.listenPort > 0 })
+        let firstPort = node.listenPort
+        #expect(node.statusMessage == nil)
+        #expect(node.localAddressDisplay == "\(target.ip):\(firstPort)")
+        let decodedInvite = ShunSyncCrypto.decodeInviteCode(node.makeInviteCode())
+        #expect(decodedInvite?.peerHint == "\(target.ip):\(firstPort)")
+
+        // 切回自动（全部网卡）应平滑重建监听。
+        var autoCfg = ClipboardSyncConfig()
+        autoCfg.enabled = true
+        autoCfg.listenPort = 0
+        autoCfg.bindInterface = ""
+        node.apply(config: autoCfg)
+        #expect(await waitUntil { node.listenPort > 0 })
+        #expect(node.statusMessage == nil)
+    }
 }

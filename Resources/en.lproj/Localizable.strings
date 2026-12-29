@@ -749,6 +749,14 @@
 "高级设置" = "Advanced";
 "本机名称" = "This Computer";
 "本机地址" = "This Mac";
+"绑定网卡" = "Network Interface";
+"默认监听全部可用网卡；指定网卡后仅在该网卡监听与广播，可用于固定 Wi-Fi、有线网或 Tailscale" = "Listens on all interfaces by default. Select a specific interface to restrict listening and LAN discovery (e.g. Wi-Fi, Ethernet, or Tailscale).";
+"自动（全部网卡）" = "Automatic (All Interfaces)";
+"%@（当前未就绪）" = "%@ (Unavailable)";
+"刷新网卡列表" = "Refresh network interfaces";
+"虚拟隧道" = "Virtual Tunnel";
+"已绑定的网卡“%@”当前不可用，请检查网络连接或切换为自动" = "Bound interface “%@” is currently unavailable. Check your network connection or switch to Automatic.";
+"无法在网卡“%@”上启动监听，请检查该网卡状态或切换为自动" = "Couldn’t start listening on interface “%@”. Check the interface status or switch to Automatic.";
 "同步文字和链接" = "Sync text and links";
 "同步图片和截图" = "Sync images and screenshots";
 "同步文件和文件夹" = "Sync files and folders";
