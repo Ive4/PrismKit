@@ -1,7 +1,21 @@
 {
   "schemaVersion": 1,
   "displayName": "PrismKit",
-  "services": [],
+  "services": [
+    {
+      "command": "go run ./cmd/prism-node daemon --role multi_master",
+      "cwd": "clients/prism-node",
+      "env": {
+        "CGO_ENABLED": "0"
+      },
+      "expectedPort": 11436,
+      "healthPath": "/v1/sessions/status",
+      "id": "prism-node-hub",
+      "name": "PrismNode Hub",
+      "protocol": "http",
+      "urlTemplate": "http://127.0.0.1:{port}/v1/sessions/status"
+    }
+  ],
   "deliveries": [
     {
       "artifactPatterns": [
@@ -28,6 +42,46 @@
       "cwd": ".",
       "id": "macos-dmg",
       "name": "Release DMG",
+      "notifyOnFinish": true,
+      "postActions": [
+        {
+          "id": "open",
+          "kind": "open_file",
+          "label": "打开"
+        }
+      ]
+    },
+    {
+      "artifactPatterns": [
+        "clients/prism-node/dist/prism-node-ui-windows-amd64.exe",
+        "clients/prism-node/dist/prism-node-ui-linux-amd64",
+        "clients/prism-node/dist/prism-node-ui-darwin-*"
+      ],
+      "command": "bash scripts/build-prism-node-ui.sh",
+      "cwd": ".",
+      "id": "prism-node-ui",
+      "name": "PrismNode GUI",
+      "notifyOnFinish": true,
+      "postActions": [
+        {
+          "id": "open",
+          "kind": "open_file",
+          "label": "打开"
+        }
+      ]
+    },
+    {
+      "artifactPatterns": [
+        "clients/prism-node/dist/prism-node-windows-amd64.exe",
+        "clients/prism-node/dist/prism-node-darwin-arm64",
+        "clients/prism-node/dist/prism-node-darwin-amd64",
+        "clients/prism-node/dist/prism-node-linux-amd64",
+        "clients/prism-node/dist/prism-node-linux-arm64"
+      ],
+      "command": "bash scripts/build-prism-node.sh",
+      "cwd": ".",
+      "id": "prism-node-cli",
+      "name": "PrismNode CLI",
       "notifyOnFinish": true,
       "postActions": [
         {
