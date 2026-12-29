@@ -63,6 +63,7 @@ final class AISessionController: ObservableObject {
     private var toastClearTask: Task<Void, Never>?
     private var inFlightScanTask: Task<Void, Never>?
     private var interfaceRefreshTask: Task<Void, Never>?
+    private var workerPairExpiryTask: Task<Void, Never>?
     private var pendingForceRescan = false
     var onConfigMutated: ((AISessionConfig) -> Void)?
 
@@ -160,6 +161,11 @@ final class AISessionController: ObservableObject {
                 }
                 _ = sem.wait(timeout: .now() + 3.0)
             }
+            worker.onPairingClosed = { [weak self] pairedMasterName in
+                Task { @MainActor [weak self] in
+                    self?.handleWorkerPairingClosed(pairedMasterName: pairedMasterName)
+                }
+            }
             self.workerServer = worker
         }
         self.gatewayServer.delegate = self
@@ -214,6 +220,8 @@ final class AISessionController: ObservableObject {
             workerPortChanged ||
             bindChanged
         if bindChanged || workerPortChanged || previous.roleMode != clamped.roleMode {
+            workerPairExpiryTask?.cancel()
+            workerPairExpiryTask = nil
             activeWorkerPairURI = nil
             activeWorkerPairCode = nil
         }
@@ -255,6 +263,10 @@ final class AISessionController: ObservableObject {
         inFlightScanTask = nil
         interfaceRefreshTask?.cancel()
         interfaceRefreshTask = nil
+        workerPairExpiryTask?.cancel()
+        workerPairExpiryTask = nil
+        activeWorkerPairURI = nil
+        activeWorkerPairCode = nil
         gatewayServer.stop()
         workerServer?.stop()
         discovery.stop()
@@ -932,9 +944,34 @@ final class AISessionController: ObservableObject {
             throw error
         }
         let ticket = try workerServer.generatePairingTicket(port: port, bindInterface: cfg.bindInterface)
+        let expectedCode = ticket.code
         activeWorkerPairURI = ticket.uri
-        activeWorkerPairCode = ticket.code
+        activeWorkerPairCode = expectedCode
+        workerPairExpiryTask?.cancel()
+        workerPairExpiryTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(PrismSessionCrypto.pairTicketTTLMs) * 1_000_000)
+            guard !Task.isCancelled, let self else { return }
+            if self.activeWorkerPairCode == expectedCode, self.workerServer?.isPairingOpen() != true {
+                self.activeWorkerPairURI = nil
+                self.activeWorkerPairCode = nil
+                self.workerPairExpiryTask = nil
+            }
+        }
         showToast(L("已生成 5 分钟有效的配对码。"), symbol: "qrcode")
+    }
+
+    private func handleWorkerPairingClosed(pairedMasterName: String?) {
+        if workerServer?.isPairingOpen() != true {
+            workerPairExpiryTask?.cancel()
+            workerPairExpiryTask = nil
+            activeWorkerPairURI = nil
+            activeWorkerPairCode = nil
+        }
+        if let name = pairedMasterName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            showToast(L("已与 %@ 完成配对，已自动关闭配对", name), symbol: "checkmark.circle.fill")
+        } else if pairedMasterName != nil {
+            showToast(L("配对完成，已自动关闭配对"), symbol: "checkmark.circle.fill")
+        }
     }
 
     // MARK: - Selection & Export

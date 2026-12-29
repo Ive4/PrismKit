@@ -151,11 +151,18 @@ func TestHealthAndPairingExchange(t *testing.T) {
 	}
 
 	// Exchange
+	var closedCalls []string
+	srv.SetOnPairingClosed(func(pairedMaster string) {
+		closedCalls = append(closedCalls, pairedMaster)
+	})
 	master := newTestMaster(t)
 	ts := now.UnixMilli()
 	pairRec := doPair(t, srv, id, master, ticket.Code, ts)
 	if pairRec.Code != http.StatusOK {
 		t.Fatalf("pair failed: %d %s", pairRec.Code, pairRec.Body.String())
+	}
+	if len(closedCalls) != 1 || closedCalls[0] != "test-mac" {
+		t.Fatalf("expected onPairingClosed([\"test-mac\"]), got %v", closedCalls)
 	}
 	var resp PairExchangeResponse
 	if err := json.Unmarshal(pairRec.Body.Bytes(), &resp); err != nil {
@@ -200,11 +207,21 @@ func TestPairingLockoutAfterFiveWrongCodes(t *testing.T) {
 		wrongCode = "999999"
 	}
 
+	var closedCalls []string
+	srv.SetOnPairingClosed(func(pairedMaster string) {
+		closedCalls = append(closedCalls, pairedMaster)
+	})
 	for i := 1; i <= MaxPairAttempts; i++ {
 		rec := doPair(t, srv, id, master, wrongCode, now.UnixMilli())
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("attempt %d: expected 401, got %d (%s)", i, rec.Code, rec.Body.String())
 		}
+		if i < MaxPairAttempts && len(closedCalls) != 0 {
+			t.Fatalf("attempt %d: did not expect onPairingClosed before lockout, got %v", i, closedCalls)
+		}
+	}
+	if len(closedCalls) != 1 || closedCalls[0] != "" {
+		t.Fatalf("expected onPairingClosed([\"\"]), got %v", closedCalls)
 	}
 
 	// Ticket must now be invalidated even with the right code.

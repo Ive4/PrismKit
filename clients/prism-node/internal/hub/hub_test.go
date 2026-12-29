@@ -617,3 +617,83 @@ func TestSyncLocalRecordsLastScanErr(t *testing.T) {
 		t.Fatalf("expected LastScanErr to be populated after failed SyncLocal")
 	}
 }
+
+func TestPairingAutoClosesOnCompletionAndLockout(t *testing.T) {
+	ctx := context.Background()
+	worker := newTestHub(t, "pair-worker", config.RoleNode, false, config.SyncIncrementalMirror, pickFreePort(t), pickFreePort(t))
+	master := newTestHub(t, "pair-master", config.RoleMaster, false, config.SyncIncrementalMirror, pickFreePort(t), pickFreePort(t))
+
+	var completedName atomic.Value
+	completedName.Store("")
+	var completedCount atomic.Int32
+	worker.SetOnPairingCompleted(func(masterName string) {
+		completedCount.Add(1)
+		completedName.Store(masterName)
+	})
+
+	if err := worker.Start(ctx); err != nil {
+		t.Fatalf("start worker: %v", err)
+	}
+	if err := master.Start(ctx); err != nil {
+		t.Fatalf("start master: %v", err)
+	}
+
+	code, uri, _, err := worker.GeneratePairingTicket()
+	if err != nil {
+		t.Fatalf("GeneratePairingTicket: %v", err)
+	}
+	if gotCode, _, rem := worker.PairingTicketSnapshot(); gotCode != code || rem <= 0 {
+		t.Fatalf("expected active ticket %q, got code=%q rem=%d", code, gotCode, rem)
+	}
+	if !worker.StatusSnapshot().Stats.PairingOpen {
+		t.Fatalf("expected PairingOpen=true after ticket creation")
+	}
+
+	if _, err := master.PairByURI(ctx, uri, code); err != nil {
+		t.Fatalf("PairByURI: %v", err)
+	}
+
+	if gotCode, gotURI, rem := worker.PairingTicketSnapshot(); gotCode != "" || gotURI != "" || rem != 0 {
+		t.Fatalf("expected pairing ticket auto-closed after completion, got code=%q uri=%q rem=%d", gotCode, gotURI, rem)
+	}
+	if worker.StatusSnapshot().Stats.PairingOpen {
+		t.Fatalf("expected PairingOpen=false after pairing completion")
+	}
+	if len(worker.Masters()) != 1 {
+		t.Fatalf("expected 1 authorized master, got %d", len(worker.Masters()))
+	}
+	if completedCount.Load() != 1 || completedName.Load().(string) != "pair-master" {
+		t.Fatalf("unexpected onPairingCompleted callback: count=%d name=%q", completedCount.Load(), completedName.Load().(string))
+	}
+
+	// Second ticket: 5 wrong codes should auto-close pairing without firing onPairingCompleted.
+	code2, _, _, err := worker.GeneratePairingTicket()
+	if err != nil {
+		t.Fatalf("GeneratePairingTicket 2: %v", err)
+	}
+	wrongCode := "000000"
+	if code2 == wrongCode {
+		wrongCode = "999999"
+	}
+	endpoint := fmt.Sprintf("http://127.0.0.1:%d/v1/pair/exchange", worker.WorkerPort())
+	for i := 0; i < protocol.MaxPairAttempts; i++ {
+		body := fmt.Sprintf(`{"code":%q,"master_id":"deadbeef","master_name":"bad","master_pub_key":"","timestamp_ms":%d,"master_sig":""}`, wrongCode, time.Now().UnixMilli())
+		resp, err := http.Post(endpoint, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("wrong attempt %d: %v", i+1, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("wrong attempt %d: expected 401, got %d", i+1, resp.StatusCode)
+		}
+	}
+	if gotCode, gotURI, rem := worker.PairingTicketSnapshot(); gotCode != "" || gotURI != "" || rem != 0 {
+		t.Fatalf("expected pairing ticket auto-closed after lockout, got code=%q uri=%q rem=%d", gotCode, gotURI, rem)
+	}
+	if worker.StatusSnapshot().Stats.PairingOpen {
+		t.Fatalf("expected PairingOpen=false after lockout")
+	}
+	if completedCount.Load() != 1 {
+		t.Fatalf("expected onPairingCompleted count to stay 1 after lockout, got %d", completedCount.Load())
+	}
+}

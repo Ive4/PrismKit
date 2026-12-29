@@ -240,6 +240,9 @@ struct AISessionCoreTests {
         let worker = AISessionWorkerServer(dataDirectory: dir.appendingPathComponent("worker"), store: store)
         let workerID = try worker.workerIdentity()
         let ticket = try worker.generatePairingTicket(port: 37225)
+        #expect(worker.isPairingOpen())
+        var closedMasterName: String?? = nil
+        worker.onPairingClosed = { closedMasterName = $0 }
         let parsed = PrismSessionCrypto.parsePairingURI(ticket.uri)
         #expect(parsed?.fingerprint == workerID.fingerprint)
         #expect(parsed?.code == ticket.code)
@@ -264,6 +267,8 @@ struct AISessionCoreTests {
         let resp = worker.handlePairExchange(body: pairReq, nowMs: tsMs)
         #expect(resp.status == 200)
         #expect((resp.json["ok"] as? Bool) == true)
+        #expect(!worker.isPairingOpen())
+        #expect(closedMasterName == .some(master.nodeName))
 
         let nodeSig = resp.json["node_sig"] as? String ?? ""
         let nodePub = resp.json["node_pub_key"] as? String ?? ""

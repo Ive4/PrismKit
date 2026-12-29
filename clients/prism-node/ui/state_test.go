@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -242,6 +243,12 @@ func TestNodeAppMasterMultiMasterPairingDiscoveryAndCLISkill(t *testing.T) {
 	}
 	if len(masterApp.PairedNodes()) != 1 {
 		t.Fatalf("expected 1 paired node, got %d", len(masterApp.PairedNodes()))
+	}
+	if wCode, wURI, wRem, wQR := workerApp.PairingSnapshot(); wCode != "" || wURI != "" || wRem != 0 || wQR != nil {
+		t.Fatalf("expected worker pairing auto-closed after completion, got code=%q uri=%q rem=%d qr=%v", wCode, wURI, wRem, wQR != nil)
+	}
+	if !strings.Contains(workerApp.CurrentToast(), "已自动关闭配对") {
+		t.Fatalf("expected worker toast to mention auto-closed pairing, got %q", workerApp.CurrentToast())
 	}
 
 	// Verify multi-node counts, projects, and CJK full-text QuerySessions
@@ -527,4 +534,92 @@ func TestNodeAppScanAsyncErrorSurfaced(t *testing.T) {
 	if ver != app.SessionsVersion() || len(list) != 0 {
 		t.Fatalf("unexpected SessionSummariesWithVersion on closed store: ver=%d len=%d", ver, len(list))
 	}
+}
+
+func TestNodeAppIPCPairingAutoClosesViaSSE(t *testing.T) {
+	ctx := context.Background()
+	var ipcPtr atomic.Pointer[uiIPCServer]
+
+	workerApp, err := NewNodeAppWithOptions(hub.Options{
+		DataDir:         t.TempDir(),
+		HomeDir:         t.TempDir(),
+		DisableUDP:      true,
+		DisableAutoSync: true,
+		OnChange: func() {
+			if srv := ipcPtr.Load(); srv != nil {
+				srv.Broadcast("state")
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer workerApp.Close()
+	if err := workerApp.UpdateConfig(func(c *config.NodeConfig) {
+		c.NodeName = "SSE-Worker"
+		c.Port = 39481
+		c.HostOverride = "127.0.0.1"
+		c.AllowLAN = true
+		c.RoleMode = config.RoleNode
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := workerApp.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	ipc, err := startUIIPCServer(workerApp, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ipcPtr.Store(ipc)
+	defer ipc.Close()
+
+	client, err := NewRemoteNodeClient(ipc.Addr(), ipc.Token(), nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	code, uri, err := client.GeneratePairingTicket()
+	if err != nil || code == "" || uri == "" {
+		t.Fatalf("client GeneratePairingTicket failed: code=%q uri=%q err=%v", code, uri, err)
+	}
+	if gotCode, _, rem, _ := client.PairingSnapshot(); gotCode != code || rem <= 0 {
+		t.Fatalf("expected active remote pairing snapshot, got code=%q rem=%d", gotCode, rem)
+	}
+
+	masterApp, err := NewNodeAppWithOptions(hub.Options{
+		DataDir:         t.TempDir(),
+		HomeDir:         t.TempDir(),
+		DisableUDP:      true,
+		DisableAutoSync: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer masterApp.Close()
+	if err := masterApp.UpdateConfig(func(c *config.NodeConfig) {
+		c.NodeName = "SSE-Master"
+		c.Port = 39482
+		c.GatewayPort = 39483
+		c.GatewayEnabled = false
+		c.RoleMode = config.RoleMaster
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := masterApp.PairByURI(uri, code); err != nil {
+		t.Fatalf("master PairByURI failed: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		gotCode, _, _, _ := client.PairingSnapshot()
+		if gotCode == "" && strings.Contains(client.CurrentToast(), "已自动关闭配对") {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	gotCode, gotURI, gotRem, _ := client.PairingSnapshot()
+	t.Fatalf("expected remote client pairing to auto-close via SSE, got code=%q uri=%q rem=%d toast=%q", gotCode, gotURI, gotRem, client.CurrentToast())
 }

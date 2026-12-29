@@ -371,7 +371,8 @@ func runDaemonMode(opts launchOpts) {
 			case <-ticker.C:
 				_, _, rem, _ := nodeApp.PairingSnapshot()
 				expired := nodeApp.ConsumeExpiredToast()
-				if rem > 0 || expired {
+				flChanged := nodeApp.PollFlClashInboundChange()
+				if rem > 0 || expired || flChanged {
 					ipc.Broadcast("state")
 				}
 			}
@@ -419,7 +420,8 @@ func runSingleProcessFallback(nodeApp *NodeApp, minimized bool) {
 		defer ticker.Stop()
 		for range ticker.C {
 			_, _, rem, _ := nodeApp.PairingSnapshot()
-			if rem > 0 || nodeApp.ConsumeExpiredToast() || nodeApp.CurrentToast() != "" {
+			flChanged := nodeApp.PollFlClashInboundChange()
+			if rem > 0 || nodeApp.ConsumeExpiredToast() || nodeApp.CurrentToast() != "" || flChanged {
 				invalidate()
 			}
 		}

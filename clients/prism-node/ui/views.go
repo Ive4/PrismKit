@@ -137,6 +137,8 @@ type uiWidgets struct {
 	portEd              widget.Editor
 	savePortBtn         widget.Clickable
 	refreshIfacesBtn    widget.Clickable
+	copyFlClashPortBtn  widget.Clickable
+	recheckFlClashBtn   widget.Clickable
 	ifaceBtns           map[string]*widget.Clickable
 	hostOverrideEd      widget.Editor
 	saveHostBtn         widget.Clickable

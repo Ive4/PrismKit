@@ -1351,6 +1351,22 @@ func (u *uiWidgets) layoutSettings(gtx layout.Context, th *material.Theme, p Pal
 		app.RefreshNetworkInterfaces()
 		app.ShowToast("已刷新本机网卡列表")
 	}
+	if u.copyFlClashPortBtn.Clicked(gtx) && snap.FlClashInbound != nil && snap.FlClashInbound.Port > 0 {
+		u.copyText(gtx, app, strconv.Itoa(snap.FlClashInbound.Port), fmt.Sprintf("已复制端口 %d", snap.FlClashInbound.Port))
+	}
+	if u.recheckFlClashBtn.Clicked(gtx) {
+		app.RefreshNetworkInterfaces()
+		freshSnap := app.HubStatus()
+		if freshSnap.FlClashInbound != nil && freshSnap.FlClashInbound.Detected {
+			if freshSnap.FlClashInbound.TCPAllowed {
+				app.ShowToast(fmt.Sprintf("检测通过：FlClash 已放行 TCP %d", freshSnap.FlClashInbound.Port))
+			} else {
+				app.ShowToast(fmt.Sprintf("FlClash 仍未放行 TCP %d，请确认已在 FlClash 中保存", freshSnap.FlClashInbound.Port))
+			}
+		} else {
+			app.ShowToast("已刷新网卡与入站状态")
+		}
+	}
 	ifaces := app.NetworkInterfaces()
 	if u.getBtn(u.ifaceBtns, "auto").Clicked(gtx) && cfg.BindInterface != "" {
 		if err := app.UpdateConfig(func(c *config.NodeConfig) { c.BindInterface = "" }); err != nil {
@@ -1730,7 +1746,7 @@ func (u *uiWidgets) layoutSettings(gtx layout.Context, th *material.Theme, p Pal
 						}),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawInsetDivider(gtx, p, 16) }),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return u.bindInterfaceSection(gtx, th, p, cfg, ifaces)
+							return u.bindInterfaceSection(gtx, th, p, cfg, ifaces, snap.FlClashInbound)
 						}),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawInsetDivider(gtx, p, 16) }),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -1949,7 +1965,18 @@ func (u *uiWidgets) bindInterfaceOptionRow(gtx layout.Context, th *material.Them
 	})
 }
 
-func (u *uiWidgets) bindInterfaceSection(gtx layout.Context, th *material.Theme, p Palette, cfg config.NodeConfig, ifaces []protocol.NetworkInterfaceInfo) layout.Dimensions {
+func formatFlClashPortList(ports []int) string {
+	if len(ports) == 0 {
+		return "无"
+	}
+	parts := make([]string, len(ports))
+	for i, port := range ports {
+		parts[i] = strconv.Itoa(port)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func (u *uiWidgets) bindInterfaceSection(gtx layout.Context, th *material.Theme, p Palette, cfg config.NodeConfig, ifaces []protocol.NetworkInterfaceInfo, flClash *protocol.FlClashInboundStatus) layout.Dimensions {
 	foundConfigured := cfg.BindInterface == ""
 	var selectedInfo *protocol.NetworkInterfaceInfo
 	for i := range ifaces {
@@ -1960,6 +1987,7 @@ func (u *uiWidgets) bindInterfaceSection(gtx layout.Context, th *material.Theme,
 		}
 	}
 	showLANHint := cfg.BindInterface != "" && !cfg.AllowLAN && selectedInfo != nil && !selectedInfo.IsLinkLocal && protocol.IsLANIPv4(selectedInfo.IPv4)
+	showFlClashHint := flClash != nil && flClash.Detected
 
 	return layout.Inset{Left: 16, Right: 16, Top: 12, Bottom: 12}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		var rows []layout.FlexChild
@@ -2006,7 +2034,7 @@ func (u *uiWidgets) bindInterfaceSection(gtx layout.Context, th *material.Theme,
 				badgeText, badgeBg, badgeFg = "VPN", p.StatusNeutralFill, p.StatusNeutralText
 			}
 			bottomGap := unit.Dp(6)
-			if idx == len(ifaces)-1 && foundConfigured && !showLANHint {
+			if idx == len(ifaces)-1 && foundConfigured && !showLANHint && !showFlClashHint {
 				bottomGap = 0
 			}
 			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -2018,7 +2046,7 @@ func (u *uiWidgets) bindInterfaceSection(gtx layout.Context, th *material.Theme,
 
 		if !foundConfigured {
 			bottomGap := unit.Dp(0)
-			if showLANHint {
+			if showLANHint || showFlClashHint {
 				bottomGap = 8
 			}
 			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -2038,6 +2066,62 @@ func (u *uiWidgets) bindInterfaceSection(gtx layout.Context, th *material.Theme,
 					})
 				})
 			}))
+		}
+
+		if showFlClashHint {
+			topGap := unit.Dp(2)
+			if showLANHint {
+				topGap = 6
+			}
+			tailnet := strings.TrimSpace(flClash.TailnetID)
+			if tailnet == "" {
+				tailnet = "default"
+			}
+			if !flClash.TCPAllowed {
+				var msg string
+				if flClash.ParseErr != "" {
+					msg = fmt.Sprintf("检测到当前 Tailscale 由 FlClash 用户态内核提供，但无法解析 accepted.json，请确认账号「%s」的入站端口 → TCP 已包含 %d。", tailnet, flClash.Port)
+				} else {
+					msg = fmt.Sprintf("当前 Tailscale 由 FlClash 用户态内核提供，账号「%s」尚未放行 TCP 端口 %d（当前已放行：%s）。请在 FlClash → Tailscale → %s → 入站端口 → TCP 中填入 %d 并保存。", tailnet, flClash.Port, formatFlClashPortList(flClash.AllowedTCP), tailnet, flClash.Port)
+				}
+				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Inset{Top: topGap}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return drawSurfaceBoxStroke(gtx, p.StatusCheckFill, withAlpha(p.StatusCheckText, 0x38), 0.5, 8, func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Left: 10, Right: 10, Top: 8, Bottom: 8}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return drawBodyLabel(gtx, th, msg, 11, font.Medium, p.StatusCheckText, 1.35, 0)
+									}),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return layout.Inset{Top: 8}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+											return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+												layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+													return drawIconPillButton(gtx, th, p, &u.copyFlClashPortBtn, iconCopy, fmt.Sprintf("复制端口 %d", flClash.Port), roleSecondary, true)
+												}),
+												layout.Rigid(layout.Spacer{Width: 8}.Layout),
+												layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+													return drawIconPillButton(gtx, th, p, &u.recheckFlClashBtn, iconRefresh, "重新检测", roleQuiet, true)
+												}),
+											)
+										})
+									}),
+								)
+							})
+						})
+					})
+				}))
+			} else {
+				msg := fmt.Sprintf("FlClash 入站已放行：账号「%s」的 TCP 入站端口已包含 %d，其他 Tailscale 设备可直接访问本机节点。", tailnet, flClash.Port)
+				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Inset{Top: topGap}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return drawSurfaceBoxStroke(gtx, p.StatusSafeFill, withAlpha(p.StatusSafeText, 0x38), 0.5, 8, func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Left: 10, Right: 10, Top: 7, Bottom: 7}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return drawBodyLabel(gtx, th, msg, 11, font.Medium, p.StatusSafeText, 1.35, 0)
+							})
+						})
+					})
+				}))
+			}
 		}
 
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)

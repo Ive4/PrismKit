@@ -114,7 +114,7 @@ func TestStartOnInterfaceAndBroadcastTargets(t *testing.T) {
 	// If a live routable interface exists on this host, verify StartOnInterface binds strictly to its IPv4.
 	var live *NetworkInterfaceInfo
 	for _, info := range ListNetworkInterfaces() {
-		if info.IsUp && !info.IsLinkLocal && info.IPv4 != "" {
+		if info.IsUp && !info.IsLinkLocal && !info.IsUserspace && info.IPv4 != "" {
 			cp := info
 			live = &cp
 			break
