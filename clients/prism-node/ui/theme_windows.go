@@ -8,6 +8,7 @@ import (
 	"syscall"
 	"unsafe"
 
+	"gioui.org/app"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
@@ -61,6 +62,14 @@ func detectSystemDarkModeUncached() bool {
 
 func isFastSystemDarkMode() bool {
 	return true
+}
+
+func extractWin32HWND(ev any) (uintptr, bool) {
+	e, ok := ev.(app.Win32ViewEvent)
+	if !ok || !e.Valid() {
+		return 0, false
+	}
+	return e.HWND, true
 }
 
 func applyWin32WindowChrome(hwnd uintptr, dark bool) {

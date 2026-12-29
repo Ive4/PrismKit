@@ -24,6 +24,10 @@ func isFastSystemDarkMode() bool {
 	return false
 }
 
+func extractWin32HWND(_ any) (uintptr, bool) {
+	return 0, false
+}
+
 func applyWin32WindowChrome(_ uintptr, _ bool) {}
 
 func applyWin32WindowIcon(_ uintptr) {}

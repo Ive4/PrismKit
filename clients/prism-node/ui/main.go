@@ -190,15 +190,12 @@ func runWindowProcess() {
 
 		var ops op.Ops
 		for {
-			switch e := w.Event().(type) {
-			case app.Win32ViewEvent:
-				if !e.Valid() {
-					continue
-				}
+			ev := w.Event()
+			if hwnd, ok := extractWin32HWND(ev); ok {
 				mu.Lock()
-				winHWND = e.HWND
+				winHWND = hwnd
 				dark := resolvePalette(client.Config().Theme).IsDark
-				needIcon := !appliedIcon && e.HWND != 0
+				needIcon := !appliedIcon && hwnd != 0
 				if needIcon {
 					appliedIcon = true
 				}
@@ -206,14 +203,17 @@ func runWindowProcess() {
 				if dark {
 					want = 1
 				}
-				needDark := e.HWND != 0 && appliedDark != want
+				needDark := hwnd != 0 && appliedDark != want
 				if needDark {
 					appliedDark = want
 				}
 				mu.Unlock()
 				if needIcon || needDark {
-					enqueueChrome(winChromeReq{hwnd: e.HWND, dark: dark, setIcon: needIcon})
+					enqueueChrome(winChromeReq{hwnd: hwnd, dark: dark, setIcon: needIcon})
 				}
+				continue
+			}
+			switch e := ev.(type) {
 			case app.DestroyEvent:
 				mu.Lock()
 				activeW = nil
