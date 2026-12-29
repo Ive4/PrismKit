@@ -81,6 +81,7 @@ type UIController interface {
 	SessionsVersion() uint64
 	SessionCount() int
 	SessionSummaries() []protocol.CanonicalSession
+	SessionSummariesWithVersion() (uint64, []protocol.CanonicalSession)
 	QuerySessions(filter store.QueryFilter) (store.QueryResult, error)
 	CountsByNode() map[string]int
 	DistinctProjects(nodeID string) []string
@@ -112,6 +113,7 @@ type indexedSession struct {
 type sessionFilterKey struct {
 	version    uint64
 	nodeFilter string
+	selfNodeID string
 	query      string
 	tool       string
 	days       int
@@ -122,6 +124,7 @@ type sessionFilterKey struct {
 // SessionFilterCache memoizes filtered session summaries and pre-lowercased fields
 // so hovering, mouse moves, and scrolling perform zero copying or filtering.
 type SessionFilterCache struct {
+	hasIndex       bool
 	indexedVersion uint64
 	indexed        []indexedSession
 	lastKey        sessionFilterKey
@@ -144,6 +147,7 @@ func (c *SessionFilterCache) rebuildIndex(version uint64, summaries []protocol.C
 	}
 	c.indexed = idx
 	c.indexedVersion = version
+	c.hasIndex = true
 }
 
 // Filter keeps backward compatibility for single-node summary filtering.
@@ -170,18 +174,20 @@ func (c *SessionFilterCache) FilterWithNode(version uint64, getSummaries func() 
 	key := sessionFilterKey{
 		version:    version,
 		nodeFilter: nf,
+		selfNodeID: selfNodeID,
 		query:      q,
 		tool:       t,
 		days:       days,
 		dayBucket:  dayBucket,
 		hasEntries: true,
 	}
-	if c.lastKey == key && c.indexedVersion == version {
+	emptyAtZero := version == 0 && len(c.indexed) == 0
+	if c.lastKey == key && c.hasIndex && c.indexedVersion == version && !emptyAtZero {
 		c.hits++
 		return c.lastResult
 	}
 	c.misses++
-	if c.indexedVersion != version || (c.indexed == nil && version == 0) {
+	if !c.hasIndex || c.indexedVersion != version || emptyAtZero {
 		c.rebuildIndex(version, getSummaries())
 	}
 
@@ -192,6 +198,11 @@ func (c *SessionFilterCache) FilterWithNode(version uint64, getSummaries func() 
 	targetNode := ""
 	if nf != "all" {
 		if nf == "local" {
+			if selfNodeID == "" {
+				c.lastKey = key
+				c.lastResult = []protocol.CanonicalSession{}
+				return c.lastResult
+			}
 			targetNode = selfNodeID
 		} else {
 			targetNode = nf

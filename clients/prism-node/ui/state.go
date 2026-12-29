@@ -49,6 +49,7 @@ type NodeApp struct {
 	mu             sync.RWMutex
 	hubStarted     bool
 	scanPending    bool
+	lastScanErr    string
 	autoStartOn    bool
 	masters        []protocol.AuthorizedMaster
 	qrURI          string
@@ -490,15 +491,32 @@ func (a *NodeApp) ScanAsync(forceClear bool) {
 	a.notify()
 
 	go func() {
+		var scanErr error
 		defer func() {
 			a.mu.Lock()
 			a.scanPending = false
+			if scanErr != nil {
+				a.lastScanErr = scanErr.Error()
+			} else {
+				a.lastScanErr = ""
+			}
 			a.mu.Unlock()
-			a.notify()
+			if scanErr != nil {
+				fmt.Fprintf(os.Stderr, "PrismNode local scan failed: %v\n", scanErr)
+				a.ShowToast("本地扫描失败: " + scanErr.Error())
+			} else {
+				a.notify()
+			}
 			debug.FreeOSMemory()
 		}()
-		_, _ = a.hub.SyncLocal(context.Background(), forceClear)
+		_, scanErr = a.hub.SyncLocal(context.Background(), forceClear)
 	}()
+}
+
+func (a *NodeApp) LastScanError() string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.lastScanErr
 }
 
 func (a *NodeApp) IsScanning() bool {
@@ -524,6 +542,10 @@ func (a *NodeApp) sessionSummariesWithVersion() (uint64, []protocol.CanonicalSes
 	ver := a.hub.SessionsVersion()
 	list := a.hub.SessionSummaries()
 	return ver, list
+}
+
+func (a *NodeApp) SessionSummariesWithVersion() (uint64, []protocol.CanonicalSession) {
+	return a.sessionSummariesWithVersion()
 }
 
 func (a *NodeApp) SessionSummaries() []protocol.CanonicalSession {

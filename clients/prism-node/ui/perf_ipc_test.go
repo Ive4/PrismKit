@@ -6,10 +6,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -652,5 +655,328 @@ func TestUIIPCMasterMultiMasterDiscoveryQueryAndControlCallbacks(t *testing.T) {
 	}
 	if !client.IsCLIInstalled() || !client.IsSkillInstalled() {
 		t.Fatalf("expected CLI/Skill installed after remote InstallCLIAndSkill")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestRemoteClientPostScanFilterCacheNoPoisoning(t *testing.T) {
+	dataDir := t.TempDir()
+	homeDir := t.TempDir()
+
+	var ipc *uiIPCServer
+	app, err := NewNodeAppWithOptions(hub.Options{
+		DataDir:         dataDir,
+		HomeDir:         homeDir,
+		DisableUDP:      true,
+		DisableAutoSync: true,
+		OnChange: func() {
+			if ipc != nil {
+				ipc.Broadcast("state")
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+
+	ipc, err = startUIIPCServer(app, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ipc.Close()
+
+	var (
+		blockSessions atomic.Bool
+		inFlightCh    = make(chan struct{}, 1)
+		releaseCh     = make(chan struct{})
+		releaseOnce   sync.Once
+		onChangeCount atomic.Int32
+	)
+	defer releaseOnce.Do(func() { close(releaseCh) })
+
+	// Connect while hub.sqlite is completely empty (version=0, 0 sessions).
+	client, err := NewRemoteNodeClient(ipc.Addr(), ipc.Token(), func() {
+		onChangeCount.Add(1)
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("NewRemoteNodeClient failed: %v", err)
+	}
+	defer client.Close()
+
+	baseRT := http.DefaultTransport
+	client.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/ui/sessions" && blockSessions.Load() {
+			select {
+			case inFlightCh <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseCh:
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+		}
+		return baseRT.RoundTrip(r)
+	})
+
+	now := time.Now()
+	selfID := client.Identity().NodeID
+	var fc SessionFilterCache
+
+	// Initial empty render.
+	sumVer, sumList := client.SessionSummariesWithVersion()
+	if got := fc.FilterWithNode(sumVer, func() []protocol.CanonicalSession { return sumList }, "all", selfID, "", "all", 0, now); len(got) != 0 {
+		t.Fatalf("expected 0 initial sessions, got %d", len(got))
+	}
+
+	// Block /ui/sessions so we deterministically render mid-transition (Bug #1 window).
+	blockSessions.Store(true)
+	seedCodexSession(t, homeDir, "race-sess-1", "/repo/Race", "验证 post-scan SSE 刷新", "不应被缓存毒化", now.UnixMilli())
+	app.ScanAsync(true)
+
+	// Wait until /ui/state has updated server SessionsVersion to >=1 while /ui/sessions is still blocked.
+	deadline := time.Now().Add(4 * time.Second)
+	for (client.SessionsVersion() == 0 || client.SessionCount() == 0) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if client.SessionsVersion() == 0 || client.SessionCount() != 1 {
+		t.Fatalf("expected client server state bumped (ver>=1, count=1), got ver=%d count=%d", client.SessionsVersion(), client.SessionCount())
+	}
+	select {
+	case <-inFlightCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected /ui/sessions fetch to be in flight")
+	}
+
+	// Simulate Gio rendering frames DURING the race window using SessionSummariesWithVersion.
+	midVer, midList := client.SessionSummariesWithVersion()
+	if got := fc.FilterWithNode(midVer, func() []protocol.CanonicalSession { return midList }, "all", selfID, "", "all", 0, now); len(got) != 0 {
+		t.Fatalf("expected 0 mid-flight summaries, got %d", len(got))
+	}
+
+	// Release /ui/sessions and wait for it to finish.
+	prevChanges := onChangeCount.Load()
+	releaseOnce.Do(func() { close(releaseCh) })
+	deadline = time.Now().Add(3 * time.Second)
+	for len(client.SessionSummaries()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(client.SessionSummaries()) != 1 {
+		t.Fatalf("expected 1 session after /ui/sessions completed, got %d", len(client.SessionSummaries()))
+	}
+	deadline = time.Now().Add(1 * time.Second)
+	for onChangeCount.Load() == prevChanges && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// FilterCache MUST immediately return the real session (never permanently stuck at []).
+	postVer, postList := client.SessionSummariesWithVersion()
+	if postVer == midVer {
+		t.Fatalf("expected summaries version to advance after refreshSessions (%d -> %d)", midVer, postVer)
+	}
+	got := fc.FilterWithNode(postVer, func() []protocol.CanonicalSession { return postList }, "all", selfID, "", "all", 0, now)
+	if len(got) != 1 || got[0].Title == "" {
+		t.Fatalf("expected FilterCache to return 1 session after SSE refresh, got %d (%+v)", len(got), got)
+	}
+}
+
+func TestRemoteClientSessionsLoadedRecoveryAndOutOfOrderGuard(t *testing.T) {
+	dataDir := t.TempDir()
+	homeDir := t.TempDir()
+	seedCodexSession(t, homeDir, "recover-sess-1", "/repo/Recover", "版本零失败恢复测试", "重试后应加载成功", time.Now().UnixMilli())
+
+	app, err := NewNodeAppWithOptions(hub.Options{
+		DataDir:         dataDir,
+		HomeDir:         homeDir,
+		DisableUDP:      true,
+		DisableAutoSync: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+
+	// Seed SQLite first, then open a fresh NodeApp so hub.sessionsVersion starts at 0 while DB already has 1 row.
+	if _, err := app.Hub().SyncLocal(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	_ = app.Close()
+
+	app2, err := NewNodeAppWithOptions(hub.Options{
+		DataDir:         dataDir,
+		HomeDir:         homeDir,
+		DisableUDP:      true,
+		DisableAutoSync: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app2.Close()
+	if app2.SessionsVersion() != 0 || app2.SessionCount() != 1 {
+		t.Fatalf("expected restarted daemon at version=0 with 1 stored session, got ver=%d count=%d", app2.SessionsVersion(), app2.SessionCount())
+	}
+
+	ipc, err := startUIIPCServer(app2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ipc.Close()
+
+	// Proxy that fails the first /ui/sessions request with 500 to simulate transient startup failure.
+	var sessCalls atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ui/sessions" && sessCalls.Add(1) == 1 {
+			http.Error(w, `{"error":"transient"}`, http.StatusInternalServerError)
+			return
+		}
+		target := "http://" + ipc.Addr() + r.URL.RequestURI()
+		req, _ := http.NewRequestWithContext(r.Context(), r.Method, target, r.Body)
+		req.Header = r.Header.Clone()
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		for k, vs := range resp.Header {
+			for _, v := range vs {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		if fl, ok := w.(http.Flusher); ok && strings.HasPrefix(r.URL.Path, "/ui/events") {
+			buf := make([]byte, 256)
+			for {
+				n, rerr := resp.Body.Read(buf)
+				if n > 0 {
+					_, _ = w.Write(buf[:n])
+					fl.Flush()
+				}
+				if rerr != nil {
+					return
+				}
+			}
+		}
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	defer proxy.Close()
+
+	proxyAddr := strings.TrimPrefix(proxy.URL, "http://")
+	client, err := NewRemoteNodeClient(proxyAddr, ipc.Token(), nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewRemoteNodeClient failed: %v", err)
+	}
+	defer client.Close()
+
+	// Even with server SessionsVersion fixed at 0, automatic retry must recover and populate summaries.
+	deadline := time.Now().Add(3 * time.Second)
+	for len(client.SessionSummaries()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if len(client.SessionSummaries()) != 1 {
+		t.Fatalf("expected recovery fetch to populate 1 session at version=0, got %d (calls=%d)", len(client.SessionSummaries()), sessCalls.Load())
+	}
+
+	// Verify out-of-order response guard: older version must NOT overwrite newer summaries.
+	newer := []protocol.CanonicalSession{{GlobalID: "new-1", Title: "Newer"}}
+	if !client.applySessionsDTO(ipcSessionsDTO{Version: 5, Sessions: newer}) {
+		t.Fatalf("expected version 5 DTO to be accepted")
+	}
+	verAfterNew, _ := client.SessionSummariesWithVersion()
+	if client.applySessionsDTO(ipcSessionsDTO{Version: 3, Sessions: nil}) {
+		t.Fatalf("expected stale version 3 DTO to be rejected")
+	}
+	verAfterStale, listAfterStale := client.SessionSummariesWithVersion()
+	if verAfterStale != verAfterNew || len(listAfterStale) != 1 || listAfterStale[0].GlobalID != "new-1" {
+		t.Fatalf("stale DTO corrupted client cache: ver=%d->%d list=%+v", verAfterNew, verAfterStale, listAfterStale)
+	}
+}
+
+func TestUIIPCLosslessCoalescedStateBroadcast(t *testing.T) {
+	app, err := NewNodeAppWithOptions(hub.Options{
+		DataDir:         t.TempDir(),
+		HomeDir:         t.TempDir(),
+		DisableUDP:      true,
+		DisableAutoSync: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+
+	ipc, err := startUIIPCServer(app, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ipc.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+ipc.Addr()+"/ui/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(headerUIToken, ipc.Token())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	scanner := bufio.NewScanner(resp.Body)
+	if !scanner.Scan() || strings.TrimSpace(scanner.Text()) != "data: state" {
+		t.Fatalf("expected initial data: state, got %q (err=%v)", scanner.Text(), scanner.Err())
+	}
+
+	// Burst far more than the old 16-slot buffer without reading from the subscriber.
+	for i := 0; i < 200; i++ {
+		ipc.Broadcast("state")
+	}
+	ipc.Broadcast("quit")
+
+	var sawState, sawQuit bool
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "data: state" {
+			sawState = true
+		} else if line == "data: quit" {
+			sawQuit = true
+			break
+		}
+	}
+	if !sawState || !sawQuit {
+		t.Fatalf("expected coalesced state and quit after burst, got sawState=%v sawQuit=%v err=%v", sawState, sawQuit, scanner.Err())
+	}
+}
+
+func TestSessionFilterCacheEmptyAtZeroAndLocalUnknownNode(t *testing.T) {
+	now := time.Now()
+	var fc SessionFilterCache
+
+	var items []protocol.CanonicalSession
+	get := func() []protocol.CanonicalSession { return items }
+
+	if got := fc.FilterWithNode(0, get, "all", "node-a", "", "all", 0, now); len(got) != 0 {
+		t.Fatalf("expected 0 initially, got %d", len(got))
+	}
+	// Populate at version=0: cache must NOT stay poisoned with empty slice.
+	items = []protocol.CanonicalSession{{GlobalID: "g0", NodeID: "node-a", Title: "At Zero", UpdatedAtMs: now.UnixMilli()}}
+	if got := fc.FilterWithNode(0, get, "all", "node-a", "", "all", 0, now); len(got) != 1 {
+		t.Fatalf("expected empty-at-zero to recover when items arrive, got %d", len(got))
+	}
+
+	// Filter "local" with empty selfNodeID must fail closed (0 results), not return all nodes.
+	items = append(items, protocol.CanonicalSession{GlobalID: "g1", NodeID: "node-b", Title: "Remote", UpdatedAtMs: now.UnixMilli()})
+	if got := fc.FilterWithNode(1, get, "local", "", "", "all", 0, now); len(got) != 0 {
+		t.Fatalf("expected local filter with empty selfNodeID to return 0, got %d", len(got))
+	}
+	if got := fc.FilterWithNode(1, get, "local", "node-a", "", "all", 0, now); len(got) != 1 || got[0].GlobalID != "g0" {
+		t.Fatalf("expected local filter with selfNodeID=node-a to return g0, got %+v", got)
 	}
 }
