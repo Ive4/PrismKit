@@ -176,11 +176,23 @@ struct AIHubIntegrationsView: View {
         let statuses = memoryController.cliStatuses
         return AIHubCard {
             AIHubCardHeader(title: L("命令行工具"), subtitle: L("零 MCP 常驻开销")) {
-                Button(L("全部重新安装")) {
-                    memoryController.installAllSkillsAndCLIs()
-                    sessionController.refreshInstallStatus()
+                Button {
+                    Task {
+                        await memoryController.installAllSkillsAndCLIsAsync()
+                        sessionController.refreshInstallStatus()
+                    }
+                } label: {
+                    if memoryController.installingIntegrationTarget == .all {
+                        HStack(spacing: 5) {
+                            ProgressView().controlSize(.mini).scaleEffect(0.75)
+                            Text(L("安装中…"))
+                        }
+                    } else {
+                        Text(L("全部重新安装"))
+                    }
                 }
                 .buttonStyle(.prism(.quiet, size: .small))
+                .disabled(memoryController.isInstallingIntegrations)
             }
 
             if statuses.isEmpty {
@@ -275,7 +287,14 @@ struct AIHubIntegrationsView: View {
                     name: "ai-session-digest",
                     locations: locs,
                     allUpToDate: locs.allSatisfy(\.exists),
-                    onUpdate: { memoryController.installSessionSkill() }
+                    isUpdating: memoryController.installingIntegrationTarget == .sessionSkill,
+                    updateDisabled: memoryController.isInstallingIntegrations,
+                    onUpdate: {
+                        Task {
+                            await memoryController.installSessionSkillAsync()
+                            sessionController.refreshInstallStatus()
+                        }
+                    }
                 )
             } else {
                 ForEach(Array(overviews.enumerated()), id: \.element.id) { idx, overview in
@@ -294,7 +313,14 @@ struct AIHubIntegrationsView: View {
                         name: overview.skillName,
                         locations: locs,
                         allUpToDate: overview.allUpToDate,
-                        onUpdate: { memoryController.installSessionSkill() }
+                        isUpdating: memoryController.installingIntegrationTarget == .sessionSkill,
+                        updateDisabled: memoryController.isInstallingIntegrations,
+                        onUpdate: {
+                            Task {
+                                await memoryController.installSessionSkillAsync()
+                                sessionController.refreshInstallStatus()
+                            }
+                        }
                     )
                 }
             }
@@ -332,7 +358,7 @@ struct AIHubIntegrationsView: View {
                 Button {
                     Task { await memoryController.syncWikiSkillFromRepo() }
                 } label: {
-                    if memoryController.isSyncingWikiSkill {
+                    if memoryController.wikiSkillOperation == .syncing {
                         ProgressView().controlSize(.mini)
                     } else {
                         Text(L("同步"))
@@ -379,6 +405,8 @@ struct AIHubIntegrationsView: View {
         name: String,
         locations: [SkillLocationStatus],
         allUpToDate: Bool,
+        isUpdating: Bool = false,
+        updateDisabled: Bool = false,
         onUpdate: @escaping () -> Void
     ) -> some View {
         HStack(spacing: PrismSpacing.small) {
@@ -414,10 +442,20 @@ struct AIHubIntegrationsView: View {
                     density: .compact
                 )
             } else {
-                Button(L("更新")) {
+                Button {
                     onUpdate()
+                } label: {
+                    if isUpdating {
+                        HStack(spacing: 5) {
+                            ProgressView().controlSize(.mini).scaleEffect(0.75)
+                            Text(L("更新中…"))
+                        }
+                    } else {
+                        Text(L("更新"))
+                    }
                 }
                 .buttonStyle(.prism(.secondary, size: .small))
+                .disabled(updateDisabled)
             }
         }
         .padding(.horizontal, PrismSpacing.medium)

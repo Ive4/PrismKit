@@ -260,8 +260,14 @@ struct AIMemorySettingsSection: View {
                     Button {
                         controller.refreshRunnerCatalog(force: true)
                     } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 11.5))
+                        if controller.isLoadingRunnerCatalog {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .scaleEffect(0.8)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 11.5))
+                        }
                     }
                     .buttonStyle(.plain)
                     .disabled(controller.isLoadingRunnerCatalog)

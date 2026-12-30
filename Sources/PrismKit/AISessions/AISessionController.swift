@@ -52,6 +52,8 @@ final class AISessionController: ObservableObject {
     @Published var cliInstalled: Bool = false
     @Published var skillInstalled: Bool = false
     @Published var isSyncing: Bool = false
+    @Published var isQuerying: Bool = false
+    @Published var isLoadingSessionDetail: Bool = false
     @Published var lastSyncAt: Date? = nil
     @Published var totalSessionCount: Int = 0
     @Published var toast: AISessionToast? = nil
@@ -87,6 +89,7 @@ final class AISessionController: ObservableObject {
     private var workerPairExpiryTask: Task<Void, Never>?
     private var pendingForceRescan = false
     private var pendingDirtyPaths: Set<String> = []
+    private var queryRequestToken: UInt64 = 0
     var startupSilentSyncDelayNs: UInt64 = 4_000_000_000
     var healthPollIntervalNs: UInt64 = 60_000_000_000
     var wakeHealthDelayNs: UInt64 = 3_000_000_000
@@ -815,6 +818,14 @@ final class AISessionController: ObservableObject {
 
     func queryOnly() async {
         guard let store else { return }
+        queryRequestToken &+= 1
+        let token = queryRequestToken
+        isQuerying = true
+        defer {
+            if queryRequestToken == token {
+                isQuerying = false
+            }
+        }
         let cfg = configBox.get()
         let adaptersRef = self.adapters
         let rawNodeFilter = selectedNodeFilter
@@ -1361,8 +1372,10 @@ final class AISessionController: ObservableObject {
         selectedSessionID = globalID
         guard let globalID, let store else {
             selectedSessionDetail = nil
+            isLoadingSessionDetail = false
             return
         }
+        isLoadingSessionDetail = true
         let isLiveOnly = configBox.get().syncMode == .liveQueryOnly
         Task { [weak self] in
             let localDetail = await Task.detached(priority: .userInitiated) {
@@ -1376,6 +1389,9 @@ final class AISessionController: ObservableObject {
                 self.selectedSessionDetail = remoteDetail
             } else {
                 self.selectedSessionDetail = nil
+            }
+            if self.selectedSessionID == globalID {
+                self.isLoadingSessionDetail = false
             }
         }
     }

@@ -5,6 +5,14 @@ import SwiftUI
 
 @MainActor
 final class AIMemoryInboxUIState: ObservableObject {
+    enum ActiveAction: Equatable {
+        case create
+        case save
+        case discard
+        case apply
+        case reopen
+    }
+
     @Published var selectedID: String? = nil
     @Published var isCreatingNew: Bool = false
     @Published var draftKind: AIMemoryProposalKind = .fact
@@ -13,7 +21,8 @@ final class AIMemoryInboxUIState: ObservableObject {
     @Published var draftWhy: String = ""
     @Published var draftProject: String = ""
     @Published var draftTargetPath: String = ""
-    @Published var isSaving: Bool = false
+    @Published var activeAction: ActiveAction? = nil
+    var isSaving: Bool { activeAction != nil }
     var loadedItemID: String? = nil
 
     func loadFromItem(_ item: AIMemoryInboxItem) {
@@ -422,42 +431,72 @@ struct AIMemoryInboxView: View {
                                 syncSelectionAfterLoad()
                             }
                             .buttonStyle(.prism(.quiet, size: .regular))
+                            .disabled(ui.activeAction != nil)
 
-                            Button(L("加入收件箱")) {
+                            Button {
                                 createProposal()
+                            } label: {
+                                HStack(spacing: 5) {
+                                    if ui.activeAction == .create {
+                                        ProgressView().controlSize(.mini)
+                                    }
+                                    Text(ui.activeAction == .create ? L("加入中…") : L("加入收件箱"))
+                                }
                             }
                             .buttonStyle(.prism(.primary, size: .regular))
-                            .disabled(ui.isSaving || ui.draftTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .disabled(ui.activeAction != nil || ui.draftTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         } else if let item, statusObj == .pending {
-                            Button(L("忽略")) {
-                                Task {
-                                    await memoryController.updateInboxStatus(id: item.id, status: .discarded)
-                                    syncSelectionAfterLoad()
+                            Button {
+                                setInboxStatus(id: item.id, status: .discarded, action: .discard)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    if ui.activeAction == .discard {
+                                        ProgressView().controlSize(.mini)
+                                    }
+                                    Text(ui.activeAction == .discard ? L("处理中…") : L("忽略"))
                                 }
                             }
                             .buttonStyle(.prism(.quiet, size: .regular))
+                            .disabled(ui.activeAction != nil)
 
-                            Button(L("标记已归档")) {
-                                Task {
-                                    await memoryController.updateInboxStatus(id: item.id, status: .applied)
-                                    syncSelectionAfterLoad()
+                            Button {
+                                setInboxStatus(id: item.id, status: .applied, action: .apply)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    if ui.activeAction == .apply {
+                                        ProgressView().controlSize(.mini)
+                                    }
+                                    Text(ui.activeAction == .apply ? L("处理中…") : L("标记已归档"))
                                 }
                             }
                             .buttonStyle(.prism(.secondary, size: .regular))
+                            .disabled(ui.activeAction != nil)
 
-                            Button(L("保存修改")) {
+                            Button {
                                 saveChanges(item: item)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    if ui.activeAction == .save {
+                                        ProgressView().controlSize(.mini)
+                                    }
+                                    Text(ui.activeAction == .save ? L("保存中…") : L("保存修改"))
+                                }
                             }
                             .buttonStyle(.prism(.primary, size: .regular))
-                            .disabled(ui.isSaving || ui.draftTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .disabled(ui.activeAction != nil || ui.draftTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         } else if let item {
-                            Button(L("恢复为待处理")) {
-                                Task {
-                                    await memoryController.updateInboxStatus(id: item.id, status: .pending)
-                                    syncSelectionAfterLoad()
+                            Button {
+                                setInboxStatus(id: item.id, status: .pending, action: .reopen)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    if ui.activeAction == .reopen {
+                                        ProgressView().controlSize(.mini)
+                                    }
+                                    Text(ui.activeAction == .reopen ? L("处理中…") : L("恢复为待处理"))
                                 }
                             }
                             .buttonStyle(.prism(.secondary, size: .regular))
+                            .disabled(ui.activeAction != nil)
                         }
                     }
                 }
@@ -484,9 +523,10 @@ struct AIMemoryInboxView: View {
 
     private func createProposal() {
         let title = ui.draftTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty else { return }
-        ui.isSaving = true
+        guard !title.isEmpty, ui.activeAction == nil else { return }
+        ui.activeAction = .create
         Task {
+            defer { ui.activeAction = nil }
             let ok = await memoryController.proposeItem(
                 kind: ui.draftKind,
                 title: title,
@@ -496,7 +536,6 @@ struct AIMemoryInboxView: View {
                 sessionGlobalID: "",
                 targetPath: ui.draftTargetPath.trimmingCharacters(in: .whitespacesAndNewlines)
             )
-            ui.isSaving = false
             if ok {
                 ui.isCreatingNew = false
                 memoryController.inboxFilterStatus = "pending"
@@ -508,11 +547,22 @@ struct AIMemoryInboxView: View {
         }
     }
 
+    private func setInboxStatus(id: String, status: AIMemoryInboxStatus, action: AIMemoryInboxUIState.ActiveAction) {
+        guard ui.activeAction == nil else { return }
+        ui.activeAction = action
+        Task {
+            defer { ui.activeAction = nil }
+            await memoryController.updateInboxStatus(id: id, status: status)
+            syncSelectionAfterLoad()
+        }
+    }
+
     private func saveChanges(item: AIMemoryInboxItem) {
         let title = ui.draftTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty else { return }
-        ui.isSaving = true
+        guard !title.isEmpty, ui.activeAction == nil else { return }
+        ui.activeAction = .save
         Task {
+            defer { ui.activeAction = nil }
             _ = await memoryController.updateInboxItem(
                 id: item.id,
                 kind: ui.draftKind,
@@ -522,7 +572,6 @@ struct AIMemoryInboxView: View {
                 project: ui.draftProject.trimmingCharacters(in: .whitespacesAndNewlines),
                 targetPath: ui.draftTargetPath.trimmingCharacters(in: .whitespacesAndNewlines)
             )
-            ui.isSaving = false
         }
     }
 }

@@ -688,18 +688,23 @@ struct AISessionInWindowSettingsView: View {
                                     }
                                 }
                             } label: {
-                                HStack(spacing: 4) {
-                                    Text(L("选择"))
-                                        .font(.system(size: 11.5, weight: .medium))
-                                    Image(systemName: "chevron.down")
-                                        .font(.system(size: 8.5, weight: .semibold))
+                                HoverReader { hovering in
+                                    HStack(spacing: 4) {
+                                        Text(L("选择"))
+                                            .font(.system(size: 11.5, weight: .medium))
+                                        Image(systemName: "chevron.down")
+                                            .font(.system(size: 8.5, weight: .semibold))
+                                    }
+                                    .foregroundStyle(hovering ? PrismColors.textPrimary : PrismColors.textSecondary)
+                                    .padding(.horizontal, 9)
+                                    .frame(height: 26)
+                                    .background(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).fill(hovering ? PrismColors.fillSecondaryHover : PrismColors.fillSecondary))
+                                    .contentShape(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous))
                                 }
-                                .foregroundStyle(PrismColors.textSecondary)
-                                .padding(.horizontal, 9)
-                                .frame(height: 26)
-                                .background(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).fill(PrismColors.fillSecondary))
                             }
-                            .menuStyle(.borderlessButton)
+                            .menuStyle(.button)
+                            .buttonStyle(.plain)
+                            .menuIndicator(.hidden)
                             .fixedSize()
                         }
 
@@ -910,18 +915,23 @@ struct AISessionInWindowSettingsView: View {
                                     }
                                 }
                             } label: {
-                                HStack(spacing: 4) {
-                                    Text(AIMemoryConfig.weekdayTitle(for: memoryConfig.weeklyDistillWeekday))
-                                        .font(.system(size: 12, weight: .medium))
-                                    Image(systemName: "chevron.down")
-                                        .font(.system(size: 8.5, weight: .semibold))
+                                HoverReader { hovering in
+                                    HStack(spacing: 4) {
+                                        Text(AIMemoryConfig.weekdayTitle(for: memoryConfig.weeklyDistillWeekday))
+                                            .font(.system(size: 12, weight: .medium))
+                                        Image(systemName: "chevron.down")
+                                            .font(.system(size: 8.5, weight: .semibold))
+                                    }
+                                    .foregroundStyle(PrismColors.textPrimary)
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 24)
+                                    .background(Capsule(style: .continuous).fill(hovering ? PrismColors.fillSecondaryHover : PrismColors.fillSecondary))
+                                    .contentShape(Capsule(style: .continuous))
                                 }
-                                .foregroundStyle(PrismColors.textPrimary)
-                                .padding(.horizontal, 10)
-                                .frame(height: 24)
-                                .background(Capsule(style: .continuous).fill(PrismColors.fillSecondary))
                             }
-                            .menuStyle(.borderlessButton)
+                            .menuStyle(.button)
+                            .buttonStyle(.plain)
+                            .menuIndicator(.hidden)
                             .fixedSize()
 
                             DatePicker(
@@ -1181,23 +1191,37 @@ struct AISessionInWindowSettingsView: View {
                                 }
                             }
                         } label: {
-                            HStack(spacing: 4) {
-                                Text(L("选择"))
-                                    .font(.system(size: 11.5, weight: .medium))
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 8.5, weight: .semibold))
+                            HoverReader { hovering in
+                                HStack(spacing: 4) {
+                                    Text(L("选择"))
+                                        .font(.system(size: 11.5, weight: .medium))
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 8.5, weight: .semibold))
+                                }
+                                .foregroundStyle(PrismColors.textPrimary)
+                                .padding(.horizontal, 9)
+                                .frame(height: 28)
+                                .background(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).fill(hovering ? PrismColors.fillSecondaryHover : PrismColors.fillSecondary))
+                                .contentShape(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous))
                             }
-                            .foregroundStyle(PrismColors.textPrimary)
-                            .padding(.horizontal, 9)
-                            .frame(height: 28)
-                            .background(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).fill(PrismColors.fillSecondary))
                         }
-                        .menuStyle(.borderlessButton)
+                        .menuStyle(.button)
+                        .buttonStyle(.plain)
+                        .menuIndicator(.hidden)
                         .fixedSize()
                     }
 
-                    Button(L("扫描仓库")) {
+                    Button {
                         Task { await memoryController.discoverRepoSkills(source: memoryConfig.wikiSkillSource) }
+                    } label: {
+                        if memoryController.wikiSkillOperation == .discovering {
+                            HStack(spacing: 5) {
+                                ProgressView().controlSize(.mini)
+                                Text(L("扫描中…"))
+                            }
+                        } else {
+                            Text(L("扫描仓库"))
+                        }
                     }
                     .buttonStyle(.prism(.secondary, size: .small))
                     .disabled(memoryController.isSyncingWikiSkill)
@@ -1205,7 +1229,7 @@ struct AISessionInWindowSettingsView: View {
                     Button {
                         Task { await memoryController.syncWikiSkillFromRepo() }
                     } label: {
-                        if memoryController.isSyncingWikiSkill {
+                        if memoryController.wikiSkillOperation == .syncing {
                             HStack(spacing: 5) {
                                 ProgressView().controlSize(.mini)
                                 Text(L("同步中…"))
@@ -1266,9 +1290,18 @@ struct AISessionInWindowSettingsView: View {
                         }
                         .buttonStyle(.prism(.quiet, size: .small))
 
-                        Button(L("导入到 Vault")) {
+                        Button {
                             let target = memoryConfig.wikiSkillCustomPath
                             Task { await memoryController.importCustomWikiSkillToVault(path: target) }
+                        } label: {
+                            if memoryController.wikiSkillOperation == .importing {
+                                HStack(spacing: 5) {
+                                    ProgressView().controlSize(.mini)
+                                    Text(L("导入中…"))
+                                }
+                            } else {
+                                Text(L("导入到 Vault"))
+                            }
                         }
                         .buttonStyle(.prism(.secondary, size: .small))
                         .disabled(memoryController.isSyncingWikiSkill || !skillStatus.vaultConfigured)

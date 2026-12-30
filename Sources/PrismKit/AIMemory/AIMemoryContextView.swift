@@ -81,25 +81,36 @@ struct AIMemoryContextView: View {
                                 }
                             }
                         } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "folder")
-                                    .font(.system(size: 11, weight: .medium))
-                                Text(ui.selectedProject.isEmpty ? L("项目：全部") : L("项目：%@", ui.selectedProject))
-                                    .font(.system(size: 12, weight: .medium))
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 9, weight: .semibold))
+                            HoverReader { hovering in
+                                HStack(spacing: 5) {
+                                    if ui.isLoading {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                            .scaleEffect(0.75)
+                                    } else {
+                                        Image(systemName: "folder")
+                                            .font(.system(size: 11, weight: .medium))
+                                    }
+                                    Text(ui.selectedProject.isEmpty ? L("项目：全部") : L("项目：%@", ui.selectedProject))
+                                        .font(.system(size: 12, weight: .medium))
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 9, weight: .semibold))
+                                }
+                                .foregroundStyle(PrismColors.textPrimary)
+                                .padding(.horizontal, 12)
+                                .frame(height: 30)
+                                .background(Capsule(style: .continuous).fill(hovering ? PrismColors.fillSecondaryHover : PrismColors.fillSecondary))
+                                .overlay(
+                                    Capsule(style: .continuous)
+                                        .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                                        .allowsHitTesting(false)
+                                )
+                                .contentShape(Capsule(style: .continuous))
                             }
-                            .foregroundStyle(PrismColors.textPrimary)
-                            .padding(.horizontal, 12)
-                            .frame(height: 30)
-                            .background(Capsule(style: .continuous).fill(PrismColors.fillSecondary))
-                            .overlay(
-                                Capsule(style: .continuous)
-                                    .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
-                                    .allowsHitTesting(false)
-                            )
                         }
-                        .menuStyle(.borderlessButton)
+                        .menuStyle(.button)
+                        .buttonStyle(.plain)
+                        .menuIndicator(.hidden)
                         .fixedSize()
 
                         Button {
@@ -250,10 +261,17 @@ struct AIMemoryContextView: View {
                         Button {
                             Task { await memoryController.runAgentFixGuardrails() }
                         } label: {
-                            Label(L("AI 一键精简"), systemImage: "sparkles")
+                            if memoryController.isRunningAgent && memoryController.activeAgentTask == .fixGuardrails {
+                                HStack(spacing: 5) {
+                                    ProgressView().controlSize(.mini).scaleEffect(0.75)
+                                    Text(L("精简中…"))
+                                }
+                            } else {
+                                Label(L("AI 一键精简"), systemImage: "sparkles")
+                            }
                         }
                         .buttonStyle(.prism(.primary, size: .small))
-                        .disabled(memoryController.isRunningAgent)
+                        .disabled(memoryController.isRunningAgent || memoryController.isCommitting || memoryController.isDiscardingChanges)
                     }
                     AIHubCardLinkButton(title: L("打开 ›")) {
                         onOpenNote("20-Memory/hot.md")
@@ -345,7 +363,12 @@ struct AIMemoryContextView: View {
 
     private var previewCard: some View {
         AIHubCard {
-            AIHubCardHeader(title: L("Agent 将读到"), subtitle: L("按顺序拼接 · Markdown"))
+            AIHubCardHeader(title: L("Agent 将读到"), subtitle: L("按顺序拼接 · Markdown")) {
+                if ui.isLoading && !sections.isEmpty {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
+            }
             if sections.isEmpty {
                 AIHubEmptyState(
                     symbol: "square.3.layers.3d",

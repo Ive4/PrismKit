@@ -4,6 +4,17 @@ import AppKit
 import Combine
 import Foundation
 
+enum AIWikiSkillOperation: Equatable, Sendable {
+    case discovering
+    case syncing
+    case importing
+}
+
+enum AIIntegrationInstallTarget: Equatable, Sendable {
+    case all
+    case sessionSkill
+}
+
 @MainActor
 final class AIMemoryController: ObservableObject {
     static private(set) var isInstantiated = false
@@ -20,9 +31,20 @@ final class AIMemoryController: ObservableObject {
     @Published var searchQuery: String = ""
     @Published var selectedLayer: String = "all"
     @Published var searchResults: [AIMemoryNoteRecord] = []
+    @Published var loadedSearchLayer: String = ""
+    @Published var searchRevision: UInt64 = 0
     @Published var selectedNote: AIMemoryNoteRecord? = nil
     @Published var selectedNoteLinks: AIMemoryLinksResponse? = nil
     @Published var isIndexing: Bool = false
+    @Published var isSearchingNotes: Bool = false
+    @Published var isLoadingNote: Bool = false
+    @Published var isLinting: Bool = false
+    @Published var isLoadingCalendar: Bool = false
+    @Published var isRefreshingDiff: Bool = false
+    @Published var isCommitting: Bool = false
+    @Published var isPushingCommit: Bool = false
+    @Published var lastCommittedHash: String = ""
+    @Published var isDiscardingChanges: Bool = false
     @Published var isRunningAgent: Bool = false
     @Published var activeAgentTask: AIMemoryAgentTaskKind? = nil
     @Published var lastAgentTask: AIMemoryAgentTaskKind? = nil
@@ -40,7 +62,10 @@ final class AIMemoryController: ObservableObject {
     @Published var cliStatuses: [AICLIInstallStatus] = []
     @Published var wikiSkillStatus: AIWikiSkillStatus = .empty()
     @Published var discoveredRepoSkills: [AIWikiSkillSummary] = []
-    @Published var isSyncingWikiSkill: Bool = false
+    @Published var wikiSkillOperation: AIWikiSkillOperation? = nil
+    var isSyncingWikiSkill: Bool { wikiSkillOperation != nil }
+    @Published var installingIntegrationTarget: AIIntegrationInstallTarget? = nil
+    var isInstallingIntegrations: Bool { installingIntegrationTarget != nil }
     @Published var sessionMemoryLinks: [String: AISessionMemoryLink] = [:]
     @Published var recentRuns: [AIMemoryRunRecord] = []
     @Published var recentActivity: [AIMemoryActivityItem] = []
@@ -78,6 +103,12 @@ final class AIMemoryController: ObservableObject {
     private var runnerCatalogCache: [String: AIMemoryRunnerCatalog] = [:]
     private var lastAwaitingCommitRunID: String? = nil
     private var pendingCommitContext: PendingDistillCommitContext? = nil
+    private var searchRequestToken: UInt64 = 0
+    private var noteSelectionToken: UInt64 = 0
+    private var indexingTaskCount: Int = 0
+    private var calendarRequestToken: UInt64 = 0
+    private var diffRequestToken: UInt64 = 0
+    private var pendingSelectionPath: String? = nil
     private var started = false
     private let sessionStoreProvider: @Sendable () -> AISessionStore?
 
@@ -168,6 +199,9 @@ final class AIMemoryController: ObservableObject {
             refreshRunnerCatalog(force: true)
         }
         if vaultChanged {
+            searchResults = []
+            loadedSearchLayer = ""
+            pendingSelectionPath = nil
             selectedNote = nil
             selectedNoteLinks = nil
             contextPreview = nil
@@ -304,6 +338,14 @@ final class AIMemoryController: ObservableObject {
 
     func refreshCalendarAndBacklog() async {
         guard let store else { return }
+        calendarRequestToken &+= 1
+        let token = calendarRequestToken
+        isLoadingCalendar = true
+        defer {
+            if calendarRequestToken == token {
+                isLoadingCalendar = false
+            }
+        }
         let cfg = configBox.get()
         let year = displayedCalendarYear
         let month = displayedCalendarMonth
@@ -454,7 +496,12 @@ final class AIMemoryController: ObservableObject {
             return
         }
         guard let store else { return }
+        indexingTaskCount += 1
         isIndexing = true
+        defer {
+            indexingTaskCount = max(0, indexingTaskCount - 1)
+            isIndexing = indexingTaskCount > 0
+        }
         let vaultURL = URL(fileURLWithPath: cfg.vaultPath, isDirectory: true)
         let result = await Task.detached(priority: .utility) { () -> Result<(indexed: Int, removed: Int, total: Int), Error> in
             do {
@@ -464,7 +511,6 @@ final class AIMemoryController: ObservableObject {
                 return .failure(error)
             }
         }.value
-        isIndexing = false
 
         switch result {
         case .success(let res):
@@ -545,6 +591,9 @@ final class AIMemoryController: ObservableObject {
     }
 
     func runLint() async {
+        guard !isLinting else { return }
+        isLinting = true
+        defer { isLinting = false }
         await refreshStatusAndInbox()
         if let lint = lintReport {
             showToast(L("体检完成 · 发现 %ld 项", lint.issues.count), symbol: "stethoscope")
@@ -553,28 +602,60 @@ final class AIMemoryController: ObservableObject {
 
     // MARK: - Search & Navigation
 
+    func beginNoteSelection(path: String) {
+        noteSelectionToken &+= 1
+        pendingSelectionPath = path
+    }
+
     func runSearch() async {
         guard let store else { return }
+        searchRequestToken &+= 1
+        let mySearchToken = searchRequestToken
+        isSearchingNotes = true
+        defer {
+            if mySearchToken == searchRequestToken {
+                isSearchingNotes = false
+            }
+        }
+        let selectionTokenBefore = noteSelectionToken
         let q = searchQuery
-        let layer = selectedLayer == "all" ? nil : selectedLayer
+        let requestedLayer = selectedLayer
+        let layer = requestedLayer == "all" ? nil : requestedLayer
         let res = await Task.detached(priority: .userInitiated) {
-            store.searchNotes(query: q, layer: layer, limit: 80)
+            store.searchNotes(query: q, layer: layer, limit: 200)
         }.value
+        guard mySearchToken == searchRequestToken else { return }
         searchResults = res.items
-        if selectedNote == nil, let first = res.items.first {
+        loadedSearchLayer = requestedLayer
+        searchRevision &+= 1
+        if selectedNote == nil && pendingSelectionPath == nil && noteSelectionToken == selectionTokenBefore,
+           let first = res.items.first {
             await selectNote(path: first.path)
         }
     }
 
-    func selectNote(path: String) async {
-        guard let store else { return }
+    @discardableResult
+    func selectNote(path: String) async -> AIMemoryNoteRecord? {
+        guard let store else { return nil }
+        noteSelectionToken &+= 1
+        let myToken = noteSelectionToken
+        pendingSelectionPath = path
+        isLoadingNote = true
+        defer {
+            if myToken == noteSelectionToken {
+                isLoadingNote = false
+            }
+        }
         let result = await Task.detached(priority: .userInitiated) { () -> (AIMemoryNoteRecord?, AIMemoryLinksResponse?) in
             let note = store.getNote(ref: path, maxChars: 60_000)
             let links = note.flatMap { store.getLinks(ref: $0.path) }
             return (note, links)
         }.value
+        guard myToken == noteSelectionToken else { return selectedNote }
+        pendingSelectionPath = nil
         selectedNote = result.0
         selectedNoteLinks = result.1
+        return result.0
     }
 
     // MARK: - Inbox Actions
@@ -672,6 +753,14 @@ final class AIMemoryController: ObservableObject {
             diffReport = nil
             return
         }
+        diffRequestToken &+= 1
+        let token = diffRequestToken
+        isRefreshingDiff = true
+        defer {
+            if diffRequestToken == token {
+                isRefreshingDiff = false
+            }
+        }
         let vaultURL = URL(fileURLWithPath: cfg.vaultPath, isDirectory: true)
         let report = await Task.detached(priority: .utility) {
             AIMemoryVaultEngine.buildDiffReport(vaultURL: vaultURL, hotMaxLines: cfg.hotMaxLines)
@@ -681,8 +770,15 @@ final class AIMemoryController: ObservableObject {
 
     @discardableResult
     func commitDaily(message: String, push: Bool, markInboxApplied: Bool = true) async -> Bool {
+        guard !isCommitting && !isDiscardingChanges && !isRunningAgent else { return false }
         let cfg = configBox.get()
         guard AIMemoryVaultEngine.vaultExists(cfg.vaultPath), let store else { return false }
+        isCommitting = true
+        isPushingCommit = push
+        defer {
+            isCommitting = false
+            isPushingCommit = false
+        }
         let vaultURL = URL(fileURLWithPath: cfg.vaultPath, isDirectory: true)
         let pendingRunID = lastAwaitingCommitRunID
         let commitCtx = pendingCommitContext
@@ -734,7 +830,8 @@ final class AIMemoryController: ObservableObject {
         }.value
 
         switch res {
-        case .success(let (_, applied, _)):
+        case .success(let (_, applied, commitHash)):
+            lastCommittedHash = commitHash.isEmpty ? "HEAD" : commitHash
             lastAwaitingCommitRunID = nil
             pendingCommitContext = nil
             awaitingCommitTargetDate = nil
@@ -753,8 +850,11 @@ final class AIMemoryController: ObservableObject {
     }
 
     func discardVaultChanges() async {
+        guard !isDiscardingChanges && !isCommitting && !isRunningAgent else { return }
         let cfg = configBox.get()
         guard AIMemoryVaultEngine.vaultExists(cfg.vaultPath) else { return }
+        isDiscardingChanges = true
+        defer { isDiscardingChanges = false }
         let vaultURL = URL(fileURLWithPath: cfg.vaultPath, isDirectory: true)
         let res = await Task.detached(priority: .userInitiated) {
             AIMemoryVaultEngine.discardTrackedChanges(vaultURL: vaultURL)
@@ -2235,7 +2335,7 @@ final class AIMemoryController: ObservableObject {
     }
 
     func syncWikiSkillFromRepo() async {
-        guard !isSyncingWikiSkill else { return }
+        guard wikiSkillOperation == nil else { return }
         let cfg = configBox.get()
         guard AIMemoryVaultEngine.vaultExists(cfg.vaultPath) else {
             showToast(L("请先配置有效的 Vault 目录"), symbol: "exclamationmark.triangle", isError: true)
@@ -2245,7 +2345,8 @@ final class AIMemoryController: ObservableObject {
         let source = cfg.wikiSkillSource.isEmpty ? AIMemoryConfig.defaultWikiSkillSource : cfg.wikiSkillSource
         let skillName = cfg.wikiSkillName
 
-        isSyncingWikiSkill = true
+        wikiSkillOperation = .syncing
+        defer { wikiSkillOperation = nil }
         let result = await Task.detached(priority: .userInitiated) { () -> Result<AIWikiSkillSummary, Error> in
             do {
                 let summary = try AIMemorySkillInstaller.syncWikiSkill(
@@ -2258,7 +2359,6 @@ final class AIMemoryController: ObservableObject {
                 return .failure(error)
             }
         }.value
-        isSyncingWikiSkill = false
 
         switch result {
         case .success(let synced):
@@ -2279,12 +2379,13 @@ final class AIMemoryController: ObservableObject {
     }
 
     func discoverRepoSkills(source overrideSource: String? = nil) async {
-        guard !isSyncingWikiSkill else { return }
+        guard wikiSkillOperation == nil else { return }
         let cfg = configBox.get()
         let raw = (overrideSource ?? cfg.wikiSkillSource).trimmingCharacters(in: .whitespacesAndNewlines)
         let source = raw.isEmpty ? AIMemoryConfig.defaultWikiSkillSource : raw
 
-        isSyncingWikiSkill = true
+        wikiSkillOperation = .discovering
+        defer { wikiSkillOperation = nil }
         let result = await Task.detached(priority: .userInitiated) { () -> Result<[AIWikiSkillSummary], Error> in
             do {
                 let list = try AIMemorySkillInstaller.discoverRepoSkills(source: source)
@@ -2293,7 +2394,6 @@ final class AIMemoryController: ObservableObject {
                 return .failure(error)
             }
         }.value
-        isSyncingWikiSkill = false
 
         switch result {
         case .success(let list):
@@ -2311,7 +2411,7 @@ final class AIMemoryController: ObservableObject {
     }
 
     func importCustomWikiSkillToVault(path: String, preferredName: String = "") async {
-        guard !isSyncingWikiSkill else { return }
+        guard wikiSkillOperation == nil else { return }
         let cfg = configBox.get()
         guard AIMemoryVaultEngine.vaultExists(cfg.vaultPath) else {
             showToast(L("请先配置有效的 Vault 目录"), symbol: "exclamationmark.triangle", isError: true)
@@ -2323,7 +2423,8 @@ final class AIMemoryController: ObservableObject {
             return
         }
         let vaultURL = URL(fileURLWithPath: cfg.vaultPath, isDirectory: true)
-        isSyncingWikiSkill = true
+        wikiSkillOperation = .importing
+        defer { wikiSkillOperation = nil }
         let result = await Task.detached(priority: .userInitiated) { () -> Result<AIWikiSkillSummary, Error> in
             do {
                 let imported = try AIMemorySkillInstaller.importCustomWikiSkill(
@@ -2336,7 +2437,6 @@ final class AIMemoryController: ObservableObject {
                 return .failure(error)
             }
         }.value
-        isSyncingWikiSkill = false
 
         switch result {
         case .success(let imported):
@@ -2379,6 +2479,27 @@ final class AIMemoryController: ObservableObject {
         }
     }
 
+    func installSessionSkillAsync() async {
+        guard !isInstallingIntegrations else { return }
+        installingIntegrationTarget = .sessionSkill
+        defer { installingIntegrationTarget = nil }
+        let result = await Task.detached(priority: .userInitiated) { () -> Result<Void, Error> in
+            do {
+                _ = try AISessionSkillInstaller.installSkill()
+                return .success(())
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch result {
+        case .success:
+            refreshInstallStatus()
+            showToast(L("已更新 ai-session-digest Skill"))
+        case .failure(let error):
+            showToast(L("部署失败：%@", error.localizedDescription), symbol: "xmark.octagon", isError: true)
+        }
+    }
+
     func installAllSkillsAndCLIs() {
         do {
             try AISessionSkillInstaller.installAll()
@@ -2386,6 +2507,28 @@ final class AIMemoryController: ObservableObject {
             refreshInstallStatus()
             showToast(L("已安装全局 CLI 与会话 Skill"))
         } catch {
+            showToast(L("安装失败：%@", error.localizedDescription), symbol: "xmark.octagon", isError: true)
+        }
+    }
+
+    func installAllSkillsAndCLIsAsync() async {
+        guard !isInstallingIntegrations else { return }
+        installingIntegrationTarget = .all
+        defer { installingIntegrationTarget = nil }
+        let result = await Task.detached(priority: .userInitiated) { () -> Result<Void, Error> in
+            do {
+                try AISessionSkillInstaller.installAll()
+                try AIMemorySkillInstaller.installAll()
+                return .success(())
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch result {
+        case .success:
+            refreshInstallStatus()
+            showToast(L("已安装全局 CLI 与会话 Skill"))
+        case .failure(let error):
             showToast(L("安装失败：%@", error.localizedDescription), symbol: "xmark.octagon", isError: true)
         }
     }

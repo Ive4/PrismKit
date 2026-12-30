@@ -468,7 +468,7 @@ struct AISessionWorkbenchView: View {
             }
         case .distill:
             if vaultReady {
-                if memoryController.isRunningAgent {
+                if memoryController.isRunningAgent || memoryController.isCommitting || memoryController.isDiscardingChanges {
                     ProgressView().controlSize(.mini).scaleEffect(0.65)
                 } else if hasDistillReviewReady {
                     Text(L("待提交"))
@@ -734,13 +734,28 @@ struct AISessionWorkbenchView: View {
     }
 
     private func openNote(_ path: String) {
-        knowledgeUI.mode = .browse
-        knowledgeUI.smartFilter = nil
-        knowledgeUI.activeFolder = nil
+        let targetLayer = AIMemoryKnowledgeUIState.targetLayer(for: path)
+        knowledgeUI.searchDebounceTask?.cancel()
+        knowledgeUI.prepareForNote(path: path, resolvedLayer: targetLayer)
         memoryController.searchQuery = ""
+        memoryController.selectedLayer = targetLayer
+        memoryController.beginNoteSelection(path: path)
+        let alreadyOnKnowledge = (ui.activePage == .knowledge)
         go(.knowledge)
         Task {
-            await memoryController.selectNote(path: path)
+            let note = await memoryController.selectNote(path: path)
+            let resolvedPath = note?.path ?? path
+            let resolvedLayer = note?.layer ?? targetLayer
+            let layerChanged = (knowledgeUI.activeLayer != resolvedLayer || memoryController.selectedLayer != resolvedLayer)
+            if layerChanged {
+                knowledgeUI.activeLayer = resolvedLayer
+                memoryController.selectedLayer = resolvedLayer
+            }
+            knowledgeUI.scrollTargetPath = resolvedPath
+            knowledgeUI.scrollRequestID = UUID()
+            if alreadyOnKnowledge || layerChanged {
+                await memoryController.runSearch()
+            }
         }
     }
 

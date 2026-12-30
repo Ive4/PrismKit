@@ -164,6 +164,12 @@ struct AIMemoryDistillCalendarCard: View {
                                  : PrismColors.textSecondary)
                 .lineLimit(1)
 
+            if memoryController.isLoadingCalendar {
+                ProgressView()
+                    .controlSize(.mini)
+                    .scaleEffect(0.7)
+            }
+
             Spacer(minLength: 8)
 
             if memoryController.backfillQueue.isRunning && !memoryController.backfillQueue.isWeekly {
@@ -199,7 +205,7 @@ struct AIMemoryDistillCalendarCard: View {
                         )
                     }
                     .buttonStyle(.prism(.secondary, size: .small))
-                    .disabled(memoryController.isRunningAgent || memoryController.backfillQueue.isRunning || hasUncommittedChanges)
+                    .disabled(memoryController.isRunningAgent || memoryController.backfillQueue.isRunning || memoryController.isCommitting || memoryController.isDiscardingChanges || hasUncommittedChanges)
                     .help(hasUncommittedChanges ? L("请先提交或放弃当前未提交改动") : L("使用独立 Git Worktree 批量整理并自动合并提交"))
                 }
             }
@@ -440,7 +446,7 @@ struct AIMemoryDistillCalendarCard: View {
                         )
                     }
                     .buttonStyle(.prism(.secondary, size: .small))
-                    .disabled(memoryController.isRunningAgent || memoryController.backfillQueue.isRunning || hasUncommittedChanges)
+                    .disabled(memoryController.isRunningAgent || memoryController.backfillQueue.isRunning || memoryController.isCommitting || memoryController.isDiscardingChanges || hasUncommittedChanges)
                 } else if day.state == .missingDaily && !day.isFuture {
                     Button {
                         Task {
@@ -454,7 +460,7 @@ struct AIMemoryDistillCalendarCard: View {
                         Label(L("补写此日 Daily（%ld 条）", day.totalSessions), systemImage: "doc.badge.plus")
                     }
                     .buttonStyle(.prism(.secondary, size: .small))
-                    .disabled(memoryController.isRunningAgent || memoryController.backfillQueue.isRunning || hasUncommittedChanges)
+                    .disabled(memoryController.isRunningAgent || memoryController.backfillQueue.isRunning || memoryController.isCommitting || memoryController.isDiscardingChanges || hasUncommittedChanges)
                 }
             }
 
@@ -660,7 +666,7 @@ struct AIMemoryWeeklyListCard: View {
                             )
                         }
                         .buttonStyle(.prism(.secondary, size: .small))
-                        .disabled(memoryController.isRunningAgent || memoryController.backfillQueue.isRunning || hasUncommittedChanges)
+                        .disabled(memoryController.isRunningAgent || memoryController.backfillQueue.isRunning || memoryController.isCommitting || memoryController.isDiscardingChanges || hasUncommittedChanges)
                         .help(hasUncommittedChanges ? L("请先提交或放弃当前未提交改动") : L("使用独立 Git Worktree 批量生成周复盘并自动合并提交"))
                     }
                 }
@@ -755,7 +761,7 @@ struct AIMemoryWeeklyListCard: View {
                         Task { await memoryController.runAgentDistillation(weekly: true, targetWeek: week.weekKey) }
                     }
                     .buttonStyle(.prism(.secondary, size: .small))
-                    .disabled(memoryController.isRunningAgent || memoryController.backfillQueue.isRunning || hasUncommittedChanges)
+                    .disabled(memoryController.isRunningAgent || memoryController.backfillQueue.isRunning || memoryController.isCommitting || memoryController.isDiscardingChanges || hasUncommittedChanges)
                 } else {
                     Text(L("无数据"))
                         .font(.system(size: 11.5))
@@ -887,7 +893,7 @@ struct AIMemoryBackfillQueueBanner: View {
                             )
                         }
                         .buttonStyle(.prism(.primary, size: .small))
-                        .disabled(memoryController.isRunningAgent || hasUncommittedChanges)
+                        .disabled(memoryController.isRunningAgent || memoryController.isCommitting || memoryController.isDiscardingChanges || hasUncommittedChanges)
                     }
                 }
 
@@ -983,20 +989,25 @@ struct AIMemoryConcurrencyMenuPill: View {
                 }
             }
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "bolt.horizontal")
-                    .font(.system(size: 10))
-                Text(L("%ld线程", memoryConfig.batchConcurrency))
-                    .font(PrismTypography.numbers(11.5, weight: .medium))
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8.5, weight: .semibold))
+            HoverReader { hovering in
+                HStack(spacing: 4) {
+                    Image(systemName: "bolt.horizontal")
+                        .font(.system(size: 10))
+                    Text(L("%ld线程", memoryConfig.batchConcurrency))
+                        .font(PrismTypography.numbers(11.5, weight: .medium))
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                }
+                .foregroundStyle(PrismColors.textPrimary)
+                .padding(.horizontal, 9)
+                .frame(height: 24)
+                .background(Capsule(style: .continuous).fill(hovering ? PrismColors.fillSecondaryHover : PrismColors.fillSecondary))
+                .contentShape(Capsule(style: .continuous))
             }
-            .foregroundStyle(PrismColors.textPrimary)
-            .padding(.horizontal, 9)
-            .frame(height: 24)
-            .background(Capsule(style: .continuous).fill(PrismColors.fillSecondary))
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
         .fixedSize()
         .disabled(disabled)
         .help(L("设置多日/多周批量补齐的并发线程数（默认 4）"))

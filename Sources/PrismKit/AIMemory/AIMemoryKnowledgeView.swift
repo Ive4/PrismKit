@@ -32,9 +32,27 @@ final class AIMemoryKnowledgeUIState: ObservableObject {
     @Published var activeLayer: String = "wiki"
     @Published var activeFolder: String? = nil
     @Published var smartFilter: AIHubKnowledgeSmartFilter? = nil
+    @Published var scrollTargetPath: String? = nil
+    @Published var scrollRequestID: UUID = UUID()
     @Published var expandedLintGroups: Set<String> = ["broken_link", "hot_over_limit"]
     @Published var fixLogExpanded: Bool = true
     var searchDebounceTask: Task<Void, Never>?
+
+    static func targetLayer(for path: String, resolvedLayer: String? = nil) -> String {
+        if let resolvedLayer, !resolvedLayer.isEmpty {
+            return resolvedLayer
+        }
+        return AIMemoryVaultEngine.classifyLayer(relativePath: path).rawValue
+    }
+
+    func prepareForNote(path: String, resolvedLayer: String? = nil) {
+        mode = .browse
+        smartFilter = nil
+        activeFolder = nil
+        activeLayer = Self.targetLayer(for: path, resolvedLayer: resolvedLayer)
+        scrollTargetPath = path
+        scrollRequestID = UUID()
+    }
 }
 
 struct AIMemoryKnowledgeView: View {
@@ -104,11 +122,27 @@ struct AIMemoryKnowledgeView: View {
                 }
             }
         }
+        var notes = (ui.activeLayer == "all")
+            ? base
+            : base.filter { $0.layer == ui.activeLayer }
         if let folder = ui.activeFolder, ui.activeLayer == "wiki" {
             let prefix = "10-Wiki/\(folder)/"
-            return base.filter { $0.path.hasPrefix(prefix) }
+            notes = notes.filter { $0.path.hasPrefix(prefix) }
         }
-        return base
+        if memoryController.loadedSearchLayer == ui.activeLayer,
+           let selected = memoryController.selectedNote,
+           selected.layer == ui.activeLayer {
+            let matchesFolder: Bool
+            if let folder = ui.activeFolder, ui.activeLayer == "wiki" {
+                matchesFolder = selected.path.hasPrefix("10-Wiki/\(folder)/")
+            } else {
+                matchesFolder = true
+            }
+            if matchesFolder && !notes.contains(where: { $0.path == selected.path }) {
+                notes.append(selected)
+            }
+        }
+        return notes
     }
 
     private var wikiSubfolders: [(name: String, count: Int)] {
@@ -179,7 +213,8 @@ struct AIMemoryKnowledgeView: View {
             }
             .background(PrismColors.surfaceBase)
             .onAppear {
-                memoryController.selectedLayer = ui.activeLayer
+                let hasQuery = !memoryController.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                memoryController.selectedLayer = (hasQuery || ui.smartFilter != nil) ? "all" : ui.activeLayer
                 Task {
                     await memoryController.runSearch()
                     if memoryController.lintReport == nil {
@@ -192,6 +227,9 @@ struct AIMemoryKnowledgeView: View {
                 searchFocused = true
             }
             .onChange(of: memoryController.searchQuery) {
+                if !memoryController.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    ui.scrollTargetPath = nil
+                }
                 ui.searchDebounceTask?.cancel()
                 ui.searchDebounceTask = Task {
                     try? await Task.sleep(nanoseconds: 180_000_000)
@@ -240,9 +278,10 @@ struct AIMemoryKnowledgeView: View {
             PrismSearchField(
                 text: $memoryController.searchQuery,
                 placeholder: L("搜索知识库（中英文）"),
-                isLoading: memoryController.isIndexing,
+                isLoading: memoryController.isIndexing || memoryController.isSearchingNotes,
                 shortcutHint: "⌘F",
                 onSubmit: {
+                    ui.scrollTargetPath = nil
                     ui.searchDebounceTask?.cancel()
                     Task {
                         let hasQuery = !memoryController.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -251,6 +290,7 @@ struct AIMemoryKnowledgeView: View {
                     }
                 },
                 onClear: {
+                    ui.scrollTargetPath = nil
                     ui.searchDebounceTask?.cancel()
                     memoryController.selectedLayer = ui.smartFilter != nil ? "all" : ui.activeLayer
                     Task { await memoryController.runSearch() }
@@ -258,23 +298,37 @@ struct AIMemoryKnowledgeView: View {
                 focus: $searchFocused
             )
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 5) {
-                    ForEach(layerOptions, id: \.id) { opt in
-                        let selected = ui.smartFilter == nil && ui.activeLayer == opt.id
-                        AIHubChipButton(
-                            title: opt.label,
-                            symbol: opt.symbol,
-                            count: layerCounts[opt.id],
-                            isSelected: selected
-                        ) {
-                            ui.activeLayer = opt.id
-                            ui.activeFolder = nil
-                            ui.smartFilter = nil
-                            memoryController.searchQuery = ""
-                            memoryController.selectedLayer = opt.id
-                            Task { await memoryController.runSearch() }
+            ScrollViewReader { chipProxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        ForEach(layerOptions, id: \.id) { opt in
+                            let selected = ui.smartFilter == nil && ui.activeLayer == opt.id
+                            AIHubChipButton(
+                                title: opt.label,
+                                symbol: opt.symbol,
+                                count: layerCounts[opt.id],
+                                isSelected: selected
+                            ) {
+                                ui.scrollTargetPath = nil
+                                ui.activeLayer = opt.id
+                                ui.activeFolder = nil
+                                ui.smartFilter = nil
+                                memoryController.searchQuery = ""
+                                memoryController.selectedLayer = opt.id
+                                Task { await memoryController.runSearch() }
+                            }
+                            .id(opt.id)
                         }
+                    }
+                }
+                .onAppear {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        chipProxy.scrollTo(ui.activeLayer, anchor: .center)
+                    }
+                }
+                .onChange(of: ui.activeLayer) { _, newLayer in
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        chipProxy.scrollTo(newLayer, anchor: .center)
                     }
                 }
             }
@@ -289,6 +343,7 @@ struct AIMemoryKnowledgeView: View {
                                     count: folder.count,
                                     isSelected: ui.activeFolder == folder.name
                                 ) {
+                                    ui.scrollTargetPath = nil
                                     ui.activeFolder = (ui.activeFolder == folder.name) ? nil : folder.name
                                 }
                             }
@@ -300,6 +355,7 @@ struct AIMemoryKnowledgeView: View {
 
                 Menu {
                     Button {
+                        ui.scrollTargetPath = nil
                         ui.smartFilter = nil
                         memoryController.selectedLayer = ui.activeLayer
                         Task { await memoryController.runSearch() }
@@ -312,6 +368,7 @@ struct AIMemoryKnowledgeView: View {
                     Divider()
                     ForEach(AIHubKnowledgeSmartFilter.allCases) { filter in
                         Button {
+                            ui.scrollTargetPath = nil
                             ui.smartFilter = filter
                             memoryController.searchQuery = ""
                             memoryController.selectedLayer = "all"
@@ -324,23 +381,37 @@ struct AIMemoryKnowledgeView: View {
                         }
                     }
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "line.3.horizontal.decrease")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text(ui.smartFilter?.title ?? L("筛选"))
-                            .font(.system(size: 11.5, weight: .medium))
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8.5, weight: .semibold))
+                    HoverReader { hovering in
+                        HStack(spacing: 4) {
+                            Image(systemName: "line.3.horizontal.decrease")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(ui.smartFilter?.title ?? L("筛选"))
+                                .font(.system(size: 11.5, weight: .medium))
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                        }
+                        .foregroundStyle(
+                            ui.smartFilter != nil
+                                ? PrismColors.onActionPrimary
+                                : (hovering ? PrismColors.textPrimary : PrismColors.textSecondary)
+                        )
+                        .padding(.leading, 10)
+                        .padding(.trailing, 7)
+                        .frame(height: 24)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(
+                                    ui.smartFilter != nil
+                                        ? PrismColors.actionPrimary
+                                        : (hovering ? PrismColors.fillSecondaryHover : PrismColors.fillSecondary)
+                                )
+                        )
+                        .contentShape(Capsule(style: .continuous))
                     }
-                    .foregroundStyle(ui.smartFilter != nil ? PrismColors.onActionPrimary : PrismColors.textSecondary)
-                    .padding(.horizontal, 9)
-                    .frame(height: 22)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(ui.smartFilter != nil ? PrismColors.actionPrimary : PrismColors.fillSecondary)
-                    )
                 }
-                .menuStyle(.borderlessButton)
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+                .menuIndicator(.hidden)
                 .fixedSize()
             }
         }
@@ -360,37 +431,84 @@ struct AIMemoryKnowledgeView: View {
                 return "\(smart.title) · \(L("%ld 条", notes.count))"
             }
             let suffix = ui.activeFolder.map { "/\($0)" } ?? ""
-            var text = "\(activeLayerMeta?.label ?? ui.activeLayer)\(suffix) · \(L("%ld 个词条", notes.count))"
+            let layerLabel = activeLayerMeta?.label ?? AIMemoryLayer(rawValue: ui.activeLayer)?.displayLabel ?? ui.activeLayer
+            var text = "\(layerLabel)\(suffix) · \(L("%ld 个词条", notes.count))"
             if let guardText = activeLayerMeta?.guardText {
                 text += " · \(guardText)"
             }
             return text
         }()
 
-        return ScrollView(.vertical, showsIndicators: true) {
-            LazyVStack(alignment: .leading, spacing: 2) {
-                Text(countLabel)
-                    .font(.system(size: 11))
-                    .foregroundStyle(PrismColors.textTertiary)
-                    .padding(.horizontal, 10)
-                    .padding(.top, 6)
-                    .padding(.bottom, 4)
+        return ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: true) {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    Text(countLabel)
+                        .font(.system(size: 11))
+                        .foregroundStyle(PrismColors.textTertiary)
+                        .padding(.horizontal, 10)
+                        .padding(.top, 6)
+                        .padding(.bottom, 4)
 
-                if notes.isEmpty {
-                    AIHubEmptyState(
-                        symbol: "magnifyingglass",
-                        title: L("未找到匹配词条"),
-                        subtitle: L("支持中英文，CJK 按二元组检索")
-                    )
-                    .frame(minHeight: 240)
-                } else {
-                    ForEach(notes) { note in
-                        noteRow(note)
+                    if notes.isEmpty {
+                        AIHubEmptyState(
+                            symbol: "magnifyingglass",
+                            title: L("未找到匹配词条"),
+                            subtitle: L("支持中英文，CJK 按二元组检索")
+                        )
+                        .frame(minHeight: 240)
+                    } else {
+                        ForEach(notes) { note in
+                            noteRow(note)
+                                .id(note.path)
+                        }
                     }
                 }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 12)
             }
-            .padding(.horizontal, 8)
-            .padding(.bottom, 12)
+            .onAppear {
+                scrollToTargetIfPresent(using: proxy, notes: notes)
+            }
+            .onChange(of: ui.scrollRequestID) {
+                scrollToTargetIfPresent(using: proxy, notes: notes)
+            }
+            .onChange(of: memoryController.searchRevision) {
+                scrollToTargetIfPresent(using: proxy, notes: notes)
+            }
+            .onChange(of: notes.map(\.path)) {
+                scrollToTargetIfPresent(using: proxy, notes: notes)
+            }
+        }
+    }
+
+    private func scrollToTargetIfPresent(using proxy: ScrollViewProxy, notes: [AIMemoryNoteRecord]) {
+        guard let target = ui.scrollTargetPath else { return }
+        let hasQuery = !memoryController.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let listReady = hasQuery || ui.smartFilter != nil || memoryController.loadedSearchLayer == ui.activeLayer
+        guard listReady && notes.contains(where: { $0.path == target }) else { return }
+        ui.scrollTargetPath = nil
+        DispatchQueue.main.async {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                proxy.scrollTo(target, anchor: .center)
+            }
+        }
+    }
+
+    private func openResolvedNote(path: String) {
+        ui.searchDebounceTask?.cancel()
+        ui.prepareForNote(path: path)
+        memoryController.searchQuery = ""
+        memoryController.selectedLayer = ui.activeLayer
+        memoryController.beginNoteSelection(path: path)
+        Task {
+            let note = await memoryController.selectNote(path: path)
+            let resolvedPath = note?.path ?? path
+            let resolvedLayer = note?.layer ?? ui.activeLayer
+            ui.activeLayer = resolvedLayer
+            memoryController.selectedLayer = resolvedLayer
+            ui.scrollTargetPath = resolvedPath
+            ui.scrollRequestID = UUID()
+            await memoryController.runSearch()
         }
     }
 
@@ -489,7 +607,7 @@ struct AIMemoryKnowledgeView: View {
 
                         HStack(spacing: 6) {
                             PrismBadgePill(
-                                text: layerMeta?.label ?? note.layer,
+                                text: layerMeta?.label ?? AIMemoryLayer(rawValue: note.layer)?.displayLabel ?? note.layer,
                                 textColor: PrismColors.statusNeutralText,
                                 bgTint: .secondary
                             )
@@ -529,6 +647,11 @@ struct AIMemoryKnowledgeView: View {
                                 .foregroundStyle(PrismColors.textTertiary)
 
                             Spacer(minLength: 8)
+
+                            if memoryController.isLoadingNote {
+                                ProgressView()
+                                    .controlSize(.mini)
+                            }
 
                             Button {
                                 let url = URL(fileURLWithPath: memoryConfig.vaultPath).appendingPathComponent(note.path)
@@ -607,6 +730,15 @@ struct AIMemoryKnowledgeView: View {
                 .padding(.vertical, 22)
                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             }
+        } else if memoryController.isLoadingNote {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(L("正在加载词条…"))
+                    .font(PrismTypography.callout)
+                    .foregroundStyle(PrismColors.textSecondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             AIHubEmptyState(
                 symbol: "doc.text",
@@ -636,7 +768,7 @@ struct AIMemoryKnowledgeView: View {
                         let display = link.alias ?? URL(fileURLWithPath: link.target).deletingPathExtension().lastPathComponent
                         AIHubLinkChip(title: display, isBroken: !link.exists) {
                             if let resolved = link.resolvedPath, link.exists {
-                                Task { await memoryController.selectNote(path: resolved) }
+                                openResolvedNote(path: resolved)
                             } else if !link.exists && !memoryController.isRunningAgent {
                                 let issue = AIMemoryLintIssue(
                                     id: "broken_link|\(sourcePath)|\(link.rawTarget)",
@@ -710,16 +842,33 @@ struct AIMemoryKnowledgeView: View {
 
                         Spacer()
 
-                        Button(L("重新体检")) {
+                        Button {
                             Task { await memoryController.runLint() }
+                        } label: {
+                            if memoryController.isLinting {
+                                HStack(spacing: 5) {
+                                    ProgressView().controlSize(.mini).scaleEffect(0.75)
+                                    Text(L("体检中…"))
+                                }
+                            } else {
+                                Text(L("重新体检"))
+                            }
                         }
                         .buttonStyle(.prism(.secondary, size: .small))
+                        .disabled(memoryController.isLinting || memoryController.isRunningAgent)
 
                         if lintTotalCount > 0 {
                             Button {
                                 Task { await memoryController.runAgentFixAllHealthIssues() }
                             } label: {
-                                Label(L("AI 一键处理"), systemImage: "sparkles")
+                                if memoryController.isRunningAgent && memoryController.activeAgentTask == .fixLintIssues {
+                                    HStack(spacing: 5) {
+                                        ProgressView().controlSize(.mini).scaleEffect(0.75)
+                                        Text(L("处理中…"))
+                                    }
+                                } else {
+                                    Label(L("AI 一键处理"), systemImage: "sparkles")
+                                }
                             }
                             .buttonStyle(.prism(.primary, size: .small))
                             .disabled(memoryController.isRunningAgent)
@@ -1159,10 +1308,7 @@ struct AIMemoryKnowledgeView: View {
                                 .disabled(rowActionDisabled)
                             }
                             AIHubCardLinkButton(title: L("打开")) {
-                                ui.mode = .browse
-                                memoryController.searchQuery = ""
-                                ui.smartFilter = nil
-                                Task { await memoryController.selectNote(path: item.path) }
+                                openResolvedNote(path: item.path)
                             }
                         }
                         .padding(.horizontal, 8)

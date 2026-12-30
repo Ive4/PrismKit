@@ -107,7 +107,7 @@ struct AIMemoryDistillView: View {
                                 AIHubSegmentOption(value: .weekly, title: L("每周")),
                             ]
                         )
-                        .disabled(phase == .running)
+                        .disabled(phase == .running || memoryController.isCommitting || memoryController.isDiscardingChanges)
 
                         primaryCTA
                     }
@@ -202,10 +202,17 @@ struct AIMemoryDistillView: View {
                 Button {
                     commitChanges()
                 } label: {
-                    Text(L("提交并推进水位线"))
+                    HStack(spacing: 6) {
+                        if memoryController.isCommitting {
+                            ProgressView().controlSize(.mini)
+                        }
+                        Text(memoryController.isCommitting
+                             ? (memoryController.isPushingCommit ? L("提交并推送中…") : L("正在提交…"))
+                             : L("提交并推进水位线"))
+                    }
                 }
                 .buttonStyle(.prism(.primary, size: .regular))
-                .disabled(memoryController.diffReport?.verifyReport.passed != true)
+                .disabled(memoryController.diffReport?.verifyReport.passed != true || memoryController.isCommitting || memoryController.isDiscardingChanges)
 
             case .committed:
                 Button {
@@ -380,20 +387,25 @@ struct AIMemoryDistillView: View {
                             }
                         }
                     } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "terminal")
-                                .font(.system(size: 10.5))
-                            Text(memoryConfig.agentRunnerPreset.title)
-                                .font(.system(size: 12, weight: .medium))
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 8.5, weight: .semibold))
+                        HoverReader { hovering in
+                            HStack(spacing: 5) {
+                                Image(systemName: "terminal")
+                                    .font(.system(size: 10.5))
+                                Text(memoryConfig.agentRunnerPreset.title)
+                                    .font(.system(size: 12, weight: .medium))
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                            }
+                            .foregroundStyle(PrismColors.textPrimary)
+                            .padding(.horizontal, 10)
+                            .frame(height: 24)
+                            .background(Capsule(style: .continuous).fill(hovering ? PrismColors.fillSecondaryHover : PrismColors.fillSecondary))
+                            .contentShape(Capsule(style: .continuous))
                         }
-                        .foregroundStyle(PrismColors.textPrimary)
-                        .padding(.horizontal, 10)
-                        .frame(height: 24)
-                        .background(Capsule(style: .continuous).fill(PrismColors.fillSecondary))
                     }
-                    .menuStyle(.borderlessButton)
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
+                    .menuIndicator(.hidden)
                     .fixedSize()
                     .disabled(memoryController.isRunningAgent)
 
@@ -495,30 +507,39 @@ struct AIMemoryDistillView: View {
                             }
                         }
                     } label: {
-                        HStack(spacing: 4) {
-                            if memoryController.isLoadingRunnerCatalog && models.isEmpty {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                    .scaleEffect(0.75)
-                            } else {
-                                Image(systemName: "cpu")
-                                    .font(.system(size: 10.5))
+                        HoverReader { hovering in
+                            HStack(spacing: 4) {
+                                if memoryController.isLoadingRunnerCatalog {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .scaleEffect(0.75)
+                                } else {
+                                    Image(systemName: "cpu")
+                                        .font(.system(size: 10.5))
+                                }
+                                Text(modelDisplayText)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 8.5, weight: .semibold))
                             }
-                            Text(modelDisplayText)
-                                .font(.system(size: 12, weight: .medium))
-                                .lineLimit(1)
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(memoryConfig.agentModel.isEmpty ? PrismColors.textSecondary : PrismColors.statusInfoText)
+                            .padding(.horizontal, 10)
+                            .frame(height: 24)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(
+                                        memoryConfig.agentModel.isEmpty
+                                            ? (hovering ? PrismColors.fillSecondaryHover : PrismColors.fillSecondary)
+                                            : PrismColors.statusInfoText.opacity(hovering ? 0.18 : 0.12)
+                                    )
+                            )
+                            .contentShape(Capsule(style: .continuous))
                         }
-                        .foregroundStyle(memoryConfig.agentModel.isEmpty ? PrismColors.textSecondary : PrismColors.statusInfoText)
-                        .padding(.horizontal, 10)
-                        .frame(height: 24)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(memoryConfig.agentModel.isEmpty ? PrismColors.fillSecondary : PrismColors.statusInfoText.opacity(0.12))
-                        )
                     }
-                    .menuStyle(.borderlessButton)
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
+                    .menuIndicator(.hidden)
                     .fixedSize()
                     .disabled(memoryController.isRunningAgent)
 
@@ -553,28 +574,37 @@ struct AIMemoryDistillView: View {
                             }
                         }
                     } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "sparkles")
-                                .font(.system(size: 10.5))
-                            Text(
-                                memoryConfig.effectiveThinkingLevel.isEmpty
-                                    ? L("思考: 默认")
-                                    : L("思考: %@", AIMemoryThinkingOption.displayTitle(for: memoryConfig.effectiveThinkingLevel))
+                        HoverReader { hovering in
+                            HStack(spacing: 4) {
+                                Image(systemName: "sparkles")
+                                    .font(.system(size: 10.5))
+                                Text(
+                                    memoryConfig.effectiveThinkingLevel.isEmpty
+                                        ? L("思考: 默认")
+                                        : L("思考: %@", AIMemoryThinkingOption.displayTitle(for: memoryConfig.effectiveThinkingLevel))
+                                )
+                                    .font(.system(size: 12, weight: .medium))
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                            }
+                            .foregroundStyle(memoryConfig.effectiveThinkingLevel.isEmpty ? PrismColors.textSecondary : PrismColors.statusInfoText)
+                            .padding(.horizontal, 10)
+                            .frame(height: 24)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(
+                                        memoryConfig.effectiveThinkingLevel.isEmpty
+                                            ? (hovering ? PrismColors.fillSecondaryHover : PrismColors.fillSecondary)
+                                            : PrismColors.statusInfoText.opacity(hovering ? 0.18 : 0.12)
+                                    )
                             )
-                                .font(.system(size: 12, weight: .medium))
-                                .lineLimit(1)
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 8.5, weight: .semibold))
+                            .contentShape(Capsule(style: .continuous))
                         }
-                        .foregroundStyle(memoryConfig.effectiveThinkingLevel.isEmpty ? PrismColors.textSecondary : PrismColors.statusInfoText)
-                        .padding(.horizontal, 10)
-                        .frame(height: 24)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(memoryConfig.effectiveThinkingLevel.isEmpty ? PrismColors.fillSecondary : PrismColors.statusInfoText.opacity(0.12))
-                        )
                     }
-                    .menuStyle(.borderlessButton)
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
+                    .menuIndicator(.hidden)
                     .fixedSize()
                     .disabled(memoryController.isRunningAgent)
 
@@ -743,7 +773,7 @@ struct AIMemoryDistillView: View {
                         Image(systemName: "checkmark")
                             .font(.system(size: 11, weight: .bold))
                             .foregroundStyle(PrismColors.surfaceCard)
-                    } else if st == .active && number == 2 {
+                    } else if (st == .active && number == 2) || (number == 4 && memoryController.isCommitting) {
                         ProgressView().controlSize(.mini).scaleEffect(0.6)
                     } else {
                         Text("\(number)")
@@ -1119,15 +1149,32 @@ struct AIMemoryDistillView: View {
                 Button {
                     Task { await memoryController.runAgentFixGuardrails(violations: violations) }
                 } label: {
-                    Label(L("AI 一键修复红线"), systemImage: "sparkles")
+                    if memoryController.isRunningAgent && memoryController.activeAgentTask == .fixGuardrails {
+                        HStack(spacing: 5) {
+                            ProgressView().controlSize(.mini).scaleEffect(0.75)
+                            Text(L("修复中…"))
+                        }
+                    } else {
+                        Label(L("AI 一键修复红线"), systemImage: "sparkles")
+                    }
                 }
                 .buttonStyle(.prism(.primary, size: .small))
-                .disabled(memoryController.isRunningAgent)
+                .disabled(memoryController.isRunningAgent || memoryController.isCommitting || memoryController.isDiscardingChanges)
 
-                Button(L("重新校验")) {
+                Button {
                     Task { await memoryController.refreshDiffAndVerify() }
+                } label: {
+                    if memoryController.isRefreshingDiff {
+                        HStack(spacing: 5) {
+                            ProgressView().controlSize(.mini).scaleEffect(0.75)
+                            Text(L("校验中…"))
+                        }
+                    } else {
+                        Text(L("重新校验"))
+                    }
                 }
                 .buttonStyle(.prism(.secondary, size: .small))
+                .disabled(memoryController.isRefreshingDiff || memoryController.isCommitting || memoryController.isDiscardingChanges || memoryController.isRunningAgent)
 
                 Spacer()
             }
@@ -1233,6 +1280,7 @@ struct AIMemoryDistillView: View {
                     .frame(height: 30)
                     .background(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).fill(PrismColors.surfaceBase))
                     .overlay(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).strokeBorder(PrismColors.borderStrong, lineWidth: 1))
+                    .disabled(memoryController.isCommitting || memoryController.isDiscardingChanges)
 
                 HStack(spacing: 6) {
                     Toggle("", isOn: $ui.pushAfterCommit)
@@ -1240,6 +1288,7 @@ struct AIMemoryDistillView: View {
                         .toggleStyle(.switch)
                         .controlSize(.small)
                         .tint(PrismColors.statusSafeText)
+                        .disabled(memoryController.isCommitting || memoryController.isDiscardingChanges)
                     Text(L("提交后推送到 %@", vaultBranch))
                         .font(.system(size: 12))
                         .foregroundStyle(PrismColors.textSecondary)
@@ -1253,10 +1302,16 @@ struct AIMemoryDistillView: View {
                         ui.expandedDiffFile = nil
                     }
                 } label: {
-                    Text(L("放弃全部改动"))
-                        .foregroundStyle(PrismColors.statusDangerText)
+                    HStack(spacing: 5) {
+                        if memoryController.isDiscardingChanges {
+                            ProgressView().controlSize(.mini).scaleEffect(0.75)
+                        }
+                        Text(memoryController.isDiscardingChanges ? L("正在放弃…") : L("放弃全部改动"))
+                            .foregroundStyle(PrismColors.statusDangerText)
+                    }
                 }
                 .buttonStyle(.prism(.quiet, size: .small))
+                .disabled(memoryController.isCommitting || memoryController.isDiscardingChanges || memoryController.isRunningAgent)
 
                 Spacer()
 
@@ -1271,14 +1326,23 @@ struct AIMemoryDistillView: View {
                         Label(L("AI 一键修复红线"), systemImage: "sparkles")
                     }
                     .buttonStyle(.prism(.primary, size: .regular))
-                    .disabled(memoryController.isRunningAgent)
+                    .disabled(memoryController.isRunningAgent || memoryController.isCommitting || memoryController.isDiscardingChanges)
                 }
 
-                Button(L("提交并推进水位线")) {
+                Button {
                     commitChanges()
+                } label: {
+                    HStack(spacing: 6) {
+                        if memoryController.isCommitting {
+                            ProgressView().controlSize(.mini)
+                        }
+                        Text(memoryController.isCommitting
+                             ? (memoryController.isPushingCommit ? L("提交并推送中…") : L("正在提交…"))
+                             : L("提交并推进水位线"))
+                    }
                 }
                 .buttonStyle(.prism(.primary, size: .regular))
-                .disabled(!diff.verifyReport.passed)
+                .disabled(!diff.verifyReport.passed || memoryController.isCommitting || memoryController.isDiscardingChanges)
             }
         }
     }
@@ -1360,6 +1424,7 @@ struct AIMemoryDistillView: View {
     // MARK: - Helpers
 
     private func commitChanges() {
+        guard !memoryController.isCommitting && !memoryController.isDiscardingChanges else { return }
         let fallbackMsg: String
         if isWeekly {
             if let targetWeek = memoryController.awaitingCommitTargetWeek, !targetWeek.isEmpty {
@@ -1374,15 +1439,15 @@ struct AIMemoryDistillView: View {
         }
         let msg = ui.commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
         Task {
-            await memoryController.commitDaily(
+            let committed = await memoryController.commitDaily(
                 message: msg.isEmpty ? fallbackMsg : msg,
                 push: ui.pushAfterCommit,
                 markInboxApplied: true
             )
+            guard committed else { return }
             ui.commitMessage = ""
             if (memoryController.diffReport?.changedFiles.isEmpty) == true {
-                let hash = AIMemoryVaultEngine.headCommitShortHash(vaultURL: URL(fileURLWithPath: memoryConfig.vaultPath))
-                ui.justCommittedHash = hash.isEmpty ? "HEAD" : hash
+                ui.justCommittedHash = memoryController.lastCommittedHash.isEmpty ? "HEAD" : memoryController.lastCommittedHash
             }
         }
     }

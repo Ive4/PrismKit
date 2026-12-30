@@ -75,10 +75,11 @@ struct AIHubOverviewView: View {
 
             GeometryReader { geo in
                 let singleColumn = geo.size.width < 816
+                let compactPipeline = geo.size.width < 880
                 ScrollView(.vertical, showsIndicators: true) {
                     VStack(alignment: .leading, spacing: 14) {
                         bannersSection
-                        pipelineCard
+                        pipelineCard(compact: compactPipeline)
 
                         if singleColumn {
                             VStack(alignment: .leading, spacing: 14) {
@@ -125,6 +126,16 @@ struct AIHubOverviewView: View {
                 onGoPage(.inbox)
             } label: {
                 Label(L("连接 Vault"), systemImage: "book.closed")
+            }
+            .buttonStyle(.prism(.primary, size: .regular))
+        } else if memoryController.isCommitting {
+            Button {
+                onGoPage(.distill)
+            } label: {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini).scaleEffect(0.7)
+                    Text(L("提交中…"))
+                }
             }
             .buttonStyle(.prism(.primary, size: .regular))
         } else if memoryController.isRunningAgent {
@@ -236,7 +247,7 @@ struct AIHubOverviewView: View {
 
     // MARK: - 5-Stage Interactive Pipeline Card
 
-    private var pipelineCard: some View {
+    private func pipelineCard(compact: Bool) -> some View {
         let enabledTools = sessionConfig.enabledTools.count
         let pendingInbox = memoryController.status?.pendingInboxCount ?? 0
         let totalNotes = memoryController.status?.totalNotes ?? 0
@@ -259,7 +270,7 @@ struct AIHubOverviewView: View {
                     onGoPage(.settings)
                 }
 
-                pipelineArrow(label: L("扫描"), active: true)
+                pipelineArrow(label: L("扫描"), active: true, compact: compact)
 
                 pipelineStage(
                     label: L("会话"),
@@ -273,7 +284,7 @@ struct AIHubOverviewView: View {
                     onGoPage(.sessions)
                 }
 
-                pipelineArrow(label: "propose", active: vaultReady)
+                pipelineArrow(label: "propose", active: vaultReady, compact: compact)
 
                 pipelineStage(
                     label: L("收件箱"),
@@ -287,7 +298,7 @@ struct AIHubOverviewView: View {
                     onGoPage(.inbox)
                 }
 
-                pipelineArrow(label: L("整理"), active: vaultReady)
+                pipelineArrow(label: L("整理"), active: vaultReady, compact: compact)
 
                 pipelineStage(
                     label: L("知识库"),
@@ -301,7 +312,7 @@ struct AIHubOverviewView: View {
                     onGoPage(.knowledge)
                 }
 
-                pipelineArrow(label: "context", active: vaultReady)
+                pipelineArrow(label: "context", active: vaultReady, compact: compact)
 
                 pipelineStage(
                     label: L("上下文"),
@@ -329,6 +340,15 @@ struct AIHubOverviewView: View {
                     Text(L("会话检索已就绪。连接 Vault 后，PrismKit 会在 Markdown 之上维护索引、收件箱与红线校验。"))
                         .font(.system(size: 12))
                         .foregroundStyle(PrismColors.textSecondary)
+                } else if memoryController.isCommitting {
+                    ProgressView().controlSize(.mini).scaleEffect(0.75)
+                    Text(L("正在提交并推进水位线…"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(PrismColors.textSecondary)
+                    Spacer()
+                    AIHubCardLinkButton(title: L("查看进度 ›")) {
+                        onGoPage(.distill)
+                    }
                 } else if memoryController.isRunningAgent {
                     ProgressView().controlSize(.mini).scaleEffect(0.75)
                     Text(L("正在执行记忆整理…"))
@@ -387,20 +407,25 @@ struct AIHubOverviewView: View {
                     HStack(spacing: 4.5) {
                         Image(systemName: symbol)
                             .font(.system(size: 11, weight: .medium))
+                            .frame(width: 14, height: 14)
                         Text(label)
                             .font(.system(size: 11.5, weight: .medium))
                     }
+                    .frame(height: 16, alignment: .leading)
                     .foregroundStyle(PrismColors.textTertiary)
 
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
                         Text(verbatim: value)
                             .font(PrismTypography.numbers(24, weight: .semibold))
                             .foregroundStyle(needsAttention ? PrismColors.statusCheckText : PrismColors.textPrimary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                         if !unit.isEmpty {
                             Text(unit)
-                                .font(.system(size: 11))
+                                .font(.system(size: 11.5))
                                 .foregroundStyle(PrismColors.textSecondary)
                                 .lineLimit(1)
+                                .truncationMode(.tail)
                         }
                     }
 
@@ -408,37 +433,58 @@ struct AIHubOverviewView: View {
                         .font(.system(size: 11))
                         .foregroundStyle(PrismColors.textTertiary)
                         .lineLimit(1)
+                        .truncationMode(.tail)
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 9)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
                 .background(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(hovering ? PrismColors.surfaceCardHover : Color.clear)
+                        .fill(PrismColors.surfaceCardHover.opacity(hovering ? 1 : 0))
                 )
                 .opacity(isEnabled ? 1 : 0.45)
-                .contentShape(Rectangle())
+                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
         }
         .buttonStyle(.plain)
+        .layoutPriority(1)
     }
 
-    private func pipelineArrow(label: String, active: Bool) -> some View {
-        VStack(spacing: 2) {
-            Text(verbatim: label)
-                .font(PrismTypography.monospaced(9.5))
-                .foregroundStyle(PrismColors.textTertiary)
-                .lineLimit(1)
-            HStack(spacing: 0) {
-                Rectangle()
-                    .fill(PrismColors.borderStrong)
-                    .frame(height: 1)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 7.5, weight: .semibold))
-                    .foregroundStyle(PrismColors.borderStrong)
+    private struct PipelineArrowShape: Shape {
+        func path(in rect: CGRect) -> Path {
+            var path = Path()
+            let midY = rect.midY
+            let tipX = rect.maxX - 1
+            let head: CGFloat = 3.5
+            path.move(to: CGPoint(x: rect.minX, y: midY))
+            path.addLine(to: CGPoint(x: tipX, y: midY))
+            path.move(to: CGPoint(x: tipX - head, y: midY - head))
+            path.addLine(to: CGPoint(x: tipX, y: midY))
+            path.addLine(to: CGPoint(x: tipX - head, y: midY + head))
+            return path
+        }
+    }
+
+    private func pipelineArrow(label: String, active: Bool, compact: Bool) -> some View {
+        ZStack {
+            PipelineArrowShape()
+                .stroke(
+                    PrismColors.borderStrong,
+                    style: StrokeStyle(lineWidth: 1, lineCap: .round, lineJoin: .round)
+                )
+                .frame(maxWidth: compact ? 28 : 80)
+                .frame(height: 10)
+                .padding(.horizontal, compact ? 4 : 10)
+
+            if !compact {
+                Text(verbatim: label)
+                    .font(PrismTypography.monospaced(9.5))
+                    .foregroundStyle(PrismColors.textTertiary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .offset(y: -12)
             }
         }
-        .frame(width: 40)
+        .frame(minWidth: compact ? 24 : 62, maxWidth: .infinity)
         .opacity(active ? 1 : 0.4)
     }
 

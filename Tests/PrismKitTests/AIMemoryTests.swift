@@ -2889,6 +2889,64 @@ final class AIMemoryTests: XCTestCase {
         XCTAssertLessThan(elapsed, 15.0)
     }
 
+    @MainActor
+    func testKnowledgeNavigationLayerAndSelectionRaceSafety() async throws {
+        let ui = AIMemoryKnowledgeUIState()
+        ui.mode = .health
+        ui.smartFilter = .unreviewed
+        ui.activeFolder = "Concepts"
+        let initialRequestID = ui.scrollRequestID
+
+        ui.prepareForNote(path: "20-Memory/weekly/2026-W52.md")
+        XCTAssertEqual(ui.mode, .browse)
+        XCTAssertNil(ui.smartFilter)
+        XCTAssertNil(ui.activeFolder)
+        XCTAssertEqual(ui.activeLayer, "memory")
+        XCTAssertEqual(ui.scrollTargetPath, "20-Memory/weekly/2026-W52.md")
+        XCTAssertNotEqual(ui.scrollRequestID, initialRequestID)
+
+        ui.prepareForNote(path: "20-Memory/daily/2026-12-30.md")
+        XCTAssertEqual(ui.activeLayer, "memory")
+        XCTAssertEqual(ui.scrollTargetPath, "20-Memory/daily/2026-12-30.md")
+
+        ui.prepareForNote(path: "10-Wiki/Concepts/demo.md")
+        XCTAssertEqual(ui.activeLayer, "wiki")
+        XCTAssertEqual(ui.scrollTargetPath, "10-Wiki/Concepts/demo.md")
+
+        ui.prepareForNote(path: "log.md")
+        XCTAssertEqual(ui.activeLayer, "root")
+        XCTAssertEqual(ui.scrollTargetPath, "log.md")
+
+        let root = try makeTempDir("knowledge-nav")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = root.appendingPathComponent("vault", isDirectory: true)
+        try write(vault.appendingPathComponent("10-Wiki/Concepts/demo.md"), "# Demo\nWiki concept note.\n")
+        try write(vault.appendingPathComponent("20-Memory/weekly/2026-W52.md"), "# 2026-W52\nWeekly report content.\n")
+        try write(vault.appendingPathComponent("20-Memory/daily/2026-12-30.md"), "# 2026-12-30\nDaily note content.\n")
+
+        var cfg = AIMemoryConfig()
+        cfg.enabled = false
+        cfg.vaultPath = vault.path
+        let controller = AIMemoryController(
+            config: cfg,
+            databaseURL: root.appendingPathComponent("memory.sqlite")
+        )
+        await controller.reindex(forceFull: true, quiet: true)
+
+        controller.selectedNote = nil
+        controller.selectedNoteLinks = nil
+        controller.selectedLayer = "memory"
+        controller.beginNoteSelection(path: "20-Memory/weekly/2026-W52.md")
+        async let searchTask: Void = controller.runSearch()
+        async let selectTask = controller.selectNote(path: "20-Memory/weekly/2026-W52.md")
+        _ = await (searchTask, selectTask)
+
+        XCTAssertEqual(controller.selectedNote?.path, "20-Memory/weekly/2026-W52.md")
+        XCTAssertEqual(controller.loadedSearchLayer, "memory")
+        XCTAssertTrue(controller.searchResults.contains(where: { $0.path == "20-Memory/weekly/2026-W52.md" }))
+        XCTAssertFalse(controller.searchResults.contains(where: { $0.path == "10-Wiki/Concepts/demo.md" }))
+    }
+
     private final class MockMemoryGatewayDelegate: AIMemoryGatewayDelegate, @unchecked Sendable {
         let store: AIMemoryStore
         let config: AIMemoryConfig

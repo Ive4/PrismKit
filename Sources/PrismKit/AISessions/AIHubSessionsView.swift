@@ -17,6 +17,7 @@ final class AIHubSessionsUIState: ObservableObject {
     @Published var renderMarkdown: Bool = true
     @Published var outlineResponse: AISessionOutlineResponse? = nil
     @Published var isLoadingOutline: Bool = false
+    @Published var isCopyingOutline: Bool = false
     var searchDebounceTask: Task<Void, Never>?
 }
 
@@ -167,7 +168,7 @@ struct AIHubSessionsView: View {
                 PrismSearchField(
                     text: $sessionController.searchQuery,
                     placeholder: L("搜索会话、项目或代码片段"),
-                    isLoading: sessionController.isSyncing,
+                    isLoading: sessionController.isSyncing || sessionController.isQuerying,
                     shortcutHint: "⌘F",
                     onSubmit: {
                         ui.searchDebounceTask?.cancel()
@@ -198,14 +199,12 @@ struct AIHubSessionsView: View {
                     fillWidth: true
                 )
 
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 5) {
-                        deviceFilterMenu
-                        toolFilterMenu
-                        projectFilterMenu
-                        if vaultReady {
-                            distillStatusFilterMenu
-                        }
+                FlowChipWrap(horizontalSpacing: 5, verticalSpacing: 5) {
+                    deviceFilterMenu
+                    toolFilterMenu
+                    projectFilterMenu
+                    if vaultReady {
+                        distillStatusFilterMenu
                     }
                 }
 
@@ -356,22 +355,36 @@ struct AIHubSessionsView: View {
         Menu {
             items()
         } label: {
-            HStack(spacing: 4) {
-                Text(label)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8, weight: .semibold))
+            HoverReader { hovering in
+                HStack(spacing: 3) {
+                    Text(label)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                }
+                .foregroundStyle(
+                    active
+                        ? PrismColors.onActionPrimary
+                        : (hovering ? PrismColors.textPrimary : PrismColors.textSecondary)
+                )
+                .padding(.leading, 10)
+                .padding(.trailing, 7)
+                .frame(height: 24)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(
+                            active
+                                ? PrismColors.actionPrimary
+                                : (hovering ? PrismColors.fillSecondaryHover : PrismColors.fillSecondary)
+                        )
+                )
+                .contentShape(Capsule(style: .continuous))
             }
-            .foregroundStyle(active ? PrismColors.onActionPrimary : PrismColors.textSecondary)
-            .padding(.horizontal, 9)
-            .frame(height: 23)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(active ? PrismColors.actionPrimary : PrismColors.fillSecondary)
-            )
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
         .fixedSize()
     }
 
@@ -476,6 +489,15 @@ struct AIHubSessionsView: View {
                     .padding(.bottom, 32)
                 }
             }
+        } else if sessionController.selectedSessionID != nil && sessionController.isLoadingSessionDetail {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(L("正在加载会话详情…"))
+                    .font(PrismTypography.callout)
+                    .foregroundStyle(PrismColors.textSecondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             AIHubEmptyState(
                 symbol: "bubble.left.and.text.bubble.right",
@@ -581,7 +603,10 @@ struct AIHubSessionsView: View {
                     }
                     Divider()
                     Button(L("复制 L2 大纲")) {
+                        guard !ui.isCopyingOutline else { return }
+                        ui.isCopyingOutline = true
                         Task {
+                            defer { ui.isCopyingOutline = false }
                             if let outline = await sessionController.outline(for: session.globalID) {
                                 let lines = outline.outline.map { "#\($0.turnIndex) \($0.userPreview) -> \($0.assistantPreview)" }
                                 AIHubFormatter.copy(lines.joined(separator: "\n"))
@@ -595,21 +620,32 @@ struct AIHubSessionsView: View {
                         sessionController.showToast(L("已复制 prism-sessions handoff 命令"), symbol: "terminal")
                     }
                 } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text(L("接力"))
-                            .font(.system(size: 12, weight: .semibold))
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8.5, weight: .semibold))
+                    HoverReader { hovering in
+                        HStack(spacing: 5) {
+                            if ui.isCopyingOutline {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .scaleEffect(0.7)
+                            } else {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            Text(L("接力"))
+                                .font(.system(size: 12, weight: .semibold))
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                        }
+                        .foregroundStyle(PrismColors.textPrimary)
+                        .padding(.horizontal, 10)
+                        .frame(height: 24)
+                        .background(Capsule(style: .continuous).fill(hovering ? PrismColors.fillSecondaryHover : PrismColors.fillSecondary))
+                        .overlay(Capsule(style: .continuous).strokeBorder(PrismColors.borderStrong, lineWidth: 1))
+                        .contentShape(Capsule(style: .continuous))
                     }
-                    .foregroundStyle(PrismColors.textPrimary)
-                    .padding(.horizontal, 10)
-                    .frame(height: 24)
-                    .background(Capsule(style: .continuous).fill(PrismColors.fillSecondary))
-                    .overlay(Capsule(style: .continuous).strokeBorder(PrismColors.borderStrong, lineWidth: 1))
                 }
-                .menuStyle(.borderlessButton)
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+                .menuIndicator(.hidden)
                 .fixedSize()
 
                 Button {

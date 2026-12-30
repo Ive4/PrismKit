@@ -361,10 +361,17 @@ struct AISessionDeviceManagerView: View {
             .opacity(node.enabled ? 1 : 0.55)
 
             VStack(alignment: .trailing, spacing: 1) {
-                Text(syncing ? L("同步中…") : lastSync)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(PrismColors.textPrimary)
-                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    if syncing {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.65)
+                    }
+                    Text(syncing ? L("同步中…") : lastSync)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(PrismColors.textPrimary)
+                        .lineLimit(1)
+                }
                 Text(L("上次同步"))
                     .font(.system(size: 10.5))
                     .foregroundStyle(PrismColors.textTertiary)
