@@ -462,9 +462,7 @@ func (u *uiWidgets) layoutIntegrations(gtx layout.Context, th *material.Theme, p
 				if i == len(cards)-1 {
 					bottom = unit.Dp(28)
 				}
-				return layout.Inset{Left: unit.Dp(28), Right: unit.Dp(28), Bottom: bottom}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return drawCenteredMaxWidth(gtx, 860, cards[i])
-				})
+				return layout.Inset{Left: unit.Dp(28), Right: unit.Dp(28), Bottom: bottom}.Layout(gtx, cards[i])
 			})
 		}),
 	)

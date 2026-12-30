@@ -13,6 +13,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	qrcode "github.com/skip2/go-qrcode"
@@ -63,6 +64,12 @@ type NodeApp struct {
 	toastUntil     time.Time
 	toastWasActive bool
 
+	detailMu        sync.RWMutex
+	detailCache     map[string]*sessionDetailEntry
+	detailLoading   map[string]bool
+	detailFailedAt  map[string]time.Time
+	detailAccessSeq atomic.Uint64
+
 	onChange func()
 	onQuit   func()
 }
@@ -85,9 +92,12 @@ func NewNodeAppWithOptions(opts hub.Options) (*NodeApp, error) {
 	}
 
 	app := &NodeApp{
-		hub:         h,
-		autoStartOn: service.IsInstalled(),
-		onChange:    userOnChange,
+		hub:            h,
+		autoStartOn:    service.IsInstalled(),
+		detailCache:    make(map[string]*sessionDetailEntry),
+		detailLoading:  make(map[string]bool),
+		detailFailedAt: make(map[string]time.Time),
+		onChange:       userOnChange,
 	}
 	app.reloadMastersSilent()
 
@@ -629,11 +639,102 @@ func (a *NodeApp) DistinctProjects(nodeID string) []string {
 	return a.hub.DistinctProjects(nodeID)
 }
 
-func (a *NodeApp) LoadSessionDetail(globalID string) (*protocol.CanonicalSession, bool) {
+func (a *NodeApp) loadSessionDetailSync(globalID string) (*protocol.CanonicalSession, bool) {
 	if globalID == "" {
 		return nil, false
 	}
 	return a.hub.LoadSessionDetail(context.Background(), globalID)
+}
+
+func (a *NodeApp) LoadSessionDetail(globalID string) (*protocol.CanonicalSession, bool) {
+	if globalID == "" {
+		return nil, false
+	}
+	now := time.Now()
+	curVer := a.hub.SessionsVersion()
+
+	a.detailMu.RLock()
+	entry, hasEntry := a.detailCache[globalID]
+	var staleSess *protocol.CanonicalSession
+	if hasEntry && entry != nil {
+		entry.lastAccess.Store(a.detailAccessSeq.Add(1))
+		if entry.fetchedVersion == curVer {
+			sess := entry.sess
+			a.detailMu.RUnlock()
+			return sess, true
+		}
+		staleSess = entry.sess
+	}
+	if a.detailLoading[globalID] || now.Before(a.detailFailedAt[globalID]) {
+		a.detailMu.RUnlock()
+		if staleSess != nil {
+			return staleSess, true
+		}
+		return nil, false
+	}
+	a.detailMu.RUnlock()
+
+	a.detailMu.Lock()
+	if entry, ok := a.detailCache[globalID]; ok && entry != nil {
+		entry.lastAccess.Store(a.detailAccessSeq.Add(1))
+		if entry.fetchedVersion == curVer {
+			sess := entry.sess
+			a.detailMu.Unlock()
+			return sess, true
+		}
+		staleSess = entry.sess
+	}
+	if a.detailLoading[globalID] || now.Before(a.detailFailedAt[globalID]) {
+		a.detailMu.Unlock()
+		if staleSess != nil {
+			return staleSess, true
+		}
+		return nil, false
+	}
+	a.detailLoading[globalID] = true
+	fetchVer := curVer
+	a.detailMu.Unlock()
+
+	go func() {
+		defer func() {
+			a.detailMu.Lock()
+			delete(a.detailLoading, globalID)
+			a.detailMu.Unlock()
+		}()
+		sess, ok := a.hub.LoadSessionDetail(context.Background(), globalID)
+		if !ok || sess == nil {
+			failNow := time.Now()
+			a.detailMu.Lock()
+			pruneExpiredCooldowns(a.detailFailedAt, failNow)
+			a.detailFailedAt[globalID] = failNow.Add(detailErrorCooldown)
+			a.detailMu.Unlock()
+			return
+		}
+		a.detailMu.Lock()
+		delete(a.detailFailedAt, globalID)
+		var prev *protocol.CanonicalSession
+		if existing := a.detailCache[globalID]; existing != nil {
+			prev = existing.sess
+		} else {
+			prev = staleSess
+		}
+		changed := prev == nil || sessionDetailChanged(prev, sess)
+		next := &sessionDetailEntry{
+			sess:           sess,
+			fetchedVersion: fetchVer,
+		}
+		next.lastAccess.Store(a.detailAccessSeq.Add(1))
+		a.detailCache[globalID] = next
+		evictLRUDetailEntry(a.detailCache, nil, detailCacheCap)
+		a.detailMu.Unlock()
+		if changed {
+			a.notify()
+		}
+	}()
+	if staleSess != nil {
+		return staleSess, true
+	}
+	return nil, false
 }
 
 func (a *NodeApp) ToolStats() []ToolStat {

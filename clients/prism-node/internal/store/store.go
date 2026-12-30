@@ -292,6 +292,7 @@ CREATE INDEX IF NOT EXISTS idx_sessions_synced ON sessions(synced_at_ms ASC, glo
 CREATE INDEX IF NOT EXISTS idx_sessions_node ON sessions(node_id, updated_at_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_tool ON sessions(tool, updated_at_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_name, updated_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_raw_id ON sessions(raw_session_id);
 `
 	if _, err := s.db.Exec(indexSQL); err != nil {
 		return fmt.Errorf("init indexes: %w", err)
@@ -712,13 +713,14 @@ func (s *Store) SessionDetail(globalID string) (*protocol.CanonicalSession, bool
 		return nil, false, nil
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.db == nil {
+		s.mu.Unlock()
 		return nil, false, errors.New("store closed")
 	}
 
 	sess, found, err := fetchSessionRowDB(s.db, gid)
 	if err != nil {
+		s.mu.Unlock()
 		return nil, false, err
 	}
 	if !found {
@@ -731,13 +733,17 @@ func (s *Store) SessionDetail(globalID string) (*protocol.CanonicalSession, bool
 		`, gid)
 		sess, found, err = scanSingleSessionRow(row)
 		if err != nil || !found {
+			s.mu.Unlock()
 			return nil, false, err
 		}
 	}
-	turns, err := fetchTurnsDB(s.db, sess.GlobalID)
+	rawTurns, err := fetchRawTurnsDB(s.db, sess.GlobalID)
+	s.mu.Unlock()
 	if err != nil {
 		return nil, false, err
 	}
+	// Decode tool_summary_json after releasing s.mu so concurrent readers/writers are not blocked.
+	turns := decodeRawTurns(rawTurns)
 	sess.Turns = turns
 	if len(turns) > sess.TurnCount {
 		sess.TurnCount = len(turns)
@@ -2064,13 +2070,55 @@ func fetchTurnsTx(tx *sql.Tx, globalID string) ([]protocol.CanonicalTurn, error)
 	return scanTurns(rows)
 }
 
-func fetchTurnsDB(db *sql.DB, globalID string) ([]protocol.CanonicalTurn, error) {
+type rawTurnRow struct {
+	turnIndex     int
+	timestampMs   int64
+	userText      string
+	assistantText string
+	summaryJSON   string
+}
+
+func fetchRawTurnsDB(db *sql.DB, globalID string) ([]rawTurnRow, error) {
 	rows, err := db.Query(selectTurnsSQL, globalID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	return scanTurns(rows)
+	out := []rawTurnRow{}
+	for rows.Next() {
+		var r rawTurnRow
+		if err := rows.Scan(&r.turnIndex, &r.timestampMs, &r.userText, &r.assistantText, &r.summaryJSON); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func decodeRawTurns(raw []rawTurnRow) []protocol.CanonicalTurn {
+	out := make([]protocol.CanonicalTurn, len(raw))
+	for i, r := range raw {
+		t := protocol.CanonicalTurn{
+			TurnIndex:     r.turnIndex,
+			TimestampMs:   r.timestampMs,
+			UserText:      r.userText,
+			AssistantText: r.assistantText,
+		}
+		_ = json.Unmarshal([]byte(r.summaryJSON), &t.ToolSummary)
+		if t.ToolSummary == nil {
+			t.ToolSummary = []string{}
+		}
+		out[i] = t
+	}
+	return out
+}
+
+func fetchTurnsDB(db *sql.DB, globalID string) ([]protocol.CanonicalTurn, error) {
+	raw, err := fetchRawTurnsDB(db, globalID)
+	if err != nil {
+		return nil, err
+	}
+	return decodeRawTurns(raw), nil
 }
 
 func scanTurns(rows *sql.Rows) ([]protocol.CanonicalTurn, error) {

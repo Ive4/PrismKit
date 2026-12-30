@@ -564,3 +564,28 @@ func TestStoreCalendarEntriesSessionsByIDsAndDistinctModels(t *testing.T) {
 		}
 	}
 }
+
+func TestStoreRawIDIndexAndSessionDetailDecode(t *testing.T) {
+	st := openTestStore(t)
+
+	var indexName string
+	err := st.db.QueryRow(`SELECT name FROM sqlite_master WHERE type='index' AND name='idx_sessions_raw_id';`).Scan(&indexName)
+	if err != nil || indexName != "idx_sessions_raw_id" {
+		t.Fatalf("expected idx_sessions_raw_id index, got name=%q err=%v", indexName, err)
+	}
+
+	sess := makeSession("nodeA", protocol.ToolCodex, "raw-lookup-42", "Detail Decode", "prismkit", 12345, []protocol.CanonicalTurn{
+		{TurnIndex: 0, TimestampMs: 12300, UserText: "hi", AssistantText: "ok", ToolSummary: []string{"edit a.go", "test"}},
+	})
+	if _, err := st.UpsertSessions([]protocol.CanonicalSession{sess}, ""); err != nil {
+		t.Fatalf("UpsertSessions failed: %v", err)
+	}
+
+	det, found, err := st.SessionDetail("raw-lookup-42")
+	if err != nil || !found || det == nil {
+		t.Fatalf("SessionDetail fallback failed: found=%v err=%v", found, err)
+	}
+	if det.GlobalID != sess.GlobalID || len(det.Turns) != 1 || len(det.Turns[0].ToolSummary) != 2 || det.Turns[0].ToolSummary[0] != "edit a.go" {
+		t.Fatalf("unexpected decoded detail: %+v", det)
+	}
+}

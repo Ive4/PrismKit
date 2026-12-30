@@ -2,6 +2,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,10 +34,91 @@ func init() {
 	}
 }
 
+// patchZeroLineGapInPlace zeroes hhea.LineGap and OS/2.sTypoLineGap in a TTF/OTF
+// or TTC buffer so Gio (which places 100% of LineBounds.Gap below the baseline)
+// keeps text vertically centered inside its line box.
+func patchZeroLineGapInPlace(data []byte) {
+	checksums := make(map[int]uint32, 4)
+	tableChecksum := func(tOff, tLen int) uint32 {
+		if sum, ok := checksums[tOff]; ok {
+			return sum
+		}
+		var sum uint32
+		end := tOff + tLen
+		i := tOff
+		for ; i+4 <= end; i += 4 {
+			sum += binary.BigEndian.Uint32(data[i : i+4])
+		}
+		if i < end {
+			var tail [4]byte
+			copy(tail[:], data[i:end])
+			sum += binary.BigEndian.Uint32(tail[:])
+		}
+		checksums[tOff] = sum
+		return sum
+	}
+	patchOffsetTable := func(off uint32) {
+		if int(off) < 0 || int(off)+12 > len(data) {
+			return
+		}
+		numTables := int(binary.BigEndian.Uint16(data[off+4 : off+6]))
+		for i := 0; i < numTables; i++ {
+			rec := int(off) + 12 + i*16
+			if rec+16 > len(data) {
+				break
+			}
+			tag := string(data[rec : rec+4])
+			tOff := int(binary.BigEndian.Uint32(data[rec+8 : rec+12]))
+			tLen := int(binary.BigEndian.Uint32(data[rec+12 : rec+16]))
+			if tOff < 0 || tLen < 0 || tOff+tLen > len(data) {
+				continue
+			}
+			switch tag {
+			case "hhea":
+				if tLen >= 10 {
+					if _, done := checksums[tOff]; !done {
+						data[tOff+8] = 0
+						data[tOff+9] = 0
+					}
+					binary.BigEndian.PutUint32(data[rec+4:rec+8], tableChecksum(tOff, tLen))
+				}
+			case "OS/2":
+				if tLen >= 74 {
+					if _, done := checksums[tOff]; !done {
+						data[tOff+72] = 0
+						data[tOff+73] = 0
+					}
+					binary.BigEndian.PutUint32(data[rec+4:rec+8], tableChecksum(tOff, tLen))
+				}
+			}
+		}
+	}
+
+	if len(data) >= 12 && string(data[:4]) == "ttcf" {
+		numFonts := int(binary.BigEndian.Uint32(data[8:12]))
+		for i := 0; i < numFonts; i++ {
+			pos := 12 + i*4
+			if pos+4 > len(data) {
+				break
+			}
+			patchOffsetTable(binary.BigEndian.Uint32(data[pos : pos+4]))
+		}
+		return
+	}
+	patchOffsetTable(0)
+}
+
 func appendFaceFile(collection []font.FontFace, path string, weightOverride *font.Weight, filterTypeface string) ([]font.FontFace, bool) {
+	return appendFaceFileOpt(collection, path, weightOverride, filterTypeface, false)
+}
+
+func appendFaceFileOpt(collection []font.FontFace, path string, weightOverride *font.Weight, filterTypeface string, zeroLineGap bool) ([]font.FontFace, bool) {
 	data, err := os.ReadFile(path)
 	if err != nil || len(data) == 0 {
 		return collection, false
+	}
+	if zeroLineGap {
+		patchZeroLineGapInPlace(data)
 	}
 	faces, err := opentype.ParseCollection(data)
 	if err != nil || len(faces) == 0 {
@@ -67,13 +149,83 @@ func appendFaceFile(collection []font.FontFace, path string, weightOverride *fon
 	return append(collection, kept...), true
 }
 
+func loadDarwinCJK(collection []font.FontFace) ([]font.FontFace, string) {
+	// 1. Prefer Hiragino Sans GB (W3/W6) with LineGap zeroed in hhea & OS/2.
+	// Original Hiragino Sans GB.ttc has LineGap = 0.50em (boxH = 1.50em), and
+	// W3 is tagged Light (-100) while W6 is SemiBold (200), which caused Normal
+	// text to fall back to Heiti SC and shift 3.09px vertically on weight change.
+	// Remapping W3 -> Normal and zeroing LineGap gives boxH = 1.00em with ~0.0px
+	// vertical centering shift across Normal/Medium/SemiBold/Bold.
+	const hiraginoPath = "/System/Library/Fonts/Hiragino Sans GB.ttc"
+	if data, err := os.ReadFile(hiraginoPath); err == nil && len(data) > 0 {
+		patchZeroLineGapInPlace(data)
+		if faces, err := opentype.ParseCollection(data); err == nil {
+			var kept []font.FontFace
+			for _, fc := range faces {
+				if fc.Font.Typeface != "Hiragino Sans GB" {
+					continue
+				}
+				if fc.Font.Weight == font.Light {
+					fc.Font.Weight = font.Normal
+				}
+				kept = append(kept, fc)
+			}
+			if len(kept) > 0 {
+				uiTypeface = "Hiragino Sans GB, Go"
+				monoTypeface = "Go Mono, Hiragino Sans GB"
+				return append(collection, kept...), hiraginoPath
+			}
+		}
+	}
+
+	// 2. Fallback to a single Heiti SC family (Light->Normal, Medium->SemiBold)
+	// with LineGap zeroed (original 0.03em) so Normal and SemiBold stay locked
+	// to the same family without cross-family metric jumps.
+	wNorm := font.Normal
+	wSemi := font.SemiBold
+	var heitiPath string
+	var okLight, okMed bool
+	collection, okLight = appendFaceFileOpt(collection, "/System/Library/Fonts/STHeiti Light.ttc", &wNorm, "Heiti SC", true)
+	if okLight {
+		heitiPath = "/System/Library/Fonts/STHeiti Light.ttc"
+		collection, okMed = appendFaceFileOpt(collection, "/System/Library/Fonts/STHeiti Medium.ttc", &wSemi, "Heiti SC", true)
+		_ = okMed
+	} else {
+		collection, okMed = appendFaceFileOpt(collection, "/System/Library/Fonts/STHeiti Medium.ttc", &wNorm, "Heiti SC", true)
+		if okMed {
+			heitiPath = "/System/Library/Fonts/STHeiti Medium.ttc"
+		}
+	}
+	if heitiPath != "" {
+		uiTypeface = "Heiti SC, Go"
+		monoTypeface = "Go Mono, Heiti SC"
+		return collection, heitiPath
+	}
+
+	// 3. Last resort: Arial Unicode with LineGap zeroed.
+	const arialUniPath = "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"
+	if data, err := os.ReadFile(arialUniPath); err == nil && len(data) > 0 {
+		patchZeroLineGapInPlace(data)
+		if faces, err := opentype.ParseCollection(data); err == nil && len(faces) > 0 {
+			tf := string(faces[0].Font.Typeface)
+			if tf != "" {
+				uiTypeface = font.Typeface(tf + ", Go")
+				monoTypeface = font.Typeface("Go Mono, " + tf)
+			}
+			return append(collection, faces...), arialUniPath
+		}
+	}
+	return collection, ""
+}
+
 // loadShaper builds a text shaper tuned for crisp mixed Latin + CJK rendering
 // without scanning all system fonts (via text.NoSystemFonts()).
 func loadShaper() (*text.Shaper, string) {
 	var collection []font.FontFace
 	loadedPath := ""
 
-	if runtime.GOOS == "windows" {
+	switch runtime.GOOS {
+	case "windows":
 		winDir := os.Getenv("WINDIR")
 		if winDir == "" {
 			winDir = `C:\Windows`
@@ -116,7 +268,9 @@ func loadShaper() (*text.Shaper, string) {
 
 		// 3. Cascadia Mono (baseline ratio 0.80, matches Segoe UI & YaHei UI cleanly).
 		collection, _ = appendFaceFile(collection, filepath.Join(fontsDir, "CascadiaMono.ttf"), &wNorm, "")
-	} else {
+	case "darwin":
+		collection, loadedPath = loadDarwinCJK(collection)
+	default:
 		loadedCount := 0
 		for _, candidate := range candidateCJKFontPaths() {
 			if candidate == "" {

@@ -966,13 +966,7 @@ func (u *uiWidgets) layoutInbox(gtx layout.Context, th *material.Theme, p Palett
 						if i == len(rows)-1 {
 							bottom = unit.Dp(28)
 						}
-						return layout.Inset{Left: unit.Dp(28), Right: unit.Dp(28), Top: top, Bottom: bottom}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							maxW := gtx.Dp(760)
-							if gtx.Constraints.Max.X > maxW {
-								gtx.Constraints.Max.X = maxW
-							}
-							return rows[i](gtx)
-						})
+						return layout.Inset{Left: unit.Dp(28), Right: unit.Dp(28), Top: top, Bottom: bottom}.Layout(gtx, rows[i])
 					})
 				}),
 			)

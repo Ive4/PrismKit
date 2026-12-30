@@ -274,10 +274,24 @@ func (u *uiWidgets) layoutOverview(gtx layout.Context, th *material.Theme, p Pal
 				layout.Rigid(rightCol),
 			)
 		}
+		gapPx := gtx.Dp(14)
+		rightW := int(float32(gtx.Constraints.Max.X) * 0.36)
+		if minRight := gtx.Dp(300); rightW < minRight {
+			rightW = minRight
+		}
+		if maxRight := gtx.Dp(480); rightW > maxRight {
+			rightW = maxRight
+		}
 		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Start}.Layout(gtx,
-			layout.Flexed(1.42, leftCol),
-			layout.Rigid(layout.Spacer{Width: 14}.Layout),
-			layout.Flexed(1.0, rightCol),
+			layout.Flexed(1, leftCol),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Dimensions{Size: image.Pt(gapPx, 0)}
+			}),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				gtx.Constraints.Min.X = rightW
+				gtx.Constraints.Max.X = rightW
+				return rightCol(gtx)
+			}),
 		)
 	})
 
@@ -957,7 +971,7 @@ func (u *uiWidgets) drawOverviewActivityCard(gtx layout.Context, th *material.Th
 						return layout.Inset{Bottom: gap}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 							return layout.Flex{Alignment: layout.Start}.Layout(gtx,
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return layout.Inset{Top: unit.Dp(5), Right: unit.Dp(9)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									return layout.Inset{Top: unit.Dp(3), Right: unit.Dp(9)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 										d := gtx.Dp(7)
 										sz := image.Pt(d, d)
 										fillRoundedRect(gtx, sz, 3.5, p.SurfaceCard)

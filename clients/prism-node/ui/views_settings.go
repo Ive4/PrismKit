@@ -603,13 +603,7 @@ func (u *uiWidgets) layoutSettings(gtx layout.Context, th *material.Theme, p Pal
 						if i == len(bodyCards)-1 {
 							bottom = unit.Dp(32)
 						}
-						return layout.Inset{Left: unit.Dp(28), Right: unit.Dp(28), Top: top, Bottom: bottom}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							maxW := gtx.Dp(720)
-							if gtx.Constraints.Max.X > maxW {
-								gtx.Constraints.Max.X = maxW
-							}
-							return bodyCards[i](gtx)
-						})
+						return layout.Inset{Left: unit.Dp(28), Right: unit.Dp(28), Top: top, Bottom: bottom}.Layout(gtx, bodyCards[i])
 					})
 				}),
 			)

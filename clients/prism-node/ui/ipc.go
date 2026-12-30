@@ -18,6 +18,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lingcore/prismkit/clients/prism-node/internal/config"
@@ -389,7 +390,7 @@ func (s *uiIPCServer) handleSessionDetail(w http.ResponseWriter, r *http.Request
 		http.Error(w, "missing id", http.StatusBadRequest)
 		return
 	}
-	sess, ok := s.app.LoadSessionDetail(id)
+	sess, ok := s.app.loadSessionDetailSync(id)
 	if !ok || sess == nil {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
@@ -950,9 +951,103 @@ type RemoteNodeClient struct {
 	toastIsError      bool
 	toastUntil        time.Time
 
-	detailCache   map[string]*protocol.CanonicalSession
-	detailOrder   []string
-	detailLoading map[string]bool
+	// detailCache holds only fresh entries matching the current sessionsVersion;
+	// detailEntries holds all LRU-cached entries (fresh + stale) for stale-while-revalidate.
+	detailCache     map[string]*protocol.CanonicalSession
+	detailEntries   map[string]*sessionDetailEntry
+	detailLoading   map[string]bool
+	detailFailedAt  map[string]time.Time
+	detailAccessSeq atomic.Uint64
+}
+
+const (
+	detailCacheCap      = 16
+	detailErrorCooldown = 5 * time.Second
+)
+
+type sessionDetailEntry struct {
+	sess           *protocol.CanonicalSession
+	fetchedVersion uint64
+	lastAccess     atomic.Uint64
+}
+
+func sessionDetailChanged(a, b *protocol.CanonicalSession) bool {
+	if a == nil || b == nil {
+		return a != b
+	}
+	if a.GlobalID != b.GlobalID ||
+		a.UpdatedAtMs != b.UpdatedAtMs ||
+		a.TurnCount != b.TurnCount ||
+		a.Title != b.Title ||
+		len(a.Turns) != len(b.Turns) {
+		return true
+	}
+	for i := range a.Turns {
+		ta, tb := a.Turns[i], b.Turns[i]
+		if ta.TurnIndex != tb.TurnIndex ||
+			ta.TimestampMs != tb.TimestampMs ||
+			ta.UserText != tb.UserText ||
+			ta.AssistantText != tb.AssistantText ||
+			len(ta.ToolSummary) != len(tb.ToolSummary) {
+			return true
+		}
+		for j := range ta.ToolSummary {
+			if ta.ToolSummary[j] != tb.ToolSummary[j] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func evictLRUDetailEntry(entries map[string]*sessionDetailEntry, fresh map[string]*protocol.CanonicalSession, maxCap int) {
+	for len(entries) > maxCap {
+		var victimID string
+		var victimSeq uint64
+		first := true
+		for id, e := range entries {
+			seq := e.lastAccess.Load()
+			if first || seq < victimSeq {
+				first = false
+				victimID = id
+				victimSeq = seq
+			}
+		}
+		if victimID == "" {
+			return
+		}
+		delete(entries, victimID)
+		if fresh != nil {
+			delete(fresh, victimID)
+		}
+	}
+}
+
+func pruneExpiredCooldowns(m map[string]time.Time, now time.Time) {
+	if len(m) <= 64 {
+		return
+	}
+	for id, until := range m {
+		if !now.Before(until) {
+			delete(m, id)
+		}
+	}
+}
+
+func (c *RemoteNodeClient) effectiveSessionsVersionLocked() uint64 {
+	if c.sessionsVersion > c.loadedVersion {
+		return c.sessionsVersion
+	}
+	return c.loadedVersion
+}
+
+func (c *RemoteNodeClient) markDetailCacheStaleLocked(currentVer uint64) {
+	for id := range c.detailCache {
+		entry := c.detailEntries[id]
+		if entry == nil || entry.fetchedVersion < currentVer {
+			delete(c.detailCache, id)
+		}
+	}
 }
 
 func NewRemoteNodeClient(addr, token string, onChange, onFocus, onQuit func()) (*RemoteNodeClient, error) {
@@ -971,8 +1066,10 @@ func NewRemoteNodeClient(addr, token string, onChange, onFocus, onQuit func()) (
 		onQuit:        onQuit,
 		nodeStates:    make(map[string]hub.NodeRuntimeState),
 		countsByNode:  make(map[string]int),
-		detailCache:   make(map[string]*protocol.CanonicalSession),
-		detailLoading: make(map[string]bool),
+		detailCache:    make(map[string]*protocol.CanonicalSession),
+		detailEntries:  make(map[string]*sessionDetailEntry),
+		detailLoading:  make(map[string]bool),
+		detailFailedAt: make(map[string]time.Time),
 	}
 	if err := c.fetchState(false); err != nil {
 		cancel()
@@ -1055,8 +1152,7 @@ func (c *RemoteNodeClient) fetchState(asyncSessions bool) error {
 	c.mu.Lock()
 	needSessions := !c.sessionsLoaded || dto.SessionsVersion != c.loadedVersion
 	if c.sessionsLoaded && dto.SessionsVersion > c.loadedVersion {
-		clear(c.detailCache)
-		c.detailOrder = nil
+		c.markDetailCacheStaleLocked(dto.SessionsVersion)
 	}
 	c.cfg = dto.Config
 	c.identity = dto.Identity
@@ -1200,8 +1296,7 @@ func (c *RemoteNodeClient) applySessionsDTO(dto ipcSessionsDTO) bool {
 		return false
 	}
 	if !c.sessionsLoaded || dto.Version != c.loadedVersion {
-		clear(c.detailCache)
-		c.detailOrder = nil
+		c.markDetailCacheStaleLocked(dto.Version)
 	}
 	c.summaries = dto.Sessions
 	c.loadedVersion = dto.Version
@@ -1684,16 +1779,49 @@ func (c *RemoteNodeClient) LoadSessionDetail(globalID string) (*protocol.Canonic
 	if globalID == "" {
 		return nil, false
 	}
-	c.mu.Lock()
-	if sess, ok := c.detailCache[globalID]; ok {
-		c.mu.Unlock()
-		return sess, true
+	now := time.Now()
+	c.mu.RLock()
+	curVer := c.effectiveSessionsVersionLocked()
+	entry, hasEntry := c.detailEntries[globalID]
+	var staleSess *protocol.CanonicalSession
+	if hasEntry && entry != nil {
+		entry.lastAccess.Store(c.detailAccessSeq.Add(1))
+		if _, isFresh := c.detailCache[globalID]; isFresh && entry.fetchedVersion == curVer {
+			sess := entry.sess
+			c.mu.RUnlock()
+			return sess, true
+		}
+		staleSess = entry.sess
 	}
-	if c.detailLoading[globalID] {
+	if c.detailLoading[globalID] || now.Before(c.detailFailedAt[globalID]) {
+		c.mu.RUnlock()
+		if staleSess != nil {
+			return staleSess, true
+		}
+		return nil, false
+	}
+	c.mu.RUnlock()
+
+	c.mu.Lock()
+	curVer = c.effectiveSessionsVersionLocked()
+	if entry, ok := c.detailEntries[globalID]; ok && entry != nil {
+		entry.lastAccess.Store(c.detailAccessSeq.Add(1))
+		if _, isFresh := c.detailCache[globalID]; isFresh && entry.fetchedVersion == curVer {
+			sess := entry.sess
+			c.mu.Unlock()
+			return sess, true
+		}
+		staleSess = entry.sess
+	}
+	if c.detailLoading[globalID] || now.Before(c.detailFailedAt[globalID]) {
 		c.mu.Unlock()
+		if staleSess != nil {
+			return staleSess, true
+		}
 		return nil, false
 	}
 	c.detailLoading[globalID] = true
+	fetchVer := curVer
 	c.mu.Unlock()
 
 	go func() {
@@ -1705,24 +1833,40 @@ func (c *RemoteNodeClient) LoadSessionDetail(globalID string) (*protocol.Canonic
 		var sess protocol.CanonicalSession
 		path := "/ui/sessions/detail?id=" + url.QueryEscape(globalID)
 		if err := c.doJSON(http.MethodGet, path, nil, &sess); err != nil {
+			failNow := time.Now()
+			c.mu.Lock()
+			pruneExpiredCooldowns(c.detailFailedAt, failNow)
+			c.detailFailedAt[globalID] = failNow.Add(detailErrorCooldown)
+			c.mu.Unlock()
 			return
 		}
 		c.mu.Lock()
-		// Keep a tiny LRU cache (max 4 full sessions) to bound window RAM.
-		if _, exists := c.detailCache[globalID]; !exists {
-			c.detailOrder = append(c.detailOrder, globalID)
-			for len(c.detailOrder) > 4 {
-				evict := c.detailOrder[0]
-				c.detailOrder = c.detailOrder[1:]
-				delete(c.detailCache, evict)
-			}
+		delete(c.detailFailedAt, globalID)
+		var prev *protocol.CanonicalSession
+		if existing := c.detailEntries[globalID]; existing != nil {
+			prev = existing.sess
+		} else {
+			prev = staleSess
 		}
-		c.detailCache[globalID] = &sess
+		changed := prev == nil || sessionDetailChanged(prev, &sess)
+		next := &sessionDetailEntry{
+			sess:           &sess,
+			fetchedVersion: fetchVer,
+		}
+		next.lastAccess.Store(c.detailAccessSeq.Add(1))
+		c.detailEntries[globalID] = next
+		if fetchVer >= c.effectiveSessionsVersionLocked() {
+			c.detailCache[globalID] = &sess
+		}
+		evictLRUDetailEntry(c.detailEntries, c.detailCache, detailCacheCap)
 		c.mu.Unlock()
-		if c.onChange != nil {
+		if changed && c.onChange != nil {
 			c.onChange()
 		}
 	}()
+	if staleSess != nil {
+		return staleSess, true
+	}
 	return nil, false
 }
 

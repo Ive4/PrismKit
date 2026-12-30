@@ -526,6 +526,7 @@ func drawLabel(gtx layout.Context, th *material.Theme, text string, size unit.Sp
 	lbl.Color = col
 	lbl.Font.Typeface = uiTypeface
 	lbl.Font.Weight = weight
+	lbl.LineHeightScale = 1.36
 	return lbl.Layout(gtx)
 }
 
@@ -544,6 +545,7 @@ func drawMonoLabel(gtx layout.Context, th *material.Theme, text string, size uni
 	lbl.Color = col
 	lbl.Font.Typeface = monoTypeface
 	lbl.Font.Weight = weight
+	lbl.LineHeightScale = 1.36
 	return lbl.Layout(gtx)
 }
 
@@ -809,7 +811,6 @@ func drawSearchField(gtx layout.Context, th *material.Theme, p Palette, ed *widg
 						e.HintColor = p.TextTertiary
 						e.SelectionColor = p.SelectionColor
 						e.TextSize = 12.5
-						e.LineHeightScale = 1.0
 						return e.Layout(gtx)
 					}),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -965,7 +966,6 @@ func drawTextInputStyled(gtx layout.Context, th *material.Theme, p Palette, ed *
 					e.HintColor = p.TextTertiary
 					e.SelectionColor = p.SelectionColor
 					e.TextSize = 12
-					e.LineHeightScale = 1.0
 					return e.Layout(gtx)
 				})
 			})
@@ -1531,7 +1531,6 @@ func drawPortInput(gtx layout.Context, th *material.Theme, p Palette, ed *widget
 					e.HintColor = p.TextTertiary
 					e.SelectionColor = p.SelectionColor
 					e.TextSize = 12
-					e.LineHeightScale = 1.0
 					return e.Layout(gtx)
 				})
 			})

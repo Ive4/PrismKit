@@ -15,6 +15,8 @@ import (
 	"gioui.org/font"
 	"gioui.org/io/pointer"
 	"gioui.org/layout"
+	"gioui.org/op"
+	"gioui.org/op/clip"
 	"gioui.org/unit"
 	"gioui.org/widget"
 	"gioui.org/widget/material"
@@ -63,6 +65,7 @@ type sessionsViewState struct {
 	showAllFilesBtn  widget.Clickable
 	showAllFiles     bool
 	selectedSessID   string
+	renderedSessID   string
 
 	distillSessBtn widget.Clickable
 	handoffMenuBtn widget.Clickable
@@ -71,6 +74,38 @@ type sessionsViewState struct {
 
 	filterCache SessionFilterCache
 	mdCache     *markdownCache
+
+	// Memoized enabled tool filter
+	enabledCacheRaw    []string
+	enabledCacheSet    map[string]bool
+	enabledCacheSorted []string
+	enabledCacheJoined string
+
+	// Memoized day-grouped session list rows
+	listRowsValid       bool
+	listRowsUseAsync    bool
+	listRowsVer         uint64
+	listRowsDayBucket   int64
+	listRowsQueryKey    string
+	listRowsNode        string
+	listRowsTool        string
+	listRowsProject     string
+	listRowsDistill     string
+	listRowsDays        int
+	listRowsEnabled     string
+	listRowsItemsLen    int
+	listRowsFirstID     string
+	listRowsLastID      string
+	listRowsFirstUpd    int64
+	listRowsLastUpd     int64
+	listRowsVaultExists bool
+	listRows            []sessionListRow
+
+	// Flattened detailList item cache
+	detailItemsValid bool
+	detailItemsKey   detailItemsCacheKey
+	detailItems      []sessionDetailItem
+	toolToggleGen    uint64
 
 	lastRawSearch   string
 	debouncedSearch string
@@ -207,6 +242,441 @@ func (u *uiWidgets) updateDebouncedSearch(gtx layout.Context) string {
 	return current
 }
 
+func (s *sessionsViewState) resetForSession(newID string) {
+	if s.renderedSessID == newID {
+		return
+	}
+	s.renderedSessID = newID
+	s.showAllFiles = false
+	s.detailList.Position = layout.Position{}
+	clear(s.codeCopyBtns)
+	clear(s.codeScrollLists)
+	clear(s.toolExpandBtns)
+	clear(s.toolExpanded)
+	clear(s.turnCopyBtns)
+	clear(s.turnDistillBtns)
+	clear(s.turnHandoffBtns)
+	clear(s.memLinkChipBtns)
+	s.detailItemsValid = false
+	s.detailItems = nil
+	s.toolToggleGen++
+}
+
+func (s *sessionsViewState) cachedEnabledTools(raw []string) (map[string]bool, []string, string) {
+	same := s.enabledCacheSet != nil && len(raw) == len(s.enabledCacheRaw)
+	if same {
+		for i := range raw {
+			if raw[i] != s.enabledCacheRaw[i] {
+				same = false
+				break
+			}
+		}
+	}
+	if same {
+		return s.enabledCacheSet, s.enabledCacheSorted, s.enabledCacheJoined
+	}
+	rawCopy := make([]string, len(raw))
+	copy(rawCopy, raw)
+	set := make(map[string]bool, len(raw))
+	sorted := make([]string, 0, len(raw))
+	for _, t := range raw {
+		k := strings.ToLower(strings.TrimSpace(t))
+		if k == "" || set[k] {
+			continue
+		}
+		set[k] = true
+		sorted = append(sorted, k)
+	}
+	sort.Strings(sorted)
+	joined := strings.Join(sorted, ",")
+	s.enabledCacheRaw = rawCopy
+	s.enabledCacheSet = set
+	s.enabledCacheSorted = sorted
+	s.enabledCacheJoined = joined
+	return set, sorted, joined
+}
+
+func localDayBucket(now time.Time) int64 {
+	y, m, d := now.Local().Date()
+	return int64(y*10000 + int(m)*100 + d)
+}
+
+func (s *sessionsViewState) cachedListRows(
+	useAsync bool,
+	ver uint64,
+	queryKey string,
+	vaultExists bool,
+	enabledJoined string,
+	filtered []protocol.CanonicalSession,
+	now time.Time,
+) []sessionListRow {
+	dayBucket := localDayBucket(now)
+	firstID, lastID := "", ""
+	var firstUpd, lastUpd int64
+	if n := len(filtered); n > 0 {
+		firstID = filtered[0].GlobalID
+		lastID = filtered[n-1].GlobalID
+		firstUpd = filtered[0].UpdatedAtMs
+		lastUpd = filtered[n-1].UpdatedAtMs
+	}
+	if s.listRowsValid &&
+		s.listRowsUseAsync == useAsync &&
+		s.listRowsVer == ver &&
+		s.listRowsDayBucket == dayBucket &&
+		s.listRowsQueryKey == queryKey &&
+		s.listRowsNode == s.nodeFilter &&
+		s.listRowsTool == s.toolFilter &&
+		s.listRowsProject == s.projectFilter &&
+		s.listRowsDistill == s.distillFilter &&
+		s.listRowsDays == s.daysFilter &&
+		s.listRowsEnabled == enabledJoined &&
+		s.listRowsVaultExists == vaultExists &&
+		s.listRowsItemsLen == len(filtered) &&
+		s.listRowsFirstID == firstID &&
+		s.listRowsLastID == lastID &&
+		s.listRowsFirstUpd == firstUpd &&
+		s.listRowsLastUpd == lastUpd {
+		return s.listRows
+	}
+	rows := make([]sessionListRow, 0, len(filtered)+8)
+	lastDay := ""
+	for _, it := range filtered {
+		dl := sessionDayLabel(it.UpdatedAtMs, now)
+		if dl != lastDay {
+			rows = append(rows, sessionListRow{isHeader: true, dayLabel: dl})
+			lastDay = dl
+		}
+		rows = append(rows, sessionListRow{session: it})
+	}
+	s.listRowsValid = true
+	s.listRowsUseAsync = useAsync
+	s.listRowsVer = ver
+	s.listRowsDayBucket = dayBucket
+	s.listRowsQueryKey = queryKey
+	s.listRowsNode = s.nodeFilter
+	s.listRowsTool = s.toolFilter
+	s.listRowsProject = s.projectFilter
+	s.listRowsDistill = s.distillFilter
+	s.listRowsDays = s.daysFilter
+	s.listRowsEnabled = enabledJoined
+	s.listRowsVaultExists = vaultExists
+	s.listRowsItemsLen = len(filtered)
+	s.listRowsFirstID = firstID
+	s.listRowsLastID = lastID
+	s.listRowsFirstUpd = firstUpd
+	s.listRowsLastUpd = lastUpd
+	s.listRows = rows
+	return rows
+}
+
+type detailItemKind int
+
+const (
+	detailItemMemoryBanner detailItemKind = iota
+	detailItemTouchedFiles
+	detailItemOutlineCard
+	detailItemEmptyTurns
+	detailItemTurnHeader
+	detailItemUserText
+	detailItemAssistantPlain
+	detailItemAssistantMDBlock
+	detailItemCodeHeader
+	detailItemCodeChunk
+	detailItemToolToggle
+	detailItemToolLine
+	detailItemTurnFooter
+)
+
+type detailItemsCacheKey struct {
+	sessionID      string
+	turnCount      int
+	totalContentFP uint64
+	renderMD       bool
+	viewMode       string
+	hasVault       bool
+	hasFiles       bool
+	expandDefault  bool
+	toolToggleGen  uint64
+}
+
+type sessionDetailItem struct {
+	kind      detailItemKind
+	turnIdx   int
+	turnNum   int
+	isTurnTop bool
+	isTurnBot bool
+	topPad    unit.Dp
+	botPad    unit.Dp
+	gapAfter  unit.Dp
+	isFirst   bool
+	isLast    bool
+
+	showBotAvatar bool
+	blockIdx      int
+	md            mdBlock
+	codeKey       string
+	chunkText     string
+	chunkIdx      int
+	chunkTotal    int
+
+	toolLine      string
+	toolCount     int
+	toolExpanded  bool
+	isFirstToolLn bool
+	isLastToolLn  bool
+}
+
+func computeDetailContentFP(turns []protocol.CanonicalTurn) uint64 {
+	const (
+		offset64 uint64 = 14695981039346656037
+		prime64  uint64 = 1099511628211
+	)
+	h := offset64
+	mixU64 := func(v uint64) {
+		h ^= v
+		h *= prime64
+	}
+	for _, t := range turns {
+		mixU64(uint64(t.TurnIndex))
+		mixU64(uint64(len(t.UserText)))
+		mixU64(fastContentFingerprint(t.UserText))
+		mixU64(uint64(len(t.AssistantText)))
+		mixU64(fastContentFingerprint(t.AssistantText))
+		mixU64(uint64(len(t.ToolSummary)))
+	}
+	return h
+}
+
+func (s *sessionsViewState) buildDetailItems(
+	detail *protocol.CanonicalSession,
+	cfg config.NodeConfig,
+	vaultReady bool,
+) []sessionDetailItem {
+	key := detailItemsCacheKey{
+		sessionID:      detail.GlobalID,
+		turnCount:      len(detail.Turns),
+		totalContentFP: computeDetailContentFP(detail.Turns),
+		renderMD:       s.renderMarkdown,
+		viewMode:       s.viewMode,
+		hasVault:       vaultReady,
+		hasFiles:       len(detail.TouchedFiles) > 0,
+		expandDefault:  cfg.DefaultExpandToolSummary,
+		toolToggleGen:  s.toolToggleGen,
+	}
+	if s.detailItemsValid && s.detailItemsKey == key {
+		return s.detailItems
+	}
+
+	items := make([]sessionDetailItem, 0, len(detail.Turns)*4+4)
+	if vaultReady {
+		items = append(items, sessionDetailItem{
+			kind:     detailItemMemoryBanner,
+			gapAfter: unit.Dp(12),
+		})
+	}
+	if len(detail.TouchedFiles) > 0 {
+		items = append(items, sessionDetailItem{
+			kind:     detailItemTouchedFiles,
+			gapAfter: unit.Dp(12),
+		})
+	}
+	if s.viewMode == "outline" {
+		items = append(items, sessionDetailItem{
+			kind:     detailItemOutlineCard,
+			gapAfter: unit.Dp(12),
+		})
+	} else if len(detail.Turns) == 0 {
+		items = append(items, sessionDetailItem{
+			kind:     detailItemEmptyTurns,
+			gapAfter: unit.Dp(12),
+		})
+	} else {
+		for ti, turn := range detail.Turns {
+			toolKey := fmt.Sprintf("%s:%d", detail.GlobalID, turn.TurnIndex)
+			toggled := s.toolExpanded[toolKey]
+			isToolsExpanded := toggled
+			if cfg.DefaultExpandToolSummary {
+				isToolsExpanded = !toggled
+			}
+
+			items = append(items, sessionDetailItem{
+				kind:      detailItemTurnHeader,
+				turnIdx:   ti,
+				turnNum:   turn.TurnIndex,
+				isTurnTop: true,
+				topPad:    unit.Dp(10),
+			})
+
+			if strings.TrimSpace(turn.UserText) != "" {
+				items = append(items, sessionDetailItem{
+					kind:    detailItemUserText,
+					turnIdx: ti,
+					turnNum: turn.TurnIndex,
+					topPad:  unit.Dp(6),
+				})
+			}
+
+			if strings.TrimSpace(turn.AssistantText) != "" {
+				if s.renderMarkdown {
+					blocks := s.mdCache.getOrParse(detail.GlobalID, turn.TurnIndex, "assistant", turn.AssistantText)
+					for bi, b := range blocks {
+						topPad := unit.Dp(0)
+						botPad := unit.Dp(8)
+						if bi == 0 {
+							topPad = unit.Dp(10)
+						}
+						if bi == len(blocks)-1 {
+							botPad = 0
+						} else if b.kind == mdListItem && blocks[bi+1].kind == mdListItem {
+							botPad = unit.Dp(4)
+						}
+						if b.kind != mdCodeBlock {
+							items = append(items, sessionDetailItem{
+								kind:          detailItemAssistantMDBlock,
+								turnIdx:       ti,
+								turnNum:       turn.TurnIndex,
+								topPad:        topPad,
+								botPad:        botPad,
+								showBotAvatar: bi == 0,
+								blockIdx:      bi,
+								md:            b,
+							})
+							continue
+						}
+						codeKey := fmt.Sprintf("%s:%d:assistant:code:%d", detail.GlobalID, turn.TurnIndex, bi)
+						chunks := b.codeChunks()
+						items = append(items, sessionDetailItem{
+							kind:          detailItemCodeHeader,
+							turnIdx:       ti,
+							turnNum:       turn.TurnIndex,
+							topPad:        topPad,
+							showBotAvatar: bi == 0,
+							blockIdx:      bi,
+							md:            b,
+							codeKey:       codeKey,
+							chunkTotal:    len(chunks),
+						})
+						for ci, ch := range chunks {
+							cBot := unit.Dp(0)
+							if ci == len(chunks)-1 {
+								cBot = botPad
+							}
+							items = append(items, sessionDetailItem{
+								kind:       detailItemCodeChunk,
+								turnIdx:    ti,
+								turnNum:    turn.TurnIndex,
+								botPad:     cBot,
+								blockIdx:   bi,
+								codeKey:    codeKey,
+								chunkText:  ch,
+								chunkIdx:   ci,
+								chunkTotal: len(chunks),
+							})
+						}
+					}
+				} else {
+					items = append(items, sessionDetailItem{
+						kind:          detailItemAssistantPlain,
+						turnIdx:       ti,
+						turnNum:       turn.TurnIndex,
+						topPad:        unit.Dp(10),
+						showBotAvatar: true,
+					})
+				}
+			}
+
+			if len(turn.ToolSummary) > 0 {
+				items = append(items, sessionDetailItem{
+					kind:         detailItemToolToggle,
+					turnIdx:      ti,
+					turnNum:      turn.TurnIndex,
+					topPad:       unit.Dp(8),
+					toolCount:    len(turn.ToolSummary),
+					toolExpanded: isToolsExpanded,
+				})
+				if isToolsExpanded {
+					for li, summary := range turn.ToolSummary {
+						tTop := unit.Dp(0)
+						if li == 0 {
+							tTop = unit.Dp(4)
+						}
+						items = append(items, sessionDetailItem{
+							kind:          detailItemToolLine,
+							turnIdx:       ti,
+							turnNum:       turn.TurnIndex,
+							topPad:        tTop,
+							toolLine:      summary,
+							isFirstToolLn: li == 0,
+							isLastToolLn:  li == len(turn.ToolSummary)-1,
+						})
+					}
+				}
+			}
+
+			items = append(items, sessionDetailItem{
+				kind:      detailItemTurnFooter,
+				turnIdx:   ti,
+				turnNum:   turn.TurnIndex,
+				isTurnBot: true,
+				botPad:    unit.Dp(14),
+				gapAfter:  unit.Dp(12),
+			})
+		}
+	}
+
+	if len(items) > 0 {
+		items[0].isFirst = true
+		last := len(items) - 1
+		items[last].isLast = true
+		items[last].gapAfter = unit.Dp(28)
+	}
+	s.detailItemsValid = true
+	s.detailItemsKey = key
+	s.detailItems = items
+	return items
+}
+
+func drawCardSlice(gtx layout.Context, sizeRadiusDp unit.Dp, bg, border color.NRGBA, borderDp float32, isTop, isBottom bool, content layout.Widget) layout.Dimensions {
+	return layout.Background{}.Layout(gtx,
+		func(gtx layout.Context) layout.Dimensions {
+			sz := gtx.Constraints.Min
+			if sz.X <= 0 || sz.Y <= 0 {
+				return layout.Dimensions{Size: sz}
+			}
+			if isTop && isBottom {
+				if bg.A > 0 {
+					fillRoundedRect(gtx, sz, sizeRadiusDp, bg)
+				}
+				if border.A > 0 && borderDp > 0 {
+					strokeRoundedRect(gtx, sz, sizeRadiusDp, border, borderDp)
+				}
+				return layout.Dimensions{Size: sz}
+			}
+			r := gtx.Dp(sizeRadiusDp)
+			defer clip.Rect{Max: sz}.Push(gtx.Ops).Pop()
+			var drawSz image.Point
+			switch {
+			case isTop:
+				drawSz = image.Pt(sz.X, sz.Y+r)
+			case isBottom:
+				defer op.Offset(image.Pt(0, -r)).Push(gtx.Ops).Pop()
+				drawSz = image.Pt(sz.X, sz.Y+r)
+			default:
+				defer op.Offset(image.Pt(0, -r)).Push(gtx.Ops).Pop()
+				drawSz = image.Pt(sz.X, sz.Y+2*r)
+			}
+			if bg.A > 0 {
+				fillRoundedRect(gtx, drawSz, sizeRadiusDp, bg)
+			}
+			if border.A > 0 && borderDp > 0 {
+				strokeRoundedRect(gtx, drawSz, sizeRadiusDp, border, borderDp)
+			}
+			return layout.Dimensions{Size: sz}
+		},
+		content,
+	)
+}
+
 type sessionListRow struct {
 	isHeader bool
 	dayLabel string
@@ -255,20 +725,11 @@ func (u *uiWidgets) layoutSessions(gtx layout.Context, th *material.Theme, p Pal
 		queryLoading bool
 		queryErr     string
 	)
-	enabledSet := make(map[string]bool, len(cfg.EnabledTools))
-	enabledSorted := make([]string, 0, len(cfg.EnabledTools))
-	for _, t := range cfg.EnabledTools {
-		k := strings.ToLower(strings.TrimSpace(t))
-		if k == "" || enabledSet[k] {
-			continue
-		}
-		enabledSet[k] = true
-		enabledSorted = append(enabledSorted, k)
-	}
-	sort.Strings(enabledSorted)
+	enabledSet, _, enabledJoined := s.cachedEnabledTools(cfg.EnabledTools)
+	ver := app.SessionsVersion()
+	queryKey := ""
 
 	if useAsyncFTS {
-		ver := app.SessionsVersion()
 		var sinceMs int64
 		if s.daysFilter > 0 {
 			sinceMs = time.Now().UnixMilli() - int64(s.daysFilter)*86_400_000
@@ -294,8 +755,8 @@ func (u *uiWidgets) layoutSessions(gtx layout.Context, th *material.Theme, p Pal
 		if s.daysFilter > 0 {
 			dayBucket = time.Now().Unix() / 300
 		}
-		key := fmt.Sprintf("v=%d|mode=%s|q=%s|n=%s|t=%s|en=%s|p=%s|d=%d|b=%d",
-			ver, cfg.SyncMode, queryText, nodeID, s.toolFilter, strings.Join(enabledSorted, ","), proj, s.daysFilter, dayBucket)
+		queryKey = fmt.Sprintf("v=%d|mode=%s|q=%s|n=%s|t=%s|en=%s|p=%s|d=%d|b=%d",
+			ver, cfg.SyncMode, queryText, nodeID, s.toolFilter, enabledJoined, proj, s.daysFilter, dayBucket)
 		filter := store.QueryFilter{
 			Query:   queryText,
 			NodeID:  nodeID,
@@ -305,7 +766,7 @@ func (u *uiWidgets) layoutSessions(gtx layout.Context, th *material.Theme, p Pal
 			Limit:   200,
 		}
 		var rawItems []protocol.CanonicalSession
-		rawItems, snippets, totalMatched, queryLoading, queryErr = u.ensureAsyncQuery(app, key, filter)
+		rawItems, snippets, totalMatched, queryLoading, queryErr = u.ensureAsyncQuery(app, queryKey, filter)
 		filtered = make([]protocol.CanonicalSession, 0, len(rawItems))
 		for _, it := range rawItems {
 			tl := strings.ToLower(it.Tool)
@@ -316,7 +777,6 @@ func (u *uiWidgets) layoutSessions(gtx layout.Context, th *material.Theme, p Pal
 		}
 		totalMatched = len(filtered)
 	} else {
-		ver := app.SessionsVersion()
 		filtered = s.filterCache.FilterFull(
 			ver,
 			app.SessionSummaries,
@@ -357,25 +817,15 @@ func (u *uiWidgets) layoutSessions(gtx layout.Context, th *material.Theme, p Pal
 	}
 	if selectedSummary == nil && len(filtered) > 0 {
 		s.selectedSessID = filtered[0].GlobalID
-		s.showAllFiles = false
-		clear(s.toolExpanded)
+		s.resetForSession(s.selectedSessID)
 		selectedSummary = &filtered[0]
 	} else if selectedSummary == nil {
 		s.selectedSessID = ""
+		s.resetForSession("")
 	}
 
-	// Build day-grouped rows
-	now := time.Now()
-	var rows []sessionListRow
-	lastDay := ""
-	for _, it := range filtered {
-		dl := sessionDayLabel(it.UpdatedAtMs, now)
-		if dl != lastDay {
-			rows = append(rows, sessionListRow{isHeader: true, dayLabel: dl})
-			lastDay = dl
-		}
-		rows = append(rows, sessionListRow{session: it})
-	}
+	// Memoized day-grouped rows
+	rows := s.cachedListRows(useAsyncFTS, ver, queryKey, memSnap.Status.VaultExists, enabledJoined, filtered, time.Now())
 
 	return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -526,8 +976,7 @@ func (u *uiWidgets) layoutSessionListColumn(
 					btn := u.getBtn(s.sessionBtns, sess.GlobalID)
 					if btn.Clicked(gtx) && s.selectedSessID != sess.GlobalID {
 						s.selectedSessID = sess.GlobalID
-						s.showAllFiles = false
-						clear(s.toolExpanded)
+						gtx.Execute(op.InvalidateCmd{})
 					}
 					selected := sess.GlobalID == s.selectedSessID
 					snip := ""
@@ -646,6 +1095,9 @@ func (u *uiWidgets) layoutSessionDetailPane(
 	if full, ok := app.LoadSessionDetail(selectedSummary.GlobalID); ok && full != nil {
 		detail = full
 	}
+	// Ensures scroll position & per-session widget maps reset even when selectedSessID
+	// is changed externally (e.g. openSessionByID from another page).
+	s.resetForSession(detail.GlobalID)
 
 	if s.distillSessBtn.Clicked(gtx) {
 		u.openDistillSheet(*detail, nil)
@@ -761,54 +1213,21 @@ func (u *uiWidgets) layoutSessionDetailPane(
 		})
 	}
 
-	// Build detail body blocks: Memory Linkage Banner + Touched Files + Turns/Outline
-	var blocks []layout.Widget
-	if memSnap.Status.VaultExists {
-		blocks = append(blocks, func(gtx layout.Context) layout.Dimensions {
-			return u.drawSessionMemoryBanner(gtx, th, p, *detail, link)
-		})
-	}
-	if len(detail.TouchedFiles) > 0 {
-		blocks = append(blocks, func(gtx layout.Context) layout.Dimensions {
-			return u.drawTouchedFilesRow(gtx, th, p, detail.TouchedFiles)
-		})
-	}
-	if s.viewMode == "outline" {
-		blocks = append(blocks, func(gtx layout.Context) layout.Dimensions {
-			return u.drawSessionOutlineCard(gtx, th, p, *detail)
-		})
-	} else if len(detail.Turns) == 0 {
-		blocks = append(blocks, func(gtx layout.Context) layout.Dimensions {
-			return drawEmptyState(gtx, th, p, iconChat, "正在加载对话详情或无文本回合", "", nil)
-		})
-	} else {
-		for _, turn := range detail.Turns {
-			turn := turn
-			blocks = append(blocks, func(gtx layout.Context) layout.Dimensions {
-				return u.drawTurnCard(gtx, th, p, app, cfg, *detail, turn, memSnap.Status.VaultExists)
-			})
-		}
-	}
+	// Build cached flattened detailList items (virtualized at block & code-chunk granularity).
+	items := s.buildDetailItems(detail, cfg, memSnap.Status.VaultExists)
 
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(header),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
 		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-			return drawScrollList(gtx, th, p, &s.detailList, len(blocks), func(gtx layout.Context, i int) layout.Dimensions {
+			return drawScrollList(gtx, th, p, &s.detailList, len(items), func(gtx layout.Context, i int) layout.Dimensions {
+				item := items[i]
 				top := unit.Dp(0)
-				if i == 0 {
+				if item.isFirst {
 					top = unit.Dp(14)
 				}
-				bottom := unit.Dp(12)
-				if i == len(blocks)-1 {
-					bottom = unit.Dp(28)
-				}
-				return layout.Inset{Left: unit.Dp(26), Right: unit.Dp(26), Top: top, Bottom: bottom}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					maxW := gtx.Dp(860)
-					if gtx.Constraints.Max.X > maxW {
-						gtx.Constraints.Max.X = maxW
-					}
-					return blocks[i](gtx)
+				return layout.Inset{Left: unit.Dp(26), Right: unit.Dp(26), Top: top, Bottom: item.gapAfter}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return u.drawSessionDetailItem(gtx, th, p, app, cfg, *detail, link, memSnap.Status.VaultExists, item)
 				})
 			})
 		}),
@@ -1012,177 +1431,263 @@ func (u *uiWidgets) drawTouchedFilesRow(gtx layout.Context, th *material.Theme, 
 	})
 }
 
-func (u *uiWidgets) drawTurnCard(
+func drawRoleAvatar(gtx layout.Context, bg, fg color.NRGBA, icon vecIcon) layout.Dimensions {
+	sz := image.Pt(gtx.Dp(22), gtx.Dp(22))
+	fillRoundedRect(gtx, sz, 11, bg)
+	gtx.Constraints.Min = sz
+	gtx.Constraints.Max = sz
+	return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return drawVecIcon(gtx, icon, 12, fg)
+	})
+}
+
+func (u *uiWidgets) drawSessionDetailItem(
 	gtx layout.Context,
 	th *material.Theme,
 	p Palette,
 	app UIController,
 	cfg config.NodeConfig,
 	sess protocol.CanonicalSession,
-	turn protocol.CanonicalTurn,
+	link memory.SessionMemoryLink,
 	vaultReady bool,
+	item sessionDetailItem,
 ) layout.Dimensions {
 	s := &u.sessions
+	switch item.kind {
+	case detailItemMemoryBanner:
+		return u.drawSessionMemoryBanner(gtx, th, p, sess, link)
+	case detailItemTouchedFiles:
+		return u.drawTouchedFilesRow(gtx, th, p, sess.TouchedFiles)
+	case detailItemOutlineCard:
+		return u.drawSessionOutlineCard(gtx, th, p, sess)
+	case detailItemEmptyTurns:
+		return drawEmptyState(gtx, th, p, iconChat, "正在加载对话详情或无文本回合", "", nil)
+	case detailItemTurnFooter:
+		return drawCardSlice(gtx, 14, p.SurfaceCard, p.BorderSubtle, 0.5, false, true, func(gtx layout.Context) layout.Dimensions {
+			return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, gtx.Dp(item.botPad))}
+		})
+	}
+
+	turn := sess.Turns[item.turnIdx]
 	toolKey := fmt.Sprintf("%s:%d", sess.GlobalID, turn.TurnIndex)
-	toolBtn := u.getBtn(s.toolExpandBtns, toolKey)
-	if toolBtn.Clicked(gtx) {
-		s.toolExpanded[toolKey] = !s.toolExpanded[toolKey]
-	}
-	toggled := s.toolExpanded[toolKey]
-	isToolsExpanded := toggled
-	if cfg.DefaultExpandToolSummary {
-		isToolsExpanded = !toggled
-	}
 
-	copyBtn := u.getBtn(s.turnCopyBtns, toolKey)
-	if copyBtn.Clicked(gtx) {
-		txt := fmt.Sprintf("User:\n%s\n\nAssistant:\n%s", turn.UserText, turn.AssistantText)
-		u.copyText(gtx, app, txt, fmt.Sprintf("已复制第 %d 轮", turn.TurnIndex))
-	}
-	distillBtn := u.getBtn(s.turnDistillBtns, toolKey)
-	if distillBtn.Clicked(gtx) {
-		tc := turn
-		u.openDistillSheet(sess, &tc)
-	}
-	handoffBtn := u.getBtn(s.turnHandoffBtns, toolKey)
-	if handoffBtn.Clicked(gtx) {
-		u.copyText(gtx, app, fmt.Sprintf("## 接力起点（%s 第 %d 轮）\n\n用户：%s\n\n助手：%s", sess.Title, turn.TurnIndex, turn.UserText, turn.AssistantText), fmt.Sprintf("已复制从第 %d 轮起的接力 Prompt", turn.TurnIndex))
-	}
-
-	return drawCard(gtx, p, 14, func(gtx layout.Context) layout.Dimensions {
-		return layout.Inset{Left: unit.Dp(14), Right: unit.Dp(14), Top: unit.Dp(10), Bottom: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			rows := []layout.FlexChild{
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					var acts []layout.FlexChild
-					acts = append(acts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return drawTinyIconBtn(gtx, p, copyBtn, iconCopy, p.TextTertiary)
-					}))
-					if vaultReady {
-						acts = append(acts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return drawTinyIconBtn(gtx, p, distillBtn, iconSparkles, p.TextTertiary)
-						}))
-					}
-					acts = append(acts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return drawTinyIconBtn(gtx, p, handoffBtn, iconRelay, p.TextTertiary)
-					}))
-					return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return drawSingleLineLabel(gtx, th, fmt.Sprintf("第 %d 轮", turn.TurnIndex), 11, font.SemiBold, p.TextSecondary)
-						}),
-						layout.Rigid(layout.Spacer{Width: 8}.Layout),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return drawSingleLineMono(gtx, th, formatShortTime(turn.TimestampMs), 10.5, font.Normal, p.TextTertiary)
-						}),
-						layout.Flexed(1, drawFlexSpacer),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return layout.Flex{Alignment: layout.Middle}.Layout(gtx, acts...)
-						}),
-					)
-				}),
-			}
-			if strings.TrimSpace(turn.UserText) != "" {
-				rows = append(rows,
-					layout.Rigid(layout.Spacer{Height: 6}.Layout),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return layout.Flex{Alignment: layout.Start}.Layout(gtx,
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								sz := image.Pt(gtx.Dp(22), gtx.Dp(22))
-								fillRoundedRect(gtx, sz, 11, p.FillSecondary)
-								gtx.Constraints.Min = sz
-								gtx.Constraints.Max = sz
-								return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-									return drawVecIcon(gtx, iconUser, 12, p.TextSecondary)
-								})
-							}),
-							layout.Rigid(layout.Spacer{Width: 10}.Layout),
-							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-								return drawBodyLabel(gtx, th, turn.UserText, 13, font.Medium, p.TextPrimary, 1.55, 0)
-							}),
-						)
-					}),
-				)
-			}
-			if strings.TrimSpace(turn.AssistantText) != "" {
-				rows = append(rows,
-					layout.Rigid(layout.Spacer{Height: 10}.Layout),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return layout.Flex{Alignment: layout.Start}.Layout(gtx,
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								sz := image.Pt(gtx.Dp(22), gtx.Dp(22))
-								fillRoundedRect(gtx, sz, 11, p.ActionPrimary)
-								gtx.Constraints.Min = sz
-								gtx.Constraints.Max = sz
-								return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-									return drawVecIcon(gtx, iconBot, 12, p.OnActionPrimary)
-								})
-							}),
-							layout.Rigid(layout.Spacer{Width: 10}.Layout),
-							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-								if s.renderMarkdown {
-									return drawMarkdown(gtx, th, p, s.mdCache, s.codeScrollLists, sess.GlobalID, turn.TurnIndex, "assistant", turn.AssistantText, p.TextPrimary, s.codeCopyBtns, func(code string) {
-										u.copyText(gtx, app, code, "已复制代码块")
-									})
-								}
-								return drawBodyLabel(gtx, th, turn.AssistantText, 13, font.Normal, p.TextPrimary, 1.5, 0)
-							}),
-						)
-					}),
-				)
-			}
-			if len(turn.ToolSummary) > 0 {
-				chev := iconChevronRight
-				if isToolsExpanded {
-					chev = iconChevronDown
+	return drawCardSlice(gtx, 14, p.SurfaceCard, p.BorderSubtle, 0.5, item.isTurnTop, item.isTurnBot, func(gtx layout.Context) layout.Dimensions {
+		return layout.Inset{Left: unit.Dp(14), Right: unit.Dp(14), Top: item.topPad, Bottom: item.botPad}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			switch item.kind {
+			case detailItemTurnHeader:
+				copyBtn := u.getBtn(s.turnCopyBtns, toolKey)
+				if copyBtn.Clicked(gtx) {
+					txt := fmt.Sprintf("User:\n%s\n\nAssistant:\n%s", turn.UserText, turn.AssistantText)
+					u.copyText(gtx, app, txt, fmt.Sprintf("已复制第 %d 轮", turn.TurnIndex))
 				}
-				rows = append(rows,
-					layout.Rigid(layout.Spacer{Height: 8}.Layout),
+				distillBtn := u.getBtn(s.turnDistillBtns, toolKey)
+				if distillBtn.Clicked(gtx) {
+					tc := turn
+					u.openDistillSheet(sess, &tc)
+				}
+				handoffBtn := u.getBtn(s.turnHandoffBtns, toolKey)
+				if handoffBtn.Clicked(gtx) {
+					u.copyText(gtx, app, fmt.Sprintf("## 接力起点（%s 第 %d 轮）\n\n用户：%s\n\n助手：%s", sess.Title, turn.TurnIndex, turn.UserText, turn.AssistantText), fmt.Sprintf("已复制从第 %d 轮起的接力 Prompt", turn.TurnIndex))
+				}
+				var acts []layout.FlexChild
+				acts = append(acts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return drawTinyIconBtn(gtx, p, copyBtn, iconCopy, p.TextTertiary)
+				}))
+				if vaultReady {
+					acts = append(acts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return drawTinyIconBtn(gtx, p, distillBtn, iconSparkles, p.TextTertiary)
+					}))
+				}
+				acts = append(acts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return drawTinyIconBtn(gtx, p, handoffBtn, iconRelay, p.TextTertiary)
+				}))
+				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return layout.Inset{Left: unit.Dp(32)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return toolBtn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-								bg := color.NRGBA{}
-								if toolBtn.Hovered() {
-									pointer.CursorPointer.Add(gtx.Ops)
-									bg = p.FillSecondary
-								}
-								gtx.Constraints.Min = image.Point{}
-								return drawSurfaceBoxStroke(gtx, bg, color.NRGBA{}, 0, 6, func(gtx layout.Context) layout.Dimensions {
-									return layout.Inset{Left: unit.Dp(4), Right: unit.Dp(8), Top: unit.Dp(2), Bottom: unit.Dp(2)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-										return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-											layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawVecIcon(gtx, chev, 11, p.TextTertiary) }),
-											layout.Rigid(layout.Spacer{Width: 4}.Layout),
-											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-												return drawSingleLineLabel(gtx, th, fmt.Sprintf("%d 个工具调用", len(turn.ToolSummary)), 11, font.Normal, p.TextTertiary)
-											}),
-										)
-									})
-								})
-							})
+						return drawSingleLineLabel(gtx, th, fmt.Sprintf("第 %d 轮", turn.TurnIndex), 11, font.SemiBold, p.TextSecondary)
+					}),
+					layout.Rigid(layout.Spacer{Width: 8}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return drawSingleLineMono(gtx, th, formatShortTime(turn.TimestampMs), 10.5, font.Normal, p.TextTertiary)
+					}),
+					layout.Flexed(1, drawFlexSpacer),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Alignment: layout.Middle}.Layout(gtx, acts...)
+					}),
+				)
+
+			case detailItemUserText:
+				// Align the 22dp circular avatar (center 11dp) with line 1 of 13sp text (boxH=13dp, center 6.5dp).
+				return layout.Flex{Alignment: layout.Start}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return drawRoleAvatar(gtx, p.FillSecondary, p.TextSecondary, iconUser)
+					}),
+					layout.Rigid(layout.Spacer{Width: 10}.Layout),
+					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Top: unit.Dp(4.5)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return drawBodyLabel(gtx, th, turn.UserText, 13, font.Medium, p.TextPrimary, 1.55, 0)
 						})
 					}),
 				)
-				if isToolsExpanded {
-					var tlines []layout.FlexChild
-					for _, summary := range turn.ToolSummary {
-						summary := summary
-						tlines = append(tlines, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return drawMonoLabel(gtx, th, summary, 10.6, font.Normal, p.TextSecondary)
-						}))
-					}
-					rows = append(rows,
-						layout.Rigid(layout.Spacer{Height: 4}.Layout),
+
+			case detailItemAssistantPlain:
+				return layout.Flex{Alignment: layout.Start}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return drawRoleAvatar(gtx, p.ActionPrimary, p.OnActionPrimary, iconBot)
+					}),
+					layout.Rigid(layout.Spacer{Width: 10}.Layout),
+					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Top: unit.Dp(4.5)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return drawBodyLabel(gtx, th, turn.AssistantText, 13, font.Normal, p.TextPrimary, 1.5, 0)
+						})
+					}),
+				)
+
+			case detailItemAssistantMDBlock:
+				textTop := unit.Dp(0)
+				if item.showBotAvatar && item.md.kind != mdHeading && item.md.kind != mdDivider && item.md.kind != mdTable {
+					textTop = unit.Dp(4.5)
+				}
+				content := func(gtx layout.Context) layout.Dimensions {
+					return layout.Inset{Top: textTop}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return drawMarkdownSimpleBlock(gtx, th, p, item.md, p.TextPrimary)
+					})
+				}
+				if item.showBotAvatar {
+					return layout.Flex{Alignment: layout.Start}.Layout(gtx,
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return layout.Inset{Left: unit.Dp(32)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-								return drawSurfaceBoxStroke(gtx, p.SurfaceBase, p.BorderSubtle, 0.5, 8, func(gtx layout.Context) layout.Dimensions {
-									return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(10), Top: unit.Dp(7), Bottom: unit.Dp(7)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-										return layout.Flex{Axis: layout.Vertical}.Layout(gtx, tlines...)
-									})
-								})
-							})
+							return drawRoleAvatar(gtx, p.ActionPrimary, p.OnActionPrimary, iconBot)
 						}),
+						layout.Rigid(layout.Spacer{Width: 10}.Layout),
+						layout.Flexed(1, content),
 					)
 				}
+				return layout.Inset{Left: unit.Dp(32)}.Layout(gtx, content)
+
+			case detailItemCodeHeader:
+				cb := u.getBtn(s.codeCopyBtns, item.codeKey)
+				if cb.Clicked(gtx) {
+					u.copyText(gtx, app, item.md.text, "已复制代码块")
+				}
+				langLabel := item.md.lang
+				if langLabel == "" {
+					langLabel = "code"
+				}
+				codeHdr := func(gtx layout.Context) layout.Dimensions {
+					return drawCardSlice(gtx, 8, p.FillSecondary, p.BorderSubtle, 0.5, true, false, func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(6), Top: unit.Dp(4), Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+										layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+											return drawSingleLineMono(gtx, th, langLabel, 10.5, font.SemiBold, p.TextTertiary)
+										}),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return drawIconPillButtonH(gtx, th, p, cb, iconCopy, "复制", roleQuiet, true, 22)
+										}),
+									)
+								})
+							}),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return drawDivider(gtx, p)
+							}),
+						)
+					})
+				}
+				if item.showBotAvatar {
+					return layout.Flex{Alignment: layout.Start}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return drawRoleAvatar(gtx, p.ActionPrimary, p.OnActionPrimary, iconBot)
+						}),
+						layout.Rigid(layout.Spacer{Width: 10}.Layout),
+						layout.Flexed(1, codeHdr),
+					)
+				}
+				return layout.Inset{Left: unit.Dp(32)}.Layout(gtx, codeHdr)
+
+			case detailItemCodeChunk:
+				scrollKey := fmt.Sprintf("%s:c%d", item.codeKey, item.chunkIdx)
+				hList := s.codeScrollLists[scrollKey]
+				if hList == nil {
+					hList = &widget.List{}
+					hList.Axis = layout.Horizontal
+					s.codeScrollLists[scrollKey] = hList
+				}
+				padTop := unit.Dp(0)
+				if item.chunkIdx == 0 {
+					padTop = unit.Dp(10)
+				}
+				padBot := unit.Dp(0)
+				isLastChunk := item.chunkIdx == item.chunkTotal-1
+				if isLastChunk {
+					padBot = unit.Dp(10)
+				}
+				return layout.Inset{Left: unit.Dp(32)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return drawCardSlice(gtx, 8, p.SurfaceBase, p.BorderSubtle, 0.5, false, isLastChunk, func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(10), Top: padTop, Bottom: padBot}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return hList.Layout(gtx, 1, func(gtx layout.Context, _ int) layout.Dimensions {
+								return drawMarkdownCodeText(gtx, th, p, item.chunkText)
+							})
+						})
+					})
+				})
+
+			case detailItemToolToggle:
+				toolBtn := u.getBtn(s.toolExpandBtns, toolKey)
+				if toolBtn.Clicked(gtx) {
+					s.toolExpanded[toolKey] = !s.toolExpanded[toolKey]
+					s.toolToggleGen++
+					gtx.Execute(op.InvalidateCmd{})
+				}
+				chev := iconChevronRight
+				if item.toolExpanded {
+					chev = iconChevronDown
+				}
+				return layout.Inset{Left: unit.Dp(32)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return toolBtn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						bg := color.NRGBA{}
+						if toolBtn.Hovered() {
+							pointer.CursorPointer.Add(gtx.Ops)
+							bg = p.FillSecondary
+						}
+						gtx.Constraints.Min = image.Point{}
+						return drawSurfaceBoxStroke(gtx, bg, color.NRGBA{}, 0, 6, func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Left: unit.Dp(4), Right: unit.Dp(8), Top: unit.Dp(2), Bottom: unit.Dp(2)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawVecIcon(gtx, chev, 11, p.TextTertiary) }),
+									layout.Rigid(layout.Spacer{Width: 4}.Layout),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return drawSingleLineLabel(gtx, th, fmt.Sprintf("%d 个工具调用", item.toolCount), 11, font.Normal, p.TextTertiary)
+									}),
+								)
+							})
+						})
+					})
+				})
+
+			case detailItemToolLine:
+				padTop := unit.Dp(0)
+				if item.isFirstToolLn {
+					padTop = unit.Dp(7)
+				}
+				padBot := unit.Dp(0)
+				if item.isLastToolLn {
+					padBot = unit.Dp(7)
+				}
+				return layout.Inset{Left: unit.Dp(32)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return drawCardSlice(gtx, 8, p.SurfaceBase, p.BorderSubtle, 0.5, item.isFirstToolLn, item.isLastToolLn, func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(10), Top: padTop, Bottom: padBot}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							lbl := material.Label(th, 10.6, item.toolLine)
+							lbl.Color = p.TextSecondary
+							lbl.Font.Typeface = monoTypeface
+							lbl.LineHeightScale = 1.38
+							return lbl.Layout(gtx)
+						})
+					})
+				})
+
+			default:
+				return layout.Dimensions{}
 			}
-			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
 		})
 	})
 }

@@ -81,22 +81,40 @@ type MemorySnapshot struct {
 	ACPTestResult          *memory.ACPTestResult
 }
 
+const memoryPassivePollInterval = 10 * time.Second
+
+type memoryLinksKey struct {
+	sessionsVer uint64
+	indexedAtMs int64
+	totalNotes  int
+	inboxCount  int
+	vaultPath   string
+	vaultExists bool
+}
+
 // memoryViewCache coordinates async refreshes off the Gio UI goroutine.
 type memoryViewCache struct {
-	mu            sync.RWMutex
-	snap          MemorySnapshot
-	refreshing    bool
-	initialized   bool
-	lastRefresh   time.Time
-	lastCtxProj   string
-	lastNotePath  string
-	noteDetail    *memory.NoteRecord
-	noteLinks     *memory.LinksResponse
-	noteLoading   bool
-	distillPoll   bool
-	calReqSeq     uint64
-	searchReqSeq  uint64
-	catalogReqSeq uint64
+	mu               sync.RWMutex
+	snap             MemorySnapshot
+	refreshing       bool
+	initialized      bool
+	lastRefresh      time.Time
+	lastCtxProj      string
+	lastSessionsVer  uint64
+	lastLinksKey     memoryLinksKey
+	hasLinksSnapshot bool
+	pendingForce     bool
+	pendingForceApp  UIController
+	pendingForceInv  func()
+	pendingForceProj string
+	lastNotePath     string
+	noteDetail       *memory.NoteRecord
+	noteLinks        *memory.LinksResponse
+	noteLoading      bool
+	distillPoll      bool
+	calReqSeq        uint64
+	searchReqSeq     uint64
+	catalogReqSeq    uint64
 }
 
 func (mc *memoryViewCache) ensureCalendarYM() (int, int) {
@@ -129,16 +147,27 @@ func (mc *memoryViewCache) isRefreshing() bool {
 }
 
 func (mc *memoryViewCache) triggerRefresh(app UIController, invalidate func(), ctxProject string, force bool) {
+	curSessVer := app.SessionsVersion()
 	mc.mu.Lock()
 	if mc.refreshing {
+		if force {
+			mc.pendingForce = true
+			mc.pendingForceApp = app
+			mc.pendingForceInv = invalidate
+			mc.pendingForceProj = ctxProject
+		}
 		mc.mu.Unlock()
 		return
 	}
-	if !force && mc.initialized && time.Since(mc.lastRefresh) < 1500*time.Millisecond && mc.lastCtxProj == ctxProject {
+	if !force && mc.initialized && time.Since(mc.lastRefresh) < memoryPassivePollInterval && mc.lastCtxProj == ctxProject && mc.lastSessionsVer == curSessVer {
 		mc.mu.Unlock()
 		return
 	}
 	mc.refreshing = true
+	prevCtxProj := mc.lastCtxProj
+	prevLinksKey := mc.lastLinksKey
+	hadLinks := mc.hasLinksSnapshot
+	prevSnap := mc.snap
 	mc.lastCtxProj = ctxProject
 	calYear, calMonth := mc.ensureCalendarYM()
 	selDate := mc.snap.SelectedCalendarDate
@@ -147,33 +176,92 @@ func (mc *memoryViewCache) triggerRefresh(app UIController, invalidate func(), c
 	mc.mu.Unlock()
 
 	go func() {
+		var (
+			nextLinksKey memoryLinksKey
+			linksFetched bool
+		)
 		defer func() {
+			var (
+				chainForce bool
+				chainApp   UIController
+				chainInv   func()
+				chainProj  string
+			)
 			mc.mu.Lock()
 			mc.refreshing = false
 			mc.initialized = true
 			mc.lastRefresh = time.Now()
+			mc.lastSessionsVer = curSessVer
+			if linksFetched {
+				mc.lastLinksKey = nextLinksKey
+				mc.hasLinksSnapshot = true
+			}
+			if mc.pendingForce {
+				chainForce = true
+				chainApp = mc.pendingForceApp
+				chainInv = mc.pendingForceInv
+				chainProj = mc.pendingForceProj
+				mc.pendingForce = false
+				mc.pendingForceApp = nil
+				mc.pendingForceInv = nil
+				mc.pendingForceProj = ""
+			}
 			mc.mu.Unlock()
 			if invalidate != nil {
 				invalidate()
+			}
+			if chainForce && chainApp != nil {
+				mc.triggerRefresh(chainApp, chainInv, chainProj, true)
 			}
 		}()
 		st := app.MemoryStatus()
 		distill := app.MemoryDistillSnapshot()
 		backfill := app.MemoryBackfillSnapshot()
-		var lint *memory.LintReport
-		var ctxResp *memory.ContextResponse
-		var inbox []memory.InboxItem
-		var notes []memory.NoteRecord
-		var noteTotal int
-		var runs []memory.RunRecord
-		var activity []memory.ActivityItem
-		var diff *memory.DiffReport
-		var verifyRep *memory.VerifyReport
-		var calSummary memory.CalendarMonthSummary
-		var dayEntries []memory.CalendarDaySessionItem
-		var backlog []memory.CalendarDaySummary
-		var weeklySums []memory.WeeklySummary
-		if st.VaultExists {
+		nextLinksKey = memoryLinksKey{
+			sessionsVer: curSessVer,
+			indexedAtMs: st.LastIndexedAtMs,
+			totalNotes:  st.TotalNotes,
+			inboxCount:  st.PendingInboxCount,
+			vaultPath:   st.VaultPath,
+			vaultExists: st.VaultExists,
+		}
+		needLinks := force || !hadLinks || nextLinksKey != prevLinksKey
+		statusChanged := force || !hadLinks ||
+			nextLinksKey != prevLinksKey ||
+			prevCtxProj != ctxProject ||
+			prevSnap.Status.GitDirtyCount != st.GitDirtyCount ||
+			prevSnap.Status.LintIssueCount != st.LintIssueCount ||
+			prevSnap.Status.UndistilledSessionCount != st.UndistilledSessionCount ||
+			prevSnap.Distill.Running != distill.Running ||
+			prevSnap.BackfillQueue.IsRunning != backfill.IsRunning
+
+		lint := prevSnap.Lint
+		ctxResp := prevSnap.Context
+		inbox := prevSnap.Inbox
+		notes := prevSnap.Notes
+		noteTotal := prevSnap.NoteSearchTotal
+		runs := prevSnap.Runs
+		activity := prevSnap.Activity
+		diff := prevSnap.Diff
+		verifyRep := prevSnap.VerifyReport
+		calSummary := prevSnap.CalendarMonth
+		dayEntries := prevSnap.SelectedDayEntries
+		backlog := prevSnap.RecentBacklogDays
+		weeklySums := prevSnap.WeeklySummaries
+		if st.VaultExists && statusChanged {
+			lint = nil
+			ctxResp = nil
+			inbox = nil
+			notes = nil
+			noteTotal = 0
+			runs = nil
+			activity = nil
+			diff = nil
+			verifyRep = nil
+			calSummary = memory.CalendarMonthSummary{}
+			dayEntries = nil
+			backlog = nil
+			weeklySums = nil
 			if r, err := app.MemoryLint(); err == nil {
 				lint = r
 			}
@@ -229,14 +317,38 @@ func (mc *memoryViewCache) triggerRefresh(app UIController, invalidate func(), c
 					dayEntries = entries
 				}
 			}
+		} else if !st.VaultExists {
+			lint = nil
+			ctxResp = nil
+			inbox = nil
+			notes = nil
+			noteTotal = 0
+			runs = nil
+			activity = nil
+			diff = nil
+			verifyRep = nil
+			calSummary = memory.CalendarMonthSummary{}
+			dayEntries = nil
+			backlog = nil
+			weeklySums = nil
 		}
-		links := app.MemorySessionLinks()
-		tools := app.MemoryToolStatus()
-		wikiSkill := app.MemoryWikiSkillStatus()
-		vaultInfos := detectCandidateVaultInfos()
-		vaults := make([]string, 0, len(vaultInfos))
-		for _, vi := range vaultInfos {
-			vaults = append(vaults, vi.Path)
+		links := prevSnap.SessionLinks
+		if needLinks {
+			links = app.MemorySessionLinks()
+			linksFetched = true
+		}
+		tools := prevSnap.ToolStatus
+		wikiSkill := prevSnap.WikiSkill
+		vaultInfos := prevSnap.DetectedVaultInfos
+		vaults := prevSnap.DetectedVaults
+		if statusChanged {
+			tools = app.MemoryToolStatus()
+			wikiSkill = app.MemoryWikiSkillStatus()
+			vaultInfos = detectCandidateVaultInfos()
+			vaults = make([]string, 0, len(vaultInfos))
+			for _, vi := range vaultInfos {
+				vaults = append(vaults, vi.Path)
+			}
 		}
 		var cachedCat *memory.RunnerCatalog
 		if cat, ok := app.MemoryCachedRunnerCatalog(); ok {

@@ -46,10 +46,14 @@ func TestMarkdownCacheHitsAndEviction(t *testing.T) {
 		t.Fatalf("expected miss on content change, got %d", c.misses)
 	}
 
-	// Switch session -> bounded eviction clears old session entries
+	// Switch session -> multi-session LRU retains both s1 and s2 entries
 	_ = c.getOrParse("s2", 0, "a", md)
-	if len(c.entries) != 1 || c.activeSession != "s2" {
-		t.Fatalf("expected evicted cache with 1 entry for s2, got len=%d active=%q", len(c.entries), c.activeSession)
+	if len(c.entries) != 2 || c.lru.Len() != 2 {
+		t.Fatalf("expected multi-session LRU with 2 entries for s1+s2, got len=%d lru=%d", len(c.entries), c.lru.Len())
+	}
+	_ = c.getOrParse("s1", 0, "a", md+"!")
+	if c.hits != 2 || c.misses != 3 {
+		t.Fatalf("expected s1 cache hit after switching to s2, got misses=%d hits=%d", c.misses, c.hits)
 	}
 }
 

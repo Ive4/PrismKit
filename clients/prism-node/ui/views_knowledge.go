@@ -688,8 +688,9 @@ func (u *uiWidgets) layoutKnowledgeBrowse(gtx layout.Context, th *material.Theme
 						lrows = append(lrows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							return layout.Flex{Alignment: layout.Start}.Layout(gtx,
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									gtx.Constraints.Min.X = gtx.Dp(62)
-									return layout.Inset{Top: unit.Dp(3)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									gtx.Constraints.Min = image.Pt(gtx.Dp(62), gtx.Dp(22))
+									return layout.W.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+										gtx.Constraints.Min = image.Point{}
 										return drawSingleLineLabel(gtx, th, fmt.Sprintf("出链 %d", outCount), 11, font.Normal, p.TextTertiary)
 									})
 								}),
@@ -719,8 +720,9 @@ func (u *uiWidgets) layoutKnowledgeBrowse(gtx layout.Context, th *material.Theme
 							return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 								return layout.Flex{Alignment: layout.Start}.Layout(gtx,
 									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										gtx.Constraints.Min.X = gtx.Dp(62)
-										return layout.Inset{Top: unit.Dp(3)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+										gtx.Constraints.Min = image.Pt(gtx.Dp(62), gtx.Dp(22))
+										return layout.W.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+											gtx.Constraints.Min = image.Point{}
 											return drawSingleLineLabel(gtx, th, fmt.Sprintf("反链 %d", len(links.Incoming)), 11, font.Normal, p.TextTertiary)
 										})
 									}),
@@ -760,8 +762,9 @@ func (u *uiWidgets) layoutKnowledgeBrowse(gtx layout.Context, th *material.Theme
 							return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 								return layout.Flex{Alignment: layout.Start}.Layout(gtx,
 									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										gtx.Constraints.Min.X = gtx.Dp(62)
-										return layout.Inset{Top: unit.Dp(3)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+										gtx.Constraints.Min = image.Pt(gtx.Dp(62), gtx.Dp(22))
+										return layout.W.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+											gtx.Constraints.Min = image.Point{}
 											return drawSingleLineLabel(gtx, th, "来源会话", 11, font.Normal, p.TextTertiary)
 										})
 									}),
@@ -802,13 +805,7 @@ func (u *uiWidgets) layoutKnowledgeBrowse(gtx layout.Context, th *material.Theme
 				if i == len(sections)-1 {
 					bottom = unit.Dp(36)
 				}
-				return layout.Inset{Left: unit.Dp(30), Right: unit.Dp(30), Top: top, Bottom: bottom}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					maxW := gtx.Dp(820)
-					if gtx.Constraints.Max.X > maxW {
-						gtx.Constraints.Max.X = maxW
-					}
-					return sections[i](gtx)
-				})
+				return layout.Inset{Left: unit.Dp(30), Right: unit.Dp(30), Top: top, Bottom: bottom}.Layout(gtx, sections[i])
 			})
 		}),
 	)
@@ -1180,9 +1177,7 @@ func (u *uiWidgets) layoutKnowledgeHealth(gtx layout.Context, th *material.Theme
 		if i == len(sections)-1 {
 			bottom = unit.Dp(28)
 		}
-		return layout.Inset{Left: unit.Dp(28), Right: unit.Dp(28), Top: top, Bottom: bottom}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			return drawCenteredMaxWidth(gtx, 860, sections[i])
-		})
+		return layout.Inset{Left: unit.Dp(28), Right: unit.Dp(28), Top: top, Bottom: bottom}.Layout(gtx, sections[i])
 	})
 }
 

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -101,7 +102,17 @@ func TestNodeAppServerPairingConfigAndIcons(t *testing.T) {
 	if len(hits) != 1 {
 		t.Fatalf("expected 1 codex hit, got %d (total=%d)", len(hits), len(app.Sessions()))
 	}
-	det, ok := app.LoadSessionDetail(hits[0].GlobalID)
+	// Async non-blocking LoadSessionDetail: first call triggers background load, then cache hits.
+	_, _ = app.LoadSessionDetail(hits[0].GlobalID)
+	var det *protocol.CanonicalSession
+	var ok bool
+	detailDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(detailDeadline) {
+		if det, ok = app.LoadSessionDetail(hits[0].GlobalID); ok && det != nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
 	if !ok || det == nil {
 		t.Fatalf("LoadSessionDetail failed for %q", hits[0].GlobalID)
 	}
@@ -894,5 +905,262 @@ func TestMemoryStage4ABridgeAndIPCRoutes(t *testing.T) {
 	}
 	if client.MemoryDeleteInboxItem(it.ID) {
 		t.Fatalf("expected second MemoryDeleteInboxItem(%s) to return false", it.ID)
+	}
+}
+
+func TestStateSessionDetailLRUCooldownAndStaleRevalidate(t *testing.T) {
+	// 1. Verify LRU eviction promotes accessed entries instead of FIFO evicting them.
+	entries := make(map[string]*sessionDetailEntry)
+	fresh := make(map[string]*protocol.CanonicalSession)
+	var seq uint64
+	for i := 0; i < detailCacheCap; i++ {
+		id := fmt.Sprintf("s-%02d", i)
+		e := &sessionDetailEntry{
+			sess:           &protocol.CanonicalSession{GlobalID: id},
+			fetchedVersion: 1,
+		}
+		seq++
+		e.lastAccess.Store(seq)
+		entries[id] = e
+		fresh[id] = e.sess
+	}
+	// Touch s-00 so s-01 becomes the least-recently-used entry.
+	seq++
+	entries["s-00"].lastAccess.Store(seq)
+	extra := &sessionDetailEntry{
+		sess:           &protocol.CanonicalSession{GlobalID: "s-new"},
+		fetchedVersion: 1,
+	}
+	seq++
+	extra.lastAccess.Store(seq)
+	entries["s-new"] = extra
+	fresh["s-new"] = extra.sess
+	evictLRUDetailEntry(entries, fresh, detailCacheCap)
+	if len(entries) != detailCacheCap {
+		t.Fatalf("expected LRU cap %d, got %d", detailCacheCap, len(entries))
+	}
+	if _, ok := entries["s-00"]; !ok {
+		t.Fatalf("expected recently accessed s-00 to remain in LRU cache")
+	}
+	if _, ok := entries["s-01"]; ok {
+		t.Fatalf("expected least-recently-used s-01 to be evicted")
+	}
+
+	// 2. Verify NodeApp.LoadSessionDetail error cooldown and stale-while-revalidate.
+	app, err := NewNodeAppWithOptions(hub.Options{
+		DataDir:         t.TempDir(),
+		HomeDir:         t.TempDir(),
+		DisableUDP:      true,
+		DisableAutoSync: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+
+	missingID := "nonexistent-session-id"
+	if det, ok := app.LoadSessionDetail(missingID); ok || det != nil {
+		t.Fatalf("expected miss for missing session, got ok=%v det=%v", ok, det)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		app.detailMu.RLock()
+		until := app.detailFailedAt[missingID]
+		app.detailMu.RUnlock()
+		if !until.IsZero() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	app.detailMu.RLock()
+	cooldownUntil := app.detailFailedAt[missingID]
+	app.detailMu.RUnlock()
+	if time.Until(cooldownUntil) < 3*time.Second {
+		t.Fatalf("expected ~5s cooldown recorded for missing session, got remaining=%v", time.Until(cooldownUntil))
+	}
+
+	// Calling again during cooldown must NOT respawn detailLoading.
+	_, _ = app.LoadSessionDetail(missingID)
+	app.detailMu.RLock()
+	reloading := app.detailLoading[missingID]
+	app.detailMu.RUnlock()
+	if reloading {
+		t.Fatalf("expected cooldown to suppress immediate retry for %q", missingID)
+	}
+
+	// 3. Seed a cached entry with an older version and ensure stale session is returned immediately.
+	cached := &protocol.CanonicalSession{GlobalID: "stale-id", Title: "old", UpdatedAtMs: 1}
+	oldEntry := &sessionDetailEntry{sess: cached, fetchedVersion: 0}
+	oldEntry.lastAccess.Store(app.detailAccessSeq.Add(1))
+	app.detailMu.Lock()
+	app.detailCache["stale-id"] = oldEntry
+	app.detailFailedAt["stale-id"] = time.Now().Add(5 * time.Second)
+	app.detailMu.Unlock()
+	// Bump via version check mismatch (fetchedVersion 0 vs simulated stale)
+	oldEntry.fetchedVersion = app.hub.SessionsVersion() + 99
+	got, ok := app.LoadSessionDetail("stale-id")
+	if !ok || got == nil || got.Title != "old" {
+		t.Fatalf("expected stale session returned immediately, got ok=%v got=%+v", ok, got)
+	}
+}
+
+type memoryRefreshCounterUI struct {
+	UIController
+	sessionsVer atomic.Uint64
+	linksCalls  atomic.Int32
+	statusCalls atomic.Int32
+	status      memory.StatusSummary
+	blockOnce   sync.Once
+	enteredCh   chan struct{}
+	releaseCh   chan struct{}
+}
+
+func (m *memoryRefreshCounterUI) SessionsVersion() uint64 { return m.sessionsVer.Load() }
+func (m *memoryRefreshCounterUI) MemoryStatus() memory.StatusSummary {
+	m.statusCalls.Add(1)
+	if m.enteredCh != nil && m.releaseCh != nil {
+		m.blockOnce.Do(func() {
+			close(m.enteredCh)
+			<-m.releaseCh
+		})
+	}
+	return m.status
+}
+func (m *memoryRefreshCounterUI) MemoryDistillSnapshot() memory.DistillSnapshot {
+	return memory.DistillSnapshot{}
+}
+func (m *memoryRefreshCounterUI) MemoryBackfillSnapshot() memory.BackfillQueueState {
+	return memory.BackfillQueueState{}
+}
+func (m *memoryRefreshCounterUI) MemorySessionLinks() map[string]memory.SessionMemoryLink {
+	m.linksCalls.Add(1)
+	return map[string]memory.SessionMemoryLink{}
+}
+func (m *memoryRefreshCounterUI) MemoryToolStatus() MemoryToolStatus { return MemoryToolStatus{} }
+func (m *memoryRefreshCounterUI) MemoryWikiSkillStatus() memory.WikiSkillStatus {
+	return memory.WikiSkillStatus{}
+}
+func (m *memoryRefreshCounterUI) MemoryCachedRunnerCatalog() (memory.RunnerCatalog, bool) {
+	return memory.RunnerCatalog{}, false
+}
+func (m *memoryRefreshCounterUI) MemoryActiveThinkingOptions() []memory.ThinkingOption {
+	return nil
+}
+func (m *memoryRefreshCounterUI) MemoryLastACPTestResult() *memory.ACPTestResult { return nil }
+
+func TestMemoryPassiveRefreshThrottlingAndLinksGating(t *testing.T) {
+	fake := &memoryRefreshCounterUI{
+		status: memory.StatusSummary{
+			VaultExists: false,
+			TotalNotes:  10,
+		},
+	}
+	fake.sessionsVer.Store(1)
+	var mc memoryViewCache
+
+	waitIdle := func() {
+		t.Helper()
+		dl := time.Now().Add(2 * time.Second)
+		for time.Now().Before(dl) {
+			if mc.isInitialized() && !mc.isRefreshing() {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("memoryViewCache refresh did not settle")
+	}
+
+	// Initial refresh fetches links once.
+	mc.triggerRefresh(fake, nil, "", false)
+	waitIdle()
+	if fake.linksCalls.Load() != 1 || fake.statusCalls.Load() != 1 {
+		t.Fatalf("initial refresh counts: links=%d status=%d, want 1/1", fake.linksCalls.Load(), fake.statusCalls.Load())
+	}
+
+	// Passive tick within 10s with same version & project is skipped completely.
+	mc.triggerRefresh(fake, nil, "", false)
+	time.Sleep(20 * time.Millisecond)
+	if fake.statusCalls.Load() != 1 || fake.linksCalls.Load() != 1 {
+		t.Fatalf("expected passive tick throttled, got links=%d status=%d", fake.linksCalls.Load(), fake.statusCalls.Load())
+	}
+
+	// Simulate >10s elapsed with unchanged status/version: status refreshes, heavy MemorySessionLinks is skipped.
+	mc.mu.Lock()
+	mc.lastRefresh = time.Now().Add(-memoryPassivePollInterval - time.Second)
+	mc.mu.Unlock()
+	mc.triggerRefresh(fake, nil, "", false)
+	waitIdle()
+	if fake.statusCalls.Load() != 2 || fake.linksCalls.Load() != 1 {
+		t.Fatalf("expected links skipped when unchanged after interval, got links=%d status=%d", fake.linksCalls.Load(), fake.statusCalls.Load())
+	}
+
+	// Force refresh always refetches MemorySessionLinks.
+	mc.triggerRefresh(fake, nil, "", true)
+	waitIdle()
+	if fake.linksCalls.Load() != 2 {
+		t.Fatalf("expected forced refresh to call MemorySessionLinks, got %d", fake.linksCalls.Load())
+	}
+
+	// SessionsVersion bump triggers refresh and refetches MemorySessionLinks.
+	fake.sessionsVer.Store(2)
+	mc.triggerRefresh(fake, nil, "", false)
+	waitIdle()
+	if fake.linksCalls.Load() != 3 {
+		t.Fatalf("expected version bump to refetch MemorySessionLinks, got %d", fake.linksCalls.Load())
+	}
+
+	// Concurrent passive + forced refresh: forced refresh must NOT be dropped.
+	blocked := &memoryRefreshCounterUI{
+		status:    memory.StatusSummary{VaultExists: false, TotalNotes: 10},
+		enteredCh: make(chan struct{}),
+		releaseCh: make(chan struct{}),
+	}
+	blocked.sessionsVer.Store(1)
+	var mc2 memoryViewCache
+	mc2.triggerRefresh(blocked, nil, "proj-a", false)
+	select {
+	case <-blocked.enteredCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for passive refresh to enter MemoryStatus")
+	}
+	// Fire a forced refresh while passive refresh is still running.
+	mc2.triggerRefresh(blocked, nil, "proj-b", true)
+	close(blocked.releaseCh)
+
+	dl := time.Now().Add(2 * time.Second)
+	for time.Now().Before(dl) {
+		mc2.mu.RLock()
+		done := mc2.initialized && !mc2.refreshing && !mc2.pendingForce && blocked.linksCalls.Load() >= 2
+		mc2.mu.RUnlock()
+		if done {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if blocked.statusCalls.Load() != 2 || blocked.linksCalls.Load() != 2 {
+		t.Fatalf("expected queued forced refresh to run after passive refresh, got status=%d links=%d", blocked.statusCalls.Load(), blocked.linksCalls.Load())
+	}
+	mc2.mu.RLock()
+	lastProj := mc2.lastCtxProj
+	mc2.mu.RUnlock()
+	if lastProj != "proj-b" {
+		t.Fatalf("expected chained forced refresh to use latest ctxProject %q, got %q", "proj-b", lastProj)
+	}
+
+	// markDetailCacheStaleLocked(currentVer) preserves entries already fetched at >= currentVer.
+	rc := &RemoteNodeClient{
+		detailCache:   make(map[string]*protocol.CanonicalSession),
+		detailEntries: make(map[string]*sessionDetailEntry),
+	}
+	rc.detailEntries["old"] = &sessionDetailEntry{sess: &protocol.CanonicalSession{GlobalID: "old"}, fetchedVersion: 1}
+	rc.detailCache["old"] = rc.detailEntries["old"].sess
+	rc.detailEntries["cur"] = &sessionDetailEntry{sess: &protocol.CanonicalSession{GlobalID: "cur"}, fetchedVersion: 2}
+	rc.detailCache["cur"] = rc.detailEntries["cur"].sess
+	rc.markDetailCacheStaleLocked(2)
+	if _, ok := rc.detailCache["old"]; ok {
+		t.Fatalf("expected version-1 entry cleared from detailCache on version 2")
+	}
+	if _, ok := rc.detailCache["cur"]; !ok {
+		t.Fatalf("expected version-2 entry preserved in detailCache on version 2")
 	}
 }

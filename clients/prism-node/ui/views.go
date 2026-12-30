@@ -172,7 +172,10 @@ func (u *uiWidgets) openSessionByID(globalID string) {
 	}
 	u.sessions.selectedSessID = globalID
 	u.sessions.showAllFiles = false
-	clear(u.sessions.toolExpanded)
+	if len(u.sessions.toolExpanded) > 0 {
+		clear(u.sessions.toolExpanded)
+		u.sessions.toolToggleGen++
+	}
 	u.setPage(pageSessions)
 }
 
@@ -338,17 +341,6 @@ func (u *uiWidgets) ensureDropdownBtns(count int) []*widget.Clickable {
 }
 
 // MARK: - Shared package-level helpers
-
-func drawCenteredMaxWidth(gtx layout.Context, maxWidthDp unit.Dp, content layout.Widget) layout.Dimensions {
-	maxW := gtx.Dp(maxWidthDp)
-	return layout.N.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		if gtx.Constraints.Max.X > maxW {
-			gtx.Constraints.Max.X = maxW
-		}
-		gtx.Constraints.Min.X = gtx.Constraints.Max.X
-		return content(gtx)
-	})
-}
 
 func roleBadgeInfo(role string, p Palette) (label string, bg, fg color.NRGBA) {
 	switch config.NormalizeRoleMode(role) {
