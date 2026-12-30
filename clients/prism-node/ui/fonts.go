@@ -3,6 +3,7 @@ package main
 
 import (
 	"encoding/binary"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -38,6 +39,14 @@ func init() {
 // or TTC buffer so Gio (which places 100% of LineBounds.Gap below the baseline)
 // keeps text vertically centered inside its line box.
 func patchZeroLineGapInPlace(data []byte) {
+	patchVerticalMetricsInPlace(data, 0, 0)
+}
+
+// patchVerticalMetricsInPlace zeroes hhea.LineGap and OS/2.sTypoLineGap, and when
+// targetAscRatio > 0 or targetDescRatio < 0, clamps hhea.Ascender / hhea.Descender
+// relative to head.unitsPerEm so Windows fonts with Win32-inflated hhea metrics
+// match tight, vertically centered line boxes across scripts.
+func patchVerticalMetricsInPlace(data []byte, targetAscRatio, targetDescRatio float64) {
 	checksums := make(map[int]uint32, 4)
 	tableChecksum := func(tOff, tLen int) uint32 {
 		if sum, ok := checksums[tOff]; ok {
@@ -62,6 +71,21 @@ func patchZeroLineGapInPlace(data []byte) {
 			return
 		}
 		numTables := int(binary.BigEndian.Uint16(data[off+4 : off+6]))
+		var upem uint16
+		for i := 0; i < numTables; i++ {
+			rec := int(off) + 12 + i*16
+			if rec+16 > len(data) {
+				break
+			}
+			if string(data[rec:rec+4]) == "head" {
+				tOff := int(binary.BigEndian.Uint32(data[rec+8 : rec+12]))
+				tLen := int(binary.BigEndian.Uint32(data[rec+12 : rec+16]))
+				if tOff >= 0 && tLen >= 20 && tOff+tLen <= len(data) {
+					upem = binary.BigEndian.Uint16(data[tOff+18 : tOff+20])
+				}
+				break
+			}
+		}
 		for i := 0; i < numTables; i++ {
 			rec := int(off) + 12 + i*16
 			if rec+16 > len(data) {
@@ -77,6 +101,20 @@ func patchZeroLineGapInPlace(data []byte) {
 			case "hhea":
 				if tLen >= 10 {
 					if _, done := checksums[tOff]; !done {
+						if upem > 0 && targetAscRatio > 0 {
+							targetAsc := int16(math.Round(float64(upem) * targetAscRatio))
+							curAsc := int16(binary.BigEndian.Uint16(data[tOff+4 : tOff+6]))
+							if curAsc > targetAsc {
+								binary.BigEndian.PutUint16(data[tOff+4:tOff+6], uint16(targetAsc))
+							}
+						}
+						if upem > 0 && targetDescRatio < 0 {
+							targetDesc := int16(math.Round(float64(upem) * targetDescRatio))
+							curDesc := int16(binary.BigEndian.Uint16(data[tOff+6 : tOff+8]))
+							if curDesc < targetDesc {
+								binary.BigEndian.PutUint16(data[tOff+6:tOff+8], uint16(targetDesc))
+							}
+						}
 						data[tOff+8] = 0
 						data[tOff+9] = 0
 					}
@@ -113,12 +151,24 @@ func appendFaceFile(collection []font.FontFace, path string, weightOverride *fon
 }
 
 func appendFaceFileOpt(collection []font.FontFace, path string, weightOverride *font.Weight, filterTypeface string, zeroLineGap bool) ([]font.FontFace, bool) {
+	return appendFaceFileFull(collection, path, "", weightOverride, filterTypeface, 0, 0, zeroLineGap)
+}
+
+func appendFaceFileFull(
+	collection []font.FontFace,
+	path string,
+	typefaceOverride font.Typeface,
+	weightOverride *font.Weight,
+	filterTypeface string,
+	targetAscRatio, targetDescRatio float64,
+	zeroLineGap bool,
+) ([]font.FontFace, bool) {
 	data, err := os.ReadFile(path)
 	if err != nil || len(data) == 0 {
 		return collection, false
 	}
-	if zeroLineGap {
-		patchZeroLineGapInPlace(data)
+	if zeroLineGap || targetAscRatio > 0 || targetDescRatio < 0 {
+		patchVerticalMetricsInPlace(data, targetAscRatio, targetDescRatio)
 	}
 	faces, err := opentype.ParseCollection(data)
 	if err != nil || len(faces) == 0 {
@@ -129,6 +179,9 @@ func appendFaceFileOpt(collection []font.FontFace, path string, weightOverride *
 		if filterTypeface != "" && string(fc.Font.Typeface) != filterTypeface {
 			continue
 		}
+		if typefaceOverride != "" {
+			fc.Font.Typeface = typefaceOverride
+		}
 		if weightOverride != nil {
 			fc.Font.Weight = *weightOverride
 		}
@@ -137,6 +190,9 @@ func appendFaceFileOpt(collection []font.FontFace, path string, weightOverride *
 	if len(kept) == 0 && filterTypeface != "" {
 		// Fallback to all faces if expected UI face name was not present.
 		for _, fc := range faces {
+			if typefaceOverride != "" {
+				fc.Font.Typeface = typefaceOverride
+			}
 			if weightOverride != nil {
 				fc.Font.Weight = *weightOverride
 			}
@@ -218,9 +274,9 @@ func loadDarwinCJK(collection []font.FontFace) ([]font.FontFace, string) {
 	return collection, ""
 }
 
-// loadShaper builds a text shaper tuned for crisp mixed Latin + CJK rendering
-// without scanning all system fonts (via text.NoSystemFonts()).
-func loadShaper() (*text.Shaper, string) {
+// loadFontCollection builds the exact normalized font collection used by loadShaper
+// and font alignment tests so runtime and test metrics never diverge.
+func loadFontCollection() ([]font.FontFace, string) {
 	var collection []font.FontFace
 	loadedPath := ""
 
@@ -236,10 +292,19 @@ func loadShaper() (*text.Shaper, string) {
 		wSemi := font.SemiBold
 		wBold := font.Bold
 
-		// 1. Segoe UI with native Regular / SemiBold / Bold weights for crisp Latin & tabular numerals.
-		collection, _ = appendFaceFile(collection, filepath.Join(fontsDir, "segoeui.ttf"), &wNorm, "")
-		collection, _ = appendFaceFile(collection, filepath.Join(fontsDir, "seguisb.ttf"), &wSemi, "")
-		collection, _ = appendFaceFile(collection, filepath.Join(fontsDir, "segoeuib.ttf"), &wBold, "")
+		// Normalize Windows Win32-inflated hhea metrics (Segoe UI 1.079/-0.251,
+		// Microsoft YaHei UI 1.016/-0.254) down to 0.94/-0.25 (boxH = 1.19em),
+		// matching Cascadia Mono (1.162em) and Go Regular (1.156em) with centered ink.
+		const (
+			winTargetAsc  = 0.94
+			winTargetDesc = -0.25
+		)
+
+		// 1. Segoe UI with native Regular / SemiBold / Bold weights unified under "Segoe UI".
+		// seguisb.ttf reports family name "Segoe UI Semibold", so override it explicitly.
+		collection, _ = appendFaceFileFull(collection, filepath.Join(fontsDir, "segoeui.ttf"), "Segoe UI", &wNorm, "", winTargetAsc, winTargetDesc, true)
+		collection, _ = appendFaceFileFull(collection, filepath.Join(fontsDir, "seguisb.ttf"), "Segoe UI", &wSemi, "", winTargetAsc, winTargetDesc, true)
+		collection, _ = appendFaceFileFull(collection, filepath.Join(fontsDir, "segoeuib.ttf"), "Segoe UI", &wBold, "", winTargetAsc, winTargetDesc, true)
 
 		// 2. Microsoft YaHei UI only (baseline matches Segoe UI & Cascadia Mono cleanly).
 		loadedCJK := 0
@@ -254,7 +319,7 @@ func loadShaper() (*text.Shaper, string) {
 		} {
 			p := filepath.Join(fontsDir, cjk.name)
 			var ok bool
-			collection, ok = appendFaceFile(collection, p, cjk.weight, cjk.filter)
+			collection, ok = appendFaceFileFull(collection, p, "", cjk.weight, cjk.filter, winTargetAsc, winTargetDesc, true)
 			if ok {
 				if loadedPath == "" {
 					loadedPath = p
@@ -266,7 +331,7 @@ func loadShaper() (*text.Shaper, string) {
 			}
 		}
 
-		// 3. Cascadia Mono (baseline ratio 0.80, matches Segoe UI & YaHei UI cleanly).
+		// 3. Cascadia Mono (native 0.928/-0.234 with zero LineGap, matches normalized UI fonts cleanly).
 		collection, _ = appendFaceFile(collection, filepath.Join(fontsDir, "CascadiaMono.ttf"), &wNorm, "")
 	case "darwin":
 		collection, loadedPath = loadDarwinCJK(collection)
@@ -292,6 +357,13 @@ func loadShaper() (*text.Shaper, string) {
 
 	// Always include bundled Go fonts as guaranteed Latin/digit/mono fallback.
 	collection = append(collection, gofont.Collection()...)
+	return collection, loadedPath
+}
+
+// loadShaper builds a text shaper tuned for crisp mixed Latin + CJK rendering
+// without scanning all system fonts (via text.NoSystemFonts()).
+func loadShaper() (*text.Shaper, string) {
+	collection, loadedPath := loadFontCollection()
 	return text.NewShaper(text.NoSystemFonts(), text.WithCollection(collection)), loadedPath
 }
 

@@ -442,6 +442,8 @@ func (u *uiWidgets) layoutCommandPalette(gtx layout.Context, th *material.Theme,
 									}),
 									layout.Rigid(layout.Spacer{Width: 10}.Layout),
 									layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+										gtx.Constraints.Min.Y = 0
+										ov.paletteEd.SingleLine = true
 										e := material.Editor(th, &ov.paletteEd, "搜索会话、知识库词条、收件箱，或输入命令…")
 										e.Font.Typeface = uiTypeface
 										e.Color = p.TextPrimary
@@ -526,7 +528,7 @@ func (u *uiWidgets) layoutCommandPalette(gtx layout.Context, th *material.Theme,
 											return drawSingleLineLabel(gtx, th, "选择", 11, font.Normal, p.TextTertiary)
 										}),
 										layout.Rigid(layout.Spacer{Width: 12}.Layout),
-										layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawKeycap(gtx, th, p, "↵") }),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawKeycap(gtx, th, p, "Enter") }),
 										layout.Rigid(layout.Spacer{Width: 4}.Layout),
 										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 											return drawSingleLineLabel(gtx, th, "打开", 11, font.Normal, p.TextTertiary)
@@ -815,7 +817,7 @@ func (u *uiWidgets) layoutPairingSheet(gtx layout.Context, th *material.Theme, p
 								layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 									return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 										layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawSingleLineLabel(gtx, th, "配对新设备", 15.5, font.SemiBold, p.TextPrimary) }),
-										layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawBodyLabel(gtx, th, "在对方设备的 PrismKit 或 prism-node 中打开「允许配对」，输入其显示的 6 位码", 11.8, font.Normal, p.TextSecondary, 1.38, 0) }),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawBodyLabel(gtx, th, "在对方设备的 PrismKit 或 prism-node 中打开「允许配对」，输入其显示的 6 位码", 11.8, font.Normal, p.TextSecondary, 1.42, 0) }),
 									)
 								}),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawTinyIconBtn(gtx, p, &ov.pairCloseBtn, iconClose, p.TextSecondary) }),

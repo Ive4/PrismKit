@@ -3,48 +3,20 @@ package main
 
 import (
 	"encoding/binary"
+	"fmt"
 	"math"
-	"os"
 	"runtime"
 	"testing"
 
 	"gioui.org/font"
-	"gioui.org/font/gofont"
-	"gioui.org/font/opentype"
 	"gioui.org/text"
 	fontapi "github.com/go-text/typesetting/font"
 	"golang.org/x/image/math/fixed"
 )
 
-func testFontFacesForMetrics(t *testing.T, loadedPath string) []font.FontFace {
+func testFontFacesForMetrics(t *testing.T, _ string) []font.FontFace {
 	t.Helper()
-	var faces []font.FontFace
-	if loadedPath != "" {
-		data, err := os.ReadFile(loadedPath)
-		if err != nil {
-			t.Fatalf("read loaded font %s: %v", loadedPath, err)
-		}
-		patchZeroLineGapInPlace(data)
-		parsed, err := opentype.ParseCollection(data)
-		if err != nil {
-			t.Fatalf("parse loaded font %s: %v", loadedPath, err)
-		}
-		for _, fc := range parsed {
-			if runtime.GOOS == "darwin" {
-				if fc.Font.Typeface == "Hiragino Sans GB" {
-					if fc.Font.Weight == font.Light {
-						fc.Font.Weight = font.Normal
-					}
-					faces = append(faces, fc)
-				} else if fc.Font.Typeface == "Heiti SC" {
-					faces = append(faces, fc)
-				}
-			} else {
-				faces = append(faces, fc)
-			}
-		}
-	}
-	faces = append(faces, gofont.Collection()...)
+	faces, _ := loadFontCollection()
 	return faces
 }
 
@@ -185,12 +157,112 @@ func TestFontPatchZeroLineGap(t *testing.T) {
 	}
 }
 
+func TestFontPatchVerticalMetrics(t *testing.T) {
+	// Minimal single-font buffer with head (20B), hhea (12B), OS/2 (76B).
+	buf := make([]byte, 12+3*16+20+12+76)
+	binary.BigEndian.PutUint16(buf[4:6], 3) // numTables = 3
+	headOff := 12 + 3*16
+	hheaOff := headOff + 20
+	os2Off := hheaOff + 12
+
+	copy(buf[12:16], "head")
+	binary.BigEndian.PutUint32(buf[20:24], uint32(headOff))
+	binary.BigEndian.PutUint32(buf[24:28], 20)
+	binary.BigEndian.PutUint16(buf[headOff+18:headOff+20], 2048) // upem
+
+	copy(buf[28:32], "hhea")
+	binary.BigEndian.PutUint32(buf[36:40], uint32(hheaOff))
+	binary.BigEndian.PutUint32(buf[40:44], 12)
+	binary.BigEndian.PutUint16(buf[hheaOff+4:hheaOff+6], 2210)         // Ascender = 1.079em
+	binary.BigEndian.PutUint16(buf[hheaOff+6:hheaOff+8], uint16(0xFDFF)) // -513 (-0.2505em)
+	binary.BigEndian.PutUint16(buf[hheaOff+8:hheaOff+10], 100)         // LineGap = 100
+
+	copy(buf[44:48], "OS/2")
+	binary.BigEndian.PutUint32(buf[52:56], uint32(os2Off))
+	binary.BigEndian.PutUint32(buf[56:60], 76)
+	binary.BigEndian.PutUint16(buf[os2Off+72:os2Off+74], 269) // sTypoLineGap
+
+	patchVerticalMetricsInPlace(buf, 0.94, -0.25)
+
+	wantAsc := int16(math.Round(2048 * 0.94))   // 1925
+	wantDesc := int16(math.Round(2048 * -0.25)) // -512
+	if got := int16(binary.BigEndian.Uint16(buf[hheaOff+4 : hheaOff+6])); got != wantAsc {
+		t.Fatalf("expected hhea.Ascender=%d, got %d", wantAsc, got)
+	}
+	if got := int16(binary.BigEndian.Uint16(buf[hheaOff+6 : hheaOff+8])); got != wantDesc {
+		t.Fatalf("expected hhea.Descender=%d, got %d", wantDesc, got)
+	}
+	if got := int16(binary.BigEndian.Uint16(buf[hheaOff+8 : hheaOff+10])); got != 0 {
+		t.Fatalf("expected hhea.LineGap=0, got %d", got)
+	}
+	if got := int16(binary.BigEndian.Uint16(buf[os2Off+72 : os2Off+74])); got != 0 {
+		t.Fatalf("expected OS/2.sTypoLineGap=0, got %d", got)
+	}
+
+	// Verify shared TTC hhea table gets patched once while both checksums match.
+	ttc := make([]byte, 12+2*4+2*(12+2*16)+20+12)
+	copy(ttc[0:4], "ttcf")
+	binary.BigEndian.PutUint32(ttc[8:12], 2)
+	off0 := uint32(12 + 2*4)
+	off1 := off0 + 12 + 2*16
+	headShared := int(off1) + 12 + 2*16
+	hheaShared := headShared + 20
+	binary.BigEndian.PutUint32(ttc[12:16], off0)
+	binary.BigEndian.PutUint32(ttc[16:20], off1)
+	binary.BigEndian.PutUint16(ttc[headShared+18:headShared+20], 2048)
+	binary.BigEndian.PutUint16(ttc[hheaShared+4:hheaShared+6], 2080)
+	binary.BigEndian.PutUint16(ttc[hheaShared+6:hheaShared+8], uint16(0xFDF7)) // -521
+	binary.BigEndian.PutUint16(ttc[hheaShared+8:hheaShared+10], 50)
+	for _, off := range []uint32{off0, off1} {
+		binary.BigEndian.PutUint16(ttc[off+4:off+6], 2)
+		copy(ttc[off+12:off+16], "head")
+		binary.BigEndian.PutUint32(ttc[off+20:off+24], uint32(headShared))
+		binary.BigEndian.PutUint32(ttc[off+24:off+28], 20)
+		copy(ttc[off+28:off+32], "hhea")
+		binary.BigEndian.PutUint32(ttc[off+32:off+36], 0xCAFEBABE)
+		binary.BigEndian.PutUint32(ttc[off+36:off+40], uint32(hheaShared))
+		binary.BigEndian.PutUint32(ttc[off+40:off+44], 12)
+	}
+	patchVerticalMetricsInPlace(ttc, 0.94, -0.25)
+	if got := int16(binary.BigEndian.Uint16(ttc[hheaShared+4 : hheaShared+6])); got != wantAsc {
+		t.Fatalf("expected shared TTC Ascender=%d, got %d", wantAsc, got)
+	}
+	if got := int16(binary.BigEndian.Uint16(ttc[hheaShared+6 : hheaShared+8])); got != wantDesc {
+		t.Fatalf("expected shared TTC Descender=%d, got %d", wantDesc, got)
+	}
+	cs0 := binary.BigEndian.Uint32(ttc[off0+32 : off0+36])
+	cs1 := binary.BigEndian.Uint32(ttc[off1+32 : off1+36])
+	if cs0 != cs1 || cs0 == 0xCAFEBABE {
+		t.Fatalf("expected both TTC checksums updated equally, got cs0=%#x cs1=%#x", cs0, cs1)
+	}
+}
+
 func TestFontMetricsAndAlignment(t *testing.T) {
 	shaper, loadedPath := loadShaper()
 	if runtime.GOOS == "darwin" && loadedPath == "" {
 		t.Fatalf("expected macOS CJK font to load, got empty path")
 	}
 	faces := testFontFacesForMetrics(t, loadedPath)
+
+	// On Windows verify Segoe UI SemiBold is registered distinctly under "Segoe UI".
+	if runtime.GOOS == "windows" {
+		var hasNorm, hasSemi, hasBold bool
+		for _, fc := range faces {
+			if fc.Font.Typeface == "Segoe UI" && fc.Font.Style == font.Regular {
+				switch fc.Font.Weight {
+				case font.Normal:
+					hasNorm = true
+				case font.SemiBold:
+					hasSemi = true
+				case font.Bold:
+					hasBold = true
+				}
+			}
+		}
+		if !hasNorm || !hasSemi || !hasBold {
+			t.Fatalf("expected Segoe UI Normal/SemiBold/Bold faces, got norm=%v semi=%v bold=%v", hasNorm, hasSemi, hasBold)
+		}
+	}
 
 	samples := []struct {
 		label string
@@ -203,18 +275,19 @@ func TestFontMetricsAndAlignment(t *testing.T) {
 		{"mono-num", monoTypeface, "123"},
 	}
 	weights := []font.Weight{font.Normal, font.SemiBold}
-	sizes := []int{12, 25}
+	sizes := []float32{10, 11.5, 12, 13, 18, 25}
 
 	shifts := map[string]float64{}
 	boxHeights := map[string]float64{}
 
 	t.Logf("loaded=%s ui=%q mono=%q", loadedPath, uiTypeface, monoTypeface)
 	for _, sz := range sizes {
+		px := fixed.Int26_6(math.Round(float64(sz) * 64))
 		for _, s := range samples {
 			for _, wt := range weights {
 				params := text.Parameters{
 					Font:     font.Font{Typeface: s.tf, Weight: wt},
-					PxPerEm:  fixed.I(sz),
+					PxPerEm:  px,
 					MaxLines: 1,
 					MaxWidth: 2000,
 				}
@@ -239,34 +312,34 @@ func TestFontMetricsAndAlignment(t *testing.T) {
 				}
 				inkMidFromTop := asc - float64(sz)*(inkTop+inkBot)/2.0
 				shift := inkMidFromTop - boxH/2.0
-				key := s.label + "@" + string(rune('0'+sz/10)) + string(rune('0'+sz%10)) + ":wt" + string(rune('0'+int(wt)/100))
+				key := fmt.Sprintf("%s@%.1f:wt%d", s.label, sz, wt)
 				shifts[key] = shift
 				boxHeights[key] = boxH
 
-				t.Logf("  %2dsp wt=%3d %-8s %-12q asc=%5.2f desc=%5.2f boxH=%5.2f shift=%+5.2fpx",
-					sz, wt, s.label, s.str, asc, desc, boxH, shift)
+				if sz == 12 || sz == 25 {
+					t.Logf("  %4.1fsp wt=%3d %-8s %-12q asc=%5.2f desc=%5.2f boxH=%5.2f ratio=%.3f shift=%+5.2fpx",
+						sz, wt, s.label, s.str, asc, desc, boxH, boxH/float64(sz), shift)
+				}
 
-				if sz == 12 {
-					if boxH > 15.5 {
-						t.Errorf("%s %dsp wt=%d boxH=%.2f > 15.5px", s.label, sz, wt, boxH)
-					}
-					if math.Abs(shift) > 1.2 {
-						t.Errorf("%s %dsp wt=%d shift=%.2fpx exceeds ±1.2px", s.label, sz, wt, shift)
-					}
+				if ratio := boxH / float64(sz); ratio > 1.25 {
+					t.Errorf("%s %.1fsp wt=%d boxH=%.2f ratio=%.3f > 1.25", s.label, sz, wt, boxH, ratio)
+				}
+				if sz == 12 && math.Abs(shift) > 1.0 {
+					t.Errorf("%s %.1fsp wt=%d shift=%.2fpx exceeds ±1.0px", s.label, sz, wt, shift)
 				}
 			}
 
 			// Normal vs SemiBold vertical shift delta must be < 0.5px.
-			kNorm := s.label + "@" + string(rune('0'+sz/10)) + string(rune('0'+sz%10)) + ":wt" + string(rune('0'+int(font.Normal)/100))
-			kSemi := s.label + "@" + string(rune('0'+sz/10)) + string(rune('0'+sz%10)) + ":wt" + string(rune('0'+int(font.SemiBold)/100))
+			kNorm := fmt.Sprintf("%s@%.1f:wt%d", s.label, sz, font.Normal)
+			kSemi := fmt.Sprintf("%s@%.1f:wt%d", s.label, sz, font.SemiBold)
 			delta := math.Abs(shifts[kSemi] - shifts[kNorm])
 			if delta >= 0.5 {
-				t.Errorf("%s %dsp Normal vs SemiBold shift delta=%.2fpx >= 0.5px (norm=%+.2f semi=%+.2f)",
+				t.Errorf("%s %.1fsp Normal vs SemiBold shift delta=%.2fpx >= 0.5px (norm=%+.2f semi=%+.2f)",
 					s.label, sz, delta, shifts[kNorm], shifts[kSemi])
 			}
 			hDelta := math.Abs(boxHeights[kSemi] - boxHeights[kNorm])
 			if hDelta >= 0.1 {
-				t.Errorf("%s %dsp Normal vs SemiBold boxH delta=%.2fpx >= 0.1px", s.label, sz, hDelta)
+				t.Errorf("%s %.1fsp Normal vs SemiBold boxH delta=%.2fpx >= 0.1px", s.label, sz, hDelta)
 			}
 		}
 	}
@@ -294,8 +367,8 @@ func TestFontMetricsAndAlignment(t *testing.T) {
 			}
 		}
 		boxH := asc + desc
-		if boxH > 15.5 {
-			t.Errorf("ui-zh 12sp wt=%d boxH=%.2f > 15.5px", wt, boxH)
+		if ratio := boxH / 12.0; ratio > 1.25 {
+			t.Errorf("ui-zh 12sp wt=%d boxH=%.2f ratio=%.3f > 1.25", wt, boxH, ratio)
 		}
 		t.Logf("  12sp wt=%3d %-8s %-12q asc=%5.2f desc=%5.2f boxH=%5.2f", wt, "ui-zh", "概览", asc, desc, boxH)
 	}

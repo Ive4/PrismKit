@@ -542,7 +542,7 @@ func drawMarkdownSimpleBlock(
 			size = unit.Sp(14.5)
 		}
 		return layout.Inset{Top: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			return drawBodyLabel(gtx, th, b.cleanText, size, wt, p.TextPrimary, 1.32, 0)
+			return drawBodyLabel(gtx, th, b.cleanText, size, wt, p.TextPrimary, 1.36, 0)
 		})
 
 	case mdDivider:
@@ -620,7 +620,7 @@ func drawMarkdownSimpleBlock(
 								wt := colWeights[ci]
 								cols[ci] = layout.Flexed(wt, func(gtx layout.Context) layout.Dimensions {
 									return layout.Inset{Left: 10, Right: 10, Top: 6, Bottom: 6}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-										return drawBodyLabel(gtx, th, h, 11.5, font.SemiBold, p.TextPrimary, 1.3, 0)
+										return drawBodyLabel(gtx, th, h, 11.5, font.SemiBold, p.TextPrimary, 1.36, 0)
 									})
 								})
 							}
@@ -660,7 +660,7 @@ func drawMarkdownSimpleBlock(
 									wt := colWeights[ci]
 									cols[ci] = layout.Flexed(wt, func(gtx layout.Context) layout.Dimensions {
 										return layout.Inset{Left: 10, Right: 10, Top: 6, Bottom: 6}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-											return drawBodyLabel(gtx, th, cell, 12, font.Normal, p.TextSecondary, 1.35, 0)
+											return drawBodyLabel(gtx, th, cell, 12, font.Normal, p.TextSecondary, 1.42, 0)
 										})
 									})
 								}
@@ -688,6 +688,7 @@ func drawMarkdownSimpleBlock(
 }
 
 func drawMarkdownCodeText(gtx layout.Context, th *material.Theme, p Palette, chunk string) layout.Dimensions {
+	gtx.Constraints.Min.Y = 0
 	lbl := material.Label(th, 11.5, chunk)
 	lbl.Color = p.TextPrimary
 	lbl.Font.Typeface = monoTypeface

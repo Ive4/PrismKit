@@ -717,7 +717,7 @@ func (u *uiWidgets) layoutInbox(gtx layout.Context, th *material.Theme, p Palett
 												}),
 												layout.Rigid(layout.Spacer{Height: 2}.Layout),
 												layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-													return drawBodyLabel(gtx, th, it.Content, 11.2, font.Normal, p.TextSecondary, 1.35, 2)
+													return drawBodyLabel(gtx, th, it.Content, 11.2, font.Normal, p.TextSecondary, 1.42, 2)
 												}),
 												layout.Rigid(layout.Spacer{Height: 4}.Layout),
 												layout.Rigid(func(gtx layout.Context) layout.Dimensions {

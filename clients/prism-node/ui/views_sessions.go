@@ -1029,7 +1029,7 @@ func (u *uiWidgets) drawSessionListRowCard(
 						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 							return drawSingleLineLabel(gtx, th, title, 12.6, wt, p.TextPrimary)
 						}),
-						layout.Rigid(layout.Spacer{Width: 6}.Layout),
+						layout.Rigid(layout.Spacer{Width: 10}.Layout),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							return drawSingleLineMono(gtx, th, formatShortTime(sess.UpdatedAtMs), 10.5, font.Normal, p.TextTertiary)
 						}),
@@ -1148,7 +1148,7 @@ func (u *uiWidgets) layoutSessionDetailPane(
 					}),
 					layout.Rigid(layout.Spacer{Height: 5}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return drawBodyLabel(gtx, th, condStr(strings.TrimSpace(detail.Title) != "", detail.Title, "未命名会话"), 18, font.SemiBold, p.TextPrimary, 1.3, 2)
+						return drawBodyLabel(gtx, th, condStr(strings.TrimSpace(detail.Title) != "", detail.Title, "未命名会话"), 18, font.SemiBold, p.TextPrimary, 1.36, 2)
 					}),
 					layout.Rigid(layout.Spacer{Height: 6}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -1182,16 +1182,16 @@ func (u *uiWidgets) layoutSessionDetailPane(
 					}),
 					layout.Rigid(layout.Spacer{Height: 12}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						var acts []layout.FlexChild
+						var leftActs []layout.FlexChild
 						if memSnap.Status.VaultExists {
-							acts = append(acts,
+							leftActs = append(leftActs,
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 									return drawIconPillButton(gtx, th, p, &s.distillSessBtn, iconSparkles, "提炼到记忆", rolePrimary, true)
 								}),
 								layout.Rigid(layout.Spacer{Width: 6}.Layout),
 							)
 						}
-						acts = append(acts,
+						leftActs = append(leftActs,
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 								return drawIconPillButton(gtx, th, p, &s.handoffMenuBtn, iconRelay, "接力", roleSecondary, true)
 							}),
@@ -1203,10 +1203,29 @@ func (u *uiWidgets) layoutSessionDetailPane(
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 								return drawTinyIconBtn(gtx, p, &s.openProjDirBtn, iconFolder, p.TextSecondary)
 							}),
+						)
+						seg := func(gtx layout.Context) layout.Dimensions {
+							return drawCapsuleSegmented(gtx, th, p, vBtns, []string{"对话", "大纲"}, activeView, 26)
+						}
+						// Wrap segmented control cleanly onto its own right-aligned row on narrow panes
+						// (e.g. 980dp window at 150% DPI) so neither side clips off the viewport edge.
+						if gtx.Constraints.Max.X < gtx.Dp(430) {
+							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return layout.Flex{Alignment: layout.Middle}.Layout(gtx, leftActs...)
+								}),
+								layout.Rigid(layout.Spacer{Height: 8}.Layout),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+										layout.Flexed(1, drawFlexSpacer),
+										layout.Rigid(seg),
+									)
+								}),
+							)
+						}
+						acts := append(leftActs,
 							layout.Flexed(1, drawFlexSpacer),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return drawCapsuleSegmented(gtx, th, p, vBtns, []string{"对话", "大纲"}, activeView, 26)
-							}),
+							layout.Rigid(seg),
 						)
 						return layout.Flex{Alignment: layout.Middle}.Layout(gtx, acts...)
 					}),
@@ -1432,41 +1451,41 @@ func (u *uiWidgets) drawTouchedFilesRow(gtx layout.Context, th *material.Theme, 
 	}
 	visible := files[:limit]
 	hidden := len(files) - len(visible)
-	count := 1 + len(visible)
-	if len(files) > 4 {
-		count++
-	}
-	return s.filesList.Layout(gtx, count, func(gtx layout.Context, idx int) layout.Dimensions {
-		if idx == 0 {
-			return layout.Inset{Right: unit.Dp(6), Top: unit.Dp(2)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return drawSingleLineLabel(gtx, th, fmt.Sprintf("涉及文件 %d", len(files)), 11, font.Medium, p.TextTertiary)
-			})
+	chips := make([]layout.Widget, 0, 2+len(visible))
+	chips = append(chips, func(gtx layout.Context) layout.Dimensions {
+		return layout.Inset{Top: unit.Dp(2), Bottom: unit.Dp(2)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return drawSingleLineLabel(gtx, th, fmt.Sprintf("涉及文件 %d", len(files)), 11, font.Medium, p.TextTertiary)
+		})
+	})
+	for _, raw := range visible {
+		raw := raw
+		short := crossPlatformShortFilePath(raw, 2)
+		if short == "" {
+			short = raw
 		}
-		if idx <= len(visible) {
-			raw := visible[idx-1]
-			short := crossPlatformShortFilePath(raw, 2)
-			if short == "" {
-				short = raw
+		chips = append(chips, func(gtx layout.Context) layout.Dimensions {
+			maxChipW := gtx.Dp(240)
+			gtx.Constraints.Min = image.Point{}
+			if gtx.Constraints.Max.X <= 0 || gtx.Constraints.Max.X > maxChipW {
+				gtx.Constraints.Max.X = maxChipW
 			}
-			maxChipW := gtx.Dp(260)
-			return layout.Inset{Right: unit.Dp(5)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				gtx.Constraints.Min = image.Point{}
-				if gtx.Constraints.Max.X <= 0 || gtx.Constraints.Max.X > maxChipW {
-					gtx.Constraints.Max.X = maxChipW
-				}
-				return drawSurfaceBoxStroke(gtx, p.FillSecondary, color.NRGBA{}, 0, 6, func(gtx layout.Context) layout.Dimensions {
-					return layout.Inset{Left: unit.Dp(7), Right: unit.Dp(7), Top: unit.Dp(2.5), Bottom: unit.Dp(2.5)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return drawSingleLineMono(gtx, th, short, 10.5, font.Normal, p.TextSecondary)
-					})
+			return drawSurfaceBoxStroke(gtx, p.FillSecondary, color.NRGBA{}, 0, 6, func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Left: unit.Dp(7), Right: unit.Dp(7), Top: unit.Dp(2.5), Bottom: unit.Dp(2.5)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return drawSingleLineMono(gtx, th, short, 10.5, font.Normal, p.TextSecondary)
 				})
 			})
-		}
+		})
+	}
+	if len(files) > 4 {
 		lbl := fmt.Sprintf("展开其余 %d 个", hidden)
 		if s.showAllFiles {
 			lbl = "收起"
 		}
-		return drawLinkButton(gtx, th, p, &s.showAllFilesBtn, lbl)
-	})
+		chips = append(chips, func(gtx layout.Context) layout.Dimensions {
+			return drawLinkButton(gtx, th, p, &s.showAllFilesBtn, lbl)
+		})
+	}
+	return drawFlowWrap(gtx, 5, 5, chips)
 }
 
 func drawRoleAvatar(gtx layout.Context, bg, fg color.NRGBA, icon vecIcon) layout.Dimensions {
@@ -1554,27 +1573,29 @@ func (u *uiWidgets) drawSessionDetailItem(
 				)
 
 			case detailItemUserText:
-				// Align the 22dp circular avatar (center 11dp) with line 1 of 13sp text (boxH=13dp, center 6.5dp).
+				// Align the 22dp circular avatar vertically with line 1 of 13sp text.
+				topDp := roleAvatarTextTopDp(gtx, th, 13, 22)
 				return layout.Flex{Alignment: layout.Start}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						return drawRoleAvatar(gtx, p.FillSecondary, p.TextSecondary, iconUser)
 					}),
 					layout.Rigid(layout.Spacer{Width: 10}.Layout),
 					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-						return layout.Inset{Top: unit.Dp(4.5)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Top: topDp}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 							return drawBodyLabel(gtx, th, turn.UserText, 13, font.Medium, p.TextPrimary, 1.55, 0)
 						})
 					}),
 				)
 
 			case detailItemAssistantPlain:
+				topDp := roleAvatarTextTopDp(gtx, th, 13, 22)
 				return layout.Flex{Alignment: layout.Start}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						return drawRoleAvatar(gtx, p.ActionPrimary, p.OnActionPrimary, iconBot)
 					}),
 					layout.Rigid(layout.Spacer{Width: 10}.Layout),
 					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-						return layout.Inset{Top: unit.Dp(4.5)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Top: topDp}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 							return drawBodyLabel(gtx, th, turn.AssistantText, 13, font.Normal, p.TextPrimary, 1.5, 0)
 						})
 					}),
@@ -1583,7 +1604,7 @@ func (u *uiWidgets) drawSessionDetailItem(
 			case detailItemAssistantMDBlock:
 				textTop := unit.Dp(0)
 				if item.showBotAvatar && item.md.kind != mdHeading && item.md.kind != mdDivider && item.md.kind != mdTable {
-					textTop = unit.Dp(4.5)
+					textTop = roleAvatarTextTopDp(gtx, th, 13, 22)
 				}
 				content := func(gtx layout.Context) layout.Dimensions {
 					return layout.Inset{Top: textTop}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -1714,10 +1735,11 @@ func (u *uiWidgets) drawSessionDetailItem(
 				return layout.Inset{Left: unit.Dp(32)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return drawCardSlice(gtx, 8, p.SurfaceBase, p.BorderSubtle, 0.5, item.isFirstToolLn, item.isLastToolLn, func(gtx layout.Context) layout.Dimensions {
 						return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(10), Top: padTop, Bottom: padBot}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							gtx.Constraints.Min.Y = 0
 							lbl := material.Label(th, 10.6, item.toolLine)
 							lbl.Color = p.TextSecondary
 							lbl.Font.Typeface = monoTypeface
-							lbl.LineHeightScale = 1.38
+							lbl.LineHeightScale = 1.42
 							return lbl.Layout(gtx)
 						})
 					})

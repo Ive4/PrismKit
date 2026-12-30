@@ -980,7 +980,7 @@ func (u *uiWidgets) drawOverviewActivityCard(gtx layout.Context, th *material.Th
 									})
 								}),
 								layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-									return drawBodyLabel(gtx, th, a.Summary, 11.8, font.Normal, p.TextSecondary, 1.35, 2)
+									return drawBodyLabel(gtx, th, a.Summary, 11.8, font.Normal, p.TextSecondary, 1.42, 2)
 								}),
 								layout.Rigid(layout.Spacer{Width: 8}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {

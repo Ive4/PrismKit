@@ -361,7 +361,7 @@ func settingsRow(gtx layout.Context, th *material.Theme, p Palette, title, subti
 							if monoSub {
 								return drawSingleLineMono(gtx, th, subtitle, 10.8, font.Normal, p.TextSecondary)
 							}
-							return drawBodyLabel(gtx, th, subtitle, 11.2, font.Normal, p.TextSecondary, 1.35, 0)
+							return drawBodyLabel(gtx, th, subtitle, 11.2, font.Normal, p.TextSecondary, 1.42, 0)
 						})
 					}))
 				}
@@ -573,12 +573,12 @@ func (u *uiWidgets) layoutSettings(gtx layout.Context, th *material.Theme, p Pal
 					navKids = append(navKids,
 						layout.Flexed(1, drawFlexSpacer),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return layout.Inset{Left: unit.Dp(8), Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Left: unit.Dp(30), Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 								return drawLinkButton(gtx, th, p, &s.openDataDirBtn, "打开数据目录")
 							})
 						}),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return layout.Inset{Left: unit.Dp(8), Bottom: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Left: unit.Dp(30), Bottom: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 								return drawLinkButton(gtx, th, p, &s.restartCoreBtn, "重启核心服务")
 							})
 						}),
@@ -2084,7 +2084,7 @@ func (u *uiWidgets) settingsRunnerCards(gtx layout.Context, th *material.Theme, 
 											})
 										}),
 										layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-											return drawBodyLabel(gtx, th, errMsg, 11.4, font.Normal, p.StatusDangerText, 1.35, 0)
+											return drawBodyLabel(gtx, th, errMsg, 11.4, font.Normal, p.StatusDangerText, 1.42, 0)
 										}),
 									)
 								})

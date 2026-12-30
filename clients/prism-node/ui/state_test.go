@@ -538,6 +538,7 @@ func TestNodeAppScanAsyncErrorSurfaced(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer app.Close()
 	// Close the underlying store so SyncLocal returns a real SQLite error.
 	_ = app.Hub().Store().Close()
 

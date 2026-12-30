@@ -1159,7 +1159,7 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 								}))
 							}
 							tk = append(tk, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return drawBodyLabel(gtx, th, v.Message, 11.2, font.Normal, p.TextSecondary, 1.35, 3)
+								return drawBodyLabel(gtx, th, v.Message, 11.2, font.Normal, p.TextSecondary, 1.42, 3)
 							}))
 							return layout.Flex{Axis: layout.Vertical}.Layout(gtx, tk...)
 						}),

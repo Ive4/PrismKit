@@ -504,7 +504,7 @@ func (u *uiWidgets) layoutKnowledgeBrowse(gtx layout.Context, th *material.Theme
 												}),
 												layout.Rigid(layout.Spacer{Height: 2}.Layout),
 												layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-													return drawBodyLabel(gtx, th, n.Snippet, 11.2, font.Normal, p.TextSecondary, 1.35, 2)
+													return drawBodyLabel(gtx, th, n.Snippet, 11.2, font.Normal, p.TextSecondary, 1.42, 2)
 												}),
 												layout.Rigid(layout.Spacer{Height: 3}.Layout),
 												layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -565,7 +565,7 @@ func (u *uiWidgets) layoutKnowledgeBrowse(gtx layout.Context, th *material.Theme
 				return drawSingleLineMono(gtx, th, strings.ReplaceAll(display.Path, "/", " / "), 11, font.Normal, p.TextTertiary)
 			})
 			sections = append(sections, func(gtx layout.Context) layout.Dimensions {
-				return drawBodyLabel(gtx, th, display.Title, 22, font.SemiBold, p.TextPrimary, 1.25, 2)
+				return drawBodyLabel(gtx, th, display.Title, 22, font.SemiBold, p.TextPrimary, 1.32, 2)
 			})
 			// Metadata pills & open actions
 			sections = append(sections, func(gtx layout.Context) layout.Dimensions {
@@ -1317,7 +1317,7 @@ func (u *uiWidgets) drawInlineFixStatusCard(gtx layout.Context, th *material.The
 									gtx.Constraints.Max.Y = gtx.Dp(180)
 									return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12), Top: unit.Dp(8), Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 										return drawScrollList(gtx, th, p, &kb.fixLogList, len(logLines), func(gtx layout.Context, i int) layout.Dimensions {
-											return drawBodyLabel(gtx, th, logLines[i], 11, font.Normal, termText, 1.35, 0)
+											return drawMonoLabel(gtx, th, logLines[i], 11, font.Normal, termText)
 										})
 									})
 								}),

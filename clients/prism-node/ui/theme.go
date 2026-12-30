@@ -179,8 +179,8 @@ var darkPalette = Palette{
 	StatusCheckFill:      rgb(0x332910),
 	StatusDangerText:     rgb(0xF47468),
 	StatusDangerFill:     rgb(0x321B19),
-	StatusInfoText:       rgb(0x6CB4EE),
-	StatusInfoFill:       rgb(0x172736),
+	StatusInfoText:       rgb(0x8BC8F8),
+	StatusInfoFill:       rgb(0x1B2E40),
 	StatusNeutralText:    rgb(0xA9A6A0),
 	StatusNeutralFill:    rgb(0x282725),
 	ActivityBar:          rgba(0xECEAE6, 0x45),
@@ -522,15 +522,17 @@ func drawProgressBar(gtx layout.Context, p Palette, fraction float32, heightDp u
 }
 
 func drawLabel(gtx layout.Context, th *material.Theme, text string, size unit.Sp, weight font.Weight, col color.NRGBA) layout.Dimensions {
+	gtx.Constraints.Min.Y = 0
 	lbl := material.Label(th, size, text)
 	lbl.Color = col
 	lbl.Font.Typeface = uiTypeface
 	lbl.Font.Weight = weight
-	lbl.LineHeightScale = 1.36
+	lbl.LineHeightScale = 1.40
 	return lbl.Layout(gtx)
 }
 
 func drawSingleLineLabel(gtx layout.Context, th *material.Theme, text string, size unit.Sp, weight font.Weight, col color.NRGBA) layout.Dimensions {
+	gtx.Constraints.Min.Y = 0
 	lbl := material.Label(th, size, text)
 	lbl.Color = col
 	lbl.Font.Typeface = uiTypeface
@@ -541,15 +543,17 @@ func drawSingleLineLabel(gtx layout.Context, th *material.Theme, text string, si
 }
 
 func drawMonoLabel(gtx layout.Context, th *material.Theme, text string, size unit.Sp, weight font.Weight, col color.NRGBA) layout.Dimensions {
+	gtx.Constraints.Min.Y = 0
 	lbl := material.Label(th, size, text)
 	lbl.Color = col
 	lbl.Font.Typeface = monoTypeface
 	lbl.Font.Weight = weight
-	lbl.LineHeightScale = 1.36
+	lbl.LineHeightScale = 1.40
 	return lbl.Layout(gtx)
 }
 
 func drawSingleLineMono(gtx layout.Context, th *material.Theme, text string, size unit.Sp, weight font.Weight, col color.NRGBA) layout.Dimensions {
+	gtx.Constraints.Min.Y = 0
 	lbl := material.Label(th, size, text)
 	lbl.Color = col
 	lbl.Font.Typeface = monoTypeface
@@ -560,6 +564,7 @@ func drawSingleLineMono(gtx layout.Context, th *material.Theme, text string, siz
 }
 
 func drawBodyLabel(gtx layout.Context, th *material.Theme, text string, size unit.Sp, weight font.Weight, col color.NRGBA, lineHeightScale float32, maxLines int) layout.Dimensions {
+	gtx.Constraints.Min.Y = 0
 	lbl := material.Label(th, size, text)
 	lbl.Color = col
 	lbl.Font.Typeface = uiTypeface
@@ -572,6 +577,54 @@ func drawBodyLabel(gtx layout.Context, th *material.Theme, text string, size uni
 		lbl.Truncator = "…"
 	}
 	return lbl.Layout(gtx)
+}
+
+type lineBoxCacheKey struct {
+	shaper  *text.Shaper
+	face    font.Typeface
+	spPx    int
+}
+
+var (
+	lineBoxCacheMu sync.Mutex
+	lineBoxCache   = make(map[lineBoxCacheKey]int)
+)
+
+// roleAvatarTextTopDp returns the top inset needed so line 1 of textSp aligns
+// vertically with the center of a circular avatar of height avatarDp across OS fonts.
+func roleAvatarTextTopDp(gtx layout.Context, th *material.Theme, textSp unit.Sp, avatarDp unit.Dp) unit.Dp {
+	spPx := gtx.Sp(textSp)
+	key := lineBoxCacheKey{shaper: th.Shaper, face: uiTypeface, spPx: spPx}
+	lineBoxCacheMu.Lock()
+	boxH, ok := lineBoxCache[key]
+	lineBoxCacheMu.Unlock()
+	if !ok {
+		var scratch op.Ops
+		mgtx := layout.Context{
+			Ops:         &scratch,
+			Constraints: layout.Constraints{Max: image.Pt(2000, 2000)},
+			Metric:      gtx.Metric,
+			Locale:      gtx.Locale,
+		}
+		lbl := material.Label(th, textSp, "中Ag")
+		lbl.Font.Typeface = uiTypeface
+		lbl.MaxLines = 1
+		boxH = lbl.Layout(mgtx).Size.Y
+		if boxH > 0 {
+			lineBoxCacheMu.Lock()
+			if len(lineBoxCache) > 32 {
+				clear(lineBoxCache)
+			}
+			lineBoxCache[key] = boxH
+			lineBoxCacheMu.Unlock()
+		}
+	}
+	avatarPx := gtx.Dp(avatarDp)
+	topPx := (avatarPx - boxH) / 2
+	if topPx <= 0 || gtx.Metric.PxPerDp <= 0 {
+		return 0
+	}
+	return unit.Dp(float32(topPx) / gtx.Metric.PxPerDp)
 }
 
 func drawPillButton(gtx layout.Context, th *material.Theme, p Palette, btn *widget.Clickable, text string, role buttonRole, small bool) layout.Dimensions {
@@ -665,7 +718,7 @@ func drawIconPillButtonH(gtx layout.Context, th *material.Theme, p Palette, btn 
 				return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return layout.Inset{Left: padH, Right: padH}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 						if icon == iconNone {
-							return drawLabel(gtx, th, text, fontSize, font.SemiBold, fg)
+							return drawSingleLineLabel(gtx, th, text, fontSize, font.SemiBold, fg)
 						}
 						return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -674,7 +727,7 @@ func drawIconPillButtonH(gtx layout.Context, th *material.Theme, p Palette, btn 
 								})
 							}),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return drawLabel(gtx, th, text, fontSize, font.SemiBold, fg)
+								return drawSingleLineLabel(gtx, th, text, fontSize, font.SemiBold, fg)
 							}),
 						)
 					})
@@ -755,6 +808,10 @@ func drawSegmentedControlH(gtx layout.Context, th *material.Theme, p Palette, bt
 							bg = p.SurfaceRaised
 							border = p.SegActiveBorder
 							borderDp = 0.5
+							if p.IsDark {
+								bg = rgb(0x3A3835)
+								border = rgb(0x4E4B47)
+							}
 							fg = p.TextPrimary
 							wt = font.SemiBold
 						} else if b.Hovered() {
@@ -764,7 +821,7 @@ func drawSegmentedControlH(gtx layout.Context, th *material.Theme, p Palette, bt
 							gtx.Constraints.Min.Y = innerH
 							return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 								return layout.Inset{Left: unit.Dp(11), Right: unit.Dp(11)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-									return drawLabel(gtx, th, lbl, 11.5, wt, fg)
+									return drawSingleLineLabel(gtx, th, lbl, 11.5, wt, fg)
 								})
 							})
 						})
@@ -884,7 +941,7 @@ func drawCheckboxTile(gtx layout.Context, th *material.Theme, p Palette, btn *wi
 						if countText == "" {
 							return layout.Dimensions{}
 						}
-						return drawLabel(gtx, th, countText, 10.5, font.Medium, p.TextTertiary)
+						return drawSingleLineLabel(gtx, th, countText, 10.5, font.Medium, p.TextTertiary)
 					}),
 				)
 			})
@@ -1134,6 +1191,10 @@ func drawCapsuleSegmented(gtx layout.Context, th *material.Theme, p Palette, btn
 							bg = p.SurfaceRaised
 							border = p.BorderSubtle
 							borderDp = 0.5
+							if p.IsDark {
+								bg = rgb(0x3A3835)
+								border = rgb(0x4E4B47)
+							}
 							fg = p.TextPrimary
 							wt = font.SemiBold
 						} else if b.Hovered() {
@@ -1187,7 +1248,7 @@ func drawWarningBanner(gtx layout.Context, th *material.Theme, p Palette, title,
 							if title == "" {
 								return layout.Dimensions{}
 							}
-							return drawBodyLabel(gtx, th, title, 12.2, font.SemiBold, p.StatusCheckText, 1.3, 0)
+							return drawBodyLabel(gtx, th, title, 12.2, font.SemiBold, p.StatusCheckText, 1.38, 0)
 						}),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							if detail == "" {
@@ -1198,7 +1259,7 @@ func drawWarningBanner(gtx layout.Context, th *material.Theme, p Palette, title,
 								top = unit.Dp(2)
 							}
 							return layout.Inset{Top: top}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-								return drawBodyLabel(gtx, th, detail, 11.4, font.Normal, p.TextSecondary, 1.35, 0)
+								return drawBodyLabel(gtx, th, detail, 11.4, font.Normal, p.TextSecondary, 1.42, 0)
 							})
 						}),
 					)
@@ -1284,7 +1345,7 @@ func drawRadioCard(gtx layout.Context, th *material.Theme, p Palette, btn *widge
 									return layout.Dimensions{}
 								}
 								return layout.Inset{Top: unit.Dp(3)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-									return drawBodyLabel(gtx, th, subtitle, 11.2, font.Normal, p.TextSecondary, 1.32, 0)
+									return drawBodyLabel(gtx, th, subtitle, 11.2, font.Normal, p.TextSecondary, 1.40, 0)
 								})
 							}),
 						)
@@ -1549,7 +1610,7 @@ func drawKeycap(gtx layout.Context, th *material.Theme, p Palette, text string) 
 		gtx.Constraints.Min.X = hPx
 		return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 			return layout.Inset{Left: unit.Dp(4), Right: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return drawSingleLineLabel(gtx, th, text, 10, font.Medium, p.TextTertiary)
+				return drawSingleLineLabel(gtx, th, text, 10, font.Medium, p.TextSecondary)
 			})
 		})
 	})
@@ -1811,8 +1872,10 @@ func drawSubChip(gtx layout.Context, th *material.Theme, p Palette, btn *widget.
 		}
 		return drawSurfaceBoxStroke(gtx, bg, border, 0.5, 11, func(gtx layout.Context) layout.Dimensions {
 			gtx.Constraints.Min.Y = hPx
-			return layout.Inset{Left: unit.Dp(9), Right: unit.Dp(9)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return drawSingleLineLabel(gtx, th, label, 11, font.Medium, fg)
+			return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Left: unit.Dp(9), Right: unit.Dp(9)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return drawSingleLineLabel(gtx, th, label, 11, font.Medium, fg)
+				})
 			})
 		})
 	})
@@ -1892,12 +1955,13 @@ func drawEmptyState(gtx layout.Context, th *material.Theme, p Palette, icon vecI
 				kids = append(kids,
 					layout.Rigid(layout.Spacer{Height: 4}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						gtx.Constraints.Min.Y = 0
 						gtx.Constraints.Max.X = gtx.Dp(300)
 						lbl := material.Label(th, 12, sub)
 						lbl.Color = p.TextTertiary
 						lbl.Font.Typeface = uiTypeface
 						lbl.Alignment = text.Middle
-						lbl.LineHeightScale = 1.4
+						lbl.LineHeightScale = 1.44
 						return lbl.Layout(gtx)
 					}),
 				)
@@ -1937,14 +2001,14 @@ func drawBannerBox(gtx layout.Context, th *material.Theme, p Palette, kind strin
 				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return drawBodyLabel(gtx, th, title, 12.5, font.SemiBold, p.TextPrimary, 1.3, 0)
+							return drawBodyLabel(gtx, th, title, 12.5, font.SemiBold, p.TextPrimary, 1.38, 0)
 						}),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							if sub == "" {
 								return layout.Dimensions{}
 							}
 							return layout.Inset{Top: unit.Dp(2)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-								return drawBodyLabel(gtx, th, sub, 11.5, font.Normal, p.TextSecondary, 1.35, 0)
+								return drawBodyLabel(gtx, th, sub, 11.5, font.Normal, p.TextSecondary, 1.42, 0)
 							})
 						}),
 					)
@@ -1978,23 +2042,23 @@ func drawAssistBox(gtx layout.Context, th *material.Theme, p Palette, kind strin
 	}
 	return drawSurfaceBoxStroke(gtx, bg, color.NRGBA{}, 0, 10, func(gtx layout.Context) layout.Dimensions {
 		return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12), Top: unit.Dp(10), Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+			return layout.Flex{Alignment: layout.Start}.Layout(gtx,
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return layout.Inset{Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return layout.Inset{Top: unit.Dp(1), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 						return drawVecIcon(gtx, icon, 14.5, icCol)
 					})
 				}),
 				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return drawBodyLabel(gtx, th, title, 12, font.SemiBold, p.TextPrimary, 1.3, 0)
+							return drawBodyLabel(gtx, th, title, 12, font.SemiBold, p.TextPrimary, 1.38, 0)
 						}),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							if sub == "" {
 								return layout.Dimensions{}
 							}
 							return layout.Inset{Top: unit.Dp(1)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-								return drawBodyLabel(gtx, th, sub, 11.2, font.Normal, p.TextSecondary, 1.35, 0)
+								return drawBodyLabel(gtx, th, sub, 11.2, font.Normal, p.TextSecondary, 1.42, 0)
 							})
 						}),
 					)

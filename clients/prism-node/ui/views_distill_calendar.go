@@ -181,7 +181,7 @@ func drawDisabledIconPillButton(gtx layout.Context, th *material.Theme, p Palett
 	borderDp := float32(0.5)
 	switch role {
 	case rolePrimary:
-		bg, fg, borderDp = withAlpha(p.ActionPrimary, 0x55), withAlpha(p.OnActionPrimary, 0xC8), 0
+		bg, fg, border, borderDp = p.FillSecondary, withAlpha(p.TextSecondary, 0xB8), p.BorderSubtle, 0.5
 	case roleQuiet, roleQuietDestructive:
 		bg, fg, borderDp = color.NRGBA{}, withAlpha(p.TextTertiary, 0x99), 0
 	case roleDestructive:
@@ -202,20 +202,22 @@ func drawDisabledIconPillButton(gtx layout.Context, th *material.Theme, p Palett
 	return drawSurfaceBoxStroke(gtx, bg, border, borderDp, hDp/2, func(gtx layout.Context) layout.Dimensions {
 		gtx.Constraints.Min.Y = hPx
 		gtx.Constraints.Max.Y = hPx
-		return layout.Inset{Left: padH, Right: padH}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			var kids []layout.FlexChild
-			if icon != iconNone {
-				kids = append(kids,
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return drawVecIcon(gtx, icon, iconSize, fg)
-					}),
-					layout.Rigid(layout.Spacer{Width: 5}.Layout),
-				)
-			}
-			kids = append(kids, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return drawSingleLineLabel(gtx, th, text, fontSize, font.Medium, fg)
-			}))
-			return layout.Flex{Alignment: layout.Middle}.Layout(gtx, kids...)
+		return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Left: padH, Right: padH}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				var kids []layout.FlexChild
+				if icon != iconNone {
+					kids = append(kids,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return drawVecIcon(gtx, icon, iconSize, fg)
+						}),
+						layout.Rigid(layout.Spacer{Width: 5}.Layout),
+					)
+				}
+				kids = append(kids, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return drawSingleLineLabel(gtx, th, text, fontSize, font.Medium, fg)
+				}))
+				return layout.Flex{Alignment: layout.Middle}.Layout(gtx, kids...)
+			})
 		})
 	})
 }
@@ -1433,7 +1435,7 @@ func (u *uiWidgets) drawBackfillQueueBanner(
 						tk = append(tk,
 							layout.Rigid(layout.Spacer{Height: 2}.Layout),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return drawBodyLabel(gtx, th, q.FailureReason, 11.2, font.Normal, p.TextSecondary, 1.35, 3)
+								return drawBodyLabel(gtx, th, q.FailureReason, 11.2, font.Normal, p.TextSecondary, 1.42, 3)
 							}),
 						)
 					}

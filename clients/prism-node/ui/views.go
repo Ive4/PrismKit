@@ -561,6 +561,7 @@ func (u *uiWidgets) layoutRoot(gtx layout.Context, th *material.Theme, app UICon
 			}
 			isErr := app.ToastIsError()
 			return layout.S.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				gtx.Constraints.Min = image.Point{}
 				return layout.Inset{Left: unit.Dp(20), Right: unit.Dp(20), Bottom: unit.Dp(18)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return drawSurfaceBoxStroke(gtx, p.SurfaceRaised, p.BorderStrong, 1.0, 999, func(gtx layout.Context) layout.Dimensions {
 						return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(16), Top: unit.Dp(8), Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -574,7 +575,7 @@ func (u *uiWidgets) layoutRoot(gtx layout.Context, th *material.Theme, app UICon
 									})
 								}),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return drawBodyLabel(gtx, th, msg, 12, font.Medium, p.TextPrimary, 1.25, 2)
+									return drawBodyLabel(gtx, th, msg, 12, font.Medium, p.TextPrimary, 1.38, 2)
 								}),
 							)
 						})
