@@ -27,7 +27,7 @@ protocol AIMemoryGatewayDelegate: AnyObject, Sendable {
     func memoryGatewayListRuns(limit: Int) -> [AIMemoryRunRecord]
     func memoryGatewayLint() -> AIMemoryLintReport?
     func memoryGatewayPrepareDaily(sinceCursorMs: Int64?, days: Int?, targetDate: String?, limit: Int) -> AIMemoryDailyBundle?
-    func memoryGatewayPrepareWeekly(days: Int) -> AIMemoryWeeklyBundle?
+    func memoryGatewayPrepareWeekly(days: Int, targetWeek: String?) -> AIMemoryWeeklyBundle?
     func memoryGatewayVerify() -> AIMemoryVerifyReport?
     func memoryGatewayDiff() -> AIMemoryDiffReport?
     func memoryGatewayCommitDaily(body: Data) -> Result<[String: Any], NSError>
@@ -433,7 +433,8 @@ final class AISessionGatewayServer: @unchecked Sendable {
 
         case ("GET", "/v1/memory/prepare-weekly"):
             let days = Int(query["days"] ?? "7") ?? 7
-            guard let bundle = memoryDelegate.memoryGatewayPrepareWeekly(days: days) else {
+            let week = query["week"]
+            guard let bundle = memoryDelegate.memoryGatewayPrepareWeekly(days: days, targetWeek: week) else {
                 sendError(conn: conn, status: 404, message: "Vault directory not found")
                 return
             }

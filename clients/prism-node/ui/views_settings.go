@@ -37,11 +37,15 @@ type settingsViewState struct {
 	lastCfgVaultPath    string
 	lastCfgDeviceID     string
 	lastCfgCustomCmd    string
+	lastCfgCustomACP    string
+	lastCfgModel        string
+	lastCfgPreset       string
 	lastCfgDailyTime    string
 	lastCfgWeeklyTime   string
 	lastCfgSkillSource  string
 	lastCfgSkillName    string
 	lastCfgSkillCustom  string
+	catalogRequestedKey string
 
 	// General
 	memEnabledBtn  widget.Clickable
@@ -87,19 +91,37 @@ type settingsViewState struct {
 	manageDevicesBtn   widget.Clickable
 
 	// Memory & Vault
-	vaultPathEd        widget.Editor
-	saveVaultBtn       widget.Clickable
-	memRoleBtns        [2]widget.Clickable // primary / secondary
-	deviceIDEd         widget.Editor
-	saveDeviceIDBtn    widget.Clickable
-	hotMinusBtn        widget.Clickable
-	hotPlusBtn         widget.Clickable
-	autoIndexBtn       widget.Clickable
+	vaultPathEd           widget.Editor
+	saveVaultBtn          widget.Clickable
+	vaultDetectBtn        widget.Clickable
+	vaultBrowseBtn        widget.Clickable
+	vaultBrowsing         bool
+	vaultBrowseHasPending bool
+	vaultBrowsePending    string
+	memRoleBtns           [2]widget.Clickable // primary / secondary
+	deviceIDEd            widget.Editor
+	saveDeviceIDBtn       widget.Clickable
+	hotMinusBtn           widget.Clickable
+	hotPlusBtn            widget.Clickable
+	autoIndexBtn          widget.Clickable
 
 	// Distill Runner
 	runnerBtns          [4]widget.Clickable // claude / codex / agy / custom
+	transportBtns       [2]widget.Clickable // acp / cli
+	modelEd             widget.Editor
+	modelSaveBtn        widget.Clickable
+	modelClearBtn       widget.Clickable
+	modelDropBtn        widget.Clickable
+	modelRefreshBtn     widget.Clickable
+	thinkingDropBtn     widget.Clickable
 	customCmdEd         widget.Editor
 	saveCustomCmdBtn    widget.Clickable
+	customACPEd         widget.Editor
+	saveCustomACPBtn    widget.Clickable
+	testACPBtn          widget.Clickable
+	concMinusBtn        widget.Clickable
+	concPlusBtn         widget.Clickable
+	concDropBtn         widget.Clickable
 	scheduledDistillBtn widget.Clickable
 	dailyTimeEd         widget.Editor
 	dailyMinusBtn       widget.Clickable
@@ -115,17 +137,21 @@ type settingsViewState struct {
 	autoPushBtn         widget.Clickable
 
 	// Project-scoped Wiki Skill
-	skillSourceEd      widget.Editor
-	skillNameEd        widget.Editor
-	skillPickDropBtn   widget.Clickable
-	skillScanBtn       widget.Clickable
-	skillSyncBtn       widget.Clickable
-	skillCustomEd      widget.Editor
-	skillCustomApply   widget.Clickable
-	skillCustomClear   widget.Clickable
-	skillCustomImport  widget.Clickable
-	skillOpenBtn       widget.Clickable
-	wikiSkillBusy      bool
+	skillSourceEd         widget.Editor
+	skillNameEd           widget.Editor
+	skillPickDropBtn      widget.Clickable
+	skillScanBtn          widget.Clickable
+	skillSyncBtn          widget.Clickable
+	skillCustomEd         widget.Editor
+	skillBrowseBtn        widget.Clickable
+	skillBrowsing         bool
+	skillBrowseHasPending bool
+	skillBrowsePending    string
+	skillCustomApply      widget.Clickable
+	skillCustomClear      widget.Clickable
+	skillCustomImport     widget.Clickable
+	skillOpenBtn          widget.Clickable
+	wikiSkillBusy         bool
 
 	// Reading & Export
 	renderMdBtns      [2]widget.Clickable
@@ -147,7 +173,7 @@ func (s *settingsViewState) init() {
 	s.ifaceBtns = make(map[string]*widget.Clickable)
 	for _, ed := range []*widget.Editor{
 		&s.newCustomDirEd, &s.newExclPathEd, &s.gwPortEd, &s.workerPortEd,
-		&s.hostOverrideEd, &s.nodeNameEd, &s.vaultPathEd, &s.deviceIDEd, &s.customCmdEd,
+		&s.hostOverrideEd, &s.nodeNameEd, &s.vaultPathEd, &s.deviceIDEd, &s.customCmdEd, &s.customACPEd, &s.modelEd,
 		&s.dailyTimeEd, &s.weeklyTimeEd, &s.skillSourceEd, &s.skillNameEd, &s.skillCustomEd,
 	} {
 		ed.SingleLine = true
@@ -164,6 +190,9 @@ func (s *settingsViewState) syncEditorsFromConfig(cfg config.NodeConfig, gwFocus
 		s.vaultPathEd.SetText(cfg.Memory.VaultPath)
 		s.deviceIDEd.SetText(cfg.Memory.DeviceID)
 		s.customCmdEd.SetText(cfg.Memory.CustomRunnerCommand)
+		s.customACPEd.SetText(cfg.Memory.CustomACPCommand)
+		curModel := cfg.Memory.AgentModel(cfg.Memory.AgentRunnerPreset)
+		s.modelEd.SetText(curModel)
 		dailyStr := fmt.Sprintf("%02d:%02d", cfg.Memory.DailyDistillHour, cfg.Memory.DailyDistillMinute)
 		weeklyStr := fmt.Sprintf("%02d:%02d", cfg.Memory.WeeklyDistillHour, cfg.Memory.WeeklyDistillMinute)
 		s.dailyTimeEd.SetText(dailyStr)
@@ -178,6 +207,9 @@ func (s *settingsViewState) syncEditorsFromConfig(cfg config.NodeConfig, gwFocus
 		s.lastCfgVaultPath = cfg.Memory.VaultPath
 		s.lastCfgDeviceID = cfg.Memory.DeviceID
 		s.lastCfgCustomCmd = cfg.Memory.CustomRunnerCommand
+		s.lastCfgCustomACP = cfg.Memory.CustomACPCommand
+		s.lastCfgModel = curModel
+		s.lastCfgPreset = cfg.Memory.AgentRunnerPreset
 		s.lastCfgDailyTime = dailyStr
 		s.lastCfgWeeklyTime = weeklyStr
 		s.lastCfgSkillSource = cfg.Memory.WikiSkillSource
@@ -213,6 +245,16 @@ func (s *settingsViewState) syncEditorsFromConfig(cfg config.NodeConfig, gwFocus
 	if cfg.Memory.CustomRunnerCommand != s.lastCfgCustomCmd {
 		s.customCmdEd.SetText(cfg.Memory.CustomRunnerCommand)
 		s.lastCfgCustomCmd = cfg.Memory.CustomRunnerCommand
+	}
+	if cfg.Memory.CustomACPCommand != s.lastCfgCustomACP {
+		s.customACPEd.SetText(cfg.Memory.CustomACPCommand)
+		s.lastCfgCustomACP = cfg.Memory.CustomACPCommand
+	}
+	curModel := cfg.Memory.AgentModel(cfg.Memory.AgentRunnerPreset)
+	if curModel != s.lastCfgModel || cfg.Memory.AgentRunnerPreset != s.lastCfgPreset {
+		s.modelEd.SetText(curModel)
+		s.lastCfgModel = curModel
+		s.lastCfgPreset = cfg.Memory.AgentRunnerPreset
 	}
 	dailyStr := fmt.Sprintf("%02d:%02d", cfg.Memory.DailyDistillHour, cfg.Memory.DailyDistillMinute)
 	if dailyStr != s.lastCfgDailyTime {
@@ -1198,6 +1240,65 @@ func (u *uiWidgets) settingsBindOptionRow(gtx layout.Context, th *material.Theme
 
 func (u *uiWidgets) settingsMemoryCards(gtx layout.Context, th *material.Theme, p Palette, app UIController, cfg config.NodeConfig, snap MemorySnapshot) []layout.Widget {
 	s := &u.settings
+	u.asyncMu.Lock()
+	if s.vaultBrowseHasPending {
+		s.vaultBrowseHasPending = false
+		picked := s.vaultBrowsePending
+		s.vaultBrowsePending = ""
+		u.asyncMu.Unlock()
+		if picked != "" {
+			s.vaultPathEd.SetText(picked)
+			s.lastCfgVaultPath = picked
+			go func(val string) {
+				_ = app.UpdateConfig(func(c *config.NodeConfig) { c.Memory.VaultPath = val })
+				_, _ = app.MemoryReindex()
+				app.ShowToast("已更新 Vault 路径并刷新索引")
+				u.mem.triggerRefresh(app, u.requestInvalidate, u.context.project, true)
+			}(picked)
+		}
+	} else {
+		u.asyncMu.Unlock()
+	}
+	u.asyncMu.Lock()
+	vaultBrowsing := s.vaultBrowsing
+	u.asyncMu.Unlock()
+
+	if s.vaultDetectBtn.Clicked(gtx) {
+		infos := detectCandidateVaultInfos()
+		detected := ""
+		if len(infos) > 0 {
+			detected = infos[0].Path
+		}
+		if detected != "" {
+			s.vaultPathEd.SetText(detected)
+			s.lastCfgVaultPath = detected
+			go func(val string) {
+				_ = app.UpdateConfig(func(c *config.NodeConfig) { c.Memory.VaultPath = val })
+				_, _ = app.MemoryReindex()
+				app.ShowToast("已定位 Vault 目录并刷新索引")
+				u.mem.triggerRefresh(app, u.requestInvalidate, u.context.project, true)
+			}(detected)
+		} else {
+			app.ShowErrorToast("未找到默认 Vault 目录")
+		}
+	}
+	if s.vaultBrowseBtn.Clicked(gtx) && !vaultBrowsing {
+		initDir := strings.TrimSpace(s.vaultPathEd.Text())
+		u.asyncMu.Lock()
+		s.vaultBrowsing = true
+		u.asyncMu.Unlock()
+		go func() {
+			chosen, ok := pickDirectoryDialog("选择 Vault", initDir)
+			u.asyncMu.Lock()
+			s.vaultBrowsing = false
+			if ok && chosen != "" {
+				s.vaultBrowsePending = chosen
+				s.vaultBrowseHasPending = true
+			}
+			u.asyncMu.Unlock()
+			u.requestInvalidate()
+		}()
+	}
 	if s.saveVaultBtn.Clicked(gtx) || uiEditorSubmitted(gtx, &s.vaultPathEd) {
 		val := strings.TrimSpace(s.vaultPathEd.Text())
 		s.lastCfgVaultPath = val
@@ -1253,13 +1354,21 @@ func (u *uiWidgets) settingsMemoryCards(gtx layout.Context, th *material.Theme, 
 						return settingsRow(gtx, th, p, "LLM Wiki Vault", sub, false, func(gtx layout.Context) layout.Dimensions {
 							return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									gtx.Constraints.Min.X = gtx.Dp(260)
-									gtx.Constraints.Max.X = gtx.Dp(260)
+									gtx.Constraints.Min.X = gtx.Dp(210)
+									gtx.Constraints.Max.X = gtx.Dp(210)
 									return drawMonoTextInput(gtx, th, p, &s.vaultPathEd, "/path/to/Vault")
 								}),
 								layout.Rigid(layout.Spacer{Width: 6}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return drawPillButton(gtx, th, p, &s.saveVaultBtn, "保存并索引", roleSecondary, true)
+									return drawPillButton(gtx, th, p, &s.vaultDetectBtn, "自动探测", roleQuiet, true)
+								}),
+								layout.Rigid(layout.Spacer{Width: 6}.Layout),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return drawPillButton(gtx, th, p, &s.vaultBrowseBtn, condStr(vaultBrowsing, "选择中…", "更改…"), roleSecondary, true)
+								}),
+								layout.Rigid(layout.Spacer{Width: 6}.Layout),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return drawPillButton(gtx, th, p, &s.saveVaultBtn, "保存", roleSecondary, true)
 								}),
 							)
 						})
@@ -1308,6 +1417,36 @@ func (u *uiWidgets) settingsMemoryCards(gtx layout.Context, th *material.Theme, 
 
 func (u *uiWidgets) settingsRunnerCards(gtx layout.Context, th *material.Theme, p Palette, app UIController, cfg config.NodeConfig) []layout.Widget {
 	s := &u.settings
+	snap := u.mem.snapshot()
+	catalogKey := cfg.Memory.CatalogCacheKey()
+	if s.catalogRequestedKey != catalogKey && !snap.IsLoadingRunnerCatalog {
+		s.catalogRequestedKey = catalogKey
+		u.mem.refreshRunnerCatalog(app, u.requestInvalidate, false)
+	}
+
+	u.asyncMu.Lock()
+	if s.skillBrowseHasPending {
+		s.skillBrowseHasPending = false
+		picked := s.skillBrowsePending
+		s.skillBrowsePending = ""
+		u.asyncMu.Unlock()
+		if picked != "" {
+			s.skillCustomEd.SetText(picked)
+			s.lastCfgSkillCustom = picked
+			_ = app.UpdateConfig(func(c *config.NodeConfig) { c.Memory.WikiSkillCustomPath = picked })
+			go func() {
+				u.mem.setWikiSkillStatus(app.MemoryWikiSkillStatus())
+				u.requestInvalidate()
+			}()
+			app.ShowToast("已选择自定义 Skill 目录")
+		}
+	} else {
+		u.asyncMu.Unlock()
+	}
+	u.asyncMu.Lock()
+	skillBrowsing := s.skillBrowsing
+	u.asyncMu.Unlock()
+
 	presets := []string{config.MemoryRunnerClaude, config.MemoryRunnerCodex, config.MemoryRunnerAGY, config.MemoryRunnerCustom}
 	labels := []string{"Claude Code", "Codex", "Antigravity (agy)", "自定义"}
 	activeIdx := 0
@@ -1315,16 +1454,86 @@ func (u *uiWidgets) settingsRunnerCards(gtx layout.Context, th *material.Theme, 
 		if s.runnerBtns[i].Clicked(gtx) {
 			pr := pr
 			_ = app.UpdateConfig(func(c *config.NodeConfig) { c.Memory.AgentRunnerPreset = pr })
+			s.catalogRequestedKey = ""
 		}
 		if strings.EqualFold(cfg.Memory.AgentRunnerPreset, pr) {
 			activeIdx = i
 		}
 	}
+	transport := cfg.Memory.NormalizedTransport()
+	transportIdx := 0
+	if transport == config.MemoryTransportCLI {
+		transportIdx = 1
+	}
+	if s.transportBtns[0].Clicked(gtx) {
+		_ = app.UpdateConfig(func(c *config.NodeConfig) { c.Memory.AgentRunnerTransport = config.MemoryTransportACP })
+		s.catalogRequestedKey = ""
+	}
+	if s.transportBtns[1].Clicked(gtx) {
+		_ = app.UpdateConfig(func(c *config.NodeConfig) { c.Memory.AgentRunnerTransport = config.MemoryTransportCLI })
+		s.catalogRequestedKey = ""
+	}
+	if s.modelSaveBtn.Clicked(gtx) || uiEditorSubmitted(gtx, &s.modelEd) {
+		val := strings.TrimSpace(s.modelEd.Text())
+		_ = app.UpdateConfig(func(c *config.NodeConfig) {
+			c.Memory.SetAgentModel(c.Memory.AgentRunnerPreset, val)
+		})
+		s.lastCfgModel = val
+		if val == "" {
+			app.ShowToast("已恢复默认模型")
+		} else {
+			app.ShowToast("已保存模型：" + val)
+		}
+	}
+	if s.modelClearBtn.Clicked(gtx) {
+		s.modelEd.SetText("")
+		s.lastCfgModel = ""
+		_ = app.UpdateConfig(func(c *config.NodeConfig) {
+			c.Memory.SetAgentModel(c.Memory.AgentRunnerPreset, "")
+		})
+		app.ShowToast("已恢复默认模型")
+	}
+	if s.modelDropBtn.Clicked(gtx) {
+		u.openDropdown(dropdownMemoryModel)
+	}
+	if s.modelRefreshBtn.Clicked(gtx) && !snap.IsLoadingRunnerCatalog {
+		u.mem.refreshRunnerCatalog(app, u.requestInvalidate, true)
+	}
+	if s.thinkingDropBtn.Clicked(gtx) {
+		u.openDropdown(dropdownMemoryThinking)
+	}
 	if s.saveCustomCmdBtn.Clicked(gtx) || uiEditorSubmitted(gtx, &s.customCmdEd) {
 		val := strings.TrimSpace(s.customCmdEd.Text())
 		_ = app.UpdateConfig(func(c *config.NodeConfig) { c.Memory.CustomRunnerCommand = val })
 		s.lastCfgCustomCmd = val
-		app.ShowToast("已保存自定义执行命令")
+		app.ShowToast("已保存自定义 CLI 执行命令")
+	}
+	if s.saveCustomACPBtn.Clicked(gtx) || uiEditorSubmitted(gtx, &s.customACPEd) {
+		val := strings.TrimSpace(s.customACPEd.Text())
+		_ = app.UpdateConfig(func(c *config.NodeConfig) { c.Memory.CustomACPCommand = val })
+		s.lastCfgCustomACP = val
+		s.catalogRequestedKey = ""
+		app.ShowToast("已保存自定义 ACP 启动命令")
+	}
+	if s.testACPBtn.Clicked(gtx) && !snap.IsTestingACP {
+		u.mem.testACPConnection(app, u.requestInvalidate)
+	}
+	if s.concMinusBtn.Clicked(gtx) {
+		next := cfg.Memory.BatchConcurrency - 1
+		if next < config.MinBatchConcurrency {
+			next = config.MinBatchConcurrency
+		}
+		_ = app.UpdateConfig(func(c *config.NodeConfig) { c.Memory.BatchConcurrency = next })
+	}
+	if s.concPlusBtn.Clicked(gtx) {
+		next := cfg.Memory.BatchConcurrency + 1
+		if next > config.MaxBatchConcurrency {
+			next = config.MaxBatchConcurrency
+		}
+		_ = app.UpdateConfig(func(c *config.NodeConfig) { c.Memory.BatchConcurrency = next })
+	}
+	if s.concDropBtn.Clicked(gtx) {
+		u.openDropdown(dropdownMemoryConcurrency)
 	}
 	if s.scheduledDistillBtn.Clicked(gtx) {
 		_ = app.UpdateConfig(func(c *config.NodeConfig) { c.Memory.ScheduledDistillEnabled = !c.Memory.ScheduledDistillEnabled })
@@ -1376,7 +1585,6 @@ func (u *uiWidgets) settingsRunnerCards(gtx layout.Context, th *material.Theme, 
 		_ = app.UpdateConfig(func(c *config.NodeConfig) { c.Memory.AutoPushOnCommit = !c.Memory.AutoPushOnCommit })
 	}
 
-	snap := u.mem.snapshot()
 	skillSt := snap.WikiSkill
 	u.asyncMu.Lock()
 	skillBusy := s.wikiSkillBusy
@@ -1505,10 +1713,34 @@ func (u *uiWidgets) settingsRunnerCards(gtx layout.Context, th *material.Theme, 
 			}(val)
 		}
 	}
+	if s.skillBrowseBtn.Clicked(gtx) && !skillBrowsing {
+		initDir := strings.TrimSpace(s.skillCustomEd.Text())
+		u.asyncMu.Lock()
+		s.skillBrowsing = true
+		u.asyncMu.Unlock()
+		go func() {
+			chosen, ok := pickDirectoryDialog("选择本地 Wiki Skill 目录", initDir)
+			u.asyncMu.Lock()
+			s.skillBrowsing = false
+			if ok && chosen != "" {
+				s.skillBrowsePending = chosen
+				s.skillBrowseHasPending = true
+			}
+			u.asyncMu.Unlock()
+			u.requestInvalidate()
+		}()
+	}
 	if s.skillOpenBtn.Clicked(gtx) && skillSt.ActiveSkill != nil {
 		_ = openOSPath(skillSt.ActiveSkill.AbsolutePath)
 	}
 	rPtrs := []*widget.Clickable{&s.runnerBtns[0], &s.runnerBtns[1], &s.runnerBtns[2], &s.runnerBtns[3]}
+	tPtrs := []*widget.Clickable{&s.transportBtns[0], &s.transportBtns[1]}
+	curModel := cfg.Memory.AgentModel(cfg.Memory.AgentRunnerPreset)
+	thinkingLbl := settingsThinkingLabel(cfg.Memory, snap)
+	modelSub := "留空使用执行器默认模型，按执行器分别记忆"
+	if snap.RunnerCatalog != nil && snap.RunnerCatalog.SourceLabel != "" {
+		modelSub = fmt.Sprintf("发现来源：%s · %d 个模型", snap.RunnerCatalog.SourceLabel, len(snap.RunnerCatalog.Models))
+	}
 
 	return []layout.Widget{
 		func(gtx layout.Context) layout.Dimensions {
@@ -1537,6 +1769,57 @@ func (u *uiWidgets) settingsRunnerCards(gtx layout.Context, th *material.Theme, 
 				}),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return settingsRow(gtx, th, p, "接入协议", "支持 CLI 与 ACP (Agent Client Protocol) 协议接入本机 Agent，零内置 API 费用", false, func(gtx layout.Context) layout.Dimensions {
+						return drawCapsuleSegmented(gtx, th, p, tPtrs, []string{"ACP", "CLI"}, transportIdx, 28)
+					})
+				}),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return settingsRow(gtx, th, p, "模型", modelSub, false, func(gtx layout.Context) layout.Dimensions {
+						mk := []layout.FlexChild{
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								gtx.Constraints.Min.X = gtx.Dp(170)
+								gtx.Constraints.Max.X = gtx.Dp(170)
+								return drawMonoTextInput(gtx, th, p, &s.modelEd, "默认（跟随执行器）")
+							}),
+							layout.Rigid(layout.Spacer{Width: 5}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return drawPillButton(gtx, th, p, &s.modelSaveBtn, "应用", roleSecondary, true)
+							}),
+						}
+						if curModel != "" || strings.TrimSpace(s.modelEd.Text()) != "" {
+							mk = append(mk,
+								layout.Rigid(layout.Spacer{Width: 4}.Layout),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return drawPillButton(gtx, th, p, &s.modelClearBtn, "清除", roleQuiet, true)
+								}),
+							)
+						}
+						if snap.RunnerCatalog != nil && len(snap.RunnerCatalog.Models) > 0 {
+							mk = append(mk,
+								layout.Rigid(layout.Spacer{Width: 5}.Layout),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return drawDropdownTrigger(gtx, th, p, &s.modelDropBtn, iconNone, "选择")
+								}),
+							)
+						}
+						mk = append(mk,
+							layout.Rigid(layout.Spacer{Width: 5}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return drawIconPillButton(gtx, th, p, &s.modelRefreshBtn, iconRefresh, condStr(snap.IsLoadingRunnerCatalog, "刷新中…", "刷新"), roleQuiet, true)
+							}),
+						)
+						return layout.Flex{Alignment: layout.Middle}.Layout(gtx, mk...)
+					})
+				}),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return settingsRow(gtx, th, p, "思考等级", "按当前执行器分别记忆推理深度", false, func(gtx layout.Context) layout.Dimensions {
+						return drawDropdownTrigger(gtx, th, p, &s.thinkingDropBtn, iconNone, thinkingLbl)
+					})
+				}),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					return layout.Inset{Left: unit.Dp(16), Right: unit.Dp(16), Top: unit.Dp(11), Bottom: unit.Dp(11)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -1555,23 +1838,113 @@ func (u *uiWidgets) settingsRunnerCards(gtx layout.Context, th *material.Theme, 
 				}),
 			)
 			if cfg.Memory.AgentRunnerPreset == config.MemoryRunnerCustom {
+				if transport == config.MemoryTransportACP {
+					kids = append(kids,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return settingsRow(gtx, th, p, "自定义 ACP 启动命令", "支持 {vault_path}、{model}、{thinking_level} 占位符", false, func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										gtx.Constraints.Min.X = gtx.Dp(260)
+										gtx.Constraints.Max.X = gtx.Dp(260)
+										return drawMonoTextInput(gtx, th, p, &s.customACPEd, "my-agent-acp --cwd {vault_path}")
+									}),
+									layout.Rigid(layout.Spacer{Width: 6}.Layout),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawPillButton(gtx, th, p, &s.saveCustomACPBtn, "保存", roleSecondary, true) }),
+								)
+							})
+						}),
+					)
+				} else {
+					kids = append(kids,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return settingsRow(gtx, th, p, "自定义命令模板", "支持 {prompt_file}、{vault_path}、{model}、{thinking_level} 占位符", false, func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										gtx.Constraints.Min.X = gtx.Dp(260)
+										gtx.Constraints.Max.X = gtx.Dp(260)
+										return drawMonoTextInput(gtx, th, p, &s.customCmdEd, "my-agent --prompt {prompt_file}")
+									}),
+									layout.Rigid(layout.Spacer{Width: 6}.Layout),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawPillButton(gtx, th, p, &s.saveCustomCmdBtn, "保存", roleSecondary, true) }),
+								)
+							})
+						}),
+					)
+				}
+			}
+			if transport == config.MemoryTransportACP {
+				acpSub := "验证本地 Agent 是否响应 ACP initialize 握手"
+				acpBadge := ""
+				acpBg, acpFg := p.StatusNeutralFill, p.StatusNeutralText
+				if res := snap.ACPTestResult; res != nil {
+					if res.OK {
+						name := strings.TrimSpace(res.AgentName)
+						if res.AgentVersion != "" {
+							name = strings.TrimSpace(name + " " + res.AgentVersion)
+						}
+						if name == "" {
+							name = "已连接"
+						}
+						if res.ProtocolVersion > 0 {
+							acpBadge = fmt.Sprintf("%s · v%d", name, res.ProtocolVersion)
+						} else {
+							acpBadge = name
+						}
+						acpBg, acpFg = p.StatusSafeFill, p.StatusSafeText
+						if res.Summary != "" {
+							acpSub = res.Summary
+						}
+					} else {
+						acpBadge = "连接失败"
+						acpBg, acpFg = p.StatusDangerFill, p.StatusDangerText
+						if res.Error != "" {
+							acpSub = res.Error
+						}
+					}
+				}
 				kids = append(kids,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return settingsRow(gtx, th, p, "自定义命令模板", "支持 {prompt_file} 与 {vault_path} 占位符", false, func(gtx layout.Context) layout.Dimensions {
-							return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									gtx.Constraints.Min.X = gtx.Dp(260)
-									gtx.Constraints.Max.X = gtx.Dp(260)
-									return drawMonoTextInput(gtx, th, p, &s.customCmdEd, "my-agent --prompt {prompt_file}")
-								}),
-								layout.Rigid(layout.Spacer{Width: 6}.Layout),
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawPillButton(gtx, th, p, &s.saveCustomCmdBtn, "保存", roleSecondary, true) }),
-							)
+						return settingsRow(gtx, th, p, "ACP 握手测试", acpSub, false, func(gtx layout.Context) layout.Dimensions {
+							tk := []layout.FlexChild{}
+							if acpBadge != "" {
+								tk = append(tk,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return drawBadgePill(gtx, th, p, acpBadge, acpBg, acpFg)
+									}),
+									layout.Rigid(layout.Spacer{Width: 8}.Layout),
+								)
+							}
+							tk = append(tk, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return drawPillButton(gtx, th, p, &s.testACPBtn, condStr(snap.IsTestingACP, "测试中…", "测试 ACP 连接"), roleSecondary, true)
+							}))
+							return layout.Flex{Alignment: layout.Middle}.Layout(gtx, tk...)
 						})
 					}),
 				)
 			}
+			kids = append(kids,
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return settingsRow(gtx, th, p, "批量并发线程数", "多日/多周补齐时使用独立 Git Worktree 并行处理（默认 4，1 为串行）", false, func(gtx layout.Context) layout.Dimensions {
+						conc := cfg.Memory.BatchConcurrency
+						if conc < config.MinBatchConcurrency {
+							conc = config.DefaultBatchConcurrency
+						}
+						return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return drawCompactStepper(gtx, th, p, &s.concMinusBtn, &s.concPlusBtn, conc)
+							}),
+							layout.Rigid(layout.Spacer{Width: 6}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return drawDropdownTrigger(gtx, th, p, &s.concDropBtn, iconNone, fmt.Sprintf("%d 并发", conc))
+							}),
+						)
+					})
+				}),
+			)
 			kids = append(kids,
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -1788,6 +2161,10 @@ func (u *uiWidgets) settingsRunnerCards(gtx layout.Context, th *material.Theme, 
 										}),
 										layout.Rigid(layout.Spacer{Width: 6}.Layout),
 										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return drawPillButton(gtx, th, p, &s.skillBrowseBtn, condStr(skillBrowsing, "选择中…", "选择…"), roleSecondary, true)
+										}),
+										layout.Rigid(layout.Spacer{Width: 6}.Layout),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 											return drawPillButton(gtx, th, p, &s.skillCustomApply, "应用", roleSecondary, true)
 										}),
 										layout.Rigid(layout.Spacer{Width: 6}.Layout),
@@ -1822,6 +2199,19 @@ func (u *uiWidgets) settingsRunnerCards(gtx layout.Context, th *material.Theme, 
 			})
 		},
 	}
+}
+
+func settingsThinkingLabel(cfg config.MemoryConfig, snap MemorySnapshot) string {
+	cur := cfg.AgentThinkingLevel(cfg.AgentRunnerPreset)
+	if cur == "" {
+		return "默认（自动）"
+	}
+	for _, opt := range snap.ActiveThinkingOptions {
+		if strings.EqualFold(opt.ID, cur) && strings.TrimSpace(opt.Title) != "" {
+			return opt.Title
+		}
+	}
+	return cur
 }
 
 func wikiSkillNames(snap MemorySnapshot) []string {

@@ -71,6 +71,9 @@ const (
 	dropdownRunnerPreset
 	dropdownWeeklyWeekday
 	dropdownWikiSkillPick
+	dropdownMemoryModel
+	dropdownMemoryThinking
+	dropdownMemoryConcurrency
 )
 
 type uiWidgets struct {
@@ -1249,14 +1252,121 @@ func (u *uiWidgets) layoutDropdownOverlay(gtx layout.Context, th *material.Theme
 
 	case dropdownWeeklyWeekday:
 		items = []string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}
-		selectedIdx = cfg.Memory.WeeklyDistillWeekday
+		selectedIdx = cfg.Memory.WeeklyDistillWeekday - 1
 		if selectedIdx < 0 || selectedIdx > 6 {
 			selectedIdx = 0
 		}
 		onSelect = func(idx int) {
 			if idx >= 0 && idx <= 6 {
-				_ = app.UpdateConfig(func(c *config.NodeConfig) { c.Memory.WeeklyDistillWeekday = idx })
+				weekday := idx + 1
+				_ = app.UpdateConfig(func(c *config.NodeConfig) { c.Memory.WeeklyDistillWeekday = weekday })
 				app.ShowToast("已设置每周升维日：" + items[idx])
+			}
+		}
+
+	case dropdownMemoryModel:
+		preset := cfg.Memory.AgentRunnerPreset
+		currentModel := cfg.Memory.AgentModel(preset)
+		vals := []string{""}
+		items = []string{"自动（默认）"}
+		selectedIdx = 0
+		seen := map[string]bool{"": true}
+		if snap.RunnerCatalog != nil {
+			for _, m := range snap.RunnerCatalog.Models {
+				id := strings.TrimSpace(m.ID)
+				if id == "" || seen[id] {
+					continue
+				}
+				seen[id] = true
+				label := strings.TrimSpace(m.Title)
+				if label == "" {
+					label = id
+				}
+				vals = append(vals, id)
+				items = append(items, label)
+				if id == currentModel {
+					selectedIdx = len(items) - 1
+				}
+			}
+		}
+		if currentModel != "" && !seen[currentModel] {
+			vals = append(vals, currentModel)
+			items = append(items, currentModel+"（当前）")
+			selectedIdx = len(items) - 1
+		}
+		onSelect = func(idx int) {
+			if idx >= 0 && idx < len(vals) {
+				chosen := vals[idx]
+				_ = app.UpdateConfig(func(c *config.NodeConfig) {
+					c.Memory.SetAgentModel(c.Memory.AgentRunnerPreset, chosen)
+				})
+				if chosen == "" {
+					app.ShowToast("已恢复默认模型")
+				} else {
+					app.ShowToast("已切换模型：" + items[idx])
+				}
+				if cfg.Memory.NormalizedTransport() == config.MemoryTransportACP {
+					u.mem.refreshRunnerCatalog(app, u.requestInvalidate, true)
+				}
+			}
+		}
+
+	case dropdownMemoryThinking:
+		preset := cfg.Memory.AgentRunnerPreset
+		currentThinking := cfg.Memory.AgentThinkingLevel(preset)
+		vals := []string{""}
+		items = []string{"默认（自动）"}
+		selectedIdx = 0
+		seen := map[string]bool{"": true, "auto": true}
+		for _, opt := range snap.ActiveThinkingOptions {
+			id := strings.ToLower(strings.TrimSpace(opt.ID))
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			label := strings.TrimSpace(opt.Title)
+			if label == "" {
+				label = id
+			}
+			vals = append(vals, id)
+			items = append(items, label)
+			if id == currentThinking {
+				selectedIdx = len(items) - 1
+			}
+		}
+		if currentThinking != "" && !seen[currentThinking] {
+			vals = append(vals, currentThinking)
+			items = append(items, currentThinking)
+			selectedIdx = len(items) - 1
+		}
+		onSelect = func(idx int) {
+			if idx >= 0 && idx < len(vals) {
+				chosen := vals[idx]
+				_ = app.UpdateConfig(func(c *config.NodeConfig) {
+					c.Memory.SetAgentThinkingLevel(c.Memory.AgentRunnerPreset, chosen)
+				})
+				if chosen == "" {
+					app.ShowToast("已恢复默认思考深度")
+				} else {
+					app.ShowToast("已切换思考深度：" + items[idx])
+				}
+			}
+		}
+
+	case dropdownMemoryConcurrency:
+		vals := []int{1, 2, 4, 6, 8}
+		items = []string{"1 并发（串行）", "2 并发", "4 并发（推荐）", "6 并发", "8 并发"}
+		for i, v := range vals {
+			if cfg.Memory.BatchConcurrency == v {
+				selectedIdx = i
+				break
+			}
+		}
+		onSelect = func(idx int) {
+			if idx >= 0 && idx < len(vals) {
+				v := vals[idx]
+				_ = app.UpdateConfig(func(c *config.NodeConfig) { c.Memory.BatchConcurrency = v })
+				app.ShowToast(fmt.Sprintf("已设置批量补齐并发度：%d", v))
 			}
 		}
 

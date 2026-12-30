@@ -4,6 +4,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -19,6 +20,8 @@ import (
 )
 
 const DefaultPort = 11436
+
+var errRequestTooLarge = errors.New("request entity too large")
 
 // QueryFilter mirrors Mac AISessionQueryFilter for L1 digest/search routes.
 type QueryFilter struct {
@@ -177,8 +180,8 @@ type MemoryDelegate interface {
 	UpdateInboxStatus(id, status string) bool
 	MarkPendingInboxApplied() int
 	Lint() (memory.LintReport, bool)
-	PrepareDaily(sinceCursorMs *int64, days *int, limit int) (memory.DailyBundle, bool)
-	PrepareWeekly(days int) (memory.WeeklyBundle, bool)
+	PrepareDailyWithOptions(opts memory.DailyBundleOptions) (memory.DailyBundle, error)
+	PrepareWeeklyWithOptions(opts memory.WeeklyBundleOptions) (memory.WeeklyBundle, error)
 	Verify() (memory.VerifyReport, bool)
 	Diff() (memory.DiffReport, bool)
 	CommitDaily(req memory.CommitRequest) (memory.CommitResponse, error)
@@ -546,7 +549,25 @@ func (s *Server) serveMemory(w http.ResponseWriter, r *http.Request, md MemoryDe
 	q := r.URL.Query()
 	readBody := func() ([]byte, error) {
 		defer r.Body.Close()
-		return io.ReadAll(io.LimitReader(r.Body, 4<<20))
+		const maxBodyBytes = 4 << 20
+		if r.ContentLength > maxBodyBytes {
+			return nil, errRequestTooLarge
+		}
+		data, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(data) > maxBodyBytes {
+			return nil, errRequestTooLarge
+		}
+		return data, nil
+	}
+	handleBodyErr := func(err error) {
+		if err == errRequestTooLarge {
+			writeError(w, http.StatusRequestEntityTooLarge, "Request entity too large")
+			return
+		}
+		writeError(w, http.StatusBadRequest, err.Error())
 	}
 
 	switch {
@@ -557,7 +578,7 @@ func (s *Server) serveMemory(w http.ResponseWriter, r *http.Request, md MemoryDe
 		full := parseBoolQuery(q.Get("full"))
 		res, err := md.Reindex(full)
 		if err != nil {
-			writeError(w, http.StatusNotFound, err.Error())
+			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
 		writeJSON(w, http.StatusOK, res)
@@ -640,7 +661,7 @@ func (s *Server) serveMemory(w http.ResponseWriter, r *http.Request, md MemoryDe
 	case r.Method == http.MethodPost && path == "/v1/memory/propose":
 		body, err := readBody()
 		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+			handleBodyErr(err)
 			return
 		}
 		var req memory.ProposeRequest
@@ -673,7 +694,7 @@ func (s *Server) serveMemory(w http.ResponseWriter, r *http.Request, md MemoryDe
 	case r.Method == http.MethodPost && path == "/v1/memory/inbox/update":
 		body, err := readBody()
 		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+			handleBodyErr(err)
 			return
 		}
 		var req memory.InboxUpdateRequest
@@ -683,15 +704,19 @@ func (s *Server) serveMemory(w http.ResponseWriter, r *http.Request, md MemoryDe
 		}
 		item, err := md.UpdateInboxItem(req)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+			if strings.Contains(strings.ToLower(err.Error()), "not found") {
+				writeError(w, http.StatusNotFound, err.Error())
+			} else {
+				writeError(w, http.StatusBadRequest, err.Error())
+			}
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "item": item})
+		writeJSON(w, http.StatusOK, item)
 
 	case r.Method == http.MethodPost && path == "/v1/memory/inbox/status":
 		body, err := readBody()
 		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+			handleBodyErr(err)
 			return
 		}
 		var req memory.InboxStatusRequest
@@ -724,21 +749,42 @@ func (s *Server) serveMemory(w http.ResponseWriter, r *http.Request, md MemoryDe
 	case (r.Method == http.MethodPost || r.Method == http.MethodGet) && path == "/v1/memory/prepare-daily":
 		var since *int64
 		var days *int
+		targetDate := ""
 		limit := 50
 		if r.Method == http.MethodPost {
-			if body, err := readBody(); err == nil && len(body) > 0 {
-				var req memory.PrepareDailyRequest
+			body, err := readBody()
+			if err != nil {
+				handleBodyErr(err)
+				return
+			}
+			if len(body) > 0 {
+				var req struct {
+					SinceCursorMs *int64 `json:"since_cursor_ms,omitempty"`
+					Days          *int   `json:"days,omitempty"`
+					Limit         int    `json:"limit,omitempty"`
+					Date          string `json:"date,omitempty"`
+					TargetDate    string `json:"target_date,omitempty"`
+				}
 				if json.Unmarshal(body, &req) == nil {
 					since = req.SinceCursorMs
 					days = req.Days
 					if req.Limit > 0 {
 						limit = req.Limit
 					}
+					if strings.TrimSpace(req.Date) != "" {
+						targetDate = strings.TrimSpace(req.Date)
+					} else if strings.TrimSpace(req.TargetDate) != "" {
+						targetDate = strings.TrimSpace(req.TargetDate)
+					}
 				}
 			}
 		}
 		if since == nil {
-			if v, err := strconv.ParseInt(strings.TrimSpace(q.Get("since")), 10, 64); err == nil {
+			rawSince := strings.TrimSpace(q.Get("since"))
+			if rawSince == "" {
+				rawSince = strings.TrimSpace(q.Get("since_cursor_ms"))
+			}
+			if v, err := strconv.ParseInt(rawSince, 10, 64); err == nil {
 				since = &v
 			}
 		}
@@ -747,32 +793,71 @@ func (s *Server) serveMemory(w http.ResponseWriter, r *http.Request, md MemoryDe
 				days = &v
 			}
 		}
+		if targetDate == "" {
+			if rawDate := strings.TrimSpace(q.Get("date")); rawDate != "" {
+				targetDate = rawDate
+			} else if rawTarget := strings.TrimSpace(q.Get("target_date")); rawTarget != "" {
+				targetDate = rawTarget
+			}
+		}
 		if v, err := strconv.Atoi(strings.TrimSpace(q.Get("limit"))); err == nil && v > 0 {
 			limit = v
 		}
-		bundle, ok := md.PrepareDaily(since, days, limit)
-		if !ok {
-			writeError(w, http.StatusNotFound, "Vault directory not found")
+		bundle, err := md.PrepareDailyWithOptions(memory.DailyBundleOptions{
+			SinceCursorMs: since,
+			Days:          days,
+			TargetDate:    targetDate,
+			Limit:         limit,
+		})
+		if err != nil {
+			writeError(w, http.StatusNotFound, err.Error())
 			return
 		}
 		writeJSON(w, http.StatusOK, bundle)
 
 	case (r.Method == http.MethodPost || r.Method == http.MethodGet) && path == "/v1/memory/prepare-weekly":
 		days := 7
+		targetWeek := ""
 		if r.Method == http.MethodPost {
-			if body, err := readBody(); err == nil && len(body) > 0 {
-				var req memory.PrepareWeeklyRequest
-				if json.Unmarshal(body, &req) == nil && req.Days > 0 {
-					days = req.Days
+			body, err := readBody()
+			if err != nil {
+				handleBodyErr(err)
+				return
+			}
+			if len(body) > 0 {
+				var req struct {
+					Days       int    `json:"days,omitempty"`
+					Week       string `json:"week,omitempty"`
+					TargetWeek string `json:"target_week,omitempty"`
+				}
+				if json.Unmarshal(body, &req) == nil {
+					if req.Days > 0 {
+						days = req.Days
+					}
+					if strings.TrimSpace(req.Week) != "" {
+						targetWeek = strings.TrimSpace(req.Week)
+					} else if strings.TrimSpace(req.TargetWeek) != "" {
+						targetWeek = strings.TrimSpace(req.TargetWeek)
+					}
 				}
 			}
 		}
 		if v, err := strconv.Atoi(strings.TrimSpace(q.Get("days"))); err == nil && v > 0 {
 			days = v
 		}
-		bundle, ok := md.PrepareWeekly(days)
-		if !ok {
-			writeError(w, http.StatusNotFound, "Vault directory not found")
+		if targetWeek == "" {
+			if rawWeek := strings.TrimSpace(q.Get("week")); rawWeek != "" {
+				targetWeek = rawWeek
+			} else if rawTarget := strings.TrimSpace(q.Get("target_week")); rawTarget != "" {
+				targetWeek = rawTarget
+			}
+		}
+		bundle, err := md.PrepareWeeklyWithOptions(memory.WeeklyBundleOptions{
+			Days:       days,
+			TargetWeek: targetWeek,
+		})
+		if err != nil {
+			writeError(w, http.StatusNotFound, err.Error())
 			return
 		}
 		writeJSON(w, http.StatusOK, bundle)
@@ -796,7 +881,7 @@ func (s *Server) serveMemory(w http.ResponseWriter, r *http.Request, md MemoryDe
 	case r.Method == http.MethodPost && path == "/v1/memory/commit-daily":
 		body, err := readBody()
 		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+			handleBodyErr(err)
 			return
 		}
 		var req memory.CommitRequest

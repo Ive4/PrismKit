@@ -1372,24 +1372,45 @@ struct PerformanceTests {
 
         controller.show(relativeTo: button, initialTab: .overview)
         controller.model.setLauncherVisible(true, animated: false)
+        controller.model.isKeepAwakePickerPresented = true
         controller.model.isEditingLauncher = true
         controller.model.selectedSwapIndex = 2
 
-        // 1st Esc exits editing
+        // 1st Esc dismisses keep-awake duration picker while keeping launcher and editing state intact
+        controller.handleEscape()
+        #expect(!controller.model.isKeepAwakePickerPresented)
+        #expect(controller.model.isEditingLauncher)
+        #expect(controller.model.isLauncherVisible)
+        #expect(controller.isVisible)
+
+        // 2nd Esc exits editing
         controller.handleEscape()
         #expect(!controller.model.isEditingLauncher)
         #expect(controller.model.selectedSwapIndex == nil)
         #expect(controller.model.isLauncherVisible)
         #expect(controller.isVisible)
 
-        // 2nd Esc returns to monitor
+        // 3rd Esc returns to monitor
         controller.handleEscape()
         #expect(!controller.model.isLauncherVisible)
         #expect(controller.isVisible)
 
-        // 3rd Esc closes popover
+        // 4th Esc closes popover
         controller.handleEscape()
         #expect(!controller.isVisible)
+
+        // Hiding launcher or resetting transient state clears keep-awake picker
+        controller.show(relativeTo: button, initialTab: .overview)
+        controller.model.setLauncherVisible(true, animated: false)
+        controller.model.setKeepAwakePickerPresented(true, animated: false)
+        #expect(controller.model.isKeepAwakePickerPresented)
+        controller.model.setLauncherVisible(false, animated: false)
+        #expect(!controller.model.isKeepAwakePickerPresented)
+
+        controller.model.setLauncherVisible(true, animated: false)
+        controller.model.setKeepAwakePickerPresented(true, animated: false)
+        controller.model.resetTransientState()
+        #expect(!controller.model.isKeepAwakePickerPresented)
 
         controller.show(relativeTo: button, initialTab: .overview)
         controller.model.setLauncherVisible(true, animated: false)

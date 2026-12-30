@@ -977,4 +977,444 @@ enum AIMemoryVaultEngine {
         }
         return .success("Restored \(restored) tracked file(s).")
     }
+
+    // MARK: - Parallel Worktree Isolation & Deterministic Merge
+
+    private static let worktreeLock = NSLock()
+
+    struct WorktreeFileChange: Sendable {
+        var path: String
+        var data: Data
+        var baseData: Data?
+        var appendedLogLines: [String]?
+    }
+
+    struct WorktreeRename: Sendable {
+        var oldPath: String
+        var newPath: String
+        var data: Data
+        var baseData: Data?
+    }
+
+    struct WorktreeDelta: Sendable {
+        var baseCommit: String
+        var addedFiles: [WorktreeFileChange] = []
+        var modifiedFiles: [WorktreeFileChange] = []
+        var deletedFiles: [String] = []
+        var renamedFiles: [WorktreeRename] = []
+
+        var isEmpty: Bool {
+            addedFiles.isEmpty && modifiedFiles.isEmpty && deletedFiles.isEmpty && renamedFiles.isEmpty
+        }
+    }
+
+    enum WorktreeMergeResult: Equatable, Sendable {
+        case merged(appliedPaths: [String])
+        case conflict(paths: [String])
+        case failed(message: String)
+    }
+
+    static func runGitRawData(vaultURL: URL, args: [String], timeoutSec: TimeInterval = 15) -> (exitCode: Int32, stdout: Data, stderr: String, timedOut: Bool) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        proc.arguments = ["-C", vaultURL.path] + args
+        var env = ProcessInfo.processInfo.environment
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        env["LC_ALL"] = "C"
+        proc.environment = env
+
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        proc.standardOutput = stdoutPipe
+        proc.standardError = stderrPipe
+
+        let stdoutBox = Locked<Data>(Data())
+        let stderrBox = Locked<Data>(Data())
+
+        do {
+            try proc.run()
+        } catch {
+            return (-1, Data(), error.localizedDescription, false)
+        }
+
+        let outGroup = DispatchGroup()
+        outGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            stdoutBox.set(stdoutPipe.fileHandleForReading.readDataToEndOfFile())
+            outGroup.leave()
+        }
+        outGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            stderrBox.set(stderrPipe.fileHandleForReading.readDataToEndOfFile())
+            outGroup.leave()
+        }
+
+        let doneSem = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in doneSem.signal() }
+
+        let waited = doneSem.wait(timeout: .now() + timeoutSec)
+        var timedOut = false
+        if waited == .timedOut {
+            timedOut = true
+            proc.terminate()
+            _ = doneSem.wait(timeout: .now() + 2.0)
+        }
+        _ = outGroup.wait(timeout: .now() + 2.0)
+
+        let errStr = String(data: stderrBox.get(), encoding: .utf8) ?? ""
+        return (proc.terminationStatus, stdoutBox.get(), errStr, timedOut)
+    }
+
+    static func headCommitFullHash(vaultURL: URL) -> String? {
+        guard isGitRepository(vaultURL: vaultURL) else { return nil }
+        let res = runGit(vaultURL: vaultURL, args: ["rev-parse", "--verify", "HEAD"])
+        guard res.exitCode == 0 else { return nil }
+        let trimmed = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    static func createDetachedWorktree(
+        vaultURL: URL,
+        worktreeURL: URL,
+        baseCommit: String
+    ) -> Result<Void, NSError> {
+        worktreeLock.withLock {
+            let fm = FileManager.default
+            let parent = worktreeURL.deletingLastPathComponent()
+            do {
+                try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+            } catch {
+                return .failure(NSError(
+                    domain: "AIMemoryVault",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "Failed to create worktree parent directory: \(error.localizedDescription)"]
+                ))
+            }
+            if fm.fileExists(atPath: worktreeURL.path) {
+                _ = runGit(vaultURL: vaultURL, args: ["worktree", "remove", "--force", worktreeURL.path])
+                try? fm.removeItem(at: worktreeURL)
+            }
+            let res = runGit(vaultURL: vaultURL, args: ["worktree", "add", "--detach", worktreeURL.path, baseCommit], timeoutSec: 30)
+            guard res.exitCode == 0 else {
+                return .failure(NSError(
+                    domain: "AIMemoryVault",
+                    code: Int(res.exitCode),
+                    userInfo: [NSLocalizedDescriptionKey: "git worktree add failed: \(res.stderr)\(res.stdout)"]
+                ))
+            }
+            return .success(())
+        }
+    }
+
+    static func removeWorktree(vaultURL: URL, worktreeURL: URL) {
+        worktreeLock.withLock {
+            _ = runGit(vaultURL: vaultURL, args: ["worktree", "remove", "--force", worktreeURL.path], timeoutSec: 20)
+            if FileManager.default.fileExists(atPath: worktreeURL.path) {
+                try? FileManager.default.removeItem(at: worktreeURL)
+            }
+            _ = runGit(vaultURL: vaultURL, args: ["worktree", "prune"], timeoutSec: 15)
+        }
+    }
+
+    static func pruneStaleWorktrees(vaultURL: URL, worktreesRoot: URL) {
+        worktreeLock.withLock {
+            let fm = FileManager.default
+            if let children = try? fm.contentsOfDirectory(at: worktreesRoot, includingPropertiesForKeys: nil) {
+                for child in children {
+                    _ = runGit(vaultURL: vaultURL, args: ["worktree", "remove", "--force", child.path], timeoutSec: 15)
+                    try? fm.removeItem(at: child)
+                }
+            }
+            _ = runGit(vaultURL: vaultURL, args: ["worktree", "prune"], timeoutSec: 15)
+        }
+    }
+
+    private static func extractAppendedLogLines(from unifiedZeroDiff: String) -> [String] {
+        var lines: [String] = []
+        for rawLine in unifiedZeroDiff.components(separatedBy: "\n") {
+            if rawLine.hasPrefix("+") && !rawLine.hasPrefix("+++") {
+                lines.append(String(rawLine.dropFirst()))
+            }
+        }
+        return lines
+    }
+
+    static func extractWorktreeDelta(worktreeURL: URL, baseCommit: String) -> WorktreeDelta {
+        var delta = WorktreeDelta(baseCommit: baseCommit)
+        let statusResult = runGit(vaultURL: worktreeURL, args: ["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+        let entries = parsePorcelainZ(statusResult.stdout)
+
+        for entry in entries {
+            let x = entry.xy.first ?? " "
+            let y = entry.xy.dropFirst().first ?? " "
+            let isUntracked = (x == "?" && y == "?")
+            let isAdded = (x == "A" || y == "A")
+            let isDeleted = (x == "D" || y == "D")
+            let isRenamed = (x == "R" || y == "R")
+
+            if isRenamed, let oldPath = entry.oldPath {
+                let targetURL = worktreeURL.appendingPathComponent(entry.path)
+                guard let data = try? Data(contentsOf: targetURL) else { continue }
+                let baseRes = runGitRawData(vaultURL: worktreeURL, args: ["show", "\(baseCommit):\(oldPath)"])
+                let baseData = baseRes.exitCode == 0 ? baseRes.stdout : nil
+                delta.renamedFiles.append(WorktreeRename(
+                    oldPath: oldPath,
+                    newPath: entry.path,
+                    data: data,
+                    baseData: baseData
+                ))
+            } else if isDeleted {
+                delta.deletedFiles.append(entry.path)
+            } else if isUntracked || isAdded {
+                let targetURL = worktreeURL.appendingPathComponent(entry.path)
+                guard let data = try? Data(contentsOf: targetURL) else { continue }
+                delta.addedFiles.append(WorktreeFileChange(path: entry.path, data: data))
+            } else {
+                let targetURL = worktreeURL.appendingPathComponent(entry.path)
+                guard let data = try? Data(contentsOf: targetURL) else { continue }
+                let baseRes = runGitRawData(vaultURL: worktreeURL, args: ["show", "\(baseCommit):\(entry.path)"])
+                let baseData = baseRes.exitCode == 0 ? baseRes.stdout : nil
+                var appendedLogLines: [String]? = nil
+                if entry.path == "log.md" {
+                    let diffRes = runGit(vaultURL: worktreeURL, args: ["diff", "-U0", "--no-color", baseCommit, "--", "log.md"])
+                    if diffRes.exitCode == 0 {
+                        appendedLogLines = extractAppendedLogLines(from: diffRes.stdout)
+                    }
+                }
+                delta.modifiedFiles.append(WorktreeFileChange(
+                    path: entry.path,
+                    data: data,
+                    baseData: baseData,
+                    appendedLogLines: appendedLogLines
+                ))
+            }
+        }
+        return delta
+    }
+
+    private static func runThreeWayMergeFile(currentData: Data, baseData: Data, otherData: Data) -> (clean: Bool, mergedData: Data?) {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("prism-merge-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        } catch {
+            return (false, nil)
+        }
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let currentURL = tempDir.appendingPathComponent("current")
+        let baseURL = tempDir.appendingPathComponent("base")
+        let otherURL = tempDir.appendingPathComponent("other")
+        do {
+            try currentData.write(to: currentURL, options: .atomic)
+            try baseData.write(to: baseURL, options: .atomic)
+            try otherData.write(to: otherURL, options: .atomic)
+        } catch {
+            return (false, nil)
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        proc.arguments = ["merge-file", "-p", currentURL.path, baseURL.path, otherURL.path]
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        let outBox = Locked<Data>(Data())
+        let group = DispatchGroup()
+        do {
+            try proc.run()
+        } catch {
+            return (false, nil)
+        }
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            outBox.set(outPipe.fileHandleForReading.readDataToEndOfFile())
+            group.leave()
+        }
+        proc.waitUntilExit()
+        _ = group.wait(timeout: .now() + 2.0)
+
+        if proc.terminationStatus == 0 {
+            return (true, outBox.get())
+        }
+        return (false, nil)
+    }
+
+    private static func appendLogLines(to existingData: Data, newLines: [String]) -> Data {
+        guard !newLines.isEmpty else { return existingData }
+        let existingText = String(data: existingData, encoding: .utf8) ?? ""
+        let trimmedNewBlock = newLines.joined(separator: "\n")
+        if existingText.hasSuffix(trimmedNewBlock) || existingText.hasSuffix(trimmedNewBlock + "\n") {
+            return existingData
+        }
+        var combined = existingText
+        if !combined.isEmpty && !combined.hasSuffix("\n") {
+            combined += "\n"
+        }
+        combined += trimmedNewBlock
+        if !combined.hasSuffix("\n") {
+            combined += "\n"
+        }
+        return Data(combined.utf8)
+    }
+
+    private static func isSafeRelativeVaultPath(_ relativePath: String) -> Bool {
+        let normalized = normalizeRelativePath(relativePath)
+        guard !normalized.isEmpty, !normalized.hasPrefix("/") else { return false }
+        let parts = normalized.split(separator: "/")
+        return !parts.contains("..") && !parts.contains(".")
+    }
+
+    static func mergeWorktreeDelta(
+        _ delta: WorktreeDelta,
+        into mainVaultURL: URL,
+        allowHotUpdate: Bool
+    ) -> WorktreeMergeResult {
+        let fm = FileManager.default
+        var appliedPaths: [String] = []
+        var conflictedPaths: [String] = []
+        var createdPaths: [URL] = []
+        var backupDataByURL: [URL: Data] = [:]
+
+        func backupIfNeeded(_ url: URL) {
+            if backupDataByURL[url] == nil, fm.fileExists(atPath: url.path) {
+                if let existing = try? Data(contentsOf: url) {
+                    backupDataByURL[url] = existing
+                }
+            }
+        }
+
+        func rollback() {
+            for created in createdPaths.reversed() {
+                try? fm.removeItem(at: created)
+            }
+            for (url, originalData) in backupDataByURL {
+                let parent = url.deletingLastPathComponent()
+                try? fm.createDirectory(at: parent, withIntermediateDirectories: true)
+                try? originalData.write(to: url, options: .atomic)
+            }
+        }
+
+        func writeFile(_ url: URL, data: Data, relPath: String) throws {
+            let parent = url.deletingLastPathComponent()
+            try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+            if fm.fileExists(atPath: url.path) {
+                backupIfNeeded(url)
+            } else {
+                createdPaths.append(url)
+            }
+            try data.write(to: url, options: .atomic)
+            appliedPaths.append(relPath)
+        }
+
+        do {
+            // Added files
+            for change in delta.addedFiles {
+                guard isSafeRelativeVaultPath(change.path) else { continue }
+                if change.path == "20-Memory/hot.md" && !allowHotUpdate { continue }
+                let targetURL = mainVaultURL.appendingPathComponent(change.path)
+                if !fm.fileExists(atPath: targetURL.path) {
+                    try writeFile(targetURL, data: change.data, relPath: change.path)
+                } else {
+                    let currentData = (try? Data(contentsOf: targetURL)) ?? Data()
+                    if currentData == change.data {
+                        continue
+                    }
+                    let merged = runThreeWayMergeFile(currentData: currentData, baseData: Data(), otherData: change.data)
+                    if merged.clean, let mergedData = merged.mergedData {
+                        try writeFile(targetURL, data: mergedData, relPath: change.path)
+                    } else {
+                        conflictedPaths.append(change.path)
+                    }
+                }
+            }
+
+            // Modified files
+            for change in delta.modifiedFiles {
+                guard isSafeRelativeVaultPath(change.path) else { continue }
+                if change.path == "20-Memory/hot.md" && !allowHotUpdate { continue }
+                let targetURL = mainVaultURL.appendingPathComponent(change.path)
+
+                // Rule B: log.md append-only deterministic merge
+                if change.path == "log.md", let appended = change.appendedLogLines {
+                    if fm.fileExists(atPath: targetURL.path) {
+                        let currentData = (try? Data(contentsOf: targetURL)) ?? Data()
+                        let updatedData = appendLogLines(to: currentData, newLines: appended)
+                        if updatedData != currentData {
+                            try writeFile(targetURL, data: updatedData, relPath: change.path)
+                        }
+                    } else {
+                        try writeFile(targetURL, data: change.data, relPath: change.path)
+                    }
+                    continue
+                }
+
+                if !fm.fileExists(atPath: targetURL.path) {
+                    try writeFile(targetURL, data: change.data, relPath: change.path)
+                    continue
+                }
+
+                let currentData = (try? Data(contentsOf: targetURL)) ?? Data()
+                if currentData == change.data {
+                    continue
+                }
+                if let baseData = change.baseData, currentData == baseData {
+                    try writeFile(targetURL, data: change.data, relPath: change.path)
+                    continue
+                }
+                let baseForMerge = change.baseData ?? Data()
+                let merged = runThreeWayMergeFile(currentData: currentData, baseData: baseForMerge, otherData: change.data)
+                if merged.clean, let mergedData = merged.mergedData {
+                    try writeFile(targetURL, data: mergedData, relPath: change.path)
+                } else {
+                    conflictedPaths.append(change.path)
+                }
+            }
+
+            // Deleted files
+            for path in delta.deletedFiles {
+                guard isSafeRelativeVaultPath(path) else { continue }
+                if path == "20-Memory/hot.md" && !allowHotUpdate { continue }
+                let targetURL = mainVaultURL.appendingPathComponent(path)
+                guard fm.fileExists(atPath: targetURL.path) else { continue }
+                let baseRes = runGitRawData(vaultURL: mainVaultURL, args: ["show", "\(delta.baseCommit):\(path)"])
+                let currentData = try? Data(contentsOf: targetURL)
+                if baseRes.exitCode == 0, currentData == baseRes.stdout {
+                    backupIfNeeded(targetURL)
+                    try fm.removeItem(at: targetURL)
+                    appliedPaths.append(path)
+                } else {
+                    conflictedPaths.append(path)
+                }
+            }
+
+            // Renamed files
+            for rename in delta.renamedFiles {
+                guard isSafeRelativeVaultPath(rename.oldPath), isSafeRelativeVaultPath(rename.newPath) else { continue }
+                let oldURL = mainVaultURL.appendingPathComponent(rename.oldPath)
+                let newURL = mainVaultURL.appendingPathComponent(rename.newPath)
+                let oldCurrent = try? Data(contentsOf: oldURL)
+                let oldMatchesBase = (rename.baseData != nil && oldCurrent == rename.baseData)
+                if oldMatchesBase && !fm.fileExists(atPath: newURL.path) {
+                    backupIfNeeded(oldURL)
+                    try fm.removeItem(at: oldURL)
+                    try writeFile(newURL, data: rename.data, relPath: rename.newPath)
+                    appliedPaths.append(rename.oldPath)
+                } else {
+                    conflictedPaths.append(rename.newPath)
+                }
+            }
+        } catch {
+            rollback()
+            return .failed(message: error.localizedDescription)
+        }
+
+        if !conflictedPaths.isEmpty {
+            rollback()
+            return .conflict(paths: Array(Set(conflictedPaths)).sorted())
+        }
+        return .merged(appliedPaths: Array(Set(appliedPaths)).sorted())
+    }
 }

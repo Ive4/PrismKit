@@ -300,6 +300,11 @@ func New(opts Options) (*Hub, error) {
 		OnShutdown:     opts.OnShutdown,
 	})
 	memSvc.SetOnChange(h.notify)
+	memSvc.SetOnConfigUpdate(func(mutate func(*config.MemoryConfig)) {
+		_ = h.UpdateConfig(func(c *config.NodeConfig) {
+			mutate(&c.Memory)
+		})
+	})
 
 	discPort := opts.DiscoveryPort
 	if discPort <= 0 {
@@ -806,8 +811,18 @@ func (h *Hub) UpdateConfig(fn func(*config.NodeConfig)) error {
 	}
 	if h.memory != nil {
 		h.memory.SetConfig(newCfg.Memory)
-		if wasStarted && newCfg.Memory.VaultPath != oldCfg.Memory.VaultPath && newCfg.Memory.Enabled && memory.VaultExists(newCfg.Memory.VaultPath) {
-			h.memory.ReindexAsync(true)
+		if wasStarted && newCfg.Memory.Enabled {
+			vaultChanged := newCfg.Memory.VaultPath != oldCfg.Memory.VaultPath
+			hotChanged := newCfg.Memory.HotMaxLines != oldCfg.Memory.HotMaxLines
+			skillChanged := vaultChanged ||
+				newCfg.Memory.WikiSkillSource != oldCfg.Memory.WikiSkillSource ||
+				newCfg.Memory.WikiSkillName != oldCfg.Memory.WikiSkillName ||
+				newCfg.Memory.WikiSkillCustomPath != oldCfg.Memory.WikiSkillCustomPath
+			if vaultChanged && memory.VaultExists(newCfg.Memory.VaultPath) {
+				h.memory.ReindexAsync(true)
+			} else if hotChanged || skillChanged {
+				h.notify()
+			}
 		}
 	}
 

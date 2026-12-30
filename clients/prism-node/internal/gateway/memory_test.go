@@ -100,8 +100,16 @@ func TestMemoryGatewayRoutes(t *testing.T) {
 		t.Fatalf("inbox list failed: %d", rec.Code)
 	}
 	newTitle := "Go Choice Updated"
-	if rec := doReq(http.MethodPost, "/v1/memory/inbox/update", memory.InboxUpdateRequest{ID: item.ID, Title: &newTitle}, ""); rec.Code != http.StatusOK {
-		t.Fatalf("inbox update failed: %d %s", rec.Code, rec.Body.String())
+	updRec := doReq(http.MethodPost, "/v1/memory/inbox/update", memory.InboxUpdateRequest{ID: item.ID, Title: &newTitle}, "")
+	if updRec.Code != http.StatusOK {
+		t.Fatalf("inbox update failed: %d %s", updRec.Code, updRec.Body.String())
+	}
+	var updatedItem memory.InboxItem
+	if err := json.Unmarshal(updRec.Body.Bytes(), &updatedItem); err != nil || updatedItem.ID != item.ID || updatedItem.Title != newTitle {
+		t.Fatalf("expected bare InboxItem response on inbox/update, got %s", updRec.Body.String())
+	}
+	if rec := doReq(http.MethodPost, "/v1/memory/inbox/update", memory.InboxUpdateRequest{ID: "nonexistent-id", Title: &newTitle}, ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing inbox item update, got %d %s", rec.Code, rec.Body.String())
 	}
 	if rec := doReq(http.MethodPost, "/v1/memory/inbox/status", memory.InboxStatusRequest{ID: item.ID, Status: "discarded"}, ""); rec.Code != http.StatusOK {
 		t.Fatalf("inbox status failed: %d %s", rec.Code, rec.Body.String())
@@ -112,7 +120,9 @@ func TestMemoryGatewayRoutes(t *testing.T) {
 	// Lint / prepare-daily / prepare-weekly / verify / diff / commit-daily / runs
 	for _, tc := range []struct{ m, u string }{
 		{http.MethodGet, "/v1/memory/lint"},
+		{http.MethodGet, "/v1/memory/prepare-daily?date=2026-12-29"},
 		{http.MethodPost, "/v1/memory/prepare-daily"},
+		{http.MethodGet, "/v1/memory/prepare-weekly?week=2026-W53"},
 		{http.MethodPost, "/v1/memory/prepare-weekly"},
 		{http.MethodGet, "/v1/memory/verify"},
 		{http.MethodGet, "/v1/memory/diff"},
@@ -123,5 +133,44 @@ func TestMemoryGatewayRoutes(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("%s %s failed: %d %s", tc.m, tc.u, rec.Code, rec.Body.String())
 		}
+	}
+
+	// Verify target_date and target_week are surfaced by GET routes.
+	dailyRec := doReq(http.MethodGet, "/v1/memory/prepare-daily?date=2026-12-15", nil, "")
+	var db memory.DailyBundle
+	if err := json.Unmarshal(dailyRec.Body.Bytes(), &db); err != nil || db.TargetDate != "2026-12-15" {
+		t.Fatalf("expected target_date=2026-12-15, got %s", dailyRec.Body.String())
+	}
+	weeklyRec := doReq(http.MethodGet, "/v1/memory/prepare-weekly?week=2026-W51", nil, "")
+	var wb memory.WeeklyBundle
+	if err := json.Unmarshal(weeklyRec.Body.Bytes(), &wb); err != nil || wb.TargetWeek != "2026-W51" {
+		t.Fatalf("expected target_week=2026-W51, got %s", weeklyRec.Body.String())
+	}
+
+	// 413 Request Entity Too Large when body > 4 MiB.
+	oversized := bytes.Repeat([]byte("a"), (4<<20)+16)
+	bigReq := httptest.NewRequest(http.MethodPost, "/v1/memory/propose", bytes.NewReader(oversized))
+	bigReq.RemoteAddr = "127.0.0.1:54321"
+	bigRec := httptest.NewRecorder()
+	srv.ServeHTTP(bigRec, bigReq)
+	if bigRec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized body, got %d %s", bigRec.Code, bigRec.Body.String())
+	}
+
+	// Missing vault reindex returns HTTP 200 with ok=false (matches Swift).
+	missingCfg := config.DefaultMemoryConfig()
+	missingCfg.VaultPath = filepath.Join(t.TempDir(), "does-not-exist")
+	missingSvc, err := memory.NewService(t.TempDir(), missingCfg, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer missingSvc.Close()
+	missingSrv := NewServer(ServerConfig{MemoryDelegate: missingSvc})
+	mReq := httptest.NewRequest(http.MethodPost, "/v1/memory/reindex", nil)
+	mReq.RemoteAddr = "127.0.0.1:54321"
+	mRec := httptest.NewRecorder()
+	missingSrv.ServeHTTP(mRec, mReq)
+	if mRec.Code != http.StatusOK || !bytes.Contains(mRec.Body.Bytes(), []byte(`"ok":false`)) {
+		t.Fatalf("expected 200 ok=false on missing vault reindex, got %d %s", mRec.Code, mRec.Body.String())
 	}
 }

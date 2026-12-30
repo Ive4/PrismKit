@@ -491,7 +491,9 @@ final class PerformancePopoverController {
     }
 
     func handleEscape() {
-        if model.isEditingLauncher {
+        if model.isKeepAwakePickerPresented {
+            model.setKeepAwakePickerPresented(false, effectLevel: effectiveEffectLevel)
+        } else if model.isEditingLauncher {
             model.exitLauncherEditing()
         } else if model.isLauncherVisible {
             model.setLauncherVisible(false, effectLevel: effectiveEffectLevel)

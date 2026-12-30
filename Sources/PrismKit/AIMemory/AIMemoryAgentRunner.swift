@@ -14,6 +14,7 @@ final class AIMemoryAgentRunner: @unchecked Sendable {
             "/opt/homebrew/bin",
             "/usr/local/bin",
             "\(home)/.local/bin",
+            "\(home)/.opencode/bin",
             "\(home)/.npm-global/bin",
             "\(home)/.nvm/current/bin",
             "\(home)/.bun/bin",
@@ -490,11 +491,48 @@ final class AIMemoryAgentRunner: @unchecked Sendable {
         """
     }
 
-    static func makeRunID(taskKind: AIMemoryAgentTaskKind, date: Date = Date()) -> String {
+    static func buildParallelWorkerAddendum(
+        weekly: Bool,
+        targetKey: String,
+        isLatestInBatch: Bool
+    ) -> String {
+        let unitLabel = weekly ? "week" : "date"
+        let hotRule = isLatestInBatch
+            ? "- You may update `20-Memory/hot.md` if needed for the latest batch item (keep it within the configured line limit)."
+            : "- Do NOT edit `20-Memory/hot.md` — this file is reserved for the latest \(unitLabel) in the parallel batch to avoid merge conflicts."
+        return """
+
+        ---
+
+        ## Parallel Batch Worker Rules (\(targetKey))
+
+        You are running inside an isolated Git worktree for `\(targetKey)` as part of a parallel batch compilation run.
+        - Focus strictly on compiling `\(targetKey)`'s own \(weekly ? "weekly review" : "daily note"), any new `10-Wiki/` notes strictly derived from this \(unitLabel)'s sessions/bundle, and appending `\(targetKey)`'s entry to `log.md`.
+        - Prefer creating new focused notes or making minimal targeted additions to shared index files; avoid rewriting unrelated existing sections.
+        \(hotRule)
+        - Do NOT run `git commit` or `git push` — PrismKit will verify, deterministically merge, and commit each completed \(unitLabel) sequentially.
+        """
+    }
+
+    static func makeRunID(
+        taskKind: AIMemoryAgentTaskKind,
+        date: Date = Date(),
+        qualifier: String? = nil
+    ) -> String {
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
         df.dateFormat = "yyyyMMdd-HHmmss"
-        return "\(taskKind.rawValue)-\(df.string(from: date))"
+        let base = "\(taskKind.rawValue)-\(df.string(from: date))"
+        guard let rawQualifier = qualifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawQualifier.isEmpty else {
+            return base
+        }
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        let sanitized = String(rawQualifier.unicodeScalars.map { allowed.contains($0) ? Character($0) : "-" })
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        guard !sanitized.isEmpty else { return base }
+        let suffix = String(UUID().uuidString.prefix(4)).lowercased()
+        return "\(base)-\(sanitized)-\(suffix)"
     }
 
     static func makeRunID(weekly: Bool, date: Date = Date()) -> String {
@@ -603,10 +641,11 @@ final class AIMemoryAgentRunner: @unchecked Sendable {
         vaultPath: String,
         taskKind: AIMemoryAgentTaskKind,
         model: String,
-        thinkingLevel: AIMemoryThinkingLevel
+        thinkingLevel: String
     ) -> [String] {
         let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effort = thinkingLevel.cliValue(for: preset)
+        let normalizedEffort = preset.normalizedThinkingToken(thinkingLevel)
+        let effort: String? = normalizedEffort.isEmpty ? nil : normalizedEffort
 
         switch preset {
         case .claude:
@@ -654,13 +693,14 @@ final class AIMemoryAgentRunner: @unchecked Sendable {
         promptPath: String,
         vaultPath: String,
         model: String,
-        thinkingLevel: AIMemoryThinkingLevel
+        thinkingLevel: String
     ) -> String {
         func shQuote(_ s: String) -> String {
             "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
         }
         let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effort = thinkingLevel.cliValue(for: .custom)
+        let normalizedEffort = AIMemoryRunnerPreset.custom.normalizedThinkingToken(thinkingLevel)
+        let effort: String? = normalizedEffort.isEmpty ? nil : normalizedEffort
         return template
             .replacingOccurrences(of: "{prompt_file}", with: shQuote(promptPath))
             .replacingOccurrences(of: "{vault_path}", with: shQuote(vaultPath))
@@ -674,13 +714,14 @@ final class AIMemoryAgentRunner: @unchecked Sendable {
         vaultURL: URL,
         prompt: String,
         extraEnv: [String: String] = [:],
+        runID: String? = nil,
         onOutput: @escaping @Sendable (String) -> Void
     ) -> Int32 {
         lock.withLock { cancelled = false }
 
         let model = config.agentModel
         let thinkingLevel = config.effectiveThinkingLevel
-        let effortValue = thinkingLevel.cliValue(for: config.agentRunnerPreset) ?? ""
+        let effortValue = config.thinkingCLIValue() ?? ""
 
         let runsDir = AIMemoryConfigStore.defaultRunsDirectory
         do {
@@ -691,7 +732,8 @@ final class AIMemoryAgentRunner: @unchecked Sendable {
         }
 
         let modeName = taskKind.rawValue
-        let promptURL = runsDir.appendingPathComponent("\(Self.makeRunID(taskKind: taskKind)).md")
+        let resolvedRunID = runID ?? Self.makeRunID(taskKind: taskKind)
+        let promptURL = runsDir.appendingPathComponent("\(resolvedRunID).md")
         do {
             try prompt.write(to: promptURL, atomically: true, encoding: .utf8)
         } catch {

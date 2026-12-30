@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -457,27 +458,38 @@ func RecentLogActivity(vaultPath string, limit int) []ActivityItem {
 	if limit <= 0 {
 		limit = 12
 	}
+	if limit > 100 {
+		limit = 100
+	}
 	data, err := os.ReadFile(filepath.Join(vaultPath, "log.md"))
 	if err != nil {
 		return []ActivityItem{}
 	}
 	text := strings.ReplaceAll(string(data), "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
 	lines := strings.Split(text, "\n")
 	var items []ActivityItem
 	curHeader := ""
 	commitRe := regexp.MustCompile(`\b([0-9a-f]{7,40})\b`)
-	for _, raw := range lines {
+	for idx, raw := range lines {
 		tr := strings.TrimSpace(raw)
 		if tr == "" || strings.HasPrefix(tr, "# ") || tr == "---" {
 			continue
 		}
 		if strings.HasPrefix(tr, "## ") {
-			// Heading format e.g. "## [2026-12-28] daily | ..."
+			// Heading format e.g. "## [2026-12-28] daily | ..." or "## **2026-12-28** ..."
 			head := strings.TrimSpace(tr[3:])
 			ts, summary := parseLogLine(head)
-			curHeader = ts
+			if ts != "" {
+				curHeader = ts
+			}
 			if summary != "" {
-				item := ActivityItem{Timestamp: ts, Summary: summary, Kind: classifyLogKind(head)}
+				item := ActivityItem{
+					ID:        fmt.Sprintf("log-%d-%s", idx, ts),
+					Timestamp: ts,
+					Summary:   summary,
+					Kind:      classifyLogKind(head),
+				}
 				if m := commitRe.FindStringSubmatch(summary); len(m) > 1 {
 					item.CommitHash = m[1]
 				}
@@ -492,12 +504,34 @@ func RecentLogActivity(vaultPath string, limit int) []ActivityItem {
 				ts = curHeader
 			}
 			if summary != "" {
-				item := ActivityItem{Timestamp: ts, Summary: summary, Kind: classifyLogKind(body)}
+				item := ActivityItem{
+					ID:        fmt.Sprintf("log-%d-%s", idx, ts),
+					Timestamp: ts,
+					Summary:   summary,
+					Kind:      classifyLogKind(body),
+				}
 				if m := commitRe.FindStringSubmatch(summary); len(m) > 1 {
 					item.CommitHash = m[1]
 				}
 				items = append(items, item)
 			}
+			continue
+		}
+		ts, summary := parseLogLine(tr)
+		if ts == "" {
+			ts = curHeader
+		}
+		if summary != "" {
+			item := ActivityItem{
+				ID:        fmt.Sprintf("log-%d-%s", idx, ts),
+				Timestamp: ts,
+				Summary:   summary,
+				Kind:      classifyLogKind(tr),
+			}
+			if m := commitRe.FindStringSubmatch(summary); len(m) > 1 {
+				item.CommitHash = m[1]
+			}
+			items = append(items, item)
 		}
 	}
 	// Reverse so newest entries appear first.
@@ -513,13 +547,27 @@ func RecentLogActivity(vaultPath string, limit int) []ActivityItem {
 	return items
 }
 
-var logDateRe = regexp.MustCompile(`^\[?(\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2})?)\]?\s*(?:[-|:·]\s*)?(.*)$`)
+var logDateRe = regexp.MustCompile(`^(?:\[?(\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2})?)\]?\s*(?:\*\*)?(?:[:|·—-]\s*)?|\*\*(\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2})?)\*\*\s*(?:[:|·—-]\s*)?)(.+)$`)
 
 func parseLogLine(s string) (ts, summary string) {
-	if m := logDateRe.FindStringSubmatch(strings.TrimSpace(s)); len(m) == 3 {
-		return m[1], strings.TrimSpace(m[2])
+	trimmed := strings.TrimSpace(s)
+	if m := logDateRe.FindStringSubmatch(trimmed); len(m) == 4 {
+		ts = m[1]
+		if ts == "" {
+			ts = m[2]
+		}
+		summary = strings.TrimSpace(m[3])
+	} else {
+		summary = trimmed
 	}
-	return "", strings.TrimSpace(s)
+	if strings.HasPrefix(summary, "- ") || strings.HasPrefix(summary, "* ") {
+		summary = strings.TrimSpace(summary[2:])
+	} else if strings.HasPrefix(summary, "## ") {
+		summary = strings.TrimSpace(summary[3:])
+	}
+	summary = strings.ReplaceAll(summary, "**", "")
+	summary = strings.TrimSpace(summary)
+	return ts, summary
 }
 
 func classifyLogKind(s string) string {
@@ -1200,7 +1248,7 @@ func DiscardTrackedChanges(vaultPath string) (string, error) {
 		if e.oldPath != "" {
 			target = e.oldPath
 		}
-		if strings.HasPrefix(target, "00-Raw/") {
+		if isRawGuardrailPath(target) {
 			continue
 		}
 		_ = RunGit(vaultPath, []string{"reset", "HEAD", "--", e.path}, 10*time.Second)
@@ -1210,4 +1258,653 @@ func DiscardTrackedChanges(vaultPath string) (string, error) {
 		}
 	}
 	return fmt.Sprintf("Restored %d tracked file(s).", restored), nil
+}
+
+// Parallel Worktree Isolation & Deterministic 3-Way Merge
+
+var worktreeMu sync.Mutex
+
+// WorktreeFileChange captures a single added or modified file inside an isolated Git worktree.
+type WorktreeFileChange struct {
+	Path             string
+	Data             []byte
+	BaseData         []byte
+	HasBase          bool
+	AppendedLogLines []string
+	HasAppendedLog   bool
+}
+
+// WorktreeRename captures a renamed file inside an isolated Git worktree.
+type WorktreeRename struct {
+	OldPath  string
+	NewPath  string
+	Data     []byte
+	BaseData []byte
+	HasBase  bool
+}
+
+// WorktreeDelta summarizes all safe file changes produced inside an isolated worktree relative to BaseCommit.
+type WorktreeDelta struct {
+	BaseCommit    string
+	AddedFiles    []WorktreeFileChange
+	ModifiedFiles []WorktreeFileChange
+	DeletedFiles  []string
+	RenamedFiles  []WorktreeRename
+}
+
+// IsEmpty reports whether the delta contains no file operations.
+func (d WorktreeDelta) IsEmpty() bool {
+	return len(d.AddedFiles) == 0 && len(d.ModifiedFiles) == 0 && len(d.DeletedFiles) == 0 && len(d.RenamedFiles) == 0
+}
+
+// Worktree merge outcome constants.
+const (
+	WorktreeMergeMerged   = "merged"
+	WorktreeMergeConflict = "conflict"
+	WorktreeMergeFailed   = "failed"
+)
+
+// WorktreeMergeResult reports the outcome of merging a WorktreeDelta into the main Vault working tree.
+type WorktreeMergeResult struct {
+	Status        string   `json:"status"`
+	AppliedPaths  []string `json:"applied_paths,omitempty"`
+	CreatedPaths  []string `json:"created_paths,omitempty"`
+	ConflictPaths []string `json:"conflict_paths,omitempty"`
+	ErrorMessage  string   `json:"error_message,omitempty"`
+}
+
+// UntrackedVaultFiles returns the set of safe, non-00-Raw untracked relative paths in vaultPath.
+func UntrackedVaultFiles(vaultPath string) map[string]bool {
+	out := make(map[string]bool)
+	if !IsGitRepository(vaultPath) {
+		return out
+	}
+	statusRes := RunGit(vaultPath, []string{"status", "--porcelain=v1", "-z", "--untracked-files=all"}, 15*time.Second)
+	if statusRes.ExitCode != 0 {
+		return out
+	}
+	for _, e := range parsePorcelainZ(statusRes.Stdout) {
+		if e.xy[0] != '?' || e.xy[1] != '?' {
+			continue
+		}
+		norm := NormalizeRelativePath(e.path)
+		if !isSafeRelativeVaultPath(norm) || isRawGuardrailPath(norm) {
+			continue
+		}
+		out[norm] = true
+	}
+	return out
+}
+
+// RemoveCreatedVaultFiles removes only the specified paths if they are safe, outside 00-Raw/,
+// and currently untracked in Git (so restored tracked files and unrelated user files are untouched).
+func RemoveCreatedVaultFiles(vaultPath string, relPaths []string) int {
+	if len(relPaths) == 0 || !IsGitRepository(vaultPath) {
+		return 0
+	}
+	untracked := UntrackedVaultFiles(vaultPath)
+	if len(untracked) == 0 {
+		return 0
+	}
+	removed := 0
+	seen := make(map[string]bool, len(relPaths))
+	for _, raw := range relPaths {
+		norm := NormalizeRelativePath(raw)
+		if norm == "" || seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		if !isSafeRelativeVaultPath(norm) || isRawGuardrailPath(norm) || !untracked[norm] {
+			continue
+		}
+		absPath := filepath.Join(vaultPath, filepath.FromSlash(norm))
+		if err := os.Remove(absPath); err == nil {
+			removed++
+		}
+	}
+	return removed
+}
+
+// Merged reports whether the delta merged cleanly into the main Vault.
+func (r WorktreeMergeResult) Merged() bool { return r.Status == WorktreeMergeMerged }
+
+// HasConflict reports whether the merge rolled back due to conflicting edits.
+func (r WorktreeMergeResult) HasConflict() bool { return r.Status == WorktreeMergeConflict }
+
+// RunGitRawData executes git inside vaultPath and returns raw stdout bytes (binary-safe).
+func RunGitRawData(vaultPath string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	gitArgs := append([]string{"-C", vaultPath}, args...)
+	cmd := exec.CommandContext(ctx, "git", gitArgs...)
+	hideWindow(cmd)
+	env := os.Environ()
+	env = append(env, "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+	cmd.Env = env
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	err := cmd.Run()
+	if ctx.Err() == context.DeadlineExceeded {
+		return nil, fmt.Errorf("git %s timed out", strings.Join(args, " "))
+	}
+	if err != nil {
+		detail := strings.TrimSpace(stderr.String())
+		if detail == "" {
+			detail = err.Error()
+		}
+		return nil, fmt.Errorf("git %s failed: %s", strings.Join(args, " "), detail)
+	}
+	return stdout.Bytes(), nil
+}
+
+// HeadCommitFullHash returns the full SHA of HEAD, or an error if unavailable.
+func HeadCommitFullHash(vaultPath string) (string, error) {
+	if !IsGitRepository(vaultPath) {
+		return "", errors.New("vault is not a git repository")
+	}
+	res := RunGit(vaultPath, []string{"rev-parse", "--verify", "HEAD"}, 5*time.Second)
+	if res.ExitCode != 0 {
+		detail := strings.TrimSpace(res.Stderr)
+		if detail == "" {
+			detail = "HEAD not found"
+		}
+		return "", errors.New(detail)
+	}
+	hash := strings.TrimSpace(res.Stdout)
+	if hash == "" {
+		return "", errors.New("empty HEAD commit hash")
+	}
+	return hash, nil
+}
+
+// HeadCommitShortHash returns the abbreviated SHA of HEAD, or an error if unavailable.
+func HeadCommitShortHash(vaultPath string) (string, error) {
+	if !IsGitRepository(vaultPath) {
+		return "", errors.New("vault is not a git repository")
+	}
+	res := RunGit(vaultPath, []string{"rev-parse", "--short", "HEAD"}, 5*time.Second)
+	if res.ExitCode != 0 {
+		detail := strings.TrimSpace(res.Stderr)
+		if detail == "" {
+			detail = "HEAD not found"
+		}
+		return "", errors.New(detail)
+	}
+	hash := strings.TrimSpace(res.Stdout)
+	if hash == "" {
+		return "", errors.New("empty HEAD short commit hash")
+	}
+	return hash, nil
+}
+
+// CreateDetachedWorktree creates a detached Git worktree at worktreePath checked out at baseCommit.
+func CreateDetachedWorktree(vaultPath, baseCommit, worktreePath string) error {
+	worktreeMu.Lock()
+	defer worktreeMu.Unlock()
+
+	if err := os.MkdirAll(filepath.Dir(worktreePath), 0o755); err != nil {
+		return fmt.Errorf("create worktree parent directory: %w", err)
+	}
+	if _, err := os.Stat(worktreePath); err == nil {
+		_ = RunGit(vaultPath, []string{"worktree", "remove", "--force", worktreePath}, 15*time.Second)
+		_ = os.RemoveAll(worktreePath)
+	}
+	res := RunGit(vaultPath, []string{"worktree", "add", "--detach", worktreePath, baseCommit}, 30*time.Second)
+	if res.ExitCode != 0 {
+		return fmt.Errorf("git worktree add failed: %s%s", res.Stderr, res.Stdout)
+	}
+	return nil
+}
+
+// RemoveWorktree forcefully removes a detached Git worktree and prunes stale admin metadata.
+func RemoveWorktree(vaultPath, worktreePath string) error {
+	worktreeMu.Lock()
+	defer worktreeMu.Unlock()
+
+	res := RunGit(vaultPath, []string{"worktree", "remove", "--force", worktreePath}, 20*time.Second)
+	var removeErr error
+	if _, err := os.Stat(worktreePath); err == nil {
+		removeErr = os.RemoveAll(worktreePath)
+	}
+	_ = RunGit(vaultPath, []string{"worktree", "prune"}, 15*time.Second)
+	if res.ExitCode != 0 && removeErr != nil {
+		return fmt.Errorf("git worktree remove failed: %s (rm: %v)", strings.TrimSpace(res.Stderr), removeErr)
+	}
+	return removeErr
+}
+
+// PruneStaleWorktrees removes stale detached worktree entries tracked by Git for vaultPath.
+func PruneStaleWorktrees(vaultPath string) error {
+	worktreeMu.Lock()
+	defer worktreeMu.Unlock()
+
+	if !IsGitRepository(vaultPath) {
+		return nil
+	}
+	res := RunGit(vaultPath, []string{"worktree", "prune"}, 15*time.Second)
+	if res.ExitCode != 0 {
+		return fmt.Errorf("git worktree prune failed: %s%s", res.Stderr, res.Stdout)
+	}
+	return nil
+}
+
+func isSafeRelativeVaultPath(relativePath string) bool {
+	normalized := NormalizeRelativePath(relativePath)
+	if normalized == "" || strings.HasPrefix(normalized, "/") {
+		return false
+	}
+	if strings.Contains(normalized, "\x00") {
+		return false
+	}
+	// Reject Windows drive-letter prefixes such as "C:/foo".
+	if len(normalized) >= 2 && normalized[1] == ':' && ((normalized[0] >= 'a' && normalized[0] <= 'z') || (normalized[0] >= 'A' && normalized[0] <= 'Z')) {
+		return false
+	}
+	for _, part := range strings.Split(normalized, "/") {
+		if part == ".." || part == "." {
+			return false
+		}
+	}
+	return true
+}
+
+func isRawGuardrailPath(relativePath string) bool {
+	norm := strings.ToLower(NormalizeRelativePath(relativePath))
+	return norm == "00-raw" || strings.HasPrefix(norm, "00-raw/")
+}
+
+func extractAppendedLogLines(unifiedZeroDiff string) []string {
+	var lines []string
+	for _, rawLine := range strings.Split(unifiedZeroDiff, "\n") {
+		if strings.HasPrefix(rawLine, "+") && !strings.HasPrefix(rawLine, "+++") {
+			lines = append(lines, rawLine[1:])
+		}
+	}
+	return lines
+}
+
+// ExtractWorktreeDelta extracts all added, modified, deleted, and renamed files from a detached worktree.
+// Paths escaping the Vault or touching 00-Raw/ are ignored as a hard guardrail.
+func ExtractWorktreeDelta(worktreePath, baseCommit string) (WorktreeDelta, error) {
+	delta := WorktreeDelta{BaseCommit: baseCommit}
+	statusRes := RunGit(worktreePath, []string{"status", "--porcelain=v1", "-z", "--untracked-files=all"}, 15*time.Second)
+	if statusRes.ExitCode != 0 {
+		return delta, fmt.Errorf("git status failed: %s%s", statusRes.Stderr, statusRes.Stdout)
+	}
+	entries := parsePorcelainZ(statusRes.Stdout)
+	for _, e := range entries {
+		if !isSafeRelativeVaultPath(e.path) || isRawGuardrailPath(e.path) {
+			continue
+		}
+		x := e.xy[0]
+		y := e.xy[1]
+		isUntracked := x == '?' && y == '?'
+		isAdded := x == 'A' || y == 'A'
+		isDeleted := x == 'D' || y == 'D'
+		isRenamed := x == 'R' || y == 'R'
+
+		switch {
+		case isRenamed && e.oldPath != "":
+			if !isSafeRelativeVaultPath(e.oldPath) || isRawGuardrailPath(e.oldPath) {
+				continue
+			}
+			data, err := os.ReadFile(filepath.Join(worktreePath, filepath.FromSlash(e.path)))
+			if err != nil {
+				continue
+			}
+			baseData, baseErr := RunGitRawData(worktreePath, "show", baseCommit+":"+e.oldPath)
+			delta.RenamedFiles = append(delta.RenamedFiles, WorktreeRename{
+				OldPath:  e.oldPath,
+				NewPath:  e.path,
+				Data:     data,
+				BaseData: baseData,
+				HasBase:  baseErr == nil,
+			})
+
+		case isDeleted:
+			delta.DeletedFiles = append(delta.DeletedFiles, e.path)
+
+		case isUntracked || isAdded:
+			data, err := os.ReadFile(filepath.Join(worktreePath, filepath.FromSlash(e.path)))
+			if err != nil {
+				continue
+			}
+			delta.AddedFiles = append(delta.AddedFiles, WorktreeFileChange{
+				Path: e.path,
+				Data: data,
+			})
+
+		default:
+			data, err := os.ReadFile(filepath.Join(worktreePath, filepath.FromSlash(e.path)))
+			if err != nil {
+				continue
+			}
+			baseData, baseErr := RunGitRawData(worktreePath, "show", baseCommit+":"+e.path)
+			change := WorktreeFileChange{
+				Path:     e.path,
+				Data:     data,
+				BaseData: baseData,
+				HasBase:  baseErr == nil,
+			}
+			if e.path == "log.md" {
+				diffRes := RunGit(worktreePath, []string{"diff", "-U0", "--no-color", baseCommit, "--", "log.md"}, 15*time.Second)
+				if diffRes.ExitCode == 0 {
+					change.AppendedLogLines = extractAppendedLogLines(diffRes.Stdout)
+					change.HasAppendedLog = true
+				}
+			}
+			delta.ModifiedFiles = append(delta.ModifiedFiles, change)
+		}
+	}
+	return delta, nil
+}
+
+func runThreeWayMergeFile(currentData, baseData, otherData []byte) (clean bool, merged []byte) {
+	tempDir, err := os.MkdirTemp("", "prism-merge-*")
+	if err != nil {
+		return false, nil
+	}
+	defer os.RemoveAll(tempDir)
+
+	currentPath := filepath.Join(tempDir, "current")
+	basePath := filepath.Join(tempDir, "base")
+	otherPath := filepath.Join(tempDir, "other")
+	if err := os.WriteFile(currentPath, currentData, 0o600); err != nil {
+		return false, nil
+	}
+	if err := os.WriteFile(basePath, baseData, 0o600); err != nil {
+		return false, nil
+	}
+	if err := os.WriteFile(otherPath, otherData, 0o600); err != nil {
+		return false, nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "merge-file", "-p", currentPath, basePath, otherPath)
+	hideWindow(cmd)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return false, nil
+	}
+	return true, stdout.Bytes()
+}
+
+func appendLogLines(existingData []byte, newLines []string) []byte {
+	if len(newLines) == 0 {
+		return existingData
+	}
+	existingText := string(existingData)
+	trimmedBlock := strings.Join(newLines, "\n")
+	if strings.HasSuffix(existingText, trimmedBlock) || strings.HasSuffix(existingText, trimmedBlock+"\n") {
+		return existingData
+	}
+	combined := existingText
+	if combined != "" && !strings.HasSuffix(combined, "\n") {
+		combined += "\n"
+	}
+	combined += trimmedBlock
+	if !strings.HasSuffix(combined, "\n") {
+		combined += "\n"
+	}
+	return []byte(combined)
+}
+
+func writeFileAtomicBytes(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp := path + ".prism-tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func sortedUniqueStrings(vals []string) []string {
+	if len(vals) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(vals))
+	out := make([]string, 0, len(vals))
+	for _, v := range vals {
+		if v != "" && !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// MergeWorktreeDelta deterministically merges a WorktreeDelta into vaultPath using 3-way git merge-file,
+// append-only log.md merging, optional hot.md gating, and atomic rollback on conflict or error.
+func MergeWorktreeDelta(vaultPath string, delta WorktreeDelta, allowHotUpdate bool) (WorktreeMergeResult, error) {
+	var appliedPaths []string
+	var conflictedPaths []string
+	var createdPaths []string
+	var createdPathsRel []string
+	backupData := map[string][]byte{}
+
+	backupIfNeeded := func(absPath string) {
+		if _, exists := backupData[absPath]; exists {
+			return
+		}
+		if existing, err := os.ReadFile(absPath); err == nil {
+			backupData[absPath] = existing
+		}
+	}
+
+	rollback := func() {
+		for i := len(createdPaths) - 1; i >= 0; i-- {
+			_ = os.Remove(createdPaths[i])
+		}
+		for absPath, orig := range backupData {
+			_ = writeFileAtomicBytes(absPath, orig)
+		}
+	}
+
+	writeTracked := func(absPath string, data []byte, relPath string) error {
+		if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+			return err
+		}
+		if _, err := os.Stat(absPath); err == nil {
+			backupIfNeeded(absPath)
+		} else {
+			createdPaths = append(createdPaths, absPath)
+			createdPathsRel = append(createdPathsRel, relPath)
+		}
+		if err := writeFileAtomicBytes(absPath, data); err != nil {
+			return err
+		}
+		appliedPaths = append(appliedPaths, relPath)
+		return nil
+	}
+
+	// Added files
+	for _, change := range delta.AddedFiles {
+		if !isSafeRelativeVaultPath(change.Path) || isRawGuardrailPath(change.Path) {
+			continue
+		}
+		if change.Path == "20-Memory/hot.md" && !allowHotUpdate {
+			continue
+		}
+		targetPath := filepath.Join(vaultPath, filepath.FromSlash(change.Path))
+		currentData, err := os.ReadFile(targetPath)
+		if errors.Is(err, os.ErrNotExist) {
+			if werr := writeTracked(targetPath, change.Data, change.Path); werr != nil {
+				rollback()
+				return WorktreeMergeResult{Status: WorktreeMergeFailed, ErrorMessage: werr.Error()}, werr
+			}
+			continue
+		}
+		if err != nil {
+			rollback()
+			return WorktreeMergeResult{Status: WorktreeMergeFailed, ErrorMessage: err.Error()}, err
+		}
+		if bytes.Equal(currentData, change.Data) {
+			continue
+		}
+		if clean, merged := runThreeWayMergeFile(currentData, nil, change.Data); clean {
+			if werr := writeTracked(targetPath, merged, change.Path); werr != nil {
+				rollback()
+				return WorktreeMergeResult{Status: WorktreeMergeFailed, ErrorMessage: werr.Error()}, werr
+			}
+		} else {
+			conflictedPaths = append(conflictedPaths, change.Path)
+		}
+	}
+
+	// Modified files
+	for _, change := range delta.ModifiedFiles {
+		if !isSafeRelativeVaultPath(change.Path) || isRawGuardrailPath(change.Path) {
+			continue
+		}
+		if change.Path == "20-Memory/hot.md" && !allowHotUpdate {
+			continue
+		}
+		targetPath := filepath.Join(vaultPath, filepath.FromSlash(change.Path))
+
+		// Rule B: log.md append-only deterministic merge
+		if change.Path == "log.md" && change.HasAppendedLog {
+			currentData, err := os.ReadFile(targetPath)
+			if errors.Is(err, os.ErrNotExist) {
+				if werr := writeTracked(targetPath, change.Data, change.Path); werr != nil {
+					rollback()
+					return WorktreeMergeResult{Status: WorktreeMergeFailed, ErrorMessage: werr.Error()}, werr
+				}
+				continue
+			}
+			if err != nil {
+				rollback()
+				return WorktreeMergeResult{Status: WorktreeMergeFailed, ErrorMessage: err.Error()}, err
+			}
+			updated := appendLogLines(currentData, change.AppendedLogLines)
+			if !bytes.Equal(updated, currentData) {
+				if werr := writeTracked(targetPath, updated, change.Path); werr != nil {
+					rollback()
+					return WorktreeMergeResult{Status: WorktreeMergeFailed, ErrorMessage: werr.Error()}, werr
+				}
+			}
+			continue
+		}
+
+		currentData, err := os.ReadFile(targetPath)
+		if errors.Is(err, os.ErrNotExist) {
+			if werr := writeTracked(targetPath, change.Data, change.Path); werr != nil {
+				rollback()
+				return WorktreeMergeResult{Status: WorktreeMergeFailed, ErrorMessage: werr.Error()}, werr
+			}
+			continue
+		}
+		if err != nil {
+			rollback()
+			return WorktreeMergeResult{Status: WorktreeMergeFailed, ErrorMessage: err.Error()}, err
+		}
+		if bytes.Equal(currentData, change.Data) {
+			continue
+		}
+		if change.HasBase && bytes.Equal(currentData, change.BaseData) {
+			if werr := writeTracked(targetPath, change.Data, change.Path); werr != nil {
+				rollback()
+				return WorktreeMergeResult{Status: WorktreeMergeFailed, ErrorMessage: werr.Error()}, werr
+			}
+			continue
+		}
+		var baseForMerge []byte
+		if change.HasBase {
+			baseForMerge = change.BaseData
+		}
+		if clean, merged := runThreeWayMergeFile(currentData, baseForMerge, change.Data); clean {
+			if werr := writeTracked(targetPath, merged, change.Path); werr != nil {
+				rollback()
+				return WorktreeMergeResult{Status: WorktreeMergeFailed, ErrorMessage: werr.Error()}, werr
+			}
+		} else {
+			conflictedPaths = append(conflictedPaths, change.Path)
+		}
+	}
+
+	// Deleted files
+	for _, relPath := range delta.DeletedFiles {
+		if !isSafeRelativeVaultPath(relPath) || isRawGuardrailPath(relPath) {
+			continue
+		}
+		if relPath == "20-Memory/hot.md" && !allowHotUpdate {
+			continue
+		}
+		targetPath := filepath.Join(vaultPath, filepath.FromSlash(relPath))
+		currentData, err := os.ReadFile(targetPath)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			rollback()
+			return WorktreeMergeResult{Status: WorktreeMergeFailed, ErrorMessage: err.Error()}, err
+		}
+		baseData, baseErr := RunGitRawData(vaultPath, "show", delta.BaseCommit+":"+relPath)
+		if baseErr == nil && bytes.Equal(currentData, baseData) {
+			backupIfNeeded(targetPath)
+			if rerr := os.Remove(targetPath); rerr != nil {
+				rollback()
+				return WorktreeMergeResult{Status: WorktreeMergeFailed, ErrorMessage: rerr.Error()}, rerr
+			}
+			appliedPaths = append(appliedPaths, relPath)
+		} else {
+			conflictedPaths = append(conflictedPaths, relPath)
+		}
+	}
+
+	// Renamed files
+	for _, rename := range delta.RenamedFiles {
+		if !isSafeRelativeVaultPath(rename.OldPath) || !isSafeRelativeVaultPath(rename.NewPath) ||
+			isRawGuardrailPath(rename.OldPath) || isRawGuardrailPath(rename.NewPath) {
+			continue
+		}
+		if (rename.OldPath == "20-Memory/hot.md" || rename.NewPath == "20-Memory/hot.md") && !allowHotUpdate {
+			continue
+		}
+		oldPath := filepath.Join(vaultPath, filepath.FromSlash(rename.OldPath))
+		newPath := filepath.Join(vaultPath, filepath.FromSlash(rename.NewPath))
+		oldCurrent, oldErr := os.ReadFile(oldPath)
+		_, newStatErr := os.Stat(newPath)
+		oldMatchesBase := rename.HasBase && oldErr == nil && bytes.Equal(oldCurrent, rename.BaseData)
+		if oldMatchesBase && errors.Is(newStatErr, os.ErrNotExist) {
+			backupIfNeeded(oldPath)
+			if rerr := os.Remove(oldPath); rerr != nil {
+				rollback()
+				return WorktreeMergeResult{Status: WorktreeMergeFailed, ErrorMessage: rerr.Error()}, rerr
+			}
+			if werr := writeTracked(newPath, rename.Data, rename.NewPath); werr != nil {
+				rollback()
+				return WorktreeMergeResult{Status: WorktreeMergeFailed, ErrorMessage: werr.Error()}, werr
+			}
+			appliedPaths = append(appliedPaths, rename.OldPath)
+		} else {
+			conflictedPaths = append(conflictedPaths, rename.NewPath)
+		}
+	}
+
+	if len(conflictedPaths) > 0 {
+		rollback()
+		return WorktreeMergeResult{
+			Status:        WorktreeMergeConflict,
+			ConflictPaths: sortedUniqueStrings(conflictedPaths),
+		}, nil
+	}
+	return WorktreeMergeResult{
+		Status:       WorktreeMergeMerged,
+		AppliedPaths: sortedUniqueStrings(appliedPaths),
+		CreatedPaths: sortedUniqueStrings(createdPathsRel),
+	}, nil
 }

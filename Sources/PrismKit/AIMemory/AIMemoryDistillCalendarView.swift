@@ -4,6 +4,7 @@ import SwiftUI
 
 struct AIMemoryDistillCalendarCard: View {
     @ObservedObject var memoryController: AIMemoryController
+    @Binding var memoryConfig: AIMemoryConfig
     @ObservedObject var ui: AIMemoryDistillUIState
     let hasUncommittedChanges: Bool
     let onOpenSession: (String) -> Void
@@ -33,6 +34,14 @@ struct AIMemoryDistillCalendarCard: View {
 
     private var pendingDayKeys: [String] {
         monthSummary?.pendingDayKeys ?? []
+    }
+
+    private var missingDailyDayKeys: [String] {
+        monthSummary?.missingDailyDayKeys ?? []
+    }
+
+    private var backfillableDayKeys: [String] {
+        monthSummary?.backfillableDayKeys ?? []
     }
 
     private var isViewingCurrentMonth: Bool {
@@ -68,13 +77,20 @@ struct AIMemoryDistillCalendarCard: View {
     private var monthSubtitle: String {
         let total = monthSummary?.totalSessionsInMonth ?? 0
         let pendingCount = pendingDayKeys.count
+        let missingCount = missingDailyDayKeys.count
         if total == 0 {
             return L("本月暂无有效会话")
         }
-        if pendingCount == 0 {
+        if pendingCount == 0 && missingCount == 0 {
             return L("本月 %ld 条会话 · 已全部整理", total)
         }
-        return L("本月 %ld 条会话 · %ld 天待整理", total, pendingCount)
+        if pendingCount == 0 {
+            return L("本月 %ld 条会话 · %ld 天缺每日复盘", total, missingCount)
+        }
+        if missingCount == 0 {
+            return L("本月 %ld 条会话 · %ld 天待整理", total, pendingCount)
+        }
+        return L("本月 %ld 条会话 · %ld 待整理 · %ld 缺复盘", total, pendingCount, missingCount)
     }
 
     var body: some View {
@@ -143,17 +159,19 @@ struct AIMemoryDistillCalendarCard: View {
 
             Text(monthSubtitle)
                 .font(.system(size: 12))
-                .foregroundStyle(pendingDayKeys.isEmpty && (monthSummary?.totalSessionsInMonth ?? 0) > 0
+                .foregroundStyle(backfillableDayKeys.isEmpty && (monthSummary?.totalSessionsInMonth ?? 0) > 0
                                  ? PrismColors.statusSafeText
                                  : PrismColors.textSecondary)
                 .lineLimit(1)
 
             Spacer(minLength: 8)
 
-            if memoryController.backfillQueue.isRunning {
+            if memoryController.backfillQueue.isRunning && !memoryController.backfillQueue.isWeekly {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.mini).scaleEffect(0.75)
-                    Text(L("补齐中 %ld/%ld", memoryController.backfillQueue.finishedCount, memoryController.backfillQueue.totalCount))
+                    Text(memoryController.backfillQueue.concurrency > 1
+                         ? L("并行补齐 %ld/%ld（%ld线程）", memoryController.backfillQueue.finishedCount, memoryController.backfillQueue.totalCount, memoryController.backfillQueue.concurrency)
+                         : L("补齐中 %ld/%ld", memoryController.backfillQueue.finishedCount, memoryController.backfillQueue.totalCount))
                         .font(PrismTypography.numbers(11.5, weight: .medium))
                         .foregroundStyle(PrismColors.statusInfoText)
                     Button(L("停止")) {
@@ -161,15 +179,29 @@ struct AIMemoryDistillCalendarCard: View {
                     }
                     .buttonStyle(.prism(.quiet, size: .small))
                 }
-            } else if !pendingDayKeys.isEmpty {
-                Button {
-                    memoryController.startBatchBackfill(dates: pendingDayKeys, pushAtEnd: ui.pushAfterCommit)
-                } label: {
-                    Label(L("逐日补齐 (%ld天)", pendingDayKeys.count), systemImage: "wand.and.stars")
+            } else if !backfillableDayKeys.isEmpty {
+                HStack(spacing: 6) {
+                    if backfillableDayKeys.count > 1 {
+                        AIMemoryConcurrencyMenuPill(
+                            memoryController: memoryController,
+                            memoryConfig: $memoryConfig,
+                            disabled: memoryController.isRunningAgent || memoryController.backfillQueue.isRunning
+                        )
+                    }
+                    Button {
+                        memoryController.startBatchBackfill(dates: backfillableDayKeys, pushAtEnd: ui.pushAfterCommit)
+                    } label: {
+                        Label(
+                            backfillableDayKeys.count > 1 && memoryConfig.batchConcurrency > 1
+                                ? L("批量补齐 (%ld天 · %ld线程)", backfillableDayKeys.count, min(memoryConfig.batchConcurrency, backfillableDayKeys.count))
+                                : L("逐日补齐 (%ld天)", backfillableDayKeys.count),
+                            systemImage: "wand.and.stars"
+                        )
+                    }
+                    .buttonStyle(.prism(.secondary, size: .small))
+                    .disabled(memoryController.isRunningAgent || memoryController.backfillQueue.isRunning || hasUncommittedChanges)
+                    .help(hasUncommittedChanges ? L("请先提交或放弃当前未提交改动") : L("使用独立 Git Worktree 批量整理并自动合并提交"))
                 }
-                .buttonStyle(.prism(.secondary, size: .small))
-                .disabled(memoryController.isRunningAgent || hasUncommittedChanges)
-                .help(hasUncommittedChanges ? L("请先提交或放弃当前未提交改动") : L("按日期从旧到新逐日整理并提交"))
             }
         }
         .padding(.horizontal, 16)
@@ -211,15 +243,18 @@ struct AIMemoryDistillCalendarCard: View {
 
     private func dayCell(_ day: AIMemoryCalendarDaySummary) -> some View {
         let isSelected = (day.dateKey == activeDateKey)
-        let isBatchCurrent = (memoryController.backfillQueue.isRunning && memoryController.backfillQueue.currentDate == day.dateKey)
+        let isBatchCurrent = memoryController.backfillQueue.isDateActive(day.dateKey)
+        let isBatchFailed = !memoryController.backfillQueue.isRunning && memoryController.backfillQueue.isDateFailed(day.dateKey)
         let shape = RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
 
         let baseFill: Color = {
             if isBatchCurrent { return PrismColors.statusInfoFill }
+            if isBatchFailed { return PrismColors.statusDangerFill.opacity(0.6) }
             if isSelected { return PrismColors.statusInfoFill.opacity(0.65) }
             switch day.state {
             case .distilled: return PrismColors.statusSafeFill.opacity(0.35)
             case .partial: return PrismColors.statusCheckFill.opacity(0.45)
+            case .missingDaily: return PrismColors.statusCheckFill.opacity(0.28)
             case .pending: return PrismColors.statusInfoFill.opacity(0.30)
             case .empty: return PrismColors.surfaceBase
             }
@@ -227,6 +262,7 @@ struct AIMemoryDistillCalendarCard: View {
 
         let borderColor: Color = {
             if isBatchCurrent { return PrismColors.statusInfoText }
+            if isBatchFailed { return PrismColors.statusDangerText }
             if isSelected { return PrismColors.actionPrimary }
             return PrismColors.borderSubtle
         }()
@@ -255,6 +291,10 @@ struct AIMemoryDistillCalendarCard: View {
                                 .controlSize(.mini)
                                 .scaleEffect(0.55)
                                 .frame(width: 10, height: 10)
+                        } else if day.state == .missingDaily {
+                            Circle()
+                                .strokeBorder(PrismColors.statusCheckText, lineWidth: 1.5)
+                                .frame(width: 6, height: 6)
                         } else if let dotColor = stateDotColor(day.state) {
                             Circle()
                                 .fill(dotColor)
@@ -277,7 +317,11 @@ struct AIMemoryDistillCalendarCard: View {
                         } else {
                             Text(L("%ld 条", day.totalSessions))
                                 .font(PrismTypography.numbers(10.5, weight: .medium))
-                                .foregroundStyle(day.state == .distilled ? PrismColors.statusSafeText : PrismColors.textSecondary)
+                                .foregroundStyle(
+                                    day.state == .distilled
+                                        ? PrismColors.statusSafeText
+                                        : (day.state == .missingDaily ? PrismColors.statusCheckText : PrismColors.textSecondary)
+                                )
                                 .lineLimit(1)
                         }
                     } else if day.hasDailyNote {
@@ -309,15 +353,17 @@ struct AIMemoryDistillCalendarCard: View {
         switch state {
         case .distilled: return PrismColors.statusSafeText
         case .partial: return PrismColors.statusCheckText
+        case .missingDaily: return PrismColors.statusCheckText
         case .pending: return PrismColors.statusInfoText
         case .empty: return nil
         }
     }
 
     private var legendRow: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             legendItem(color: PrismColors.statusSafeText, label: L("已整理"))
             legendItem(color: PrismColors.statusCheckText, label: L("部分·迟到待补"))
+            legendItem(color: PrismColors.statusCheckText, label: L("缺复盘"), hollow: true)
             legendItem(color: PrismColors.statusInfoText, label: L("待整理"))
             legendItem(color: PrismColors.borderStrong, label: L("无会话"), hollow: true)
             Spacer()
@@ -392,6 +438,20 @@ struct AIMemoryDistillCalendarCard: View {
                                 : L("整理此日（%ld 条）", day.undistilledSessions),
                             systemImage: "sparkles"
                         )
+                    }
+                    .buttonStyle(.prism(.secondary, size: .small))
+                    .disabled(memoryController.isRunningAgent || memoryController.backfillQueue.isRunning || hasUncommittedChanges)
+                } else if day.state == .missingDaily && !day.isFuture {
+                    Button {
+                        Task {
+                            await memoryController.runAgentDistillation(
+                                weekly: false,
+                                targetDate: day.dateKey,
+                                includeAlreadyDistilled: true
+                            )
+                        }
+                    } label: {
+                        Label(L("补写此日 Daily（%ld 条）", day.totalSessions), systemImage: "doc.badge.plus")
                     }
                     .buttonStyle(.prism(.secondary, size: .small))
                     .disabled(memoryController.isRunningAgent || memoryController.backfillQueue.isRunning || hasUncommittedChanges)
@@ -481,10 +541,247 @@ struct AIMemoryDistillCalendarCard: View {
             } else {
                 PrismBadgePill(text: L("待补 %ld 条", day.undistilledSessions), textColor: PrismColors.statusCheckText, bgTint: .orange)
             }
+        case .missingDaily:
+            PrismBadgePill(text: L("缺每日复盘"), textColor: PrismColors.statusCheckText, bgTint: .orange)
         case .pending:
             PrismBadgePill(text: L("%ld 条待整理", day.undistilledSessions), textColor: PrismColors.statusInfoText, bgTint: .blue)
         case .empty:
             PrismBadgePill(text: L("无会话"), textColor: PrismColors.statusNeutralText, bgTint: .secondary)
+        }
+    }
+}
+
+struct AIMemoryWeeklyListCard: View {
+    @ObservedObject var memoryController: AIMemoryController
+    @Binding var memoryConfig: AIMemoryConfig
+    @ObservedObject var ui: AIMemoryDistillUIState
+    let hasUncommittedChanges: Bool
+    let onOpenNote: (String) -> Void
+
+    private var allWeeks: [AIMemoryWeeklySummary] {
+        memoryController.weeklySummaries
+    }
+
+    private var activeWeekKey: String {
+        memoryController.selectedWeekKey ?? AIMemoryController.currentWeekKey()
+    }
+
+    private var visibleWeeks: [AIMemoryWeeklySummary] {
+        if ui.showEmptyWeeks {
+            return allWeeks
+        }
+        return allWeeks.filter { $0.state != .empty || $0.isCurrentWeek }
+    }
+
+    private var emptyWeekCount: Int {
+        allWeeks.filter { $0.state == .empty && !$0.isCurrentWeek }.count
+    }
+
+    private var completedCount: Int {
+        allWeeks.filter { $0.state == .completed }.count
+    }
+
+    private var backfillableWeeksChronological: [String] {
+        allWeeks
+            .filter { !$0.hasWeeklyNote && ($0.dailyNoteCount > 0 || $0.totalSessions > 0) }
+            .map(\.weekKey)
+            .sorted()
+    }
+
+    private var headerSubtitle: String {
+        if allWeeks.isEmpty {
+            return L("近 12 周暂无数据")
+        }
+        let pendingCount = backfillableWeeksChronological.count
+        if pendingCount == 0 {
+            return completedCount > 0
+                ? L("近 12 周 · 已生成 %ld 周（全部覆盖）", completedCount)
+                : L("近 12 周暂无待生成周报")
+        }
+        return L("近 12 周 · 已生成 %ld 周 · %ld 周待补", completedCount, pendingCount)
+    }
+
+    var body: some View {
+        AIHubCard {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(L("周复盘清单"))
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(PrismColors.textPrimary)
+                    Text(headerSubtitle)
+                        .font(.system(size: 12))
+                        .foregroundStyle(backfillableWeeksChronological.isEmpty && completedCount > 0
+                                         ? PrismColors.statusSafeText
+                                         : PrismColors.textSecondary)
+                }
+
+                Spacer(minLength: 8)
+
+                if emptyWeekCount > 0 {
+                    Button(ui.showEmptyWeeks ? L("隐藏空周") : L("显示空周 (%ld)", emptyWeekCount)) {
+                        ui.showEmptyWeeks.toggle()
+                    }
+                    .buttonStyle(.prism(.quiet, size: .small))
+                }
+
+                if memoryController.backfillQueue.isRunning && memoryController.backfillQueue.isWeekly {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini).scaleEffect(0.75)
+                        Text(memoryController.backfillQueue.concurrency > 1
+                             ? L("并行补齐 %ld/%ld（%ld线程）", memoryController.backfillQueue.finishedCount, memoryController.backfillQueue.totalCount, memoryController.backfillQueue.concurrency)
+                             : L("补齐中 %ld/%ld", memoryController.backfillQueue.finishedCount, memoryController.backfillQueue.totalCount))
+                            .font(PrismTypography.numbers(11.5, weight: .medium))
+                            .foregroundStyle(PrismColors.statusInfoText)
+                        Button(L("停止")) {
+                            memoryController.cancelBatchBackfill()
+                        }
+                        .buttonStyle(.prism(.quiet, size: .small))
+                    }
+                } else if !backfillableWeeksChronological.isEmpty {
+                    HStack(spacing: 6) {
+                        if backfillableWeeksChronological.count > 1 {
+                            AIMemoryConcurrencyMenuPill(
+                                memoryController: memoryController,
+                                memoryConfig: $memoryConfig,
+                                disabled: memoryController.isRunningAgent || memoryController.backfillQueue.isRunning
+                            )
+                        }
+                        Button {
+                            memoryController.startWeeklyBatchBackfill(
+                                weeks: backfillableWeeksChronological,
+                                pushAtEnd: ui.pushAfterCommit
+                            )
+                        } label: {
+                            Label(
+                                backfillableWeeksChronological.count > 1 && memoryConfig.batchConcurrency > 1
+                                    ? L("批量补齐 (%ld周 · %ld线程)", backfillableWeeksChronological.count, min(memoryConfig.batchConcurrency, backfillableWeeksChronological.count))
+                                    : L("逐周补齐 (%ld周)", backfillableWeeksChronological.count),
+                                systemImage: "wand.and.stars"
+                            )
+                        }
+                        .buttonStyle(.prism(.secondary, size: .small))
+                        .disabled(memoryController.isRunningAgent || memoryController.backfillQueue.isRunning || hasUncommittedChanges)
+                        .help(hasUncommittedChanges ? L("请先提交或放弃当前未提交改动") : L("使用独立 Git Worktree 批量生成周复盘并自动合并提交"))
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+
+            Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+
+            if visibleWeeks.isEmpty {
+                Text(L("近 12 周暂无会话或 Daily 笔记"))
+                    .font(PrismTypography.callout)
+                    .foregroundStyle(PrismColors.textTertiary)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 14)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(visibleWeeks.enumerated()), id: \.element.id) { idx, week in
+                        if idx > 0 {
+                            Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+                        }
+                        weekRow(week)
+                    }
+                }
+            }
+        }
+    }
+
+    private func shortRange(start: String, end: String) -> String {
+        let s = start.count >= 5 ? String(start.suffix(5)) : start
+        let e = end.count >= 5 ? String(end.suffix(5)) : end
+        return "\(s) ~ \(e)"
+    }
+
+    private func weekRow(_ week: AIMemoryWeeklySummary) -> some View {
+        let isSelected = (week.weekKey == activeWeekKey)
+        let isBatchCurrent = (memoryController.backfillQueue.isWeekly && memoryController.backfillQueue.isDateActive(week.weekKey))
+
+        return HoverReader { hovering in
+            HStack(spacing: 10) {
+                Group {
+                    if isBatchCurrent {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.6)
+                    } else if week.state == .empty {
+                        Circle()
+                            .strokeBorder(PrismColors.borderStrong, lineWidth: 1)
+                    } else {
+                        Circle()
+                            .fill(weekDotColor(week.state))
+                    }
+                }
+                .frame(width: 8, height: 8)
+
+                Text(verbatim: week.weekKey)
+                    .font(PrismTypography.numbers(12.5, weight: .semibold))
+                    .foregroundStyle(PrismColors.textPrimary)
+                    .frame(width: 68, alignment: .leading)
+
+                if week.isCurrentWeek {
+                    PrismBadgePill(text: L("本周"), textColor: PrismColors.statusInfoText, bgTint: .blue, density: .compact)
+                }
+
+                Text(verbatim: shortRange(start: week.startDateKey, end: week.endDateKey))
+                    .font(PrismTypography.numbers(11.5))
+                    .foregroundStyle(PrismColors.textTertiary)
+                    .frame(minWidth: 96, alignment: .leading)
+
+                Text(L("%ld 篇 Daily", week.dailyNoteCount))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(week.dailyNoteCount > 0 ? PrismColors.textSecondary : PrismColors.textTertiary)
+
+                Text(L("%ld 条会话", week.totalSessions))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(week.totalSessions > 0 ? PrismColors.textSecondary : PrismColors.textTertiary)
+
+                if week.state == .sessionsOnly {
+                    PrismBadgePill(text: L("按会话兜底"), textColor: PrismColors.statusCheckText, bgTint: .orange, density: .compact)
+                }
+
+                Spacer(minLength: 8)
+
+                if let notePath = week.weeklyNotePath {
+                    Button(L("打开周报 ›")) {
+                        onOpenNote(notePath)
+                    }
+                    .buttonStyle(.prism(.quiet, size: .small))
+                } else if week.dailyNoteCount > 0 || week.totalSessions > 0 {
+                    Button(L("生成周报")) {
+                        memoryController.selectWeek(week.weekKey)
+                        Task { await memoryController.runAgentDistillation(weekly: true, targetWeek: week.weekKey) }
+                    }
+                    .buttonStyle(.prism(.secondary, size: .small))
+                    .disabled(memoryController.isRunningAgent || memoryController.backfillQueue.isRunning || hasUncommittedChanges)
+                } else {
+                    Text(L("无数据"))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(PrismColors.textTertiary)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 9)
+            .background(
+                isBatchCurrent
+                    ? PrismColors.statusInfoFill
+                    : (isSelected ? PrismColors.statusInfoFill.opacity(0.45) : (hovering ? PrismColors.surfaceCardHover : PrismColors.surfaceCard))
+            )
+            .contentShape(Rectangle())
+            .onTapGesture {
+                memoryController.selectWeek(week.weekKey)
+            }
+        }
+    }
+
+    private func weekDotColor(_ state: AIMemoryWeekDistillState) -> Color {
+        switch state {
+        case .completed: return PrismColors.statusSafeText
+        case .ready: return PrismColors.statusInfoText
+        case .sessionsOnly: return PrismColors.statusCheckText
+        case .empty: return PrismColors.borderStrong
         }
     }
 }
@@ -509,12 +806,19 @@ struct AIMemoryBackfillQueueBanner: View {
         let total = max(1, queue.totalCount)
         let done = queue.finishedCount
         let progress = Double(done) / Double(total)
+        let activeCount = max(queue.activeDates.count, queue.currentDate == nil ? 0 : 1)
 
         return AIHubCard {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.mini)
-                    Text(L("正在逐日补齐 · 第 %ld/%ld 天（%@）", min(done + 1, total), total, queue.currentDate ?? ""))
+                    Text(queue.concurrency > 1
+                         ? (queue.isWeekly
+                            ? L("正在并行补齐周复盘（%ld 线程）· 已完成 %ld/%ld · 进行中 %ld", queue.concurrency, done, total, activeCount)
+                            : L("正在并行补齐（%ld 线程）· 已完成 %ld/%ld · 进行中 %ld", queue.concurrency, done, total, activeCount))
+                         : (queue.isWeekly
+                            ? L("正在逐周补齐 · 第 %ld/%ld 周（%@）", min(done + 1, total), total, queue.currentDate ?? "")
+                            : L("正在逐日补齐 · 第 %ld/%ld 天（%@）", min(done + 1, total), total, queue.currentDate ?? "")))
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(PrismColors.textPrimary)
                     Spacer()
@@ -539,7 +843,8 @@ struct AIMemoryBackfillQueueBanner: View {
     }
 
     private func pausedCard(failedDate: String) -> some View {
-        AIHubCard {
+        let failedCount = queue.failedCount
+        return AIHubCard {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .top, spacing: 10) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -548,7 +853,11 @@ struct AIMemoryBackfillQueueBanner: View {
                         .padding(.top, 1)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(L("逐日补齐已暂停于 %@", failedDate))
+                        Text(failedCount > 1
+                             ? L("批量补齐已完成 %ld/%ld · %ld 项失败", queue.completedDates.count, queue.totalCount, failedCount)
+                             : (queue.isWeekly
+                                ? L("逐周补齐已暂停于 %@", failedDate)
+                                : L("逐日补齐已暂停于 %@", failedDate)))
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(PrismColors.textPrimary)
                         if !queue.failureReason.isEmpty {
@@ -570,7 +879,12 @@ struct AIMemoryBackfillQueueBanner: View {
                         Button {
                             memoryController.resumeBatchBackfillFromFailure()
                         } label: {
-                            Label(L("从该日继续补齐"), systemImage: "play.fill")
+                            Label(
+                                failedCount > 1
+                                    ? L("重试失败项 (%ld)", failedCount)
+                                    : (queue.isWeekly ? L("从该周继续补齐") : L("从该日继续补齐")),
+                                systemImage: "play.fill"
+                            )
                         }
                         .buttonStyle(.prism(.primary, size: .small))
                         .disabled(memoryController.isRunningAgent || hasUncommittedChanges)
@@ -590,45 +904,101 @@ struct AIMemoryBackfillQueueBanner: View {
                 ForEach(queue.dates, id: \.self) { dateKey in
                     let isDone = queue.completedDates.contains(dateKey)
                     let isSkipped = queue.skippedDates.contains(dateKey)
-                    let isFailed = (queue.failedDate == dateKey)
-                    let isCurrent = (queue.isRunning && queue.currentDate == dateKey)
-                    let shortLabel = dateKey.count >= 5 ? String(dateKey.suffix(5)) : dateKey
+                    let isFailed = queue.isDateFailed(dateKey)
+                    let isCurrent = queue.isDateActive(dateKey)
+                    let isSelectedLog = (queue.selectedLogDate == dateKey)
+                    let shortLabel = queue.isWeekly
+                        ? dateKey
+                        : (dateKey.count >= 5 ? String(dateKey.suffix(5)) : dateKey)
 
-                    HStack(spacing: 4) {
-                        if isDone {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 10))
-                                .foregroundStyle(PrismColors.statusSafeText)
-                        } else if isFailed {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 10))
-                                .foregroundStyle(PrismColors.statusDangerText)
-                        } else if isCurrent {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .scaleEffect(0.55)
-                                .frame(width: 10, height: 10)
-                        } else if isSkipped {
-                            Image(systemName: "forward.circle")
-                                .font(.system(size: 10))
-                                .foregroundStyle(PrismColors.textTertiary)
-                        } else {
-                            Image(systemName: "circle")
-                                .font(.system(size: 10))
-                                .foregroundStyle(PrismColors.textTertiary)
+                    Button {
+                        memoryController.selectBackfillLogDate(dateKey)
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isDone {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(PrismColors.statusSafeText)
+                            } else if isFailed {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(PrismColors.statusDangerText)
+                            } else if isCurrent {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .scaleEffect(0.55)
+                                    .frame(width: 10, height: 10)
+                            } else if isSkipped {
+                                Image(systemName: "forward.circle")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(PrismColors.textTertiary)
+                            } else {
+                                Image(systemName: "circle")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(PrismColors.textTertiary)
+                            }
+                            Text(verbatim: shortLabel)
+                                .font(PrismTypography.numbers(11, weight: (isCurrent || isFailed || isSelectedLog) ? .semibold : .regular))
+                                .foregroundStyle(isCurrent ? PrismColors.statusInfoText : (isFailed ? PrismColors.statusDangerText : PrismColors.textSecondary))
                         }
-                        Text(verbatim: shortLabel)
-                            .font(PrismTypography.numbers(11, weight: isCurrent || isFailed ? .semibold : .regular))
-                            .foregroundStyle(isCurrent ? PrismColors.statusInfoText : (isFailed ? PrismColors.statusDangerText : PrismColors.textSecondary))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(isCurrent ? PrismColors.statusInfoFill : (isDone ? PrismColors.statusSafeFill : (isFailed ? PrismColors.statusDangerFill : PrismColors.fillSecondary)))
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(isSelectedLog ? PrismColors.actionPrimary.opacity(0.6) : Color.clear, lineWidth: 1)
+                        )
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(isCurrent ? PrismColors.statusInfoFill : (isDone ? PrismColors.statusSafeFill : (isFailed ? PrismColors.statusDangerFill : PrismColors.fillSecondary)))
-                    )
+                    .buttonStyle(.plain)
+                    .help(L("点击查看 %@ 的执行日志", dateKey))
                 }
             }
         }
+    }
+}
+
+struct AIMemoryConcurrencyMenuPill: View {
+    @ObservedObject var memoryController: AIMemoryController
+    @Binding var memoryConfig: AIMemoryConfig
+    var disabled: Bool = false
+
+    private let presets = [1, 2, 4, 6, 8]
+
+    var body: some View {
+        Menu {
+            ForEach(presets, id: \.self) { count in
+                Button {
+                    memoryConfig.batchConcurrency = count
+                    memoryController.applyConfig(memoryConfig)
+                } label: {
+                    HStack {
+                        Text(count == 1 ? L("1 线程（串行）") : L("%ld 线程（并行）", count))
+                        if memoryConfig.batchConcurrency == count {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "bolt.horizontal")
+                    .font(.system(size: 10))
+                Text(L("%ld线程", memoryConfig.batchConcurrency))
+                    .font(PrismTypography.numbers(11.5, weight: .medium))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+            }
+            .foregroundStyle(PrismColors.textPrimary)
+            .padding(.horizontal, 9)
+            .frame(height: 24)
+            .background(Capsule(style: .continuous).fill(PrismColors.fillSecondary))
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .disabled(disabled)
+        .help(L("设置多日/多周批量补齐的并发线程数（默认 4）"))
     }
 }

@@ -199,12 +199,15 @@ struct AIMemorySettingsSection: View {
 
             Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
 
+            let models = controller.discoveredModels
+            let thinkingOptions = controller.activeThinkingOptions(for: config)
+
             AIHubSettingRow(
                 title: L("模型"),
                 subtitle: L("留空使用执行器默认模型，按执行器分别记忆")
             ) {
                 HStack(spacing: 6) {
-                    TextField(config.agentRunnerPreset.modelPlaceholder, text: Binding(
+                    TextField(L("默认（留空跟随执行器）"), text: Binding(
                         get: { config.agentModel },
                         set: { val in
                             config.agentModel = val
@@ -219,7 +222,7 @@ struct AIMemorySettingsSection: View {
                     .background(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).fill(PrismColors.surfaceBase))
                     .overlay(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).strokeBorder(PrismColors.borderStrong, lineWidth: 1))
 
-                    if !config.agentRunnerPreset.suggestedModels.isEmpty {
+                    if !models.isEmpty {
                         Menu {
                             Button {
                                 config.agentModel = ""
@@ -233,13 +236,13 @@ struct AIMemorySettingsSection: View {
                                 }
                             }
                             Divider()
-                            ForEach(config.agentRunnerPreset.suggestedModels) { item in
+                            ForEach(models) { item in
                                 Button {
                                     config.agentModel = item.id
                                     controller.applyConfig(config)
                                 } label: {
                                     HStack {
-                                        Text("\(item.title) · \(item.note)")
+                                        Text(verbatim: item.title)
                                         if config.agentModel == item.id {
                                             Image(systemName: "checkmark")
                                         }
@@ -247,12 +250,22 @@ struct AIMemorySettingsSection: View {
                                 }
                             }
                         } label: {
-                            Text(L("预设"))
+                            Text(L("选择"))
                                 .font(.system(size: 11.5, weight: .medium))
                         }
                         .menuStyle(.borderlessButton)
                         .fixedSize()
                     }
+
+                    Button {
+                        controller.refreshRunnerCatalog(force: true)
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11.5))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(controller.isLoadingRunnerCatalog)
+                    .help(L("刷新模型列表"))
                 }
             }
 
@@ -269,12 +282,50 @@ struct AIMemorySettingsSection: View {
                         controller.applyConfig(config)
                     }
                 )) {
-                    ForEach(config.agentRunnerPreset.supportedThinkingLevels) { level in
-                        Text(level.title).tag(level)
+                    Text(L("默认（跟随执行器）")).tag("")
+                    ForEach(thinkingOptions) { option in
+                        Text(verbatim: option.title).tag(option.id)
                     }
                 }
                 .labelsHidden()
                 .frame(width: 170)
+            }
+
+            Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+
+            AIHubSettingRow(
+                title: L("批量并发线程数"),
+                subtitle: L("多日/多周补齐时使用独立 Git Worktree 并行处理（默认 4，1 为串行）")
+            ) {
+                HStack(spacing: 6) {
+                    Button {
+                        config.batchConcurrency = max(AIMemoryConfig.minBatchConcurrency, config.batchConcurrency - 1)
+                        controller.applyConfig(config)
+                    } label: {
+                        Text("−")
+                            .font(.system(size: 13, weight: .semibold))
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+
+                    Text("\(config.batchConcurrency)")
+                        .font(PrismTypography.numbers(12.5, weight: .semibold))
+                        .foregroundStyle(PrismColors.textPrimary)
+                        .frame(minWidth: 22)
+
+                    Button {
+                        config.batchConcurrency = min(AIMemoryConfig.maxBatchConcurrency, config.batchConcurrency + 1)
+                        controller.applyConfig(config)
+                    } label: {
+                        Text("+")
+                            .font(.system(size: 13, weight: .semibold))
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 3)
+                .background(Capsule(style: .continuous).fill(PrismColors.surfaceBase))
+                .overlay(Capsule(style: .continuous).strokeBorder(PrismColors.borderStrong, lineWidth: 1))
             }
 
             Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)

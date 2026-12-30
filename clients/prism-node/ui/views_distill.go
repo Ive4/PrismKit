@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"sort"
 	"strings"
 	"time"
 
@@ -20,58 +21,169 @@ import (
 )
 
 type distillViewState struct {
-	weekly     bool
-	list       widget.List
-	logList    widget.List
-	openFile      string
-	logFolded     bool
-	push          bool
-	startedAt     time.Time
-	committing    bool
-	pendingReset  bool
-	pendingCommit *memory.CommitResponse
+	weekly          bool
+	list            widget.List
+	logList         widget.List
+	workerTabsList  widget.List
+	diffHList       widget.List
+	openFile        string
+	logFolded       bool
+	push            bool
+	pushInitialized bool
+	lastRunning     bool
+	didInitLoad     bool
+	startedAt       time.Time
+	committing      bool
+	pendingReset    bool
+	pendingCommit   *memory.CommitResponse
+	pendingCopyText string
 
-	modeBtns      [2]widget.Clickable
-	primaryBtn    widget.Clickable
-	stopBtn       widget.Clickable
-	runnerDropBtn widget.Clickable
-	copyPromptBtn   widget.Clickable
-	skillChipBtn    widget.Clickable
-	schedJumpBtn    widget.Clickable
-	bundleSessBtn   widget.Clickable
-	bundleInbxBtn widget.Clickable
-	bundleLintBtn widget.Clickable
-	logToggleBtn  widget.Clickable
-	diffFileBtns  map[string]*widget.Clickable
-	commitMsgEd   widget.Editor
-	pushSwitchBtn widget.Clickable
-	discardBtn    widget.Clickable
-	commitBtn     widget.Clickable
-	resetBtn      widget.Clickable
-	lastCommitted *memory.CommitResponse
+	cal distillCalendarViewState
+
+	modeBtns         [2]widget.Clickable
+	transportBtns    [2]widget.Clickable
+	primaryBtn       widget.Clickable
+	stopBtn          widget.Clickable
+	runnerDropBtn    widget.Clickable
+	modelDropBtn     widget.Clickable
+	modelRefreshBtn  widget.Clickable
+	thinkingDropBtn  widget.Clickable
+	copyPromptBtn    widget.Clickable
+	skillChipBtn     widget.Clickable
+	schedJumpBtn     widget.Clickable
+	bundleSessBtn    widget.Clickable
+	bundleInbxBtn    widget.Clickable
+	bundleLintBtn    widget.Clickable
+	logToggleBtn     widget.Clickable
+	workerLogBtns    map[string]*widget.Clickable
+	fixGuardrailsBtn       widget.Clickable
+	fixGuardrailsActionBtn widget.Clickable
+	reverifyBtn            widget.Clickable
+	diffFileBtns     map[string]*widget.Clickable
+	commitMsgEd      widget.Editor
+	pushSwitchBtn    widget.Clickable
+	discardBtn       widget.Clickable
+	commitBtn        widget.Clickable
+	resetBtn         widget.Clickable
+	lastCommitted    *memory.CommitResponse
 }
 
 func (ds *distillViewState) init() {
 	ds.list.Axis = layout.Vertical
 	ds.logList.Axis = layout.Vertical
+	ds.workerTabsList.Axis = layout.Horizontal
+	ds.diffHList.Axis = layout.Horizontal
 	ds.diffFileBtns = make(map[string]*widget.Clickable)
+	ds.workerLogBtns = make(map[string]*widget.Clickable)
 	ds.commitMsgEd.SingleLine = true
 	ds.logFolded = true
+	ds.cal.init()
+}
+
+func effectiveVerifyReport(snap MemorySnapshot) *memory.VerifyReport {
+	if snap.VerifyReport != nil {
+		return snap.VerifyReport
+	}
+	if snap.Diff != nil && (snap.Diff.VerifyReport.OK || len(snap.Diff.VerifyReport.Violations) > 0 || len(snap.Diff.ChangedFiles) > 0) {
+		v := snap.Diff.VerifyReport
+		return &v
+	}
+	return nil
+}
+
+func guardrailRuleLabel(rule string) string {
+	switch rule {
+	case memory.RuleRawReadOnly:
+		return "00-Raw/ 只读"
+	case memory.RuleLearningProtected:
+		return "Learning/ 保护"
+	case memory.RuleReviewedAppendOnly:
+		return "已审校仅追加"
+	case memory.RuleHotLineLimit:
+		return "hot.md 行数"
+	case memory.RuleLogAppendOnly:
+		return "log.md 仅追加"
+	default:
+		return rule
+	}
 }
 
 func (u *uiWidgets) startDistillFromUI(app UIController, weekly bool) {
+	kind := memory.TaskDaily
+	if weekly {
+		kind = memory.TaskWeekly
+	}
+	u.startDistillTarget(app, memory.DistillStartOptions{Kind: kind}, weekly)
+}
+
+func (u *uiWidgets) startDistillTarget(app UIController, opts memory.DistillStartOptions, weekly bool) {
 	u.distill.weekly = weekly
 	u.distill.lastCommitted = nil
 	u.distill.startedAt = time.Now()
 	u.setPage(pageDistill)
-	go func() {
-		if err := app.MemoryStartDistill(weekly); err != nil {
-			app.ShowErrorToast("启动整理失败: " + err.Error())
-			return
+	u.mem.startDistillWithOptions(app, u.requestInvalidate, opts)
+	app.ShowToast("已启动整理 Agent")
+}
+
+func (u *uiWidgets) currentPromptOptions(snap MemorySnapshot) memory.DistillStartOptions {
+	if u.distill.weekly {
+		opts := memory.DistillStartOptions{Kind: memory.TaskWeekly}
+		if w := findSelectedWeeklySummary(snap); w != nil && w.WeekKey != "" {
+			opts.TargetWeek = w.WeekKey
 		}
-		app.ShowToast("已启动整理 Agent")
-		u.mem.triggerRefresh(app, u.requestInvalidate, u.context.project, true)
-	}()
+		return opts
+	}
+	opts := memory.DistillStartOptions{Kind: memory.TaskDaily}
+	if d := findSelectedCalendarDay(snap); d != nil && !d.IsFuture {
+		if d.UndistilledSessions > 0 {
+			opts.TargetDate = d.DateKey
+		} else if d.State == memory.DayStateMissingDaily {
+			opts.TargetDate = d.DateKey
+			opts.IncludeAlreadyDistilled = true
+		}
+	}
+	return opts
+}
+
+func (u *uiWidgets) activeModelDisplayLabel(cfg config.NodeConfig, snap MemorySnapshot) string {
+	modelID := cfg.Memory.AgentModel(cfg.Memory.AgentRunnerPreset)
+	if modelID == "" {
+		return "默认模型"
+	}
+	if snap.RunnerCatalog != nil {
+		for _, m := range snap.RunnerCatalog.Models {
+			if m.ID == modelID && strings.TrimSpace(m.Title) != "" {
+				return strings.TrimSpace(m.Title)
+			}
+		}
+	}
+	return modelID
+}
+
+func (u *uiWidgets) activeThinkingDisplayLabel(cfg config.NodeConfig, snap MemorySnapshot) string {
+	thinking := cfg.Memory.AgentThinkingLevel(cfg.Memory.AgentRunnerPreset)
+	if thinking == "" {
+		return "思考: 默认"
+	}
+	for _, opt := range snap.ActiveThinkingOptions {
+		if strings.EqualFold(opt.ID, thinking) && strings.TrimSpace(opt.Title) != "" {
+			return "思考: " + strings.TrimSpace(opt.Title)
+		}
+	}
+	return "思考: " + thinking
+}
+
+func defaultCommitMessage(weekly bool, snap MemorySnapshot) string {
+	if weekly {
+		if tw := strings.TrimSpace(snap.Distill.AwaitingCommitTargetWeek); tw != "" {
+			return "weekly: distill " + tw
+		}
+		return "weekly: distill"
+	}
+	if td := strings.TrimSpace(snap.Distill.AwaitingCommitTargetDate); td != "" {
+		return "daily: distill " + td
+	}
+	return "daily: distill"
 }
 
 func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Palette, app UIController, cfg config.NodeConfig, snap MemorySnapshot) layout.Dimensions {
@@ -79,6 +191,22 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 		return u.layoutVaultOnboardingPage(gtx, th, p, app, cfg, snap, "整理")
 	}
 	ds := &u.distill
+
+	// One-time initialization on entering Distill page.
+	if !ds.pushInitialized {
+		ds.push = cfg.Memory.AutoPushOnCommit
+		ds.pushInitialized = true
+	}
+	if !ds.didInitLoad {
+		ds.didInitLoad = true
+		if len(snap.CalendarMonth.Days) == 0 && len(snap.WeeklySummaries) == 0 {
+			u.mem.refreshCalendarAndBacklog(app, u.requestInvalidate)
+		}
+		if snap.RunnerCatalog == nil && !snap.IsLoadingRunnerCatalog {
+			u.mem.refreshRunnerCatalog(app, u.requestInvalidate, false)
+		}
+	}
+
 	u.asyncMu.Lock()
 	if ds.pendingReset {
 		ds.pendingReset = false
@@ -90,12 +218,35 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 		ds.openFile = ""
 		ds.commitMsgEd.SetText("")
 	}
+	pendingCopy := ds.pendingCopyText
+	ds.pendingCopyText = ""
 	isCommitting := ds.committing
 	u.asyncMu.Unlock()
+	if pendingCopy != "" {
+		u.copyText(gtx, app, pendingCopy, "已复制整理指令，可粘贴到任意 Agent 中运行")
+	}
 
 	running := snap.Distill.Running
+	bfRunning := snap.BackfillQueue.IsRunning
 	hasReview := !running && snap.Diff != nil && len(snap.Diff.ChangedFiles) > 0
 	committed := !running && !hasReview && ds.lastCommitted != nil
+	verify := effectiveVerifyReport(snap)
+	verifyPassed := verify != nil && verify.Passed
+
+	// Auto-expand terminal log when a run fails.
+	if ds.lastRunning && !running {
+		failed := (snap.Distill.LastRunSucceeded != nil && !*snap.Distill.LastRunSucceeded) ||
+			(snap.Distill.LastExitCode != nil && *snap.Distill.LastExitCode != 0) ||
+			(snap.Distill.HasResult && !snap.Distill.Succeeded)
+		if failed {
+			ds.logFolded = false
+		}
+		u.mem.refreshDiff(app, u.requestInvalidate)
+	}
+	ds.lastRunning = running
+
+	selectedDay := findSelectedCalendarDay(snap)
+	selectedWeek := findSelectedWeeklySummary(snap)
 
 	if ds.modeBtns[0].Clicked(gtx) && !running {
 		ds.weekly = false
@@ -103,15 +254,56 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 	if ds.modeBtns[1].Clicked(gtx) && !running {
 		ds.weekly = true
 	}
-	if ds.runnerDropBtn.Clicked(gtx) {
+
+	activeTransportIdx := 0
+	if cfg.Memory.NormalizedTransport() == config.MemoryTransportACP {
+		activeTransportIdx = 1
+	}
+	if ds.transportBtns[0].Clicked(gtx) && !running && activeTransportIdx != 0 {
+		_ = app.UpdateConfig(func(c *config.NodeConfig) {
+			c.Memory.AgentRunnerTransport = config.MemoryTransportCLI
+		})
+		app.ShowToast("已切换接入协议：CLI")
+		u.mem.refreshRunnerCatalog(app, u.requestInvalidate, false)
+	}
+	if ds.transportBtns[1].Clicked(gtx) && !running && activeTransportIdx != 1 {
+		_ = app.UpdateConfig(func(c *config.NodeConfig) {
+			c.Memory.AgentRunnerTransport = config.MemoryTransportACP
+		})
+		app.ShowToast("已切换接入协议：ACP")
+		u.mem.refreshRunnerCatalog(app, u.requestInvalidate, false)
+	}
+
+	if ds.runnerDropBtn.Clicked(gtx) && !running {
 		u.openDropdown(dropdownDistillRunner)
 	}
+	if ds.modelDropBtn.Clicked(gtx) && !running {
+		u.openDropdown(dropdownMemoryModel)
+	}
+	if ds.modelRefreshBtn.Clicked(gtx) && !running {
+		u.mem.refreshRunnerCatalog(app, u.requestInvalidate, true)
+		app.ShowToast("正在刷新可用模型列表…")
+	}
+	if ds.thinkingDropBtn.Clicked(gtx) && !running {
+		u.openDropdown(dropdownMemoryThinking)
+	}
 	if ds.copyPromptBtn.Clicked(gtx) {
-		prompt := memory.BuildCopyablePrompt(ds.weekly, cfg.Memory.VaultPath, snap.WikiSkill.ActiveSkill)
-		if prompt == "" {
-			prompt = "请运行 prism-memory prepare-daily --json 并按 AGENTS.md 完成今日整理。"
-		}
-		u.copyText(gtx, app, prompt, "已复制整理指令，可粘贴到任意 Agent 中运行")
+		opts := u.currentPromptOptions(snap)
+		go func() {
+			prompt, err := app.MemoryCopyablePromptForTarget(opts)
+			if err != nil {
+				app.ShowErrorToast("获取整理指令失败: " + err.Error())
+				return
+			}
+			if strings.TrimSpace(prompt) == "" {
+				app.ShowErrorToast("未能生成整理指令")
+				return
+			}
+			u.asyncMu.Lock()
+			ds.pendingCopyText = prompt
+			u.asyncMu.Unlock()
+			u.requestInvalidate()
+		}()
 	}
 	if ds.skillChipBtn.Clicked(gtx) || ds.schedJumpBtn.Clicked(gtx) {
 		u.openSettingsSection(setSecRunner)
@@ -123,18 +315,15 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 			u.requestInvalidate()
 		}()
 	}
-	if ds.primaryBtn.Clicked(gtx) {
-		if running {
-			go func() {
-				app.MemoryStopDistill()
-				app.ShowToast("已停止外部 Agent")
-				u.requestInvalidate()
-			}()
-		} else if hasReview {
-			u.commitDistillAsync(app, cfg)
-		} else {
-			u.startDistillFromUI(app, ds.weekly)
-		}
+	if (ds.fixGuardrailsBtn.Clicked(gtx) || ds.fixGuardrailsActionBtn.Clicked(gtx)) && !running {
+		ds.lastCommitted = nil
+		ds.startedAt = time.Now()
+		u.mem.startFixGuardrails(app, u.requestInvalidate)
+		app.ShowToast("已启动 AI 一键修复红线")
+	}
+	if ds.reverifyBtn.Clicked(gtx) {
+		u.mem.refreshDiff(app, u.requestInvalidate)
+		app.ShowToast("正在重新校验红线…")
 	}
 	if ds.bundleSessBtn.Clicked(gtx) {
 		u.sessions.distillFilter = memory.DistillPending
@@ -166,12 +355,143 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 			u.mem.triggerRefresh(app, u.requestInvalidate, u.context.project, true)
 		}()
 	}
-	if ds.commitBtn.Clicked(gtx) {
-		u.commitDistillAsync(app, cfg)
+	if ds.commitBtn.Clicked(gtx) && verifyPassed && !isCommitting {
+		u.commitDistillAsync(app, snap)
 	}
 	if ds.resetBtn.Clicked(gtx) {
 		ds.lastCommitted = nil
 		u.setPage(pageOverview)
+	}
+
+	// Determine primary CTA state and action
+	type ctaMode int
+	const (
+		ctaStopBackfill ctaMode = iota
+		ctaStopRun
+		ctaCommit
+		ctaCommitted
+		ctaWeeklyTarget
+		ctaDayTarget
+		ctaDayMissing
+		ctaBatchBacklog
+		ctaGeneric
+	)
+	var activeCTA ctaMode
+	ctaLabel := "运行今日整理"
+	ctaIcon := iconPlay
+	ctaRole := rolePrimary
+	ctaDisabled := false
+
+	switch {
+	case bfRunning:
+		activeCTA, ctaLabel, ctaIcon, ctaRole = ctaStopBackfill, "停止补齐", iconStop, roleSecondary
+	case running:
+		activeCTA, ctaLabel, ctaIcon, ctaRole = ctaStopRun, "停止", iconStop, roleSecondary
+	case hasReview:
+		activeCTA, ctaLabel, ctaIcon, ctaRole = ctaCommit, "提交并推进水位线", iconNone, rolePrimary
+		ctaDisabled = !verifyPassed || isCommitting
+	case committed:
+		activeCTA, ctaLabel, ctaIcon, ctaRole = ctaCommitted, "今日已整理", iconCheck, roleSecondary
+		ctaDisabled = true
+	case ds.weekly && selectedWeek != nil:
+		activeCTA = ctaWeeklyTarget
+		if selectedWeek.HasWeeklyNote {
+			ctaLabel = fmt.Sprintf("更新 %s 周复盘", selectedWeek.WeekKey)
+		} else {
+			ctaLabel = fmt.Sprintf("生成 %s 周复盘", selectedWeek.WeekKey)
+		}
+		ctaDisabled = selectedWeek.DailyNoteCount == 0 && selectedWeek.TotalSessions == 0
+	case !ds.weekly && selectedDay != nil && selectedDay.UndistilledSessions > 0 && !selectedDay.IsFuture:
+		activeCTA = ctaDayTarget
+		if selectedDay.IsToday {
+			ctaLabel = "运行今日整理"
+		} else if selectedDay.HasDailyNote {
+			ctaLabel = "增量补录 " + shortMonthDayCN(selectedDay.DateKey)
+		} else {
+			ctaLabel = "整理 " + shortMonthDayCN(selectedDay.DateKey)
+		}
+	case !ds.weekly && selectedDay != nil && selectedDay.State == memory.DayStateMissingDaily && !selectedDay.IsFuture:
+		activeCTA, ctaIcon = ctaDayMissing, iconDoc
+		ctaLabel = fmt.Sprintf("补写 %s Daily", shortMonthDayCN(selectedDay.DateKey))
+	case !ds.weekly && snap.Status.UndistilledSessionCount > 0 && len(snap.RecentBacklogDays) > 1:
+		activeCTA, ctaIcon = ctaBatchBacklog, iconWand
+		workers := cfg.Memory.BatchConcurrency
+		if workers < 1 {
+			workers = config.DefaultBatchConcurrency
+		}
+		if workers > len(snap.RecentBacklogDays) {
+			workers = len(snap.RecentBacklogDays)
+		}
+		if workers > 1 {
+			ctaLabel = fmt.Sprintf("批量整理 (%d天 · %d线程)", len(snap.RecentBacklogDays), workers)
+		} else {
+			ctaLabel = fmt.Sprintf("逐日补齐 (%d天)", len(snap.RecentBacklogDays))
+		}
+	default:
+		activeCTA = ctaGeneric
+		if ds.weekly {
+			ctaLabel = "运行每周升维"
+		} else if snap.Status.UndistilledSessionCount > 0 {
+			ctaLabel = "运行全部待整理"
+		} else {
+			ctaLabel = "运行今日整理"
+		}
+	}
+
+	if ds.primaryBtn.Clicked(gtx) && !ctaDisabled {
+		switch activeCTA {
+		case ctaStopBackfill:
+			u.mem.cancelBackfill(app, u.requestInvalidate)
+		case ctaStopRun:
+			go func() {
+				app.MemoryStopDistill()
+				app.ShowToast("已停止外部 Agent")
+				u.requestInvalidate()
+			}()
+		case ctaCommit:
+			u.commitDistillAsync(app, snap)
+		case ctaWeeklyTarget:
+			if selectedWeek != nil {
+				u.startDistillTarget(app, memory.DistillStartOptions{
+					Kind:       memory.TaskWeekly,
+					TargetWeek: selectedWeek.WeekKey,
+				}, true)
+			}
+		case ctaDayTarget:
+			if selectedDay != nil {
+				u.startDistillTarget(app, memory.DistillStartOptions{
+					Kind:       memory.TaskDaily,
+					TargetDate: selectedDay.DateKey,
+				}, false)
+			}
+		case ctaDayMissing:
+			if selectedDay != nil {
+				u.startDistillTarget(app, memory.DistillStartOptions{
+					Kind:                    memory.TaskDaily,
+					TargetDate:              selectedDay.DateKey,
+					IncludeAlreadyDistilled: true,
+				}, false)
+			}
+		case ctaBatchBacklog:
+			keys := make([]string, 0, len(snap.RecentBacklogDays))
+			for _, d := range snap.RecentBacklogDays {
+				if d.DateKey != "" {
+					keys = append(keys, d.DateKey)
+				}
+			}
+			conc := cfg.Memory.BatchConcurrency
+			if conc < 1 {
+				conc = config.DefaultBatchConcurrency
+			}
+			u.mem.startBackfill(app, u.requestInvalidate, memory.BackfillStartOptions{
+				Keys:        keys,
+				IsWeekly:    false,
+				Concurrency: conc,
+				PushAtEnd:   ds.push,
+			})
+		case ctaGeneric:
+			u.startDistillFromUI(app, ds.weekly)
+		}
 	}
 
 	stepState := func(n int) string {
@@ -272,34 +592,81 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					return drawSurfaceBoxStroke(gtx, p.SurfaceBase, color.NRGBA{}, 0, 0, func(gtx layout.Context) layout.Dimensions {
-						return layout.Inset{Left: unit.Dp(18), Right: unit.Dp(16), Top: unit.Dp(9), Bottom: unit.Dp(9)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+						return layout.Inset{Left: unit.Dp(18), Right: unit.Dp(16), Top: unit.Dp(10), Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							transBtns := []*widget.Clickable{&ds.transportBtns[0], &ds.transportBtns[1]}
+							modelLbl := u.activeModelDisplayLabel(cfg, snap)
+							thinkingLbl := u.activeThinkingDisplayLabel(cfg, snap)
+							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return drawSingleLineLabel(gtx, th, "执行器", 11.2, font.Medium, p.TextSecondary)
+									return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return drawSingleLineLabel(gtx, th, "执行器", 11.2, font.Medium, p.TextSecondary)
+										}),
+										layout.Rigid(layout.Spacer{Width: 8}.Layout),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											if running {
+												return drawDisabledIconPillButton(gtx, th, p, iconTerminal, memoryRunnerLabel(cfg.Memory.AgentRunnerPreset), roleSecondary, true)
+											}
+											return drawDropdownTrigger(gtx, th, p, &ds.runnerDropBtn, iconTerminal, memoryRunnerLabel(cfg.Memory.AgentRunnerPreset))
+										}),
+										layout.Rigid(layout.Spacer{Width: 6}.Layout),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return drawCapsuleSegmented(gtx, th, p, transBtns, []string{"CLI", "ACP"}, activeTransportIdx, 26)
+										}),
+										layout.Rigid(layout.Spacer{Width: 6}.Layout),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											if running {
+												return drawDisabledIconPillButton(gtx, th, p, iconCpu, modelLbl, roleSecondary, true)
+											}
+											return drawDropdownTrigger(gtx, th, p, &ds.modelDropBtn, iconCpu, modelLbl)
+										}),
+										layout.Rigid(layout.Spacer{Width: 4}.Layout),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											if snap.IsLoadingRunnerCatalog {
+												return layout.Inset{Left: unit.Dp(4), Right: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+													return drawSmallSpinner(gtx, p, 12, false)
+												})
+											}
+											return drawTinyIconBtn(gtx, p, &ds.modelRefreshBtn, iconRefresh, p.TextSecondary)
+										}),
+										layout.Rigid(layout.Spacer{Width: 6}.Layout),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											if running {
+												return drawDisabledIconPillButton(gtx, th, p, iconSparkles, thinkingLbl, roleSecondary, true)
+											}
+											return drawDropdownTrigger(gtx, th, p, &ds.thinkingDropBtn, iconSparkles, thinkingLbl)
+										}),
+										layout.Flexed(1, drawFlexSpacer),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return drawIconPillButton(gtx, th, p, &ds.copyPromptBtn, iconCopy, "复制指令手动运行", roleQuiet, true)
+										}),
+									)
 								}),
-								layout.Rigid(layout.Spacer{Width: 10}.Layout),
+								layout.Rigid(layout.Spacer{Height: 7}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return drawDropdownTrigger(gtx, th, p, &ds.runnerDropBtn, iconTerminal, memoryRunnerLabel(cfg.Memory.AgentRunnerPreset))
-								}),
-								layout.Rigid(layout.Spacer{Width: 10}.Layout),
-								layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-									return drawSingleLineMono(gtx, th, memoryRunnerCommandPreview(cfg.Memory), 11, font.Normal, p.TextTertiary)
-								}),
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									if snap.WikiSkill.ActiveSkill == nil {
-										return layout.Dimensions{}
+									var row2 []layout.FlexChild
+									row2 = append(row2,
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return drawVecIcon(gtx, iconTerminal, 11, p.TextTertiary)
+										}),
+										layout.Rigid(layout.Spacer{Width: 6}.Layout),
+										layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+											return drawSingleLineMono(gtx, th, memoryRunnerCommandPreview(cfg.Memory), 10.8, font.Normal, p.TextTertiary)
+										}),
+									)
+									if snap.WikiSkill.ActiveSkill != nil {
+										lbl := "Skill: " + snap.WikiSkill.ActiveSkill.Name
+										if snap.WikiSkill.ActiveSkill.IsCustom {
+											lbl += " (自定义)"
+										}
+										row2 = append(row2,
+											layout.Rigid(layout.Spacer{Width: 8}.Layout),
+											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+												return drawPillButton(gtx, th, p, &ds.skillChipBtn, lbl, roleQuiet, true)
+											}),
+										)
 									}
-									lbl := "Skill: " + snap.WikiSkill.ActiveSkill.Name
-									if snap.WikiSkill.ActiveSkill.IsCustom {
-										lbl += " (自定义)"
-									}
-									return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-										return drawPillButton(gtx, th, p, &ds.skillChipBtn, lbl, roleQuiet, true)
-									})
-								}),
-								layout.Rigid(layout.Spacer{Width: 10}.Layout),
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return drawIconPillButton(gtx, th, p, &ds.copyPromptBtn, iconCopy, "复制指令手动运行", roleQuiet, true)
+									return layout.Flex{Alignment: layout.Middle}.Layout(gtx, row2...)
 								}),
 							)
 						})
@@ -308,6 +675,24 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 			)
 		})
 	})
+
+	// Backfill queue banner
+	if backfillQueueVisible(snap.BackfillQueue) {
+		sections = append(sections, func(gtx layout.Context) layout.Dimensions {
+			return u.drawBackfillQueueBanner(gtx, th, p, app, snap, hasReview)
+		})
+	}
+
+	// Calendar card (Daily) or 12-week review list card (Weekly)
+	if ds.weekly {
+		sections = append(sections, func(gtx layout.Context) layout.Dimensions {
+			return u.drawWeeklyListCard(gtx, th, p, app, cfg, snap, hasReview)
+		})
+	} else {
+		sections = append(sections, func(gtx layout.Context) layout.Dimensions {
+			return u.drawDistillCalendarCard(gtx, th, p, app, cfg, snap, hasReview)
+		})
+	}
 
 	// Helper to render one numbered pipeline step
 	renderStep := func(n int, title, sub string, body layout.Widget, badgeTxt string, badgeBg, badgeFg color.NRGBA) layout.Widget {
@@ -431,8 +816,35 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 				return btn.Layout(gtx, inner)
 			})
 		}
-		return drawSurfaceBoxStroke(gtx, p.SurfaceBase, p.BorderSubtle, 0.5, 10, func(gtx layout.Context) layout.Dimensions {
-			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		var rows []layout.FlexChild
+		if ds.weekly && selectedWeek != nil {
+			trail := fmt.Sprintf("无 Daily，按 %d 条会话兜底", selectedWeek.TotalSessions)
+			if selectedWeek.DailyNoteCount > 0 {
+				trail = fmt.Sprintf("%d 篇 Daily 笔记", selectedWeek.DailyNoteCount)
+			}
+			rows = append(rows,
+				bRow(nil, iconCalendar, fmt.Sprintf("%s（%s ~ %s）", selectedWeek.WeekKey, selectedWeek.StartDateKey, selectedWeek.EndDateKey), trail),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+				bRow(nil, iconSparkles, "灵感种子", "从 Daily 的「想法」收集"),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+				bRow(nil, iconDoc, "log.md 最近 40 行", "用于周回顾"),
+			)
+		} else if !ds.weekly && selectedDay != nil && !selectedDay.IsToday && selectedDay.UndistilledSessions > 0 {
+			modeHint := fmt.Sprintf("新建 %s.md", selectedDay.DateKey)
+			if selectedDay.HasDailyNote {
+				modeHint = fmt.Sprintf("增量合并到 %s.md", selectedDay.DateKey)
+			}
+			rows = append(rows,
+				bRow(&ds.bundleSessBtn, iconCalendar, fmt.Sprintf("%s · %d 条未整理会话", selectedDay.DateKey, selectedDay.UndistilledSessions), modeHint),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+				bRow(&ds.bundleInbxBtn, iconInbox, fmt.Sprintf("%d 条候选记忆", pendingInbox), "待处理收件箱条目"),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+				bRow(nil, iconArchive, fmt.Sprintf("%d 份 00-Raw 原料", rawCount), "只读摄入"),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
+				bRow(&ds.bundleLintBtn, iconPulse, fmt.Sprintf("体检 %d 错误 · %d 提醒", errs, warns), "随原料包交给 Agent 修复"),
+			)
+		} else {
+			rows = append(rows,
 				bRow(&ds.bundleSessBtn, iconChat, fmt.Sprintf("%d 条未整理会话", snap.Status.UndistilledSessionCount), "点击筛选未整理会话"),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
 				bRow(&ds.bundleInbxBtn, iconInbox, fmt.Sprintf("%d 条候选记忆", pendingInbox), "待处理收件箱条目"),
@@ -441,15 +853,41 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
 				bRow(&ds.bundleLintBtn, iconPulse, fmt.Sprintf("体检 %d 错误 · %d 提醒", errs, warns), "随原料包交给 Agent 修复"),
 			)
+		}
+		return drawSurfaceBoxStroke(gtx, p.SurfaceBase, p.BorderSubtle, 0.5, 10, func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
 		})
 	}, s1b, s1bg, s1fg))
 
-	// Step 2: Agent execution with dark terminal log
+	// Step 2: Agent execution with dark terminal log + worker log tabs
 	s2b, s2bg, s2fg := badgeForStep(2)
+	workerKeys := collectWorkerLogKeys(snap.BackfillQueue)
+	selectedWorkerKey := ""
+	if len(workerKeys) > 0 {
+		selectedWorkerKey = snap.BackfillQueue.SelectedLogDate
+		found := false
+		for _, k := range workerKeys {
+			if k == selectedWorkerKey {
+				found = true
+				break
+			}
+		}
+		if !found {
+			selectedWorkerKey = workerKeys[0]
+		}
+	}
 	termBox := func(gtx layout.Context) layout.Dimensions {
 		logText := strings.TrimSpace(snap.Distill.Log)
+		if selectedWorkerKey != "" && len(snap.BackfillQueue.WorkerLogs) > 0 {
+			if wl, ok := snap.BackfillQueue.WorkerLogs[selectedWorkerKey]; ok && strings.TrimSpace(wl) != "" {
+				logText = strings.TrimSpace(wl)
+			}
+		}
 		if logText == "" && snap.Distill.LastRun != nil {
 			logText = fmt.Sprintf("上次运行: %s · exit %d", memoryRunnerLabel(snap.Distill.LastRun.Runner), snap.Distill.LastRun.ExitCode)
+		}
+		if logText == "" && running {
+			logText = "正在准备原料包并启动外部 Agent…"
 		}
 		lines := strings.Split(logText, "\n")
 		elapsed := ""
@@ -464,8 +902,41 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawVecIcon(gtx, iconTerminal, 12, p.TermMuted) }),
 							layout.Rigid(layout.Spacer{Width: 6}.Layout),
 							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-								return drawSingleLineMono(gtx, th, memoryRunnerCommandPreview(cfg.Memory), 10.8, font.Normal, p.TermMuted)
+								if len(workerKeys) == 0 {
+									return drawSingleLineMono(gtx, th, memoryRunnerCommandPreview(cfg.Memory), 10.8, font.Normal, p.TermMuted)
+								}
+								return ds.workerTabsList.Layout(gtx, len(workerKeys), func(gtx layout.Context, i int) layout.Dimensions {
+									key := workerKeys[i]
+									isSel := key == selectedWorkerKey
+									shortKey := key
+									if !snap.BackfillQueue.IsWeekly {
+										shortKey = shortDateSuffix(key)
+									}
+									btn := u.getBtn(ds.workerLogBtns, key)
+									if btn.Clicked(gtx) {
+										u.mem.selectBackfillLogDate(app, u.requestInvalidate, key)
+									}
+									bg := color.NRGBA{}
+									fg := p.TermMuted
+									if isSel {
+										bg = rgb(0x3A3835)
+										fg = rgb(0xFFFFFF)
+									}
+									return layout.Inset{Right: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+										return btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+											if btn.Hovered() {
+												pointer.CursorPointer.Add(gtx.Ops)
+											}
+											return drawSurfaceBoxStroke(gtx, bg, color.NRGBA{}, 0, 10, func(gtx layout.Context) layout.Dimensions {
+												return layout.Inset{Left: unit.Dp(7), Right: unit.Dp(7), Top: unit.Dp(2), Bottom: unit.Dp(2)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+													return drawSingleLineMono(gtx, th, shortKey, 10.5, font.Medium, fg)
+												})
+											})
+										})
+									})
+								})
 							}),
+							layout.Rigid(layout.Spacer{Width: 8}.Layout),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 								return drawSingleLineMono(gtx, th, elapsed, 10.8, font.Normal, p.TermMuted)
 							}),
@@ -478,7 +949,7 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 					return layout.Dimensions{Size: sz}
 				}),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					gtx.Constraints.Max.Y = gtx.Dp(210)
+					gtx.Constraints.Max.Y = gtx.Dp(220)
 					return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12), Top: unit.Dp(8), Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 						return drawScrollList(gtx, th, p, &ds.logList, len(lines), func(gtx layout.Context, i int) layout.Dimensions {
 							l := lines[i]
@@ -495,9 +966,27 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 			)
 		})
 	}
-	sections = append(sections, renderStep(2, "Agent 编译", fmt.Sprintf("%s 在 Vault 内编辑笔记 · 零内置 API 费用", memoryRunnerLabel(cfg.Memory.AgentRunnerPreset)), func(gtx layout.Context) layout.Dimensions {
+	summaryLogLine := func() string {
+		if snap.Distill.LastRunSucceeded != nil && *snap.Distill.LastRunSucceeded {
+			return "完成 · exit 0 · 查看日志"
+		}
+		if snap.Distill.LastExitCode != nil && *snap.Distill.LastExitCode != 0 {
+			return fmt.Sprintf("失败 · 退出码 %d · 查看日志", *snap.Distill.LastExitCode)
+		}
+		if snap.Distill.HasResult && !snap.Distill.Succeeded {
+			if snap.Distill.ExitCode != 0 {
+				return fmt.Sprintf("失败 · 退出码 %d · 查看日志", snap.Distill.ExitCode)
+			}
+			return "未通过校验 · 查看日志"
+		}
+		if ds.logFolded {
+			return "展开执行日志"
+		}
+		return "收起执行日志"
+	}
+	sections = append(sections, renderStep(2, "Agent 编译", fmt.Sprintf("%s 在 Vault 内编辑笔记 · 零内置 API 费用", cfg.Memory.RunnerDisplayLabel()), func(gtx layout.Context) layout.Dimensions {
 		st := stepState(2)
-		if st == "wait" {
+		if st == "wait" && len(workerKeys) == 0 {
 			return drawSingleLineLabel(gtx, th, "Agent 先读 Vault 的 AGENTS.md，按需下钻 prism-sessions outline / excerpt，只在 Vault 内写入。", 11.8, font.Normal, p.TextTertiary)
 		}
 		if st == "active" {
@@ -517,7 +1006,6 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 				}),
 			)
 		}
-		// Done -> foldable log
 		chev := iconChevronRight
 		if !ds.logFolded {
 			chev = iconChevronDown
@@ -532,39 +1020,51 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawVecIcon(gtx, chev, 11.5, p.TextTertiary) }),
 					layout.Rigid(layout.Spacer{Width: 5}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return drawSingleLineLabel(gtx, th, condStr(ds.logFolded, "展开执行日志", "收起执行日志"), 11.8, font.Medium, p.TextSecondary)
+						return drawSingleLineLabel(gtx, th, summaryLogLine(), 11.8, font.Medium, p.TextSecondary)
 					}),
 				)
 			})
 		}))
-		if !ds.logFolded {
+		if !ds.logFolded || len(workerKeys) > 0 && bfRunning {
 			kids = append(kids, layout.Rigid(layout.Spacer{Height: 8}.Layout), layout.Rigid(termBox))
 		}
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
 	}, s2b, s2bg, s2fg))
 
-	// Step 3: 5-rule Guardrail Verification
-	verifyPassed := snap.Diff != nil && snap.Diff.VerifyReport.Passed
+	// Step 3: 5-rule Guardrail Verification + violations box
 	violationsByRule := make(map[string]string)
-	if snap.Diff != nil {
-		for _, v := range snap.Diff.VerifyReport.Violations {
+	if verify != nil {
+		for _, v := range verify.Violations {
 			violationsByRule[v.Rule] = v.Message
 		}
 	}
+	isChecked := hasReview || committed || verify != nil
 	s3Badge, s3bg, s3fg := "", color.NRGBA{}, color.NRGBA{}
-	if hasReview || committed {
-		if len(violationsByRule) == 0 {
-			s3Badge, s3bg, s3fg = "5/5 通过", p.StatusSafeFill, p.StatusSafeText
+	if isChecked {
+		passedCount := 5 - len(violationsByRule)
+		if passedCount < 0 {
+			passedCount = 0
+		}
+		if verifyPassed || len(violationsByRule) == 0 {
+			s3Badge, s3bg, s3fg = fmt.Sprintf("%d/5 通过", passedCount), p.StatusSafeFill, p.StatusSafeText
 		} else {
-			s3Badge, s3bg, s3fg = fmt.Sprintf("%d 项违规", len(violationsByRule)), p.StatusDangerFill, p.StatusDangerText
+			s3Badge, s3bg, s3fg = fmt.Sprintf("%d/5 通过", passedCount), p.StatusDangerFill, p.StatusDangerText
 		}
 	}
+	hotCount := snap.Status.HotLineCount
+	if verify != nil && verify.HotLineCount > 0 {
+		hotCount = verify.HotLineCount
+	}
+	hotMax := maxInt(snap.Status.HotMaxLines, cfg.Memory.HotMaxLines)
+	if hotMax <= 0 {
+		hotMax = 50
+	}
 	guardrails := [5][3]string{
-		{memory.RuleRawReadOnly, "00-Raw/ 严格只读", "禁止修改、删除或重命名"},
-		{memory.RuleLearningProtected, "Learning/ 资产保护", "禁止删除或重命名"},
-		{memory.RuleReviewedAppendOnly, "reviewed: true 仅追加", "已审校笔记只能追加内容"},
-		{memory.RuleHotLineLimit, fmt.Sprintf("hot.md ≤ %d 行", maxInt(snap.Status.HotMaxLines, 50)), fmt.Sprintf("当前 %d 行", snap.Status.HotLineCount)},
-		{memory.RuleLogAppendOnly, "log.md 仅追加", "禁止改写历史记录"},
+		{memory.RuleRawReadOnly, "00-Raw/ 只读", "无改/删/重命名"},
+		{memory.RuleLearningProtected, "Learning/ 保护", "无删除或重命名"},
+		{memory.RuleReviewedAppendOnly, "已审校仅追加", "仅追加无删改"},
+		{memory.RuleHotLineLimit, "hot.md 行数", fmt.Sprintf("%d / %d 行", hotCount, hotMax)},
+		{memory.RuleLogAppendOnly, "log.md 仅追加", "仅追加无删改"},
 	}
 	sections = append(sections, renderStep(3, "红线校验", "prism-memory verify-vault · 任一失败则禁止提交", func(gtx layout.Context) layout.Dimensions {
 		var rows []layout.FlexChild
@@ -584,11 +1084,13 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 				ic := iconShield
 				icCol := p.TextTertiary
 				sub := "等待校验"
-				if hasReview || committed {
+				border := p.BorderSubtle
+				if isChecked {
 					if failed {
 						ic = iconXCircle
 						icCol = p.StatusDangerText
 						sub = vMsg
+						border = withAlpha(p.StatusDangerText, 0x66)
 					} else {
 						ic = iconCheckCircle
 						icCol = p.StatusSafeText
@@ -596,7 +1098,7 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 					}
 				}
 				cols = append(cols, layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-					return drawSurfaceBoxStroke(gtx, p.SurfaceBase, p.BorderSubtle, 0.5, 10, func(gtx layout.Context) layout.Dimensions {
+					return drawSurfaceBoxStroke(gtx, p.SurfaceBase, border, 0.5, 10, func(gtx layout.Context) layout.Dimensions {
 						return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(10), Top: unit.Dp(8), Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 							return layout.Flex{Alignment: layout.Start}.Layout(gtx,
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -611,7 +1113,11 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 											return drawSingleLineLabel(gtx, th, g[1], 11.8, font.Medium, p.TextPrimary)
 										}),
 										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-											return drawSingleLineLabel(gtx, th, sub, 10.6, font.Normal, p.TextTertiary)
+											subC := p.TextTertiary
+											if isChecked && failed {
+												subC = p.StatusDangerText
+											}
+											return drawSingleLineLabel(gtx, th, sub, 10.6, font.Normal, subC)
 										}),
 									)
 								}),
@@ -630,6 +1136,73 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 				})
 			}))
 		}
+
+		// Guardrail violations box when verify failed
+		if verify != nil && !verify.Passed {
+			var vKids []layout.FlexChild
+			for idx, v := range verify.Violations {
+				v := v
+				if idx > 0 {
+					vKids = append(vKids, layout.Rigid(layout.Spacer{Height: 6}.Layout))
+				}
+				vKids = append(vKids, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Alignment: layout.Start}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return drawBadgePill(gtx, th, p, guardrailRuleLabel(v.Rule), p.StatusDangerFill, p.StatusDangerText)
+						}),
+						layout.Rigid(layout.Spacer{Width: 8}.Layout),
+						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+							var tk []layout.FlexChild
+							if strings.TrimSpace(v.Path) != "" {
+								tk = append(tk, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return drawSingleLineMono(gtx, th, v.Path, 11.2, font.Medium, p.TextPrimary)
+								}))
+							}
+							tk = append(tk, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return drawBodyLabel(gtx, th, v.Message, 11.2, font.Normal, p.TextSecondary, 1.35, 3)
+							}))
+							return layout.Flex{Axis: layout.Vertical}.Layout(gtx, tk...)
+						}),
+					)
+				}))
+			}
+			if len(vKids) > 0 {
+				vKids = append(vKids, layout.Rigid(layout.Spacer{Height: 8}.Layout))
+			}
+			vKids = append(vKids,
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					sz := image.Pt(gtx.Constraints.Max.X, 1)
+					fillRoundedRect(gtx, sz, 0, withAlpha(p.StatusDangerText, 0x38))
+					return layout.Dimensions{Size: sz}
+				}),
+				layout.Rigid(layout.Spacer{Height: 8}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							if running {
+								return drawDisabledIconPillButton(gtx, th, p, iconSparkles, "AI 一键修复红线", rolePrimary, true)
+							}
+							return drawIconPillButton(gtx, th, p, &ds.fixGuardrailsBtn, iconSparkles, "AI 一键修复红线", rolePrimary, true)
+						}),
+						layout.Rigid(layout.Spacer{Width: 8}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return drawPillButton(gtx, th, p, &ds.reverifyBtn, "重新校验", roleSecondary, true)
+						}),
+						layout.Flexed(1, drawFlexSpacer),
+					)
+				}),
+			)
+			rows = append(rows,
+				layout.Rigid(layout.Spacer{Height: 8}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return drawSurfaceBoxStroke(gtx, withAlpha(p.StatusDangerFill, 0x80), withAlpha(p.StatusDangerText, 0x58), 0.5, 10, func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12), Top: unit.Dp(10), Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Vertical}.Layout(gtx, vKids...)
+						})
+					})
+				}),
+			)
+		}
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
 	}, s3Badge, s3bg, s3fg))
 
@@ -637,10 +1210,14 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 	s4b, s4bg, s4fg := badgeForStep(4)
 	var step4Body layout.Widget
 	if committed && ds.lastCommitted != nil {
+		pushNote := "未推送（可在设置中开启自动推送）"
+		if ds.push {
+			pushNote = "已推送到远端"
+		}
 		step4Body = func(gtx layout.Context) layout.Dimensions {
 			return drawAssistBox(gtx, th, p, "safe", iconCheckCircle,
 				fmt.Sprintf("已提交 %s · 水位线已推进", ds.lastCommitted.CommitHash),
-				fmt.Sprintf("归档 %d 条收件箱条目", ds.lastCommitted.AppliedInbox),
+				fmt.Sprintf("归档 %d 条收件箱条目 · %s", ds.lastCommitted.AppliedInbox, pushNote),
 				func(gtx layout.Context) layout.Dimensions {
 					return drawPillButton(gtx, th, p, &ds.resetBtn, "完成", roleQuiet, true)
 				})
@@ -651,6 +1228,10 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 		for _, f := range diff.Files {
 			totalAdd += f.Additions
 			totalDel += f.Deletions
+		}
+		vaultBranch := strings.TrimSpace(diff.Branch)
+		if vaultBranch == "" {
+			vaultBranch = "main"
 		}
 		step4Body = func(gtx layout.Context) layout.Dimensions {
 			var fileRows []layout.FlexChild
@@ -709,36 +1290,39 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 					})
 				}))
 				if isOpen {
-					lines := splitLinesDiff(f.Diff)
+					rawLines := splitLinesDiff(f.Diff)
+					lines := rawLines
 					if len(lines) == 0 {
 						lines = []string{"@@ " + f.Path + " @@", "（无文本差异预览）"}
 					}
-					if len(lines) > 40 {
-						lines = append(lines[:40], fmt.Sprintf("…（已截断，共 %d 行）", len(lines)))
-					}
-					var dkids []layout.FlexChild
-					for _, dl := range lines {
-						dl := dl
-						bg, fg := p.SurfaceBase, p.TextSecondary
-						if strings.HasPrefix(dl, "+") && !strings.HasPrefix(dl, "+++") {
-							bg, fg = p.StatusSafeFill, p.StatusSafeText
-						} else if strings.HasPrefix(dl, "-") && !strings.HasPrefix(dl, "---") {
-							bg, fg = p.StatusDangerFill, p.StatusDangerText
-						} else if strings.HasPrefix(dl, "@@") {
-							fg = p.StatusInfoText
-						}
-						dkids = append(dkids, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return drawSurfaceBoxStroke(gtx, bg, color.NRGBA{}, 0, 0, func(gtx layout.Context) layout.Dimensions {
-								return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12), Top: unit.Dp(1), Bottom: unit.Dp(1)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-									return drawMonoLabel(gtx, th, dl, 10.8, font.Normal, fg)
-								})
-							})
-						}))
+					if len(lines) > 200 {
+						lines = append(lines[:200], fmt.Sprintf("…（已截断，共 %d 行）", len(rawLines)))
 					}
 					fileRows = append(fileRows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						return drawSurfaceBoxStroke(gtx, p.SurfaceBase, color.NRGBA{}, 0, 0, func(gtx layout.Context) layout.Dimensions {
-							return layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-								return layout.Flex{Axis: layout.Vertical}.Layout(gtx, dkids...)
+							return ds.diffHList.Layout(gtx, 1, func(gtx layout.Context, _ int) layout.Dimensions {
+								var dkids []layout.FlexChild
+								for _, dl := range lines {
+									dl := dl
+									bg, fg := color.NRGBA{}, p.TextSecondary
+									if strings.HasPrefix(dl, "+") && !strings.HasPrefix(dl, "+++") {
+										bg, fg = withAlpha(p.StatusSafeFill, 0x99), p.StatusSafeText
+									} else if strings.HasPrefix(dl, "-") && !strings.HasPrefix(dl, "---") {
+										bg, fg = withAlpha(p.StatusDangerFill, 0x99), p.StatusDangerText
+									} else if strings.HasPrefix(dl, "@@") {
+										fg = p.StatusInfoText
+									}
+									dkids = append(dkids, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return drawSurfaceBoxStroke(gtx, bg, color.NRGBA{}, 0, 0, func(gtx layout.Context) layout.Dimensions {
+											return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12), Top: unit.Dp(1), Bottom: unit.Dp(1)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+												return drawSingleLineMono(gtx, th, condStr(dl == "", " ", dl), 10.8, font.Normal, fg)
+											})
+										})
+									}))
+								}
+								return layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									return layout.Flex{Axis: layout.Vertical}.Layout(gtx, dkids...)
+								})
 							})
 						})
 					}))
@@ -752,10 +1336,7 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 				}),
 				layout.Rigid(layout.Spacer{Height: 10}.Layout),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					defMsg := "daily: distill " + time.Now().Format("2006-01-02")
-					if ds.weekly {
-						defMsg = "weekly: synthesize " + time.Now().Format("2006-01-02")
-					}
+					defMsg := defaultCommitMessage(ds.weekly, snap)
 					return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 							return drawTextInput(gtx, th, p, &ds.commitMsgEd, "提交说明（默认 "+defMsg+"）")
@@ -766,13 +1347,14 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 						}),
 						layout.Rigid(layout.Spacer{Width: 6}.Layout),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return drawSingleLineLabel(gtx, th, "提交后推送", 11.8, font.Normal, p.TextSecondary)
+							return drawSingleLineLabel(gtx, th, "提交后推送到 "+vaultBranch, 11.8, font.Normal, p.TextSecondary)
 						}),
 					)
 				}),
 				layout.Rigid(layout.Spacer{Height: 10}.Layout),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+					var actions []layout.FlexChild
+					actions = append(actions,
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							return drawPillButton(gtx, th, p, &ds.discardBtn, "放弃全部改动", roleQuietDestructive, true)
 						}),
@@ -780,18 +1362,33 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							return drawSingleLineMono(gtx, th, fmt.Sprintf("+%d −%d · %d 个文件", totalAdd, totalDel, len(diff.Files)), 11, font.Normal, p.TextTertiary)
 						}),
-						layout.Rigid(layout.Spacer{Width: 12}.Layout),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							lbl := "提交并推进水位线"
-							if !verifyPassed {
-								lbl = "红线未通过（禁止提交）"
-							}
-							if isCommitting {
-								lbl = "提交中…"
-							}
-							return drawPillButton(gtx, th, p, &ds.commitBtn, lbl, rolePrimary, false)
-						}),
+						layout.Rigid(layout.Spacer{Width: 10}.Layout),
 					)
+					if !verifyPassed && verify != nil && !verify.Passed {
+						actions = append(actions,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								if running {
+									return drawDisabledIconPillButton(gtx, th, p, iconSparkles, "AI 一键修复红线", rolePrimary, false)
+								}
+								return drawIconPillButton(gtx, th, p, &ds.fixGuardrailsActionBtn, iconSparkles, "AI 一键修复红线", rolePrimary, false)
+							}),
+							layout.Rigid(layout.Spacer{Width: 8}.Layout),
+						)
+					}
+					actions = append(actions, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						lbl := "提交并推进水位线"
+						if !verifyPassed {
+							lbl = "红线未通过（禁止提交）"
+						}
+						if isCommitting {
+							lbl = "提交中…"
+						}
+						if !verifyPassed || isCommitting {
+							return drawDisabledPillButton(gtx, th, p, lbl, rolePrimary, false)
+						}
+						return drawPillButton(gtx, th, p, &ds.commitBtn, lbl, rolePrimary, false)
+					}))
+					return layout.Flex{Alignment: layout.Middle}.Layout(gtx, actions...)
 				}),
 			)
 		}
@@ -832,9 +1429,9 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 							ic = iconXCircle
 							icCol = p.StatusDangerText
 						}
-						kindStr := "每日"
-						if r.Kind == "weekly" {
-							kindStr = "每周"
+						kindStr := memory.AgentTaskKind(r.Kind).DisplayTitle()
+						if strings.TrimSpace(kindStr) == "" {
+							kindStr = "每日"
 						}
 						return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawVecIcon(gtx, ic, 13.5, icCol) }),
@@ -883,24 +1480,17 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 	modeBtnPtrs := []*widget.Clickable{&ds.modeBtns[0], &ds.modeBtns[1]}
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return drawPageHeader(gtx, th, p, "整理", "把会话和收件箱编译进知识库 · 复用本机已登录 CLI，零内置 API 费用", func(gtx layout.Context) layout.Dimensions {
+			return drawPageHeader(gtx, th, p, "整理", "把会话和收件箱编译进知识库 · 支持 CLI 与 ACP 协议，零内置 API 费用", func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						return drawCapsuleSegmented(gtx, th, p, modeBtnPtrs, []string{"每日", "每周"}, modeIdx, 28)
 					}),
 					layout.Rigid(layout.Spacer{Width: 8}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						if running {
-							return drawIconPillButton(gtx, th, p, &ds.primaryBtn, iconStop, "停止", roleSecondary, false)
+						if ctaDisabled {
+							return drawDisabledIconPillButton(gtx, th, p, ctaIcon, ctaLabel, ctaRole, false)
 						}
-						if hasReview {
-							return drawPillButton(gtx, th, p, &ds.primaryBtn, "提交并推进水位线", rolePrimary, false)
-						}
-						lbl := "运行今日整理"
-						if ds.weekly {
-							lbl = "运行每周升维"
-						}
-						return drawIconPillButton(gtx, th, p, &ds.primaryBtn, iconPlay, lbl, rolePrimary, false)
+						return drawIconPillButton(gtx, th, p, &ds.primaryBtn, ctaIcon, ctaLabel, ctaRole, false)
 					}),
 				)
 			})
@@ -919,7 +1509,31 @@ func (u *uiWidgets) layoutDistill(gtx layout.Context, th *material.Theme, p Pale
 	)
 }
 
-func (u *uiWidgets) commitDistillAsync(app UIController, cfg config.NodeConfig) {
+func collectWorkerLogKeys(q memory.BackfillQueueState) []string {
+	seen := make(map[string]bool)
+	var keys []string
+	add := func(k string) {
+		if k != "" && !seen[k] {
+			seen[k] = true
+			keys = append(keys, k)
+		}
+	}
+	if q.IsRunning && q.Concurrency > 1 {
+		for _, k := range q.ActiveDates {
+			add(k)
+		}
+		for k := range q.FailedDates {
+			add(k)
+		}
+	}
+	for k := range q.WorkerLogs {
+		add(k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func (u *uiWidgets) commitDistillAsync(app UIController, snap MemorySnapshot) {
 	ds := &u.distill
 	u.asyncMu.Lock()
 	if ds.committing {
@@ -930,13 +1544,9 @@ func (u *uiWidgets) commitDistillAsync(app UIController, cfg config.NodeConfig) 
 	u.asyncMu.Unlock()
 	msg := strings.TrimSpace(ds.commitMsgEd.Text())
 	if msg == "" {
-		if ds.weekly {
-			msg = "weekly: synthesize " + time.Now().Format("2006-01-02")
-		} else {
-			msg = "daily: distill " + time.Now().Format("2006-01-02")
-		}
+		msg = defaultCommitMessage(ds.weekly, snap)
 	}
-	push := ds.push || cfg.Memory.AutoPushOnCommit
+	push := ds.push
 	weekly := ds.weekly
 	go func() {
 		defer func() {

@@ -10,20 +10,24 @@ import (
 	"gioui.org/font"
 	"gioui.org/io/pointer"
 	"gioui.org/layout"
+	"gioui.org/op/clip"
+	"gioui.org/op/paint"
 	"gioui.org/unit"
 	"gioui.org/widget"
 	"gioui.org/widget/material"
 
 	"github.com/lingcore/prismkit/clients/prism-node/internal/config"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/memory"
+	"github.com/lingcore/prismkit/clients/prism-node/internal/protocol"
 )
 
 type inboxViewState struct {
-	filter      string // "pending" | "applied" | "discarded" | "all"
-	selectedID  string
-	isDraft     bool
-	draftKind   string
-	loadedID    string
+	filter             string // "pending" | "applied" | "discarded" | "all"
+	selectedID         string
+	isDraft            bool
+	draftKind          string
+	loadedID           string
+	isSaving           bool
 	pendingCreatedID   string
 	pendingReloadClear bool
 
@@ -43,6 +47,7 @@ type inboxViewState struct {
 	saveBtn    widget.Clickable
 	archiveBtn widget.Clickable
 	ignoreBtn  widget.Clickable
+	deleteBtn  widget.Clickable
 	reopenBtn  widget.Clickable
 	cancelBtn  widget.Clickable
 	addBtn     widget.Clickable
@@ -50,12 +55,16 @@ type inboxViewState struct {
 	openSrcBtn widget.Clickable
 
 	// Onboarding state (shared by Inbox/Knowledge/Distill/Context when Vault unconfigured)
-	onboardPathEd    widget.Editor
-	onboardPickBtns  map[string]*widget.Clickable
-	onboardRoleBtns  [2]widget.Clickable
-	onboardPickedDir string
-	onboardConnectBtn widget.Clickable
-	onboardRole       string
+	onboardPathEd         widget.Editor
+	onboardPickBtns       map[string]*widget.Clickable
+	onboardRoleBtns       [2]widget.Clickable
+	onboardPickedDir      string
+	onboardBrowseBtn      widget.Clickable
+	onboardBrowsing       bool
+	onboardHasPickedAsync bool
+	onboardPickedAsync    string
+	onboardConnectBtn     widget.Clickable
+	onboardRole           string
 }
 
 func (ib *inboxViewState) init() {
@@ -100,12 +109,54 @@ func (ib *inboxViewState) syncItemToEditors(it memory.InboxItem) {
 	ib.targetEd.SetText(it.TargetPath)
 }
 
+func (u *uiWidgets) defaultInboxProject(app UIController) string {
+	if p := strings.TrimSpace(u.context.project); p != "" {
+		return p
+	}
+	for _, proj := range app.DistinctProjects("") {
+		if t := strings.TrimSpace(proj); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func inferredToolFromSessionID(globalID string) string {
+	parts := strings.Split(globalID, ":")
+	if len(parts) >= 2 && strings.TrimSpace(parts[1]) != "" {
+		return strings.TrimSpace(parts[1])
+	}
+	return ""
+}
+
 func (u *uiWidgets) layoutVaultOnboardingPage(gtx layout.Context, th *material.Theme, p Palette, app UIController, cfg config.NodeConfig, snap MemorySnapshot, pageTitle string) layout.Dimensions {
 	ib := &u.inbox
+
+	u.asyncMu.Lock()
+	if ib.onboardHasPickedAsync {
+		ib.onboardHasPickedAsync = false
+		picked := ib.onboardPickedAsync
+		ib.onboardPickedAsync = ""
+		if picked != "" {
+			ib.onboardPickedDir = picked
+			ib.onboardPathEd.SetText(picked)
+		}
+	}
+	browsing := ib.onboardBrowsing
+	u.asyncMu.Unlock()
+
+	// Build candidate list from DetectedVaultInfos (fallback to DetectedVaults)
+	infos := snap.DetectedVaultInfos
+	if len(infos) == 0 && len(snap.DetectedVaults) > 0 {
+		for _, vp := range snap.DetectedVaults {
+			infos = append(infos, DetectedVaultInfo{Path: vp})
+		}
+	}
+
 	if ib.onboardPickedDir == "" {
-		if len(snap.DetectedVaults) > 0 {
-			ib.onboardPickedDir = snap.DetectedVaults[0]
-			ib.onboardPathEd.SetText(snap.DetectedVaults[0])
+		if len(infos) > 0 {
+			ib.onboardPickedDir = infos[0].Path
+			ib.onboardPathEd.SetText(infos[0].Path)
 		} else if cfg.Memory.VaultPath != "" {
 			ib.onboardPickedDir = cfg.Memory.VaultPath
 			ib.onboardPathEd.SetText(cfg.Memory.VaultPath)
@@ -117,12 +168,29 @@ func (u *uiWidgets) layoutVaultOnboardingPage(gtx layout.Context, th *material.T
 	if ib.onboardRoleBtns[1].Clicked(gtx) {
 		ib.onboardRole = config.MemoryRoleSecondary
 	}
-	for _, cand := range snap.DetectedVaults {
-		cand := cand
+	for _, info := range infos {
+		cand := info.Path
 		if u.getBtn(ib.onboardPickBtns, cand).Clicked(gtx) {
 			ib.onboardPickedDir = cand
 			ib.onboardPathEd.SetText(cand)
 		}
+	}
+	if ib.onboardBrowseBtn.Clicked(gtx) && !browsing {
+		initDir := strings.TrimSpace(ib.onboardPathEd.Text())
+		u.asyncMu.Lock()
+		ib.onboardBrowsing = true
+		u.asyncMu.Unlock()
+		go func() {
+			chosen, ok := pickDirectoryDialog("选择 Vault", initDir)
+			u.asyncMu.Lock()
+			ib.onboardBrowsing = false
+			if ok && chosen != "" {
+				ib.onboardPickedAsync = chosen
+				ib.onboardHasPickedAsync = true
+			}
+			u.asyncMu.Unlock()
+			u.requestInvalidate()
+		}()
 	}
 	if ib.onboardConnectBtn.Clicked(gtx) {
 		target := strings.TrimSpace(ib.onboardPathEd.Text())
@@ -181,17 +249,26 @@ func (u *uiWidgets) layoutVaultOnboardingPage(gtx layout.Context, th *material.T
 							}),
 							layout.Rigid(layout.Spacer{Height: 14}.Layout),
 						)
-						if len(snap.DetectedVaults) > 0 {
+						if len(infos) > 0 {
 							kids = append(kids, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 								return drawSurfaceBoxStroke(gtx, p.SurfaceBase, p.BorderSubtle, 0.5, 10, func(gtx layout.Context) layout.Dimensions {
 									var prows []layout.FlexChild
-									for i, cand := range snap.DetectedVaults {
-										cand := cand
-										sel := ib.onboardPickedDir == cand
-										btn := u.getBtn(ib.onboardPickBtns, cand)
+									for i, info := range infos {
+										info := info
+										sel := ib.onboardPickedDir == info.Path
+										btn := u.getBtn(ib.onboardPickBtns, info.Path)
 										if i > 0 {
 											prows = append(prows, layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }))
 										}
+										agentsText := "未检测到 AGENTS.md"
+										if info.HasAgentsMD {
+											agentsText = "检测到 AGENTS.md"
+										}
+										gitText := "普通目录"
+										if info.HasGit {
+											gitText = "Git 仓库"
+										}
+										candSub := agentsText + " · " + gitText
 										prows = append(prows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 											return btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 												bg := p.SurfaceBase
@@ -205,21 +282,47 @@ func (u *uiWidgets) layoutVaultOnboardingPage(gtx layout.Context, th *material.T
 												}
 												return drawSurfaceBoxStroke(gtx, bg, color.NRGBA{}, 0, 0, func(gtx layout.Context) layout.Dimensions {
 													return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12), Top: unit.Dp(10), Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-														return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+														rk := []layout.FlexChild{
 															layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 																return drawRadioDot(gtx, p, sel)
 															}),
 															layout.Rigid(layout.Spacer{Width: 10}.Layout),
 															layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-																return drawSingleLineMono(gtx, th, abbreviateHomePath(cand), 11.8, font.Medium, p.TextPrimary)
+																return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+																	layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+																		return drawSingleLineMono(gtx, th, abbreviateHomePath(info.Path), 11.6, font.Medium, p.TextPrimary)
+																	}),
+																	layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+																		return drawSingleLineLabel(gtx, th, candSub, 10.6, font.Normal, p.TextTertiary)
+																	}),
+																)
 															}),
-															layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-																if i == 0 {
+														}
+														if info.HasAgentsMD {
+															rk = append(rk,
+																layout.Rigid(layout.Spacer{Width: 6}.Layout),
+																layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+																	return drawBadgePill(gtx, th, p, "AGENTS.md", p.StatusInfoFill, p.StatusInfoText)
+																}),
+															)
+														}
+														if info.HasGit {
+															rk = append(rk,
+																layout.Rigid(layout.Spacer{Width: 4}.Layout),
+																layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+																	return drawBadgePill(gtx, th, p, "Git", p.StatusNeutralFill, p.StatusNeutralText)
+																}),
+															)
+														}
+														if i == 0 {
+															rk = append(rk,
+																layout.Rigid(layout.Spacer{Width: 4}.Layout),
+																layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 																	return drawBadgePill(gtx, th, p, "推荐", p.StatusSafeFill, p.StatusSafeText)
-																}
-																return layout.Dimensions{}
-															}),
-														)
+																}),
+															)
+														}
+														return layout.Flex{Alignment: layout.Middle}.Layout(gtx, rk...)
 													})
 												})
 											})
@@ -235,7 +338,15 @@ func (u *uiWidgets) layoutVaultOnboardingPage(gtx layout.Context, th *material.T
 							}),
 							layout.Rigid(layout.Spacer{Height: 5}.Layout),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return drawMonoTextInput(gtx, th, p, &ib.onboardPathEd, "/path/to/your/LLM-Wiki-Vault")
+								return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+									layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+										return drawMonoTextInput(gtx, th, p, &ib.onboardPathEd, "/path/to/your/LLM-Wiki-Vault")
+									}),
+									layout.Rigid(layout.Spacer{Width: 8}.Layout),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return drawPillButton(gtx, th, p, &ib.onboardBrowseBtn, condStr(browsing, "选择中…", "选择文件夹…"), roleSecondary, false)
+									}),
+								)
 							}),
 							layout.Rigid(layout.Spacer{Height: 12}.Layout),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -309,7 +420,19 @@ func (u *uiWidgets) layoutInbox(gtx layout.Context, th *material.Theme, p Palett
 		ib.pendingReloadClear = false
 		ib.loadedID = ""
 	}
+	isSaving := ib.isSaving
 	u.asyncMu.Unlock()
+
+	// Build session cache lookup for source metadata resolution
+	sessByID := make(map[string]protocol.CanonicalSession)
+	for _, s := range app.SessionSummaries() {
+		if s.GlobalID != "" {
+			sessByID[s.GlobalID] = s
+		}
+		if s.RawSessionID != "" {
+			sessByID[s.RawSessionID] = s
+		}
+	}
 
 	filters := []string{memory.InboxPending, memory.InboxApplied, memory.InboxDiscarded, "all"}
 	cnts := [3]int{}
@@ -341,7 +464,7 @@ func (u *uiWidgets) layoutInbox(gtx layout.Context, th *material.Theme, p Palett
 		}
 	}
 	if ib.newBtn.Clicked(gtx) {
-		ib.startNewDraft("PrismKit")
+		ib.startNewDraft(u.defaultInboxProject(app))
 	}
 
 	var visible []memory.InboxItem
@@ -379,11 +502,14 @@ func (u *uiWidgets) layoutInbox(gtx layout.Context, th *material.Theme, p Palett
 		ib.isDraft = false
 		ib.loadedID = ""
 	}
-	if ib.addBtn.Clicked(gtx) {
+	if ib.addBtn.Clicked(gtx) && !isSaving {
 		title := strings.TrimSpace(ib.titleEd.Text())
 		if title == "" {
 			app.ShowErrorToast("请填写标题")
 		} else {
+			u.asyncMu.Lock()
+			ib.isSaving = true
+			u.asyncMu.Unlock()
 			req := memory.ProposeRequest{
 				Kind:       ib.draftKind,
 				Title:      title,
@@ -393,6 +519,12 @@ func (u *uiWidgets) layoutInbox(gtx layout.Context, th *material.Theme, p Palett
 				TargetPath: strings.TrimSpace(ib.targetEd.Text()),
 			}
 			go func() {
+				defer func() {
+					u.asyncMu.Lock()
+					ib.isSaving = false
+					u.asyncMu.Unlock()
+					u.requestInvalidate()
+				}()
 				created, err := app.MemoryPropose(req)
 				if err != nil {
 					app.ShowErrorToast("加入收件箱失败: " + err.Error())
@@ -410,12 +542,21 @@ func (u *uiWidgets) layoutInbox(gtx layout.Context, th *material.Theme, p Palett
 	}
 	if selectedItem != nil {
 		cur := *selectedItem
-		if ib.saveBtn.Clicked(gtx) {
+		if ib.saveBtn.Clicked(gtx) && !isSaving {
 			k, t, ct, w, pr, tp := ib.draftKind, strings.TrimSpace(ib.titleEd.Text()), strings.TrimSpace(ib.contentEd.Text()), strings.TrimSpace(ib.whyEd.Text()), strings.TrimSpace(ib.projectEd.Text()), strings.TrimSpace(ib.targetEd.Text())
 			if t == "" {
 				app.ShowErrorToast("标题不能为空")
 			} else {
+				u.asyncMu.Lock()
+				ib.isSaving = true
+				u.asyncMu.Unlock()
 				go func() {
+					defer func() {
+						u.asyncMu.Lock()
+						ib.isSaving = false
+						u.asyncMu.Unlock()
+						u.requestInvalidate()
+					}()
 					_, err := app.MemoryUpdateInbox(memory.InboxUpdateRequest{
 						ID:         cur.ID,
 						Kind:       &k,
@@ -434,14 +575,17 @@ func (u *uiWidgets) layoutInbox(gtx layout.Context, th *material.Theme, p Palett
 				}()
 			}
 		}
-		if ib.ignoreBtn.Clicked(gtx) {
+		if ib.ignoreBtn.Clicked(gtx) && !isSaving {
 			u.updateInboxStatusAsync(app, cur.ID, memory.InboxDiscarded, "已忽略 · 不会进入整理")
 		}
-		if ib.archiveBtn.Clicked(gtx) {
+		if ib.archiveBtn.Clicked(gtx) && !isSaving {
 			u.updateInboxStatusAsync(app, cur.ID, memory.InboxApplied, "已标记为归档")
 		}
-		if ib.reopenBtn.Clicked(gtx) {
+		if ib.reopenBtn.Clicked(gtx) && !isSaving {
 			u.updateInboxStatusAsync(app, cur.ID, memory.InboxPending, "已恢复为待处理")
+		}
+		if ib.deleteBtn.Clicked(gtx) && !isSaving {
+			u.deleteInboxItemAsync(app, cur.ID)
 		}
 		if ib.openSimBtn.Clicked(gtx) && cur.SimilarNotePath != "" {
 			u.openNoteByPath(cur.SimilarNotePath)
@@ -505,8 +649,9 @@ func (u *uiWidgets) layoutInbox(gtx layout.Context, th *material.Theme, p Palett
 									if btn.Hovered() {
 										pointer.CursorPointer.Add(gtx.Ops)
 									}
+									discarded := it.Status == memory.InboxDiscarded
 									titleCol := p.TextPrimary
-									if it.Status == memory.InboxDiscarded {
+									if discarded {
 										titleCol = p.TextTertiary
 									} else if it.Status == memory.InboxApplied {
 										titleCol = p.TextSecondary
@@ -514,6 +659,16 @@ func (u *uiWidgets) layoutInbox(gtx layout.Context, th *material.Theme, p Palett
 									titleWt := font.Medium
 									if selected {
 										titleWt = font.SemiBold
+									}
+									srcToolIcon := iconEdit
+									if it.SessionGlobalID != "" {
+										if srcSess, ok := sessByID[it.SessionGlobalID]; ok && srcSess.Tool != "" {
+											srcToolIcon = toolVecIcon(srcSess.Tool)
+										} else if tool := inferredToolFromSessionID(it.SessionGlobalID); tool != "" {
+											srcToolIcon = toolVecIcon(tool)
+										} else {
+											srcToolIcon = iconChat
+										}
 									}
 									return drawSurfaceBoxStroke(gtx, bg, color.NRGBA{}, 0, 8, func(gtx layout.Context) layout.Dimensions {
 										return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(10), Top: unit.Dp(9), Bottom: unit.Dp(9)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -542,7 +697,23 @@ func (u *uiWidgets) layoutInbox(gtx layout.Context, th *material.Theme, p Palett
 												}),
 												layout.Rigid(layout.Spacer{Height: 4}.Layout),
 												layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-													return drawSingleLineLabel(gtx, th, it.Title, 12.6, titleWt, titleCol)
+													if !discarded {
+														return drawSingleLineLabel(gtx, th, it.Title, 12.6, titleWt, titleCol)
+													}
+													return layout.Stack{Alignment: layout.W}.Layout(gtx,
+														layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+															return drawSingleLineLabel(gtx, th, it.Title, 12.6, titleWt, titleCol)
+														}),
+														layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+															sz := gtx.Constraints.Min
+															y := sz.Y / 2
+															paint.FillShape(gtx.Ops, p.TextTertiary, clip.Rect{
+																Min: image.Pt(0, y),
+																Max: image.Pt(sz.X, y+1),
+															}.Op())
+															return layout.Dimensions{Size: sz}
+														}),
+													)
 												}),
 												layout.Rigid(layout.Spacer{Height: 2}.Layout),
 												layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -550,12 +721,20 @@ func (u *uiWidgets) layoutInbox(gtx layout.Context, th *material.Theme, p Palett
 												}),
 												layout.Rigid(layout.Spacer{Height: 4}.Layout),
 												layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-													meta := condStr(it.Project != "", it.Project, "未指定项目")
+													meta := condStr(it.Project != "", it.Project, "通用")
 													if it.TargetPath != "" {
 														parts := strings.Split(it.TargetPath, "/")
 														meta += "  → " + parts[len(parts)-1]
 													}
-													return drawSingleLineMono(gtx, th, meta, 10.2, font.Normal, p.TextTertiary)
+													return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+														layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+															return drawVecIcon(gtx, srcToolIcon, 11, p.TextTertiary)
+														}),
+														layout.Rigid(layout.Spacer{Width: 5}.Layout),
+														layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+															return drawSingleLineMono(gtx, th, meta, 10.2, font.Normal, p.TextTertiary)
+														}),
+													)
 												}),
 											)
 										})
@@ -645,7 +824,7 @@ func (u *uiWidgets) layoutInbox(gtx layout.Context, th *material.Theme, p Palett
 						return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
 							fieldBox("原因 / 出处", &ib.whyEd, "为什么值得记住"),
 							layout.Rigid(layout.Spacer{Width: 10}.Layout),
-							fieldBox("项目", &ib.projectEd, "PrismKit"),
+							fieldBox("项目", &ib.projectEd, "项目名（可选）"),
 							layout.Rigid(layout.Spacer{Width: 10}.Layout),
 							fieldBox("建议目标路径", &ib.targetEd, "自动（由整理 Agent 决定）"),
 						)
@@ -665,9 +844,28 @@ func (u *uiWidgets) layoutInbox(gtx layout.Context, th *material.Theme, p Palett
 								})
 						})
 					}
-					// Source session link card
+					// Source session link card with resolved metadata
 					if !ib.isDraft && selectedItem != nil && selectedItem.SessionGlobalID != "" {
 						srcID := selectedItem.SessionGlobalID
+						srcSess, hasSess := sessByID[srcID]
+						srcTitle := srcID
+						srcSub := "来源会话 · 点击跳转到会话详情"
+						srcIcon := iconChat
+						if hasSess {
+							if strings.TrimSpace(srcSess.Title) != "" {
+								srcTitle = srcSess.Title
+							}
+							if srcSess.Tool != "" {
+								srcIcon = toolVecIcon(srcSess.Tool)
+							}
+							nodeLbl := strings.TrimSpace(srcSess.NodeName)
+							if nodeLbl == "" {
+								nodeLbl = "本机"
+							}
+							srcSub = fmt.Sprintf("来源会话 · %s · %s", nodeLbl, formatRelativeMs(srcSess.UpdatedAtMs))
+						} else if tool := inferredToolFromSessionID(srcID); tool != "" {
+							srcIcon = toolVecIcon(tool)
+						}
 						rows = append(rows, func(gtx layout.Context) layout.Dimensions {
 							return ib.openSrcBtn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 								bg := p.SurfaceCard
@@ -678,15 +876,15 @@ func (u *uiWidgets) layoutInbox(gtx layout.Context, th *material.Theme, p Palett
 								return drawSurfaceBoxStroke(gtx, bg, p.BorderSubtle, 0.5, 10, func(gtx layout.Context) layout.Dimensions {
 									return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12), Top: unit.Dp(10), Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 										return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-											layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawVecIcon(gtx, iconChat, 14, p.TextSecondary) }),
+											layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawVecIcon(gtx, srcIcon, 14, p.TextSecondary) }),
 											layout.Rigid(layout.Spacer{Width: 10}.Layout),
 											layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 												return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 													layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-														return drawSingleLineMono(gtx, th, srcID, 12, font.Medium, p.TextPrimary)
+														return drawSingleLineLabel(gtx, th, srcTitle, 12.2, font.Medium, p.TextPrimary)
 													}),
 													layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-														return drawSingleLineLabel(gtx, th, "来源会话 · 点击跳转到会话详情", 11, font.Normal, p.TextTertiary)
+														return drawSingleLineLabel(gtx, th, srcSub, 11, font.Normal, p.TextTertiary)
 													}),
 												)
 											}),
@@ -713,7 +911,12 @@ func (u *uiWidgets) layoutInbox(gtx layout.Context, th *material.Theme, p Palett
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawDivider(gtx, p) }),
 							layout.Rigid(layout.Spacer{Height: 12}.Layout),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								var right []layout.FlexChild
+								var left, right []layout.FlexChild
+								if !ib.isDraft && selectedItem != nil {
+									left = append(left, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return drawIconPillButton(gtx, th, p, &ib.deleteBtn, iconTrash, condStr(isSaving, "处理中…", "删除"), roleQuietDestructive, false)
+									}))
+								}
 								if ib.isDraft {
 									right = append(right,
 										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -721,7 +924,7 @@ func (u *uiWidgets) layoutInbox(gtx layout.Context, th *material.Theme, p Palett
 										}),
 										layout.Rigid(layout.Spacer{Width: 8}.Layout),
 										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-											return drawPillButton(gtx, th, p, &ib.addBtn, "加入收件箱", rolePrimary, false)
+											return drawPillButton(gtx, th, p, &ib.addBtn, condStr(isSaving, "保存中…", "加入收件箱"), rolePrimary, false)
 										}),
 									)
 								} else if selectedItem != nil && selectedItem.Status == memory.InboxPending {
@@ -735,7 +938,7 @@ func (u *uiWidgets) layoutInbox(gtx layout.Context, th *material.Theme, p Palett
 										}),
 										layout.Rigid(layout.Spacer{Width: 8}.Layout),
 										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-											return drawPillButton(gtx, th, p, &ib.saveBtn, "保存修改", rolePrimary, false)
+											return drawPillButton(gtx, th, p, &ib.saveBtn, condStr(isSaving, "保存中…", "保存修改"), rolePrimary, false)
 										}),
 									)
 								} else {
@@ -745,12 +948,11 @@ func (u *uiWidgets) layoutInbox(gtx layout.Context, th *material.Theme, p Palett
 										}),
 									)
 								}
-								return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-									layout.Flexed(1, drawFlexSpacer),
-									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										return layout.Flex{Alignment: layout.Middle}.Layout(gtx, right...)
-									}),
-								)
+								var bar []layout.FlexChild
+								bar = append(bar, left...)
+								bar = append(bar, layout.Flexed(1, drawFlexSpacer))
+								bar = append(bar, right...)
+								return layout.Flex{Alignment: layout.Middle}.Layout(gtx, bar...)
 							}),
 						)
 					})
@@ -779,13 +981,56 @@ func (u *uiWidgets) layoutInbox(gtx layout.Context, th *material.Theme, p Palett
 }
 
 func (u *uiWidgets) updateInboxStatusAsync(app UIController, id, status, toast string) {
+	u.asyncMu.Lock()
+	if u.inbox.isSaving {
+		u.asyncMu.Unlock()
+		return
+	}
+	u.inbox.isSaving = true
+	u.asyncMu.Unlock()
 	go func() {
+		defer func() {
+			u.asyncMu.Lock()
+			u.inbox.isSaving = false
+			u.asyncMu.Unlock()
+			u.requestInvalidate()
+		}()
 		if err := app.MemoryUpdateInboxStatus(id, status); err != nil {
 			app.ShowErrorToast("更新失败: " + err.Error())
 			return
 		}
 		app.ShowToast(toast)
 		u.asyncMu.Lock()
+		u.inbox.pendingReloadClear = true
+		u.asyncMu.Unlock()
+		u.mem.triggerRefresh(app, u.requestInvalidate, u.context.project, true)
+	}()
+}
+
+func (u *uiWidgets) deleteInboxItemAsync(app UIController, id string) {
+	u.asyncMu.Lock()
+	if u.inbox.isSaving {
+		u.asyncMu.Unlock()
+		return
+	}
+	u.inbox.isSaving = true
+	u.asyncMu.Unlock()
+	go func() {
+		defer func() {
+			u.asyncMu.Lock()
+			u.inbox.isSaving = false
+			u.asyncMu.Unlock()
+			u.requestInvalidate()
+		}()
+		if !app.MemoryDeleteInboxItem(id) {
+			app.ShowErrorToast("删除条目失败")
+			return
+		}
+		app.ShowToast("已删除收件箱条目")
+		u.asyncMu.Lock()
+		if u.inbox.selectedID == id {
+			u.inbox.selectedID = ""
+		}
 		u.inbox.pendingReloadClear = true
 		u.asyncMu.Unlock()
 		u.mem.triggerRefresh(app, u.requestInvalidate, u.context.project, true)

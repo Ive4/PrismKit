@@ -45,11 +45,7 @@ final class PresentationModeManager: ObservableObject {
             Hooks(
                 currentKeepAwakeMode: { KeepAwakeManager.shared.manualMode },
                 setKeepAwakeMode: { mode in
-                    if mode == .off {
-                        KeepAwakeManager.shared.stop()
-                    } else {
-                        KeepAwakeManager.shared.start(mode)
-                    }
+                    KeepAwakeManager.shared.start(mode, persist: false)
                 },
                 arePinsHidden: { ScreenPins.shared.arePinsHidden },
                 setPinsHidden: { ScreenPins.shared.setAllHidden($0) },

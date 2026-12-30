@@ -208,17 +208,28 @@ struct AIHubOverviewView: View {
                 symbol: "calendar.badge.clock",
                 title: L("有 %ld 天历史会话待整理（共 %ld 条）", backlogDays.count, totalPending),
                 subtitle: hasLate
-                    ? L("包含离线期间或延迟同步的会话，可在整理日历中一键逐日补齐。")
-                    : L("可在整理日历中按天查看并一键逐日补齐，避免多天内容混入同一篇日记。")
+                    ? L("包含离线期间或延迟同步的会话，可使用 %ld 线程并行补齐。", min(memoryConfig.batchConcurrency, max(1, backlogDays.count)))
+                    : L("使用独立 Git Worktree 按天并行整理（默认 %ld 线程），避免多天内容混入同一篇日记。", min(memoryConfig.batchConcurrency, max(1, backlogDays.count)))
             ) {
-                Button(L("查看日历")) {
-                    if let oldestKey, let onOpenDistillDate {
-                        onOpenDistillDate(oldestKey)
-                    } else {
+                HStack(spacing: 6) {
+                    Button(L("查看日历")) {
+                        if let oldestKey, let onOpenDistillDate {
+                            onOpenDistillDate(oldestKey)
+                        } else {
+                            onGoPage(.distill)
+                        }
+                    }
+                    .buttonStyle(.prism(.secondary, size: .small))
+
+                    Button(L("批量补齐")) {
+                        memoryController.startBatchBackfill(
+                            dates: backlogDays.map(\.dateKey),
+                            pushAtEnd: memoryConfig.autoPushOnCommit
+                        )
                         onGoPage(.distill)
                     }
+                    .buttonStyle(.prism(.primary, size: .small))
                 }
-                .buttonStyle(.prism(.secondary, size: .small))
             }
         }
     }

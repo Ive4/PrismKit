@@ -19,15 +19,15 @@ enum AIMemoryDeviceRole: String, Codable, CaseIterable, Identifiable, Sendable {
 }
 
 enum AIMemoryRunnerTransport: String, Codable, CaseIterable, Identifiable, Sendable {
-    case cli
     case acp
+    case cli
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .cli: "CLI"
         case .acp: "ACP"
+        case .cli: "CLI"
         }
     }
 }
@@ -64,66 +64,50 @@ enum AIMemoryLintFixCategory: String, Codable, CaseIterable, Sendable {
     case lowConfidence = "low_confidence"
 }
 
-enum AIMemoryThinkingLevel: String, Codable, CaseIterable, Identifiable, Sendable {
-    case auto
-    case none
-    case low
-    case medium
-    case high
-    case xhigh
-    case max
+struct AIMemoryThinkingOption: Identifiable, Equatable, Codable, Sendable {
+    let id: String
+    let title: String
+    let description: String
 
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .auto: L("默认（跟随执行器）")
-        case .none: L("关闭思考 (None)")
-        case .low: L("低 (Low)")
-        case .medium: L("中 (Medium)")
-        case .high: L("高 (High)")
-        case .xhigh: L("极高 (XHigh)")
-        case .max: L("最高 (Max)")
+    static func displayTitle(for rawValue: String) -> String {
+        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        switch lower {
+        case "", "auto": return L("默认")
+        case "none", "off": return "Off"
+        case "minimal": return "Minimal"
+        case "low": return "Low"
+        case "medium": return "Medium"
+        case "high": return "High"
+        case "xhigh": return "XHigh"
+        case "max": return "Max"
+        case "ultra": return "Ultra"
+        case "persistent": return "Persistent"
+        default:
+            return trimmed.first?.isLowercase == true ? trimmed.capitalized : trimmed
         }
     }
 
-    var shortTitle: String {
-        switch self {
-        case .auto: L("默认")
-        case .none: "Off"
-        case .low: "Low"
-        case .medium: "Medium"
-        case .high: "High"
-        case .xhigh: "XHigh"
-        case .max: "Max"
-        }
-    }
-
-    /// Maps to CLI/ACP effort token, or `nil` when default / unsupported.
-    func cliValue(for preset: AIMemoryRunnerPreset) -> String? {
-        switch self {
-        case .auto:
-            return nil
-        case .none:
-            return preset == .claude ? nil : "none"
-        case .low:
-            return "low"
-        case .medium:
-            return "medium"
-        case .high:
-            return "high"
-        case .xhigh:
-            return "xhigh"
-        case .max:
-            return preset == .codex ? "xhigh" : "max"
-        }
+    static func defaultOption(for token: String) -> AIMemoryThinkingOption {
+        AIMemoryThinkingOption(id: token, title: displayTitle(for: token), description: "")
     }
 }
 
-struct AIMemoryModelSuggestion: Identifiable, Equatable, Sendable {
+struct AIMemoryDiscoveredModel: Identifiable, Equatable, Codable, Sendable {
     let id: String
     let title: String
-    let note: String
+    let description: String
+    let defaultThinkingLevel: String
+    let supportedThinkingLevels: [AIMemoryThinkingOption]
+}
+
+struct AIMemoryRunnerCatalog: Equatable, Sendable {
+    let cacheKey: String
+    let models: [AIMemoryDiscoveredModel]
+    let defaultThinkingLevels: [AIMemoryThinkingOption]
+    let sourceLabel: String
+    let errorMessage: String?
+    let fetchedAt: Date
 }
 
 enum AIMemoryRunnerPreset: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -165,53 +149,17 @@ enum AIMemoryRunnerPreset: String, Codable, CaseIterable, Identifiable, Sendable
         transport == .acp ? acpCommandHint : defaultCommandHint
     }
 
-    var supportedThinkingLevels: [AIMemoryThinkingLevel] {
+    var fallbackThinkingOptions: [AIMemoryThinkingOption] {
+        let tokens: [String]
         switch self {
         case .claude:
-            return [.auto, .low, .medium, .high, .xhigh, .max]
+            tokens = ["low", "medium", "high", "xhigh", "max"]
         case .codex:
-            return [.auto, .none, .low, .medium, .high, .xhigh]
+            tokens = ["low", "medium", "high", "xhigh", "max"]
         case .agy, .custom:
-            return AIMemoryThinkingLevel.allCases
+            tokens = ["none", "low", "medium", "high", "xhigh", "max"]
         }
-    }
-
-    var suggestedModels: [AIMemoryModelSuggestion] {
-        switch self {
-        case .claude:
-            return [
-                AIMemoryModelSuggestion(id: "sonnet", title: "Sonnet", note: L("均衡推荐")),
-                AIMemoryModelSuggestion(id: "opus", title: "Opus", note: L("深度推理")),
-                AIMemoryModelSuggestion(id: "haiku", title: "Haiku", note: L("轻量快速")),
-                AIMemoryModelSuggestion(id: "sonnet[1m]", title: "Sonnet 1M", note: L("超长上下文")),
-                AIMemoryModelSuggestion(id: "opus[1m]", title: "Opus 1M", note: L("超长上下文")),
-            ]
-        case .codex:
-            return [
-                AIMemoryModelSuggestion(id: "gpt-5.4", title: "GPT-5.4", note: L("主力通用")),
-                AIMemoryModelSuggestion(id: "gpt-5.4-mini", title: "GPT-5.4 Mini", note: L("轻量快速")),
-                AIMemoryModelSuggestion(id: "gpt-5.3-codex", title: "GPT-5.3 Codex", note: L("代码整理")),
-                AIMemoryModelSuggestion(id: "o3", title: "o3", note: L("深度推理")),
-            ]
-        case .agy:
-            return [
-                AIMemoryModelSuggestion(id: "gemini-2.5-pro", title: "Gemini 2.5 Pro", note: L("深度推理")),
-                AIMemoryModelSuggestion(id: "gemini-2.5-flash", title: "Gemini 2.5 Flash", note: L("轻量快速")),
-                AIMemoryModelSuggestion(id: "claude-sonnet-4-6", title: "Claude Sonnet 4.6", note: L("均衡推荐")),
-                AIMemoryModelSuggestion(id: "claude-opus-4-6", title: "Claude Opus 4.6", note: L("深度推理")),
-            ]
-        case .custom:
-            return []
-        }
-    }
-
-    var modelPlaceholder: String {
-        switch self {
-        case .claude: L("默认（如 sonnet / opus）")
-        case .codex: L("默认（如 gpt-5.4 / o3）")
-        case .agy: L("默认（如 gemini-2.5-pro）")
-        case .custom: L("默认（留空跟随自定义命令）")
-        }
+        return tokens.map(AIMemoryThinkingOption.defaultOption(for:))
     }
 
     func thinkingHint(transport: AIMemoryRunnerTransport) -> String {
@@ -230,14 +178,15 @@ enum AIMemoryRunnerPreset: String, Codable, CaseIterable, Identifiable, Sendable
         }
     }
 
-    func sanitizedThinkingLevel(_ level: AIMemoryThinkingLevel) -> AIMemoryThinkingLevel {
-        if supportedThinkingLevels.contains(level) {
-            return level
+    func normalizedThinkingToken(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.isEmpty || trimmed == "auto" {
+            return ""
         }
-        if self == .codex && level == .max {
-            return .xhigh
+        if self == .claude && trimmed == "none" {
+            return ""
         }
-        return .auto
+        return trimmed
     }
 
     init(from decoder: Decoder) throws {
@@ -380,6 +329,9 @@ struct AISessionMemoryLink: Codable, Equatable, Sendable {
 
 struct AIMemoryConfig: Codable, Equatable, Sendable {
     static let defaultHotMaxLines = 50
+    static let defaultBatchConcurrency = 4
+    static let minBatchConcurrency = 1
+    static let maxBatchConcurrency = 8
     static let defaultWikiSkillSource = "ive4/skills"
     static let defaultWikiSkillName = "llm-wiki"
 
@@ -390,11 +342,11 @@ struct AIMemoryConfig: Codable, Equatable, Sendable {
     var hotMaxLines: Int = AIMemoryConfig.defaultHotMaxLines
     var autoIndexOnLaunch = true
     var agentRunnerPreset: AIMemoryRunnerPreset = .claude
-    var agentRunnerTransport: AIMemoryRunnerTransport = .cli
+    var agentRunnerTransport: AIMemoryRunnerTransport = .acp
     var customRunnerCommand: String = ""
     var customACPCommand: String = ""
     var runnerModelsByPreset: [String: String] = [:]
-    var runnerThinkingByPreset: [String: AIMemoryThinkingLevel] = [:]
+    var runnerThinkingByPreset: [String: String] = [:]
 
     var agentModel: String {
         get {
@@ -411,24 +363,38 @@ struct AIMemoryConfig: Codable, Equatable, Sendable {
         }
     }
 
-    var agentThinkingLevel: AIMemoryThinkingLevel {
+    var agentThinkingLevel: String {
         get {
-            agentRunnerPreset.sanitizedThinkingLevel(
-                runnerThinkingByPreset[agentRunnerPreset.rawValue] ?? .auto
+            agentRunnerPreset.normalizedThinkingToken(
+                runnerThinkingByPreset[agentRunnerPreset.rawValue] ?? ""
             )
         }
         set {
-            let sanitized = agentRunnerPreset.sanitizedThinkingLevel(newValue)
-            if sanitized == .auto {
+            let normalized = agentRunnerPreset.normalizedThinkingToken(newValue)
+            if normalized.isEmpty {
                 runnerThinkingByPreset.removeValue(forKey: agentRunnerPreset.rawValue)
             } else {
-                runnerThinkingByPreset[agentRunnerPreset.rawValue] = sanitized
+                runnerThinkingByPreset[agentRunnerPreset.rawValue] = normalized
             }
         }
     }
 
-    var effectiveThinkingLevel: AIMemoryThinkingLevel {
+    var effectiveThinkingLevel: String {
         agentThinkingLevel
+    }
+
+    func thinkingCLIValue(for preset: AIMemoryRunnerPreset? = nil) -> String? {
+        let targetPreset = preset ?? agentRunnerPreset
+        let normalized = targetPreset.normalizedThinkingToken(agentThinkingLevel)
+        return normalized.isEmpty ? nil : normalized
+    }
+
+    var catalogCacheKey: String {
+        if agentRunnerPreset == .custom {
+            let cmd = agentRunnerTransport == .acp ? customACPCommand : customRunnerCommand
+            return "\(agentRunnerPreset.rawValue)|\(agentRunnerTransport.rawValue)|\(cmd)"
+        }
+        return "\(agentRunnerPreset.rawValue)|\(agentRunnerTransport.rawValue)"
     }
 
     var runnerDisplayLabel: String {
@@ -440,8 +406,8 @@ struct AIMemoryConfig: Codable, Equatable, Sendable {
             parts.append(agentModel)
         }
         let thinking = effectiveThinkingLevel
-        if thinking != .auto {
-            parts.append(thinking.shortTitle)
+        if !thinking.isEmpty {
+            parts.append(AIMemoryThinkingOption.displayTitle(for: thinking))
         }
         return parts.joined(separator: " · ")
     }
@@ -452,7 +418,7 @@ struct AIMemoryConfig: Codable, Equatable, Sendable {
         if !agentModel.isEmpty {
             tags.append(agentModel)
         }
-        if let effort = effectiveThinkingLevel.cliValue(for: agentRunnerPreset) {
+        if let effort = thinkingCLIValue() {
             tags.append(effort)
         }
         return tags.isEmpty ? base : "\(base) [\(tags.joined(separator: ", "))]"
@@ -460,7 +426,7 @@ struct AIMemoryConfig: Codable, Equatable, Sendable {
 
     func commandPreview(vaultDisplay: String) -> String {
         let model = agentModel
-        let effort = effectiveThinkingLevel.cliValue(for: agentRunnerPreset)
+        let effort = thinkingCLIValue()
 
         if agentRunnerTransport == .acp {
             let rawCustom = agentRunnerPreset == .custom ? customACPCommand : ""
@@ -545,6 +511,7 @@ struct AIMemoryConfig: Codable, Equatable, Sendable {
     var weeklyDistillHour = 21
     var weeklyDistillMinute = 0
     var autoCommitOnPass = false
+    var batchConcurrency: Int = AIMemoryConfig.defaultBatchConcurrency
     var defaultLandingTab: AIHubLandingTab = .overview
     var showMenuBarBadge = true
     var wikiSkillSource: String = AIMemoryConfig.defaultWikiSkillSource
@@ -586,6 +553,7 @@ struct AIMemoryConfig: Codable, Equatable, Sendable {
         copy.weeklyDistillWeekday = min(max(copy.weeklyDistillWeekday, 1), 7)
         copy.weeklyDistillHour = min(max(copy.weeklyDistillHour, 0), 23)
         copy.weeklyDistillMinute = min(max(copy.weeklyDistillMinute, 0), 59)
+        copy.batchConcurrency = min(max(copy.batchConcurrency, Self.minBatchConcurrency), Self.maxBatchConcurrency)
         copy.wikiSkillSource = copy.wikiSkillSource.trimmingCharacters(in: .whitespacesAndNewlines)
         copy.wikiSkillName = copy.wikiSkillName.trimmingCharacters(in: .whitespacesAndNewlines)
         copy.wikiSkillCustomPath = copy.wikiSkillCustomPath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -618,7 +586,7 @@ struct AIMemoryConfig: Codable, Equatable, Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let rawModels = (try? c.decodeIfPresent([String: String].self, forKey: .runnerModelsByPreset)) ?? [:]
         runnerModelsByPreset = Self.normalizedModels(rawModels)
-        let rawThinking = (try? c.decodeIfPresent([String: AIMemoryThinkingLevel].self, forKey: .runnerThinkingByPreset)) ?? [:]
+        let rawThinking = (try? c.decodeIfPresent([String: String].self, forKey: .runnerThinkingByPreset)) ?? [:]
         runnerThinkingByPreset = Self.normalizedThinkingLevels(rawThinking)
         autoPushOnCommit = (try? c.decodeIfPresent(Bool.self, forKey: .autoPushOnCommit)) ?? d.autoPushOnCommit
         scheduledDistillEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .scheduledDistillEnabled)) ?? d.scheduledDistillEnabled
@@ -633,6 +601,8 @@ struct AIMemoryConfig: Codable, Equatable, Sendable {
         let rawWeeklyMinute = (try? c.decodeIfPresent(Int.self, forKey: .weeklyDistillMinute)) ?? d.weeklyDistillMinute
         weeklyDistillMinute = min(max(rawWeeklyMinute, 0), 59)
         autoCommitOnPass = (try? c.decodeIfPresent(Bool.self, forKey: .autoCommitOnPass)) ?? d.autoCommitOnPass
+        let rawConcurrency = (try? c.decodeIfPresent(Int.self, forKey: .batchConcurrency)) ?? d.batchConcurrency
+        batchConcurrency = min(max(rawConcurrency, Self.minBatchConcurrency), Self.maxBatchConcurrency)
         defaultLandingTab = (try? c.decodeIfPresent(AIHubLandingTab.self, forKey: .defaultLandingTab)) ?? d.defaultLandingTab
         showMenuBarBadge = (try? c.decodeIfPresent(Bool.self, forKey: .showMenuBarBadge)) ?? d.showMenuBarBadge
         wikiSkillSource = ((try? c.decodeIfPresent(String.self, forKey: .wikiSkillSource)) ?? d.wikiSkillSource)
@@ -658,14 +628,20 @@ struct AIMemoryConfig: Codable, Equatable, Sendable {
         return result
     }
 
-    private static func normalizedThinkingLevels(_ raw: [String: AIMemoryThinkingLevel]) -> [String: AIMemoryThinkingLevel] {
-        var result: [String: AIMemoryThinkingLevel] = [:]
+    private static func normalizedThinkingLevels(_ raw: [String: String]) -> [String: String] {
+        var result: [String: String] = [:]
         for (rawKey, rawLevel) in raw {
             let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !key.isEmpty else { continue }
-            let sanitized = AIMemoryRunnerPreset(rawValue: key)?.sanitizedThinkingLevel(rawLevel) ?? rawLevel
-            guard sanitized != .auto else { continue }
-            result[key] = sanitized
+            let normalized: String
+            if let preset = AIMemoryRunnerPreset(rawValue: key) {
+                normalized = preset.normalizedThinkingToken(rawLevel)
+            } else {
+                let lower = rawLevel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                normalized = (lower == "auto") ? "" : lower
+            }
+            guard !normalized.isEmpty else { continue }
+            result[key] = normalized
         }
         return result
     }
@@ -1298,6 +1274,7 @@ enum AIMemoryDayDistillState: String, Codable, Equatable, Sendable {
     case distilled
     case partial
     case pending
+    case missingDaily
 }
 
 struct AIMemoryCalendarDaySummary: Codable, Equatable, Identifiable, Sendable {
@@ -1321,9 +1298,36 @@ struct AIMemoryCalendarMonthSummary: Equatable, Sendable {
     var month: Int
     var days: [AIMemoryCalendarDaySummary]
     var pendingDayKeys: [String]
+    var missingDailyDayKeys: [String] = []
     var totalSessionsInMonth: Int
     var totalUndistilledInMonth: Int
     var distilledDayCount: Int
+
+    var backfillableDayKeys: [String] {
+        Array(Set(pendingDayKeys).union(missingDailyDayKeys)).sorted()
+    }
+}
+
+enum AIMemoryWeekDistillState: String, Codable, Equatable, Sendable {
+    case empty
+    case completed
+    case ready
+    case sessionsOnly
+}
+
+struct AIMemoryWeeklySummary: Codable, Equatable, Identifiable, Sendable {
+    var id: String { weekKey }
+    var weekKey: String
+    var startDateKey: String
+    var endDateKey: String
+    var dailyNoteCount: Int
+    var dailyNotePaths: [String]
+    var totalSessions: Int
+    var undistilledSessions: Int
+    var hasWeeklyNote: Bool
+    var weeklyNotePath: String?
+    var state: AIMemoryWeekDistillState
+    var isCurrentWeek: Bool
 }
 
 struct AIMemoryCalendarDaySessionItem: Equatable, Identifiable, Sendable {
@@ -1334,25 +1338,38 @@ struct AIMemoryCalendarDaySessionItem: Equatable, Identifiable, Sendable {
 
 struct AIMemoryBackfillQueueState: Equatable, Sendable {
     var isRunning: Bool = false
+    var isWeekly: Bool = false
+    var concurrency: Int = 1
     var dates: [String] = []
     var currentIndex: Int = 0
     var currentDate: String? = nil
+    var activeDates: [String] = []
     var completedDates: [String] = []
     var skippedDates: [String] = []
     var failedDate: String? = nil
+    var failedDates: [String: String] = [:]
     var failureReason: String = ""
     var pushAtEnd: Bool = false
     var cancelRequested: Bool = false
+    var workerLogs: [String: String] = [:]
+    var selectedLogDate: String? = nil
 
     var totalCount: Int { dates.count }
     var finishedCount: Int { completedDates.count + skippedDates.count }
+    var failedCount: Int { failedDates.isEmpty ? (failedDate == nil ? 0 : 1) : failedDates.count }
+
+    func isDateActive(_ dateKey: String) -> Bool {
+        isRunning && (activeDates.contains(dateKey) || currentDate == dateKey)
+    }
+
+    func isDateFailed(_ dateKey: String) -> Bool {
+        failedDates[dateKey] != nil || failedDate == dateKey
+    }
 
     var remainingDates: [String] {
-        if let failedDate, let idx = dates.firstIndex(of: failedDate) {
-            return Array(dates[idx...])
-        }
-        guard currentIndex >= 0, currentIndex < dates.count else { return [] }
-        return Array(dates[currentIndex...])
+        let completedSet = Set(completedDates)
+        let skippedSet = Set(skippedDates)
+        return dates.filter { !completedSet.contains($0) && !skippedSet.contains($0) }
     }
 }
 
@@ -1366,6 +1383,65 @@ struct AIMemoryWeeklyBundle: Codable, Equatable, Sendable {
     var inboxItems: [AIMemoryInboxItem]
     var lintReport: AIMemoryLintReport
     var markdownBrief: String
+    var targetWeek: String
+    var startDate: String
+    var endDate: String
+    var suggestedWeeklyPath: String
+    var weeklyNoteExists: Bool
+    var fallbackSessions: [AISessionDigestItem]
+
+    init(
+        ok: Bool,
+        vaultPath: String,
+        days: Int,
+        dailyNotes: [AIMemoryContextSection],
+        seedIdeas: [String],
+        recentLogLines: [String],
+        inboxItems: [AIMemoryInboxItem],
+        lintReport: AIMemoryLintReport,
+        markdownBrief: String,
+        targetWeek: String = "",
+        startDate: String = "",
+        endDate: String = "",
+        suggestedWeeklyPath: String = "",
+        weeklyNoteExists: Bool = false,
+        fallbackSessions: [AISessionDigestItem] = []
+    ) {
+        self.ok = ok
+        self.vaultPath = vaultPath
+        self.days = days
+        self.dailyNotes = dailyNotes
+        self.seedIdeas = seedIdeas
+        self.recentLogLines = recentLogLines
+        self.inboxItems = inboxItems
+        self.lintReport = lintReport
+        self.markdownBrief = markdownBrief
+        self.targetWeek = targetWeek
+        self.startDate = startDate
+        self.endDate = endDate
+        self.suggestedWeeklyPath = suggestedWeeklyPath
+        self.weeklyNoteExists = weeklyNoteExists
+        self.fallbackSessions = fallbackSessions
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decode(Bool.self, forKey: .ok)
+        vaultPath = try c.decode(String.self, forKey: .vaultPath)
+        days = try c.decode(Int.self, forKey: .days)
+        dailyNotes = try c.decode([AIMemoryContextSection].self, forKey: .dailyNotes)
+        seedIdeas = try c.decode([String].self, forKey: .seedIdeas)
+        recentLogLines = try c.decode([String].self, forKey: .recentLogLines)
+        inboxItems = try c.decode([AIMemoryInboxItem].self, forKey: .inboxItems)
+        lintReport = try c.decode(AIMemoryLintReport.self, forKey: .lintReport)
+        markdownBrief = try c.decode(String.self, forKey: .markdownBrief)
+        targetWeek = (try? c.decodeIfPresent(String.self, forKey: .targetWeek)) ?? ""
+        startDate = (try? c.decodeIfPresent(String.self, forKey: .startDate)) ?? ""
+        endDate = (try? c.decodeIfPresent(String.self, forKey: .endDate)) ?? ""
+        suggestedWeeklyPath = (try? c.decodeIfPresent(String.self, forKey: .suggestedWeeklyPath)) ?? ""
+        weeklyNoteExists = (try? c.decodeIfPresent(Bool.self, forKey: .weeklyNoteExists)) ?? false
+        fallbackSessions = (try? c.decodeIfPresent([AISessionDigestItem].self, forKey: .fallbackSessions)) ?? []
+    }
 
     enum CodingKeys: String, CodingKey {
         case ok
@@ -1377,6 +1453,12 @@ struct AIMemoryWeeklyBundle: Codable, Equatable, Sendable {
         case inboxItems = "inbox_items"
         case lintReport = "lint_report"
         case markdownBrief = "markdown_brief"
+        case targetWeek = "target_week"
+        case startDate = "start_date"
+        case endDate = "end_date"
+        case suggestedWeeklyPath = "suggested_weekly_path"
+        case weeklyNoteExists = "weekly_note_exists"
+        case fallbackSessions = "fallback_sessions"
     }
 }
 

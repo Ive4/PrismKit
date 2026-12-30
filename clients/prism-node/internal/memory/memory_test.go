@@ -419,6 +419,7 @@ func TestDailyWeeklyBundlesRunsAndCustomAgentRunner(t *testing.T) {
 
 	cfg := config.DefaultMemoryConfig()
 	cfg.VaultPath = vault
+	cfg.AgentRunnerTransport = config.MemoryTransportCLI
 	if runtime.GOOS == "windows" {
 		cfg.AgentRunnerPreset = RunnerCustom
 		cfg.CustomRunnerCommand = "echo hello-runner"
@@ -548,10 +549,11 @@ func TestCustomScheduleAndProjectWikiSkill(t *testing.T) {
 	cfg.DeviceRole = DeviceRolePrimary
 	cfg.DailyDistillHour = 22
 	cfg.DailyDistillMinute = 58
-	cfg.WeeklyDistillWeekday = int(time.Wednesday)
+	cfg.WeeklyDistillWeekday = int(time.Wednesday) + 1
 	cfg.WeeklyDistillHour = 19
 	cfg.WeeklyDistillMinute = 45
 	cfg.AgentRunnerPreset = RunnerCustom
+	cfg.AgentRunnerTransport = config.MemoryTransportCLI
 	cfg.CustomRunnerCommand = "echo sched-ok"
 
 	svc, err := NewService(dataDir, cfg, nil, nil)
@@ -579,5 +581,471 @@ func TestCustomScheduleAndProjectWikiSkill(t *testing.T) {
 	deadline = time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) && svc.DistillSnapshot().Running {
 		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+func waitForIdle(t *testing.T, svc *Service, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if !svc.DistillSnapshot().Running && !svc.BackfillSnapshot().IsRunning {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for service idle; distill=%+v backfill=%+v", svc.DistillSnapshot(), svc.BackfillSnapshot())
+}
+
+func TestServicePersistentSchedulerPendingCommitAndDiscovery(t *testing.T) {
+	vault := t.TempDir()
+	dataDir := t.TempDir()
+	initTestGitRepo(t, vault)
+
+	now := time.Now()
+	today := LocalDateKey(now.UnixMilli(), time.Local)
+	ss, err := store.Open(filepath.Join(dataDir, "hub.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Close()
+	if _, err := ss.UpsertSessions([]protocol.CanonicalSession{
+		{
+			GlobalID:    "n1:codex:s-commit-1",
+			NodeID:      "n1",
+			NodeName:    "mbp",
+			Platform:    "darwin",
+			Tool:        protocol.ToolCodex,
+			ProjectName: "PrismKit",
+			Title:       "Distill commit test",
+			TurnCount:   2,
+			UpdatedAtMs: now.UnixMilli(),
+			Turns: []protocol.CanonicalTurn{
+				{TurnIndex: 1, UserText: "Test commit tracking", AssistantText: "Track distilled_sessions and run record."},
+			},
+		},
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Custom script that writes a daily note when invoked in CLI mode.
+	scriptPath := filepath.Join(t.TempDir(), "fake-agent.sh")
+	scriptBody := "#!/bin/sh\nmkdir -p \"$PRISM_MEMORY_VAULT/20-Memory/daily\"\necho \"# Daily " + today + "\" > \"$PRISM_MEMORY_VAULT/20-Memory/daily/" + today + ".md\"\necho \"fake-agent-ok\"\n"
+	if err := os.WriteFile(scriptPath, []byte(scriptBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultMemoryConfig()
+	cfg.VaultPath = vault
+	cfg.Enabled = true
+	cfg.AutoCommitOnPass = false
+	cfg.ScheduledDistillEnabled = true
+	cfg.DeviceRole = DeviceRolePrimary
+	cfg.DailyDistillHour = 22
+	cfg.DailyDistillMinute = 58
+	cfg.WeeklyDistillWeekday = int(time.Thursday) + 1
+	cfg.WeeklyDistillHour = 19
+	cfg.WeeklyDistillMinute = 45
+	cfg.AgentRunnerPreset = RunnerCustom
+	cfg.AgentRunnerTransport = config.MemoryTransportCLI
+	cfg.CustomRunnerCommand = "sh " + scriptPath
+
+	svc, err := NewService(dataDir, cfg, ss, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tue := time.Date(2026, 12, 29, 23, 0, 0, 0, time.Local) // Tuesday
+	if !svc.MaybeRunScheduledDistill(tue) {
+		t.Fatal("expected daily scheduled distill to fire")
+	}
+	waitForIdle(t, svc, 10*time.Second)
+	if got := svc.Store().GetMeta(metaLastAutoDailyDate); got != "2026-12-29" {
+		t.Fatalf("expected persisted daily meta 2026-12-29, got %q", got)
+	}
+	_ = svc.Close()
+
+	// Restart Service: persistent meta key must still suppress second run on same day.
+	svc2, err := NewService(dataDir, cfg, ss, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc2.Close()
+	if svc2.MaybeRunScheduledDistill(tue) {
+		t.Fatal("expected persisted last_auto_daily_date to suppress duplicate run after restart")
+	}
+	thu := time.Date(2026, 12, 31, 19, 46, 0, 0, time.Local) // Thursday
+	if !svc2.MaybeRunScheduledDistill(thu) {
+		t.Fatal("expected weekly scheduled distill to fire on weekday=5 (Thursday)")
+	}
+	waitForIdle(t, svc2, 10*time.Second)
+	if got := svc2.Store().GetMeta(metaLastAutoWeeklyKey); got != ISOWeekKey(thu) {
+		t.Fatalf("expected persisted weekly meta %q, got %q", ISOWeekKey(thu), got)
+	}
+
+	// Targeted StartDistillWithOptions -> CommitDaily records distilled_sessions + patches run record + Summary/Output.
+	item, err := svc2.Propose(ProposeRequest{Kind: ProposalFact, Title: "Scoped Fact", Content: "Commit me"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc2.StartDistillWithOptions(DistillStartOptions{Kind: TaskDaily, TargetDate: today}); err != nil {
+		t.Fatal(err)
+	}
+	waitForIdle(t, svc2, 10*time.Second)
+	snap := svc2.DistillSnapshot()
+	if !snap.HasResult || !snap.Succeeded || snap.LastRun == nil || snap.LastRunSucceeded == nil || !*snap.LastRunSucceeded {
+		t.Fatalf("unexpected distill snapshot after run: %+v", snap)
+	}
+	if snap.AwaitingCommitTargetDate != today {
+		t.Fatalf("expected AwaitingCommitTargetDate=%q, got %q", today, snap.AwaitingCommitTargetDate)
+	}
+
+	commitResp, err := svc2.CommitDaily(CommitRequest{Message: "daily: tracked", MarkInboxApplied: true})
+	if err != nil {
+		t.Fatalf("CommitDaily failed: %v", err)
+	}
+	if commitResp.Summary == "" || commitResp.Summary != commitResp.Output || commitResp.AppliedInbox != 1 || commitResp.CommitHash == "" {
+		t.Fatalf("unexpected commitResp: %+v", commitResp)
+	}
+	wms, err := svc2.Store().DistilledSessionWatermarks()
+	if err != nil || wms["n1:codex:s-commit-1"] == 0 {
+		t.Fatalf("expected distilled_sessions watermark recorded, got %+v err=%v", wms, err)
+	}
+	if got := svc2.DistillSnapshot().AwaitingCommitTargetDate; got != "" {
+		t.Fatalf("expected AwaitingCommitTargetDate cleared after commit, got %q", got)
+	}
+	runs := svc2.Runs(5)
+	patched := false
+	for _, r := range runs {
+		if r.ID == snap.LastRun.ID && r.CommitHash == commitResp.CommitHash && r.AppliedInboxCount == 1 {
+			patched = true
+		}
+	}
+	if !patched {
+		t.Fatalf("expected run record %s patched with hash %s and applied=1; got %+v", snap.LastRun.ID, commitResp.CommitHash, runs)
+	}
+
+	// Verify Inbox item was marked applied.
+	if pending := svc2.ListInbox(InboxPending, 10); len(pending) != 0 {
+		t.Fatalf("expected pending inbox empty after commit, got %+v (id=%s)", pending, item.ID)
+	}
+
+	// Verify config update callback invoked on ImportCustomWikiSkill.
+	var updatedSkillName string
+	svc2.SetOnConfigUpdate(func(mutate func(*config.MemoryConfig)) {
+		c := svc2.Config()
+		mutate(&c)
+		updatedSkillName = c.WikiSkillName
+	})
+	customFile := filepath.Join(t.TempDir(), "my-wiki.md")
+	_ = os.WriteFile(customFile, []byte("---\nname: my-wiki\ndescription: test\n---\n# SOP\n"), 0o644)
+	if _, err := svc2.ImportCustomWikiSkill(customFile, ""); err != nil {
+		t.Fatal(err)
+	}
+	if updatedSkillName != "my-wiki" {
+		t.Fatalf("expected SetOnConfigUpdate to receive my-wiki, got %q", updatedSkillName)
+	}
+
+	// Verify Calendar & Weekly queries on Service.
+	if _, err := svc2.CalendarMonth(now.Year(), int(now.Month())); err != nil {
+		t.Fatalf("CalendarMonth failed: %v", err)
+	}
+	if _, err := svc2.RecentBacklogDays(7); err != nil {
+		t.Fatalf("RecentBacklogDays failed: %v", err)
+	}
+	if _, err := svc2.CalendarEntriesForDate(today); err != nil {
+		t.Fatalf("CalendarEntriesForDate failed: %v", err)
+	}
+	if weeks, err := svc2.WeeklySummaries(4); err != nil || len(weeks) == 0 {
+		t.Fatalf("WeeklySummaries failed: len=%d err=%v", len(weeks), err)
+	}
+
+	// Verify RunnerCatalog caching & invalidation on SetConfig.
+	cat1 := svc2.RunnerCatalog(context.Background(), false)
+	if _, ok := svc2.CachedRunnerCatalog(); !ok || cat1.CacheKey != svc2.Config().CatalogCacheKey() {
+		t.Fatalf("expected cached runner catalog matching key, got ok=%v cat=%+v", ok, cat1)
+	}
+	changedCfg := svc2.Config()
+	changedCfg.AgentRunnerPreset = RunnerCodex
+	svc2.SetConfig(changedCfg)
+	if _, ok := svc2.CachedRunnerCatalog(); ok {
+		t.Fatal("expected cache miss after switching runner preset")
+	}
+	svc2.InvalidateRunnerDiscovery()
+}
+
+func TestServiceParallelWorktreeBatchBackfill(t *testing.T) {
+	vault := t.TempDir()
+	dataDir := t.TempDir()
+	initTestGitRepo(t, vault)
+
+	day1 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.Local)
+	day2 := time.Date(2026, 12, 11, 12, 0, 0, 0, time.Local)
+	d1Key := LocalDateKey(day1.UnixMilli(), time.Local)
+	d2Key := LocalDateKey(day2.UnixMilli(), time.Local)
+
+	ss, err := store.Open(filepath.Join(dataDir, "hub.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Close()
+	if _, err := ss.UpsertSessions([]protocol.CanonicalSession{
+		{
+			GlobalID: "n1:codex:bf-1", NodeID: "n1", NodeName: "mbp", Platform: "darwin",
+			Tool: protocol.ToolCodex, ProjectName: "P1", Title: "Backfill Day 1", TurnCount: 1,
+			UpdatedAtMs: day1.UnixMilli(),
+			Turns:       []protocol.CanonicalTurn{{TurnIndex: 1, UserText: "Summarize all architecture notes completed on day 1.", AssistantText: "Completed worktree isolation and merge engine verification for day 1."}},
+		},
+		{
+			GlobalID: "n1:codex:bf-2", NodeID: "n1", NodeName: "mbp", Platform: "darwin",
+			Tool: protocol.ToolCodex, ProjectName: "P2", Title: "Backfill Day 2", TurnCount: 1,
+			UpdatedAtMs: day2.UnixMilli(),
+			Turns:       []protocol.CanonicalTurn{{TurnIndex: 1, UserText: "Summarize all gateway and CLI updates completed on day 2.", AssistantText: "Completed HTTP gateway parity and CLI override tests for day 2."}},
+		},
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Script extracts target date from prompt or PRISM_MEMORY_VAULT and writes a unique daily note.
+	scriptPath := filepath.Join(t.TempDir(), "wt-agent.sh")
+	scriptBody := `#!/bin/sh
+DAY=$(grep -oE '2026-12-1[01]' "$PRISM_MEMORY_PROMPT_FILE" | head -n 1)
+mkdir -p "$PRISM_MEMORY_VAULT/20-Memory/daily"
+echo "# Daily $DAY" > "$PRISM_MEMORY_VAULT/20-Memory/daily/$DAY.md"
+echo "- [$DAY] parallel backfill" >> "$PRISM_MEMORY_VAULT/log.md"
+echo "wrote $DAY"
+`
+	if err := os.WriteFile(scriptPath, []byte(scriptBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultMemoryConfig()
+	cfg.VaultPath = vault
+	cfg.Enabled = true
+	cfg.AgentRunnerPreset = RunnerCustom
+	cfg.AgentRunnerTransport = config.MemoryTransportCLI
+	cfg.CustomRunnerCommand = "sh " + scriptPath
+	cfg.BatchConcurrency = 2
+
+	svc, err := NewService(dataDir, cfg, ss, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	if err := svc.StartBatchBackfill(BackfillStartOptions{
+		Keys:        []string{d1Key, d2Key},
+		IsWeekly:    false,
+		Concurrency: 2,
+		PushAtEnd:   false,
+	}); err != nil {
+		t.Fatalf("StartBatchBackfill failed: %v", err)
+	}
+	waitForIdle(t, svc, 15*time.Second)
+
+	q := svc.BackfillSnapshot()
+	if q.Concurrency != 2 || len(q.CompletedDates) != 2 || q.FailedCount() != 0 {
+		t.Fatalf("unexpected parallel backfill state: %+v", q)
+	}
+	for _, k := range []string{d1Key, d2Key} {
+		if _, err := os.Stat(filepath.Join(vault, "20-Memory", "daily", k+".md")); err != nil {
+			t.Fatalf("expected merged daily note for %s: %v", k, err)
+		}
+	}
+	wms, err := svc.Store().DistilledSessionWatermarks()
+	if err != nil || wms["n1:codex:bf-1"] == 0 || wms["n1:codex:bf-2"] == 0 {
+		t.Fatalf("expected both backfill sessions recorded in distilled_sessions, got %+v err=%v", wms, err)
+	}
+}
+
+func TestServiceHealthFixTaskRunner(t *testing.T) {
+	vault := t.TempDir()
+	dataDir := t.TempDir()
+	initTestGitRepo(t, vault)
+	writeFile(t, vault, "10-Wiki/broken.md", "# Broken\n\nSee [[MissingTarget]].\n")
+
+	scriptPath := filepath.Join(t.TempDir(), "fix-agent.sh")
+	scriptBody := `#!/bin/sh
+echo "# Broken" > "$PRISM_MEMORY_VAULT/10-Wiki/broken.md"
+echo "fixed"
+`
+	if err := os.WriteFile(scriptPath, []byte(scriptBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultMemoryConfig()
+	cfg.VaultPath = vault
+	cfg.Enabled = true
+	cfg.AgentRunnerPreset = RunnerCustom
+	cfg.AgentRunnerTransport = config.MemoryTransportCLI
+	cfg.CustomRunnerCommand = "sh " + scriptPath
+
+	svc, err := NewService(dataDir, cfg, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	if _, err := svc.Reindex(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.StartFixBrokenLinks(nil); err != nil {
+		t.Fatalf("StartFixBrokenLinks failed: %v", err)
+	}
+	waitForIdle(t, svc, 10*time.Second)
+
+	snap := svc.DistillSnapshot()
+	if !snap.HasResult || !snap.Succeeded || snap.LastAgentTask != TaskFixBrokenLinks {
+		t.Fatalf("expected fix_broken_links success, got %+v", snap)
+	}
+}
+
+func TestStartFixHealthErrorsIncludesHotOverLimitWithBrokenLinks(t *testing.T) {
+	vault := t.TempDir()
+	dataDir := t.TempDir()
+	initTestGitRepo(t, vault)
+	writeFile(t, vault, "10-Wiki/broken.md", "# Broken\n\nSee [[MissingTarget]].\n")
+	var hotLines []string
+	for i := 0; i < 60; i++ {
+		hotLines = append(hotLines, "line")
+	}
+	writeFile(t, vault, "20-Memory/hot.md", strings.Join(hotLines, "\n")+"\n")
+
+	scriptPath := filepath.Join(t.TempDir(), "fix-both.sh")
+	scriptBody := `#!/bin/sh
+echo "# Broken" > "$PRISM_MEMORY_VAULT/10-Wiki/broken.md"
+printf "trimmed\n" > "$PRISM_MEMORY_VAULT/20-Memory/hot.md"
+echo "done"
+`
+	if err := os.WriteFile(scriptPath, []byte(scriptBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultMemoryConfig()
+	cfg.VaultPath = vault
+	cfg.Enabled = true
+	cfg.HotMaxLines = 50
+	cfg.AgentRunnerPreset = RunnerCustom
+	cfg.AgentRunnerTransport = config.MemoryTransportCLI
+	cfg.CustomRunnerCommand = "sh " + scriptPath
+
+	svc, err := NewService(dataDir, cfg, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	if _, err := svc.Reindex(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.StartFixHealthErrors(); err != nil {
+		t.Fatalf("StartFixHealthErrors failed: %v", err)
+	}
+	waitForIdle(t, svc, 10*time.Second)
+
+	snap := svc.DistillSnapshot()
+	if !snap.HasResult || !snap.Succeeded || snap.LastRun == nil {
+		t.Fatalf("expected fix health errors run to succeed, got %+v", snap)
+	}
+	promptBytes, err := os.ReadFile(snap.LastRun.PromptPath)
+	if err != nil {
+		t.Fatalf("read saved prompt %s: %v", snap.LastRun.PromptPath, err)
+	}
+	prompt := string(promptBytes)
+	if !strings.Contains(prompt, "MissingTarget") {
+		t.Fatalf("expected prompt to include broken link target:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "## Hot Memory Line Limit") || !strings.Contains(prompt, "60 lines") || !strings.Contains(prompt, "50 lines") {
+		t.Fatalf("expected prompt to include hot_over_limit repair section:\n%s", prompt)
+	}
+}
+
+func TestRollbackFailedBatchItemSerialUntracked(t *testing.T) {
+	vault := t.TempDir()
+	initTestGitRepo(t, vault)
+	writeFile(t, vault, "10-Wiki/tracked.md", "v1\n")
+	if _, _, err := CommitChanges(vault, "seed", 50, false); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, vault, "preexisting.md", "keep\n")
+	before := UntrackedVaultFiles(vault)
+
+	// Simulate serial retry run modifying a tracked file and creating a new untracked file.
+	writeFile(t, vault, "10-Wiki/tracked.md", "v2\n")
+	writeFile(t, vault, "10-Wiki/serial-new.md", "remove\n")
+	writeFile(t, vault, "00-Raw/raw-new.md", "never delete raw\n")
+
+	rollbackFailedBatchItem(vault, before, nil)
+
+	if _, err := os.Stat(filepath.Join(vault, "10-Wiki/serial-new.md")); !os.IsNotExist(err) {
+		t.Fatal("expected newly created untracked file from failed serial item to be deleted")
+	}
+	if _, err := os.Stat(filepath.Join(vault, "preexisting.md")); err != nil {
+		t.Fatalf("expected preexisting untracked file preserved: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(vault, "00-Raw/raw-new.md")); err != nil {
+		t.Fatalf("expected 00-Raw file never deleted: %v", err)
+	}
+	tracked, _ := os.ReadFile(filepath.Join(vault, "10-Wiki/tracked.md"))
+	if string(tracked) != "v1\n" {
+		t.Fatalf("expected tracked.md restored to v1, got %q", string(tracked))
+	}
+}
+
+func TestRunnerCatalogResetsLoadingOnMidFlightConfigChange(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX sh helper script")
+	}
+	tmp := t.TempDir()
+	startedFile := filepath.Join(tmp, "started")
+	releaseFile := filepath.Join(tmp, "release")
+	scriptPath := filepath.Join(tmp, "opencode")
+	scriptBody := "#!/bin/sh\ntouch \"" + startedFile + "\"\nwhile [ ! -f \"" + releaseFile + "\" ]; do sleep 0.01; done\necho \"model-a\"\n"
+	if err := os.WriteFile(scriptPath, []byte(scriptBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.WriteFile(releaseFile, []byte("cleanup"), 0o644) }()
+
+	cfg := config.DefaultMemoryConfig()
+	cfg.VaultPath = t.TempDir()
+	cfg.AgentRunnerPreset = RunnerCustom
+	cfg.AgentRunnerTransport = config.MemoryTransportCLI
+	cfg.CustomRunnerCommand = scriptPath
+
+	svc, err := NewService(t.TempDir(), cfg, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	done := make(chan RunnerCatalog, 1)
+	go func() {
+		done <- svc.RunnerCatalog(context.Background(), true)
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(startedFile); err == nil && svc.IsLoadingRunnerCatalog() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !svc.IsLoadingRunnerCatalog() {
+		t.Fatal("expected IsLoadingRunnerCatalog=true while fetch is in flight")
+	}
+
+	// Switch runner config mid-flight so CatalogCacheKey changes.
+	nextCfg := svc.Config()
+	nextCfg.AgentRunnerPreset = RunnerClaude
+	svc.SetConfig(nextCfg)
+	if err := os.WriteFile(releaseFile, []byte("go"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	<-done
+
+	if svc.IsLoadingRunnerCatalog() {
+		t.Fatal("expected IsLoadingRunnerCatalog=false after mid-flight config change completed")
+	}
+	if _, ok := svc.CachedRunnerCatalog(); ok {
+		t.Fatal("expected stale catalog from old config key not to be exposed for new config key")
 	}
 }

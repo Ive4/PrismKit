@@ -621,7 +621,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if MicrophoneLocker.isInstantiated { MicrophoneLocker.shared.stop() }
         if InputSourceSwitcher.isInstantiated { InputSourceSwitcher.shared.stop() }
-        if KeepAwakeManager.isInstantiated { KeepAwakeManager.shared.stop() }
+        if KeepAwakeManager.isInstantiated { KeepAwakeManager.shared.prepareForQuit() }
         if DisplaySoftwareDimmer.isInstantiated { DisplaySoftwareDimmer.shared.clearAll() }
         AreaRecorder.shared.cancelIfRecording()
         PhoneSharePresenter.stopAll()
@@ -901,7 +901,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 rules: config.enhancements.appInputSourceRules
             )
         }
-        if !config.enhancements.keepAwakeApps.isEmpty || KeepAwakeManager.isInstantiated {
+        if !config.enhancements.keepAwakeApps.isEmpty || KeepAwakeManager.hasPersistedSession() || KeepAwakeManager.isInstantiated {
             KeepAwakeManager.shared.configure(
                 stopOnBattery: config.enhancements.keepAwakeStopOnBattery,
                 watchApps: config.enhancements.keepAwakeApps

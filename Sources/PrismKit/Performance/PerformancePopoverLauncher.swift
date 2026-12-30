@@ -713,22 +713,26 @@ struct PopoverLauncherView: View {
 
     // MARK: - Footer
 
+    private var keepAwakePillTitle: String {
+        if keepAwake.isActive, let badge = keepAwake.compactBadge {
+            return L("防休眠 · %@", badge)
+        }
+        return L("防休眠")
+    }
+
     private var footerSection: some View {
         VStack(spacing: 8) {
             HStack(spacing: 6) {
                 togglePill(
-                    title: keepAwake.isActive ? L("防休眠 · 开") : L("防休眠"),
+                    title: keepAwakePillTitle,
                     symbol: keepAwake.isActive ? "cup.and.saucer.fill" : "cup.and.saucer",
                     isOn: keepAwake.isActive,
                     isDanger: false
                 ) {
-                    if keepAwake.isActive {
-                        keepAwake.stop()
-                        model.showNotice(L("已关闭防休眠"))
-                    } else {
-                        keepAwake.start(.hour1)
-                        model.showNotice(L("已开启防休眠（1 小时）"))
+                    if model.isEditingLauncher {
+                        model.exitLauncherEditing()
                     }
+                    model.setKeepAwakePickerPresented(true, effectLevel: effectLevel)
                 }
 
                 let presEnabled = currentConfig.enhancements.presentationModeEnabled
@@ -810,6 +814,7 @@ struct PopoverLauncherView: View {
                         .font(.system(size: 10.5, weight: .semibold))
                     Text(title)
                         .font(.system(size: 11, weight: .medium))
+                        .monospacedDigit()
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
                 }
@@ -949,5 +954,296 @@ struct PopoverLauncherView: View {
             configStore.config.performance.launcherScreenOrder = raw
         }
         model.showNotice(L("已交换位置"))
+    }
+}
+
+/// 监控浮窗内的防休眠时长选择弹框（避免打开独立 child window 触发浮窗失焦收起）。
+struct KeepAwakeDurationDialog: View {
+    @ObservedObject var model: PerformancePopoverModel
+    @ObservedObject var keepAwake: KeepAwakeManager
+    @Environment(\.performanceEffectLevel) private var effectLevel
+
+    private var timedDurations: [KeepAwakeDuration] {
+        [.minutes15, .minutes30, .hour1, .hours2]
+    }
+
+    private var subtitleText: String {
+        if keepAwake.isActive {
+            if keepAwake.manualMode == .off, let app = keepAwake.activeRuleAppName {
+                return L("随「%@」自动保持", app)
+            }
+            if keepAwake.manualMode == .indefinite {
+                return L("当前已开启 · 一直保持")
+            }
+            if let badge = keepAwake.compactBadge {
+                return L("当前剩余 %@", badge)
+            }
+            return L("保持亮屏")
+        }
+        return L("选择保持屏幕常亮的时长")
+    }
+
+    var body: some View {
+        ZStack {
+            PrismColors.scrim
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    dismiss()
+                }
+
+            VStack(spacing: 12) {
+                header
+                durationChoices
+                footerButtons
+            }
+            .padding(14)
+            .frame(width: 292)
+            .background(
+                RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
+                    .fill(PrismColors.surfaceRaised)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
+                    .strokeBorder(PrismColors.borderStrong, lineWidth: 1)
+                    .allowsHitTesting(false)
+            )
+            .shadow(color: Color.black.opacity(0.18), radius: 18, y: 8)
+            .contentShape(RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous))
+            .onTapGesture {}
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var header: some View {
+        HStack(spacing: 10) {
+            Image(systemName: keepAwake.isActive ? "cup.and.saucer.fill" : "cup.and.saucer")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(keepAwake.isActive ? PrismColors.onActionPrimary : PrismColors.textPrimary)
+                .frame(width: 28, height: 28)
+                .background(
+                    RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+                        .fill(keepAwake.isActive ? PrismColors.actionPrimary : PrismColors.fillSecondary)
+                )
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(L("防休眠时长"))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(PrismColors.textPrimary)
+                Text(subtitleText)
+                    .font(.system(size: 10.5))
+                    .monospacedDigit()
+                    .foregroundStyle(PrismColors.textSecondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                dismiss()
+            } label: {
+                HoverReader { hovering in
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(hovering ? PrismColors.textPrimary : PrismColors.textSecondary)
+                        .frame(width: 22, height: 22)
+                        .background(
+                            Circle()
+                                .fill(hovering ? PrismColors.fillSecondaryHover : PrismColors.fillSecondary)
+                        )
+                        .contentShape(Circle())
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L("取消"))
+        }
+    }
+
+    private var durationChoices: some View {
+        VStack(spacing: 8) {
+            LazyVGrid(
+                columns: Array(repeating: GridItem(.flexible(minimum: 0), spacing: 8), count: 2),
+                spacing: 8
+            ) {
+                ForEach(timedDurations) { duration in
+                    durationCard(duration)
+                }
+            }
+
+            indefiniteRow
+        }
+    }
+
+    private func durationCard(_ duration: KeepAwakeDuration) -> some View {
+        let isSelected = keepAwake.manualMode == duration
+        let shape = RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+
+        return Button {
+            select(duration)
+        } label: {
+            HoverReader { hovering in
+                ZStack(alignment: .topTrailing) {
+                    VStack(spacing: 2) {
+                        Text(duration.shortLabel)
+                            .font(.system(size: 13, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(isSelected ? PrismColors.onActionPrimary : PrismColors.textPrimary)
+                        Text(duration.title)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(
+                                isSelected
+                                    ? PrismColors.onActionPrimary.opacity(0.85)
+                                    : PrismColors.textSecondary
+                            )
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(
+                        shape.fill(
+                            isSelected
+                                ? PrismColors.actionPrimary
+                                : (hovering ? PrismColors.surfaceCardHover : PrismColors.surfaceCard)
+                        )
+                    )
+                    .overlay(
+                        shape.strokeBorder(
+                            isSelected
+                                ? PrismColors.actionPrimary
+                                : (hovering ? PrismColors.borderStrong : PrismColors.borderSubtle),
+                            lineWidth: 0.5
+                        )
+                        .allowsHitTesting(false)
+                    )
+                    .contentShape(shape)
+
+                    if isSelected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(PrismColors.onActionPrimary)
+                            .padding(6)
+                    }
+                }
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var indefiniteRow: some View {
+        let isSelected = keepAwake.manualMode == .indefinite
+        let shape = RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+
+        return Button {
+            select(.indefinite)
+        } label: {
+            HoverReader { hovering in
+                HStack(spacing: 8) {
+                    Text(KeepAwakeDuration.indefinite.shortLabel)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(isSelected ? PrismColors.onActionPrimary : PrismColors.textPrimary)
+                    Text(KeepAwakeDuration.indefinite.title)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(isSelected ? PrismColors.onActionPrimary : PrismColors.textPrimary)
+                    Spacer()
+                    if isSelected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(PrismColors.onActionPrimary)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity)
+                .frame(height: 34)
+                .background(
+                    shape.fill(
+                        isSelected
+                            ? PrismColors.actionPrimary
+                            : (hovering ? PrismColors.surfaceCardHover : PrismColors.surfaceCard)
+                    )
+                )
+                .overlay(
+                    shape.strokeBorder(
+                        isSelected
+                            ? PrismColors.actionPrimary
+                            : (hovering ? PrismColors.borderStrong : PrismColors.borderSubtle),
+                        lineWidth: 0.5
+                    )
+                    .allowsHitTesting(false)
+                )
+                .contentShape(shape)
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var footerButtons: some View {
+        HStack(spacing: 8) {
+            Button {
+                dismiss()
+            } label: {
+                HoverReader { hovering in
+                    Text(L("取消"))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(PrismColors.textPrimary)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 30)
+                        .background(
+                            RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+                                .fill(hovering ? PrismColors.fillSecondaryHover : PrismColors.fillSecondary)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+                                .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                                .allowsHitTesting(false)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous))
+                }
+            }
+            .buttonStyle(.plain)
+
+            if keepAwake.isActive {
+                Button {
+                    turnOff()
+                } label: {
+                    HoverReader { hovering in
+                        Text(L("关闭防休眠"))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(PrismColors.statusDangerText)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 30)
+                            .background(
+                                RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+                                    .fill(PrismColors.statusDangerFill.opacity(hovering ? 1.0 : 0.85))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+                                    .strokeBorder(PrismColors.statusDangerText.opacity(0.35), lineWidth: 0.5)
+                                    .allowsHitTesting(false)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous))
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func select(_ duration: KeepAwakeDuration) {
+        keepAwake.start(duration)
+        dismiss()
+        model.showNotice(L("已开启防休眠（%@）", duration.title))
+    }
+
+    private func turnOff() {
+        if keepAwake.activeRuleAppName != nil {
+            keepAwake.stop()
+        } else {
+            keepAwake.start(.off)
+        }
+        dismiss()
+        model.showNotice(L("已关闭防休眠"))
+    }
+
+    private func dismiss() {
+        model.setKeepAwakePickerPresented(false, effectLevel: effectLevel)
     }
 }

@@ -6,13 +6,21 @@ import Foundation
 import IOKit.pwr_mgt
 
 /// 亮屏保持时长档位。
-enum KeepAwakeDuration: String, CaseIterable, Identifiable {
+enum KeepAwakeDuration: String, Codable, CaseIterable, Identifiable {
     case off
     case minutes15
     case minutes30
     case hour1
     case hours2
     case indefinite
+
+    static let selectableCases: [KeepAwakeDuration] = [
+        .minutes15,
+        .minutes30,
+        .hour1,
+        .hours2,
+        .indefinite,
+    ]
 
     var id: String { rawValue }
 
@@ -27,6 +35,17 @@ enum KeepAwakeDuration: String, CaseIterable, Identifiable {
         }
     }
 
+    var shortLabel: String {
+        switch self {
+        case .off: ""
+        case .minutes15: "15M"
+        case .minutes30: "30M"
+        case .hour1: "1H"
+        case .hours2: "2H"
+        case .indefinite: "∞"
+        }
+    }
+
     var seconds: TimeInterval? {
         switch self {
         case .off: nil
@@ -37,6 +56,11 @@ enum KeepAwakeDuration: String, CaseIterable, Identifiable {
         case .indefinite: nil
         }
     }
+}
+
+struct KeepAwakePersistedSession: Codable, Equatable {
+    let mode: KeepAwakeDuration
+    let expiresAt: Date?
 }
 
 /// 在 deinit 中安全释放 IOKit 电源断言，避免主线程隔离限制。
@@ -85,6 +109,10 @@ final class KeepAwakeManager: ObservableObject {
     @Published private(set) var expiresAt: Date?
     @Published private(set) var activeRuleAppName: String?
 
+    nonisolated static let persistedSessionDefaultsKey = "prismkit.keepAwake.manualSession.v1"
+
+    private let defaults: UserDefaults?
+    private let acquireAssertions: Bool
     private let assertion = PowerAssertionHolder()
     private var stopOnBattery = true
     private var watchApps: [String] = []
@@ -94,8 +122,76 @@ final class KeepAwakeManager: ObservableObject {
     private var terminateObserver: NSObjectProtocol?
     private var timer: Timer?
 
-    private init() {
-        Self.isInstantiated = true
+    private convenience init() {
+        self.init(defaults: .standard, isShared: true, acquireAssertions: true)
+    }
+
+    init(
+        defaults: UserDefaults? = nil,
+        isShared: Bool = false,
+        acquireAssertions: Bool = true,
+        now: Date = Date()
+    ) {
+        self.defaults = defaults
+        self.acquireAssertions = acquireAssertions
+        if isShared {
+            Self.isInstantiated = true
+        }
+        restorePersistedSession(now: now)
+    }
+
+    nonisolated static func savePersistedSession(
+        _ session: KeepAwakePersistedSession,
+        defaults: UserDefaults = .standard
+    ) {
+        if session.mode == .off {
+            clearPersistedSession(defaults: defaults)
+            return
+        }
+        if let data = try? JSONEncoder().encode(session) {
+            defaults.set(data, forKey: persistedSessionDefaultsKey)
+        }
+    }
+
+    nonisolated static func clearPersistedSession(defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: persistedSessionDefaultsKey)
+    }
+
+    nonisolated static func loadValidPersistedSession(
+        defaults: UserDefaults = .standard,
+        now: Date = Date()
+    ) -> KeepAwakePersistedSession? {
+        guard let data = defaults.data(forKey: persistedSessionDefaultsKey) else { return nil }
+        guard let session = try? JSONDecoder().decode(KeepAwakePersistedSession.self, from: data),
+              session.mode != .off else {
+            clearPersistedSession(defaults: defaults)
+            return nil
+        }
+        if session.mode == .indefinite {
+            return KeepAwakePersistedSession(mode: .indefinite, expiresAt: nil)
+        }
+        guard let expiresAt = session.expiresAt, expiresAt > now else {
+            clearPersistedSession(defaults: defaults)
+            return nil
+        }
+        return session
+    }
+
+    nonisolated static func hasPersistedSession(
+        defaults: UserDefaults = .standard,
+        now: Date = Date()
+    ) -> Bool {
+        loadValidPersistedSession(defaults: defaults, now: now) != nil
+    }
+
+    private func restorePersistedSession(now: Date = Date()) {
+        guard let defaults,
+              let session = Self.loadValidPersistedSession(defaults: defaults, now: now) else {
+            return
+        }
+        manualMode = session.mode
+        expiresAt = session.expiresAt
+        syncState()
     }
 
     /// 供单元测试验证按应用自动触发亮屏与电池保护判定。
@@ -109,9 +205,9 @@ final class KeepAwakeManager: ObservableObject {
         return watchedApps.first { !$0.isEmpty && runningBundleIDs.contains($0) }
     }
 
-    func start(_ duration: KeepAwakeDuration) {
+    func start(_ duration: KeepAwakeDuration, persist: Bool = true) {
         guard duration != .off else {
-            cancelManualSession()
+            cancelManualSession(clearPersisted: persist)
             syncState()
             return
         }
@@ -122,17 +218,32 @@ final class KeepAwakeManager: ObservableObject {
         } else {
             expiresAt = nil
         }
+        if persist, let defaults {
+            Self.savePersistedSession(
+                KeepAwakePersistedSession(mode: duration, expiresAt: expiresAt),
+                defaults: defaults
+            )
+        }
         syncState()
     }
 
     func stop() {
-        cancelManualSession()
+        cancelManualSession(clearPersisted: true)
         assertion.release()
         stopPowerObserverIfNeeded(force: true)
         removeWorkspaceObservers()
         if isActive { isActive = false }
         if duration != .off { duration = .off }
         if activeRuleAppName != nil { activeRuleAppName = nil }
+    }
+
+    /// 应用退出前释放电源断言与监听，但保留已持久化的手动防休眠会话以便重启后继续。
+    func prepareForQuit() {
+        timer?.invalidate()
+        timer = nil
+        assertion.release()
+        stopPowerObserverIfNeeded(force: true)
+        removeWorkspaceObservers()
     }
 
     func configure(stopOnBattery: Bool, watchApps: [String]) {
@@ -147,6 +258,45 @@ final class KeepAwakeManager: ObservableObject {
             cancelManualSession()
         }
         syncState()
+    }
+
+    nonisolated static func compactBadge(
+        isActive: Bool,
+        manualMode: KeepAwakeDuration,
+        expiresAt: Date?,
+        activeRuleAppName: String?,
+        now: Date = Date()
+    ) -> String? {
+        guard isActive else { return nil }
+        if manualMode == .indefinite {
+            return "∞"
+        }
+        if manualMode == .off && activeRuleAppName != nil {
+            return L("自动")
+        }
+        if let expiresAt {
+            let remaining = max(0, expiresAt.timeIntervalSince(now))
+            if remaining < 60 {
+                return "\(max(1, Int(ceil(remaining))))S"
+            }
+            let totalMinutes = Int(ceil(remaining / 60))
+            if totalMinutes >= 60 {
+                let hours = totalMinutes / 60
+                let mins = totalMinutes % 60
+                return mins == 0 ? "\(hours)H" : "\(hours)H\(mins)M"
+            }
+            return "\(totalMinutes)M"
+        }
+        return manualMode.shortLabel.isEmpty ? "∞" : manualMode.shortLabel
+    }
+
+    var compactBadge: String? {
+        Self.compactBadge(
+            isActive: isActive,
+            manualMode: manualMode,
+            expiresAt: expiresAt,
+            activeRuleAppName: activeRuleAppName
+        )
     }
 
     var remainingDescription: String? {
@@ -168,11 +318,14 @@ final class KeepAwakeManager: ObservableObject {
         return "\(totalMinutes)m"
     }
 
-    private func cancelManualSession() {
+    private func cancelManualSession(clearPersisted: Bool = true) {
         timer?.invalidate()
         timer = nil
         manualMode = .off
         expiresAt = nil
+        if clearPersisted, let defaults {
+            Self.clearPersistedSession(defaults: defaults)
+        }
     }
 
     private func syncState() {
@@ -203,7 +356,9 @@ final class KeepAwakeManager: ObservableObject {
         }
 
         if nextActive {
-            assertion.acquire()
+            if acquireAssertions {
+                assertion.acquire()
+            }
         } else {
             assertion.release()
         }

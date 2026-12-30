@@ -64,6 +64,7 @@ struct AISessionInWindowSettingsView: View {
         .background(PrismColors.surfaceBase)
         .onAppear {
             controller.refreshAvailableInterfaces()
+            memoryController.refreshRunnerCatalog(force: false)
             ui.gatewayPortText = String(config.gatewayPort)
             ui.workerPortText = String(config.workerPort)
         }
@@ -601,13 +602,34 @@ struct AISessionInWindowSettingsView: View {
 
                 rowDivider()
 
+                let models = memoryController.discoveredModels
+                let matchedCatalog = memoryController.runnerCatalog?.cacheKey == memoryConfig.catalogCacheKey
+                    ? memoryController.runnerCatalog
+                    : nil
+                let modelSubtitle: String = {
+                    if memoryController.isLoadingRunnerCatalog && models.isEmpty {
+                        return L("正在从执行器拉取可用模型…")
+                    }
+                    if !models.isEmpty {
+                        return L("已拉取 %ld 个模型（%@）· 留空跟随执行器默认", models.count, matchedCatalog?.sourceLabel ?? "")
+                    }
+                    if let err = matchedCatalog?.errorMessage, !err.isEmpty {
+                        return err
+                    }
+                    return L("留空使用执行器默认模型，按执行器分别记忆")
+                }()
+                let thinkingSegmentOptions = [AIHubSegmentOption(value: "", title: L("默认"))]
+                    + memoryController.activeThinkingOptions(for: memoryConfig).map {
+                        AIHubSegmentOption(value: $0.id, title: $0.title)
+                    }
+
                 AIHubSettingRow(
                     title: L("模型"),
-                    subtitle: L("留空使用执行器默认模型，按执行器分别记忆")
+                    subtitle: modelSubtitle
                 ) {
                     HStack(spacing: 6) {
                         HStack(spacing: 4) {
-                            TextField(memoryConfig.agentRunnerPreset.modelPlaceholder, text: Binding(
+                            TextField(L("默认（留空跟随执行器）"), text: Binding(
                                 get: { memoryConfig.agentModel },
                                 set: { val in
                                     memoryConfig.agentModel = val
@@ -635,7 +657,7 @@ struct AISessionInWindowSettingsView: View {
                         .background(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).fill(PrismColors.surfaceBase))
                         .overlay(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).strokeBorder(PrismColors.borderStrong, lineWidth: 1))
 
-                        if !memoryConfig.agentRunnerPreset.suggestedModels.isEmpty {
+                        if !models.isEmpty {
                             Menu {
                                 Button {
                                     memoryConfig.agentModel = ""
@@ -649,13 +671,13 @@ struct AISessionInWindowSettingsView: View {
                                     }
                                 }
                                 Divider()
-                                ForEach(memoryConfig.agentRunnerPreset.suggestedModels) { item in
+                                ForEach(models) { item in
                                     Button {
                                         memoryConfig.agentModel = item.id
                                         memoryController.applyConfig(memoryConfig)
                                     } label: {
                                         HStack {
-                                            Text("\(item.title) · \(item.note)")
+                                            Text(verbatim: item.title)
                                             if memoryConfig.agentModel == item.id {
                                                 Image(systemName: "checkmark")
                                             }
@@ -664,7 +686,7 @@ struct AISessionInWindowSettingsView: View {
                                 }
                             } label: {
                                 HStack(spacing: 4) {
-                                    Text(L("预设"))
+                                    Text(L("选择"))
                                         .font(.system(size: 11.5, weight: .medium))
                                     Image(systemName: "chevron.down")
                                         .font(.system(size: 8.5, weight: .semibold))
@@ -677,6 +699,27 @@ struct AISessionInWindowSettingsView: View {
                             .menuStyle(.borderlessButton)
                             .fixedSize()
                         }
+
+                        Button {
+                            memoryController.refreshRunnerCatalog(force: true)
+                        } label: {
+                            Group {
+                                if memoryController.isLoadingRunnerCatalog {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .scaleEffect(0.8)
+                                } else {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                }
+                            }
+                            .frame(width: 26, height: 26)
+                            .foregroundStyle(PrismColors.textSecondary)
+                            .background(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).fill(PrismColors.fillSecondary))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(memoryController.isLoadingRunnerCatalog)
+                        .help(L("刷新模型列表"))
                     }
                 }
 
@@ -701,9 +744,7 @@ struct AISessionInWindowSettingsView: View {
                                 memoryController.applyConfig(memoryConfig)
                             }
                         ),
-                        options: memoryConfig.agentRunnerPreset.supportedThinkingLevels.map {
-                            AIHubSegmentOption(value: $0, title: $0.shortTitle)
-                        },
+                        options: thinkingSegmentOptions,
                         compact: true,
                         fillWidth: true
                     )
@@ -920,6 +961,43 @@ struct AISessionInWindowSettingsView: View {
                         .padding(.vertical, 9)
                         .background(PrismColors.surfaceBase)
                     }
+                }
+
+                rowDivider()
+
+                AIHubSettingRow(
+                    title: L("批量并发线程数"),
+                    subtitle: L("多日/多周补齐时使用独立 Git Worktree 并行处理（默认 4，1 为串行）")
+                ) {
+                    HStack(spacing: 6) {
+                        Button {
+                            memoryConfig.batchConcurrency = max(AIMemoryConfig.minBatchConcurrency, memoryConfig.batchConcurrency - 1)
+                            memoryController.applyConfig(memoryConfig)
+                        } label: {
+                            Text("−")
+                                .font(.system(size: 13, weight: .semibold))
+                                .frame(width: 24, height: 24)
+                        }
+                        .buttonStyle(.plain)
+
+                        Text("\(memoryConfig.batchConcurrency)")
+                            .font(PrismTypography.numbers(12.5, weight: .semibold))
+                            .foregroundStyle(PrismColors.textPrimary)
+                            .frame(minWidth: 22)
+
+                        Button {
+                            memoryConfig.batchConcurrency = min(AIMemoryConfig.maxBatchConcurrency, memoryConfig.batchConcurrency + 1)
+                            memoryController.applyConfig(memoryConfig)
+                        } label: {
+                            Text("+")
+                                .font(.system(size: 13, weight: .semibold))
+                                .frame(width: 24, height: 24)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 3)
+                    .background(Capsule(style: .continuous).fill(PrismColors.surfaceBase))
+                    .overlay(Capsule(style: .continuous).strokeBorder(PrismColors.borderStrong, lineWidth: 1))
                 }
 
                 rowDivider()

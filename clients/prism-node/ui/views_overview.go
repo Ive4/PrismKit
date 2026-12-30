@@ -17,6 +17,7 @@ import (
 	"gioui.org/widget/material"
 
 	"github.com/lingcore/prismkit/clients/prism-node/internal/config"
+	"github.com/lingcore/prismkit/clients/prism-node/internal/memory"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/protocol"
 )
 
@@ -26,6 +27,8 @@ type overviewViewState struct {
 	distillCTABtn   widget.Clickable
 	connectVaultBtn widget.Clickable
 	startGWBtn      widget.Clickable
+	backlogViewBtn  widget.Clickable
+	backlogFillBtn  widget.Clickable
 	stageBtns       [5]widget.Clickable
 	footActionBtn   widget.Clickable
 	attnBtns        map[string]*widget.Clickable
@@ -51,8 +54,8 @@ func (u *uiWidgets) layoutOverview(gtx layout.Context, th *material.Theme, p Pal
 	if snap.Status.PendingInboxCount > pendingInbox {
 		pendingInbox = snap.Status.PendingInboxCount
 	}
-	errs, warns, _ := countLintErrorsAndWarnings(snap.Lint)
-	totalLint := errs + warns
+	errs, warns, lowConf := countLintErrorsAndWarnings(snap.Lint)
+	warnTotal := warns + lowConf
 	onlineCount := 0
 	offlineCount := 0
 	totalRemote := 0
@@ -164,6 +167,64 @@ func (u *uiWidgets) layoutOverview(gtx layout.Context, th *material.Theme, p Pal
 					return drawPillButton(gtx, th, p, &o.connectVaultBtn, "连接 Vault", rolePrimary, true)
 				})
 		})
+	} else if len(snap.RecentBacklogDays) > 0 && !snap.Distill.Running && !snap.BackfillQueue.IsRunning {
+		backlogDays := snap.RecentBacklogDays
+		totalPending := 0
+		hasLate := false
+		for _, d := range backlogDays {
+			totalPending += d.UndistilledSessions
+			if d.LateSyncedSessions > 0 {
+				hasLate = true
+			}
+		}
+		conc := cfg.Memory.BatchConcurrency
+		if conc < 1 {
+			conc = config.DefaultBatchConcurrency
+		}
+		workers := conc
+		if workers > len(backlogDays) {
+			workers = len(backlogDays)
+		}
+		if o.backlogViewBtn.Clicked(gtx) {
+			u.distill.weekly = false
+			if backlogDays[0].DateKey != "" {
+				u.mem.selectCalendarDateAndMonth(app, u.requestInvalidate, backlogDays[0].DateKey)
+			}
+			u.setPage(pageDistill)
+		}
+		if o.backlogFillBtn.Clicked(gtx) {
+			keys := make([]string, 0, len(backlogDays))
+			for _, d := range backlogDays {
+				if d.DateKey != "" {
+					keys = append(keys, d.DateKey)
+				}
+			}
+			u.mem.startBackfill(app, u.requestInvalidate, memory.BackfillStartOptions{
+				Keys:        keys,
+				IsWeekly:    false,
+				Concurrency: conc,
+				PushAtEnd:   cfg.Memory.AutoPushOnCommit,
+			})
+			u.setPage(pageDistill)
+		}
+		title := fmt.Sprintf("有 %d 天历史会话待整理（共 %d 条）", len(backlogDays), totalPending)
+		sub := fmt.Sprintf("使用独立 Git Worktree 按天并行整理（默认 %d 线程），避免多天内容混入同一篇日记。", workers)
+		if hasLate {
+			sub = fmt.Sprintf("包含离线期间或延迟同步的会话，可使用 %d 线程并行补齐。", workers)
+		}
+		banners = append(banners, func(gtx layout.Context) layout.Dimensions {
+			return drawBannerBox(gtx, th, p, "info", iconCalendar, title, sub, func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return drawPillButton(gtx, th, p, &o.backlogViewBtn, "查看日历", roleSecondary, true)
+					}),
+					layout.Rigid(layout.Spacer{Width: 6}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return drawPillButton(gtx, th, p, &o.backlogFillBtn, "批量补齐", rolePrimary, true)
+					}),
+				)
+			})
+		})
 	}
 
 	// Build sections list for scrollable page body
@@ -172,14 +233,14 @@ func (u *uiWidgets) layoutOverview(gtx layout.Context, th *material.Theme, p Pal
 		sections = append(sections, b)
 	}
 	sections = append(sections, func(gtx layout.Context) layout.Dimensions {
-		return u.drawOverviewFlowCard(gtx, th, p, cfg, snap, hubSnap.TotalSessionCount, onlineCount, totalRemote, pendingInbox, errs, warns)
+		return u.drawOverviewFlowCard(gtx, th, p, cfg, snap, hubSnap.LocalSessionCount, hubSnap.TotalSessionCount, onlineCount, totalRemote, pendingInbox, errs, warns)
 	})
 	sections = append(sections, func(gtx layout.Context) layout.Dimensions {
 		isWide := gtx.Constraints.Max.X >= gtx.Dp(820)
 		leftCol := func(gtx layout.Context) layout.Dimensions {
 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return u.drawOverviewAttentionCard(gtx, th, p, app, cfg, snap, offlineCount, pendingInbox, errs, totalLint)
+					return u.drawOverviewAttentionCard(gtx, th, p, app, cfg, snap, offlineCount, pendingInbox, errs, warnTotal)
 				}),
 				layout.Rigid(layout.Spacer{Height: 14}.Layout),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -265,7 +326,7 @@ func (u *uiWidgets) drawOverviewFlowCard(
 	p Palette,
 	cfg config.NodeConfig,
 	snap MemorySnapshot,
-	totalSessions, onlineCount, totalRemote, pendingInbox, errs, warns int,
+	localSessions, totalSessions, onlineCount, totalRemote, pendingInbox, errs, warns int,
 ) layout.Dimensions {
 	o := &u.overview
 	vr := snap.Status.VaultExists
@@ -299,9 +360,13 @@ func (u *uiWidgets) drawOverviewFlowCard(
 		on    bool
 		attn  bool
 	}
+	remoteSessions := totalSessions - localSessions
+	if remoteSessions < 0 {
+		remoteSessions = 0
+	}
 	stages := [5]stageData{
 		{"采集", iconRadar, formatIntCompact(enabledTools), "个工具", fmt.Sprintf("%d/%d 台设备在线", onlineCount+1, totalRemote+1), true, false},
-		{"会话", iconChat, formatIntCompact(totalSessions), "条", "只读索引", true, false},
+		{"会话", iconChat, formatIntCompact(totalSessions), "条", fmt.Sprintf("本机 %d · 远端 %d", localSessions, remoteSessions), true, false},
 		{"收件箱", iconInbox, condStr(vr, formatIntCompact(pendingInbox), "—"), condStr(vr, "条待处理", ""), condStr(vr, "Agent 工作时投递", "未连接 Vault"), vr, vr && pendingInbox > 0},
 		{"知识库", iconBook, condStr(vr, formatIntCompact(snap.Status.TotalNotes), "—"), condStr(vr, "个词条", ""), condStr(vr, fmt.Sprintf("体检 %d 错误 · %d 提醒", errs, warns), "未连接 Vault"), vr, false},
 		{"上下文", iconLayers, ctxVal, ctxUnit, ctxSub, vr, false},
@@ -460,7 +525,7 @@ func (u *uiWidgets) drawOverviewAttentionCard(
 	app UIController,
 	cfg config.NodeConfig,
 	snap MemorySnapshot,
-	offlineCount, pendingInbox, errs, totalLint int,
+	offlineCount, pendingInbox, errs, warnTotal int,
 ) layout.Dimensions {
 	o := &u.overview
 	hubSnap := app.HubStatus()
@@ -493,6 +558,18 @@ func (u *uiWidgets) drawOverviewAttentionCard(
 		})
 	}
 	if snap.Status.VaultExists {
+		if verify := effectiveVerifyReport(snap); verify != nil && !verify.Passed {
+			sub := "点击用 AI 一键修复"
+			if len(verify.Violations) > 0 && strings.TrimSpace(verify.Violations[0].Path) != "" {
+				sub = strings.TrimSpace(verify.Violations[0].Path)
+			}
+			rows = append(rows, attnRow{
+				key: "verify_failed", ic: iconShield, icBg: p.StatusDangerFill, icFg: p.StatusDangerText,
+				title: fmt.Sprintf("红线校验未通过（%d 项违规）", len(verify.Violations)), sub: sub,
+				btnLbl: "去修复", role: rolePrimary,
+				onAct: func() { u.setPage(pageDistill) },
+			})
+		}
 		if snap.Diff != nil && len(snap.Diff.ChangedFiles) > 0 {
 			rows = append(rows, attnRow{
 				key: "review", ic: iconSparkles, icBg: p.StatusInfoFill, icFg: p.StatusInfoText,
@@ -509,14 +586,11 @@ func (u *uiWidgets) drawOverviewAttentionCard(
 				onAct: func() { u.setPage(pageInbox) },
 			})
 		}
-		if snap.Status.UndistilledSessionCount > 0 && !snap.Distill.Running {
-			wm := "尚未整理"
-			if snap.Status.LastDailyCursorMs > 0 {
-				wm = "上次整理 " + formatRelativeMs(snap.Status.LastDailyCursorMs)
-			}
+		if snap.Status.UndistilledSessionCount > 0 && !snap.Distill.Running && (snap.Diff == nil || len(snap.Diff.ChangedFiles) == 0) {
 			rows = append(rows, attnRow{
 				key: "undistilled", ic: iconChat, icBg: p.StatusInfoFill, icFg: p.StatusInfoText,
-				title: fmt.Sprintf("%d 条会话尚未整理", snap.Status.UndistilledSessionCount), sub: wm,
+				title: fmt.Sprintf("%d 条会话尚未整理", snap.Status.UndistilledSessionCount),
+				sub:   fmt.Sprintf("使用 %s 编译", cfg.Memory.RunnerDisplayLabel()),
 				btnLbl: "整理", role: roleSecondary,
 				onAct: func() { u.startDistillFromUI(app, false) },
 			})
@@ -524,15 +598,15 @@ func (u *uiWidgets) drawOverviewAttentionCard(
 		if errs > 0 {
 			rows = append(rows, attnRow{
 				key: "broken", ic: iconLink, icBg: p.StatusDangerFill, icFg: p.StatusDangerText,
-				title: fmt.Sprintf("%d 个失效双向链接", errs), sub: "点击进入知识库体检修复",
+				title: fmt.Sprintf("%d 项体检错误", errs), sub: "点击进入知识库体检修复",
 				btnLbl: "查看", role: roleQuiet,
 				onAct: func() { u.kb.mode = "health"; u.setPage(pageKnowledge) },
 			})
-		} else if totalLint > 0 {
+		} else if warnTotal > 0 {
 			rows = append(rows, attnRow{
-				key: "lint", ic: iconPulse, icBg: p.StatusCheckFill, icFg: p.StatusCheckText,
-				title: fmt.Sprintf("知识库体检有 %d 条提醒", totalLint), sub: "孤立词条、未摄入原料或缺少字段",
-				btnLbl: "查看", role: roleQuiet,
+				key: "lint_warn", ic: iconPulse, icBg: p.StatusCheckFill, icFg: p.StatusCheckText,
+				title: fmt.Sprintf("%d 项体检提醒待处理", warnTotal), sub: "支持 AI 一键摄入、补链与规范修复",
+				btnLbl: "去处理", role: roleQuiet,
 				onAct: func() { u.kb.mode = "health"; u.setPage(pageKnowledge) },
 			})
 		}

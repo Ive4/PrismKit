@@ -466,3 +466,101 @@ func TestStoreMigratesLegacyHubSQLiteSchema(t *testing.T) {
 		t.Fatalf("migrated ChangedSessions unexpected: len=%d cur=%d hasMore=%v err=%v", len(batch), nextCur, hasMore, err)
 	}
 }
+
+func TestStoreCalendarEntriesSessionsByIDsAndDistinctModels(t *testing.T) {
+	st := openTestStore(t)
+
+	s1 := makeSession("n1", protocol.ToolClaude, "c1", "Short", "proj", 1000, []protocol.CanonicalTurn{
+		{TurnIndex: 1, TimestampMs: 900, UserText: "hi", AssistantText: "ok"},
+	})
+	s1.Models = []string{"Claude-Sonnet-4", "claude-haiku-4"}
+
+	longReply := "This is a sufficiently detailed assistant response exceeding forty characters in total."
+	s2 := makeSession("n1", protocol.ToolCodex, "c2", "Long", "proj", 2000, []protocol.CanonicalTurn{
+		{TurnIndex: 1, TimestampMs: 1900, UserText: "explain", AssistantText: longReply},
+	})
+	s2.Models = []string{"gpt-5", "claude-sonnet-4"}
+
+	s3 := makeSession("n2", protocol.ToolClaude, "c3", "Outside", "proj", 5000, []protocol.CanonicalTurn{
+		{TurnIndex: 1, TimestampMs: 4900, UserText: "later", AssistantText: longReply},
+	})
+	s3.Models = []string{"claude-opus-4", "gpt-5"}
+
+	if _, err := st.UpsertSessions([]protocol.CanonicalSession{s1, s2, s3}, ""); err != nil {
+		t.Fatalf("UpsertSessions failed: %v", err)
+	}
+
+	// CalendarEntries uses [fromMs, toMs)
+	rangeEntries, err := st.CalendarEntries(1000, 5000)
+	if err != nil {
+		t.Fatalf("CalendarEntries failed: %v", err)
+	}
+	if len(rangeEntries) != 2 || rangeEntries[0].GlobalID != s1.GlobalID || rangeEntries[1].GlobalID != s2.GlobalID {
+		t.Fatalf("unexpected CalendarEntries: %+v", rangeEntries)
+	}
+	if rangeEntries[0].IsMeaningful() {
+		t.Fatalf("expected short entry (<40 chars) not meaningful: %+v", rangeEntries[0])
+	}
+	if !rangeEntries[1].IsMeaningful() || rangeEntries[1].TurnRows != 1 || rangeEntries[1].TotalChars <= 40 {
+		t.Fatalf("expected long entry meaningful: %+v", rangeEntries[1])
+	}
+	if emptyEntries, err := st.CalendarEntries(3000, 3000); err != nil || len(emptyEntries) != 0 {
+		t.Fatalf("expected empty CalendarEntries for empty range, got %+v err=%v", emptyEntries, err)
+	}
+
+	// AllCalendarEntries uses [0, upToMs]
+	allEntries, err := st.AllCalendarEntries(5000)
+	if err != nil || len(allEntries) != 3 {
+		t.Fatalf("AllCalendarEntries(5000) = (%d, %v), want 3", len(allEntries), err)
+	}
+	capped, err := st.AllCalendarEntries(2000)
+	if err != nil || len(capped) != 2 {
+		t.Fatalf("AllCalendarEntries(2000) = (%d, %v), want 2", len(capped), err)
+	}
+
+	// DistinctModels dedupes case-insensitively, newest first (s3 -> s2 -> s1), and respects limit.
+	models, err := st.DistinctModels([]string{protocol.ToolClaude, protocol.ToolCodex}, 3)
+	if err != nil {
+		t.Fatalf("DistinctModels failed: %v", err)
+	}
+	wantModels := []string{"claude-opus-4", "gpt-5", "claude-sonnet-4"}
+	if len(models) != len(wantModels) {
+		t.Fatalf("DistinctModels = %v, want %v", models, wantModels)
+	}
+	for i := range wantModels {
+		if models[i] != wantModels[i] {
+			t.Fatalf("DistinctModels[%d] = %q, want %q (all=%v)", i, models[i], wantModels[i], models)
+		}
+	}
+	if none, err := st.DistinctModels(nil, 10); err != nil || len(none) != 0 {
+		t.Fatalf("DistinctModels(nil) = (%v, %v), want empty", none, err)
+	}
+
+	// SessionsByGlobalIDs handles chunking (>400 IDs), deduplication, and includeTurns.
+	manyIDs := make([]string, 0, 455)
+	manyIDs = append(manyIDs, s1.GlobalID, s1.GlobalID, "  ")
+	for i := 0; i < 450; i++ {
+		manyIDs = append(manyIDs, fmt.Sprintf("missing:tool:%d", i))
+	}
+	manyIDs = append(manyIDs, s3.GlobalID)
+
+	noTurns, err := st.SessionsByGlobalIDs(manyIDs, false)
+	if err != nil || len(noTurns) != 2 {
+		t.Fatalf("SessionsByGlobalIDs(false) = (%d, %v), want 2", len(noTurns), err)
+	}
+	for _, sess := range noTurns {
+		if len(sess.Turns) != 0 {
+			t.Fatalf("expected no turns loaded for %s", sess.GlobalID)
+		}
+	}
+
+	withTurns, err := st.SessionsByGlobalIDs(manyIDs, true)
+	if err != nil || len(withTurns) != 2 {
+		t.Fatalf("SessionsByGlobalIDs(true) = (%d, %v), want 2", len(withTurns), err)
+	}
+	for _, sess := range withTurns {
+		if len(sess.Turns) != 1 {
+			t.Fatalf("expected 1 turn loaded for %s, got %d", sess.GlobalID, len(sess.Turns))
+		}
+	}
+}

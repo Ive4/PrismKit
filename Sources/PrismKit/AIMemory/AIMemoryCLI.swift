@@ -112,14 +112,32 @@ enum AIMemoryCLI {
             return try? AISessionStore(databaseURL: url)
         }
 
+        let envVaultPath = ProcessInfo.processInfo.environment["PRISM_MEMORY_VAULT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let overrideVaultURL: URL? = {
+            guard !envVaultPath.isEmpty, AIMemoryVaultEngine.vaultExists(envVaultPath) else { return nil }
+            return URL(fileURLWithPath: envVaultPath, isDirectory: true)
+        }()
+        let configuredVaultPath = config.vaultPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pointsToAlternateVault: Bool = {
+            guard let overrideVaultURL else { return false }
+            guard !configuredVaultPath.isEmpty else { return true }
+            let overrideStd = overrideVaultURL.resolvingSymlinksInPath().standardizedFileURL.path
+            let configuredStd = URL(fileURLWithPath: configuredVaultPath, isDirectory: true)
+                .resolvingSymlinksInPath().standardizedFileURL.path
+            return overrideStd != configuredStd
+        }()
+        let effectiveUseGateway = useGateway && !pointsToAlternateVault
+
         func requireVaultURL() -> URL? {
-            let path = config.vaultPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let overrideVaultURL { return overrideVaultURL }
+            let path = configuredVaultPath
             guard !path.isEmpty, AIMemoryVaultEngine.vaultExists(path) else { return nil }
             return URL(fileURLWithPath: path, isDirectory: true)
         }
 
         func requestGateway(method: String, path: String, queryItems: [URLQueryItem] = [], body: Data? = nil, timeout: TimeInterval = 15) -> GatewayCallResult {
-            guard useGateway else { return .unreachable }
+            guard effectiveUseGateway else { return .unreachable }
             return callGateway(port: port, method: method, path: path, queryItems: queryItems, body: body, timeout: timeout)
         }
 
@@ -140,7 +158,7 @@ enum AIMemoryCLI {
               prism-memory runs [--limit N] [--json]
               prism-memory lint [--json]
               prism-memory prepare-daily [--since MS|--days N|--date YYYY-MM-DD] [--limit N] [--json]
-              prism-memory prepare-weekly [--days N] [--json]
+              prism-memory prepare-weekly [--days N|--week YYYY-Www] [--json]
               prism-memory verify-vault [--json]
               prism-memory diff [--json]
               prism-memory commit-daily [--message MSG] [--cursor MS] [--push] [--mark-inbox-applied] [--json]
@@ -687,9 +705,11 @@ enum AIMemoryCLI {
             }
 
         case "prepare-weekly":
-            let opts = parseOptions(tail, valueFlags: ["--days"])
+            let opts = parseOptions(tail, valueFlags: ["--days", "--week"])
             let days = Int(opts.values["--days"] ?? "7") ?? 7
-            let gw = requestGateway(method: "GET", path: "/v1/memory/prepare-weekly", queryItems: [URLQueryItem(name: "days", value: String(days))], timeout: 30)
+            var q = [URLQueryItem(name: "days", value: String(days))]
+            if let week = opts.values["--week"] { q.append(URLQueryItem(name: "week", value: week)) }
+            let gw = requestGateway(method: "GET", path: "/v1/memory/prepare-weekly", queryItems: q, timeout: 30)
             switch gw {
             case .response(let status, let data):
                 guard status == 200 else { return handleGatewayError(status: status, data: data) }
@@ -705,7 +725,13 @@ enum AIMemoryCLI {
                 guard let vaultURL = requireVaultURL() else { return outputError("Vault directory not found: \(config.vaultPath)") }
                 guard let mem = openMemoryStore() else { return outputError("Failed to open memory database.") }
                 _ = try? mem.reindexVault(vaultURL: vaultURL, forceFull: false)
-                let bundle = mem.buildWeeklyBundle(vaultURL: vaultURL, config: config, days: days)
+                let bundle = mem.buildWeeklyBundle(
+                    vaultURL: vaultURL,
+                    config: config,
+                    days: days,
+                    targetWeek: opts.values["--week"],
+                    sessionStore: openSessionStore()
+                )
                 if wantsJSON { outputEncodable(bundle) } else { writeStdout(bundle.markdownBrief) }
                 return 0
             }

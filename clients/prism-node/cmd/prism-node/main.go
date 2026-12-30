@@ -140,8 +140,9 @@ func cmdDaemon(args []string, legacyServe bool) error {
 	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
 
 	h, err := hub.New(hub.Options{
-		DataDir: *dataDir,
-		HomeDir: *homeDir,
+		DataDir:      *dataDir,
+		HomeDir:      *homeDir,
+		LocalAppData: os.Getenv("LOCALAPPDATA"),
 	})
 	if err != nil {
 		return err

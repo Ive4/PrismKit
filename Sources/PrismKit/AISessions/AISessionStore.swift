@@ -834,6 +834,38 @@ final class AISessionStore: @unchecked Sendable {
         }
     }
 
+    func distinctModels(forTools tools: [String], limit: Int = 30) -> [String] {
+        let cleanedTools = tools.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard !cleanedTools.isEmpty, limit > 0 else { return [] }
+        return queue.sync {
+            let placeholders = Array(repeating: "?", count: cleanedTools.count).joined(separator: ", ")
+            let sql = "SELECT models_json FROM sessions WHERE tool IN (\(placeholders)) AND models_json != '[]' ORDER BY updated_at_ms DESC LIMIT 200;"
+            var results: [String] = []
+            var seen = Set<String>()
+            try? withStatement(sql) { stmt in
+                for (idx, tool) in cleanedTools.enumerated() {
+                    bindText(stmt, Int32(idx + 1), tool)
+                }
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    let raw = colString(stmt, 0)
+                    guard let data = raw.data(using: .utf8),
+                          let list = try? JSONDecoder().decode([String].self, from: data) else {
+                        continue
+                    }
+                    for item in list {
+                        let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty, seen.insert(trimmed.lowercased()).inserted else { continue }
+                        results.append(trimmed)
+                        if results.count >= limit {
+                            return
+                        }
+                    }
+                }
+            }
+            return results
+        }
+    }
+
     func sessionDetail(globalID: String) -> CanonicalSession? {
         queue.sync {
             guard var session = fetchSessionRowLocked(globalID: globalID) else { return nil }

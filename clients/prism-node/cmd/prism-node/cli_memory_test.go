@@ -5,8 +5,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -131,5 +135,121 @@ func TestMemoryCLIBinaryNameAndFallbackFlow(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(homeDir, ".agents", "skills", "ai-memory-wiki", "SKILL.md")); !os.IsNotExist(err) {
 		t.Fatalf("expected no global ai-memory-wiki skill write")
+	}
+
+	// Positional propose & -- preserving --json.
+	code, posOut, errS := run("propose", "--json", "--", "Positional Title", "--json")
+	if code != 0 || !strings.Contains(posOut, `"content":"--json"`) {
+		t.Fatalf("positional propose with -- failed (%d): %s / %s", code, posOut, errS)
+	}
+
+	// --date on prepare-daily & --week on prepare-weekly (direct SQLite path).
+	if code, out, errS := run("prepare-daily", "--date", "2026-12-15", "--json"); code != 0 || !strings.Contains(out, `"target_date":"2026-12-15"`) {
+		t.Fatalf("prepare-daily --date failed (%d): %s / %s", code, out, errS)
+	}
+	if code, out, errS := run("prepare-weekly", "--week", "2026-W51", "--json"); code != 0 || !strings.Contains(out, `"target_week":"2026-W51"`) {
+		t.Fatalf("prepare-weekly --week failed (%d): %s / %s", code, out, errS)
+	}
+}
+
+func TestMemoryCLIGatewayParityAndEnvVaultOverride(t *testing.T) {
+	dataDir := t.TempDir()
+	homeDir := t.TempDir()
+	vaultA := t.TempDir()
+	vaultB := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(vaultB, "10-Wiki"), 0o755)
+	_ = os.WriteFile(filepath.Join(vaultB, "10-Wiki", "only-b.md"), []byte("# Only B\n\nAlt vault.\n"), 0o644)
+
+	var seenRequests []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenRequests = append(seenRequests, r.Method+" "+r.URL.RequestURI())
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/memory/get":
+			_, _ = w.Write([]byte(`{"path":"10-Wiki/a.md","title":"A","body":"hello"}`))
+		case "/v1/memory/prepare-daily":
+			_, _ = w.Write([]byte(`{"ok":true,"target_date":"2026-12-15","markdown_brief":"daily brief"}`))
+		case "/v1/memory/prepare-weekly":
+			_, _ = w.Write([]byte(`{"ok":true,"target_week":"2026-W51","markdown_brief":"weekly brief"}`))
+		case "/v1/memory/inbox/update":
+			_, _ = w.Write([]byte(`{"id":"i1","title":"Updated Bare"}`))
+		case "/v1/memory/commit-daily":
+			_, _ = w.Write([]byte(`{"ok":true,"summary":"committed via summary","applied_inbox":2}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(u.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.GatewayPort = port
+	cfg.Memory.VaultPath = vaultA
+	if err := config.Save(dataDir, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	env := cliEnv{dataDir: dataDir, homeDir: homeDir, localAppData: filepath.Join(homeDir, "AppData"), gatewayPort: port, execPath: "/bin/prism-node"}
+	run := func(args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		code := executeMemoryCLI(args, env, &out, &errBuf)
+		return code, out.String(), errBuf.String()
+	}
+
+	if code, out, errS := run("get", "a"); code != 0 || !strings.Contains(out, "hello") {
+		t.Fatalf("gateway get failed (%d): %s / %s", code, out, errS)
+	}
+	if code, out, errS := run("prepare-daily", "--date", "2026-12-15"); code != 0 || !strings.Contains(out, "daily brief") {
+		t.Fatalf("gateway prepare-daily failed (%d): %s / %s", code, out, errS)
+	}
+	if code, out, errS := run("prepare-weekly", "--week", "2026-W51"); code != 0 || !strings.Contains(out, "weekly brief") {
+		t.Fatalf("gateway prepare-weekly failed (%d): %s / %s", code, out, errS)
+	}
+	if code, out, errS := run("inbox", "update", "i1", "--title", "Updated Bare"); code != 0 || !strings.Contains(out, "Updated Bare") {
+		t.Fatalf("gateway inbox update failed (%d): %s / %s", code, out, errS)
+	}
+	if code, out, errS := run("commit-daily", "--message", "test"); code != 0 || !strings.Contains(out, "committed via summary") {
+		t.Fatalf("gateway commit-daily summary failed (%d): %s / %s", code, out, errS)
+	}
+
+	// Confirm exact HTTP method + path parity.
+	expected := []string{
+		"GET /v1/memory/get?",
+		"GET /v1/memory/prepare-daily?",
+		"GET /v1/memory/prepare-weekly?",
+		"POST /v1/memory/inbox/update",
+		"POST /v1/memory/commit-daily",
+	}
+	if len(seenRequests) != len(expected) {
+		t.Fatalf("unexpected gateway requests: %v", seenRequests)
+	}
+	for i, want := range expected {
+		if !strings.HasPrefix(seenRequests[i], want) {
+			t.Fatalf("request[%d] = %q, want prefix %q", i, seenRequests[i], want)
+		}
+	}
+	if !strings.Contains(seenRequests[1], "date=2026-12-15") {
+		t.Fatalf("expected date query param in %q", seenRequests[1])
+	}
+	if !strings.Contains(seenRequests[2], "week=2026-W51") {
+		t.Fatalf("expected week query param in %q", seenRequests[2])
+	}
+
+	// PRISM_MEMORY_VAULT pointing to alternate vault must bypass the gateway.
+	t.Setenv("PRISM_MEMORY_VAULT", vaultB)
+	beforeCount := len(seenRequests)
+	if code, out, errS := run("reindex", "--full", "--json"); code != 0 || !strings.Contains(out, `"total":1`) {
+		t.Fatalf("PRISM_MEMORY_VAULT reindex failed (%d): %s / %s", code, out, errS)
+	}
+	if len(seenRequests) != beforeCount {
+		t.Fatalf("expected PRISM_MEMORY_VAULT to bypass gateway, got extra requests: %v", seenRequests[beforeCount:])
 	}
 }

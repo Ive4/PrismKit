@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"path/filepath"
 	"strconv"
@@ -117,8 +118,14 @@ func parseFlexibleMemoryOptions(args []string) parsedCLIOptions {
 func executeMemoryCLI(args []string, env cliEnv, stdout, stderr io.Writer) int {
 	wantsJSON := false
 	cleanArgs := make([]string, 0, len(args))
+	afterDoubleDash := false
 	for _, a := range args {
-		if a == "--json" {
+		if a == "--" && !afterDoubleDash {
+			afterDoubleDash = true
+			cleanArgs = append(cleanArgs, a)
+			continue
+		}
+		if !afterDoubleDash && a == "--json" {
 			wantsJSON = true
 			continue
 		}
@@ -167,8 +174,22 @@ func executeMemoryCLI(args []string, env cliEnv, stdout, stderr io.Writer) int {
 	if cfg == nil {
 		cfg = config.DefaultConfig()
 	}
-	if vp := strings.TrimSpace(opts.values["vault"]); vp != "" {
-		cfg.Memory.VaultPath = vp
+	configuredVaultPath := strings.TrimSpace(cfg.Memory.VaultPath)
+	explicitVault := strings.TrimSpace(opts.values["vault"])
+	envVaultPath := strings.TrimSpace(os.Getenv("PRISM_MEMORY_VAULT"))
+	pointsToAlternateVault := false
+	if explicitVault != "" {
+		cfg.Memory.VaultPath = explicitVault
+		pointsToAlternateVault = true
+	} else if envVaultPath != "" && memory.VaultExists(envVaultPath) {
+		cfg.Memory.VaultPath = envVaultPath
+		if configuredVaultPath == "" {
+			pointsToAlternateVault = true
+		} else {
+			envNorm := normalizeVaultComparePath(envVaultPath)
+			cfgNorm := normalizeVaultComparePath(configuredVaultPath)
+			pointsToAlternateVault = envNorm != cfgNorm
+		}
 	}
 	gwPort := cfg.GatewayPort
 	if env.gatewayPort > 0 {
@@ -180,8 +201,8 @@ func executeMemoryCLI(args []string, env cliEnv, stdout, stderr io.Writer) int {
 		}
 	}
 
-	// Only talk to the loopback gateway if the user didn't override --vault explicitly.
-	allowGateway := strings.TrimSpace(opts.values["vault"]) == ""
+	// Only talk to the loopback gateway when neither --vault nor PRISM_MEMORY_VAULT redirects to another vault.
+	allowGateway := !pointsToAlternateVault
 
 	openFallback := func() (*memory.Service, func()) {
 		var ss *store.Store
@@ -321,7 +342,7 @@ func executeMemoryCLI(args []string, env cliEnv, stdout, stderr io.Writer) int {
 			if full {
 				target += "?full=1"
 			}
-			if status, body, ok := requestLoopbackGatewayJSON(gwPort, http.MethodPost, target, nil, 30*time.Second); ok {
+			if status, body, ok := requestLoopbackGatewayJSON(gwPort, http.MethodPost, target, nil, 60*time.Second); ok {
 				if status < 200 || status >= 300 {
 					return handleGWError(status, body)
 				}
@@ -486,7 +507,7 @@ func executeMemoryCLI(args []string, env cliEnv, stdout, stderr io.Writer) int {
 			q := url.Values{}
 			q.Set("ref", ref)
 			q.Set("max_chars", strconv.Itoa(maxChars))
-			if status, body, ok := requestLoopbackGatewayJSON(gwPort, http.MethodGet, "/v1/memory/note?"+q.Encode(), nil, 10*time.Second); ok {
+			if status, body, ok := requestLoopbackGatewayJSON(gwPort, http.MethodGet, "/v1/memory/get?"+q.Encode(), nil, 10*time.Second); ok {
 				if status < 200 || status >= 300 {
 					return handleGWError(status, body)
 				}
@@ -567,10 +588,18 @@ func executeMemoryCLI(args []string, env cliEnv, stdout, stderr io.Writer) int {
 				tags = append(tags, c)
 			}
 		}
+		title := strings.TrimSpace(opts.values["title"])
+		if title == "" && len(opts.positionals) > 0 {
+			title = strings.TrimSpace(opts.positionals[0])
+		}
+		content := strings.TrimSpace(opts.values["content"])
+		if content == "" && len(opts.positionals) > 1 {
+			content = strings.TrimSpace(opts.positionals[1])
+		}
 		req := memory.ProposeRequest{
 			Kind:            firstNonEmpty(opts.values["kind"], memory.ProposalFact),
-			Title:           strings.TrimSpace(opts.values["title"]),
-			Content:         strings.TrimSpace(opts.values["content"]),
+			Title:           title,
+			Content:         content,
 			Why:             strings.TrimSpace(opts.values["why"]),
 			Project:         strings.TrimSpace(opts.values["project"]),
 			TargetPath:      strings.TrimSpace(firstNonEmpty(opts.values["target"], opts.values["target-path"])),
@@ -702,7 +731,11 @@ func executeMemoryCLI(args []string, env cliEnv, stdout, stderr io.Writer) int {
 					if wantsJSON {
 						writeOut(strings.TrimSpace(string(body)))
 					} else {
-						writeOut("Updated inbox item " + id)
+						if it, ok := decodeInboxItemCompat(body); ok && it.ID != "" {
+							writeOut("Updated inbox item " + it.ID + ": " + it.Title)
+						} else {
+							writeOut("Updated inbox item " + id)
+						}
 					}
 					return 0
 				}
@@ -717,7 +750,7 @@ func executeMemoryCLI(args []string, env cliEnv, stdout, stderr io.Writer) int {
 				return writeErr(err.Error(), 1)
 			}
 			if wantsJSON {
-				writeJSONVal(map[string]any{"ok": true, "item": it})
+				writeJSONVal(it)
 			} else {
 				writeOut("Updated inbox item " + it.ID)
 			}
@@ -859,6 +892,7 @@ func executeMemoryCLI(args []string, env cliEnv, stdout, stderr io.Writer) int {
 	case "prepare-daily":
 		var since *int64
 		var days *int
+		targetDate := strings.TrimSpace(firstNonEmpty(opts.values["date"], opts.values["target-date"]))
 		limit := 50
 		if v, err := strconv.ParseInt(strings.TrimSpace(opts.values["since"]), 10, 64); err == nil {
 			since = &v
@@ -870,8 +904,24 @@ func executeMemoryCLI(args []string, env cliEnv, stdout, stderr io.Writer) int {
 			limit = v
 		}
 		if allowGateway {
-			req := memory.PrepareDailyRequest{SinceCursorMs: since, Days: days, Limit: limit}
-			if status, body, ok := requestLoopbackGatewayJSON(gwPort, http.MethodPost, "/v1/memory/prepare-daily", req, 20*time.Second); ok {
+			q := url.Values{}
+			if since != nil {
+				q.Set("since_cursor_ms", strconv.FormatInt(*since, 10))
+			}
+			if days != nil {
+				q.Set("days", strconv.Itoa(*days))
+			}
+			if targetDate != "" {
+				q.Set("date", targetDate)
+			}
+			if limit > 0 {
+				q.Set("limit", strconv.Itoa(limit))
+			}
+			target := "/v1/memory/prepare-daily"
+			if enc := q.Encode(); enc != "" {
+				target += "?" + enc
+			}
+			if status, body, ok := requestLoopbackGatewayJSON(gwPort, http.MethodGet, target, nil, 30*time.Second); ok {
 				if status < 200 || status >= 300 {
 					return handleGWError(status, body)
 				}
@@ -893,9 +943,14 @@ func executeMemoryCLI(args []string, env cliEnv, stdout, stderr io.Writer) int {
 			return writeErr("Unable to open memory store", 1)
 		}
 		defer cleanup()
-		b, ok := svc.PrepareDaily(since, days, limit)
-		if !ok {
-			return writeErr("Vault directory not found", 1)
+		b, err := svc.PrepareDailyWithOptions(memory.DailyBundleOptions{
+			SinceCursorMs: since,
+			Days:          days,
+			TargetDate:    targetDate,
+			Limit:         limit,
+		})
+		if err != nil {
+			return writeErr(err.Error(), 1)
 		}
 		if wantsJSON {
 			writeJSONVal(b)
@@ -909,9 +964,14 @@ func executeMemoryCLI(args []string, env cliEnv, stdout, stderr io.Writer) int {
 		if v, err := strconv.Atoi(strings.TrimSpace(opts.values["days"])); err == nil && v > 0 {
 			days = v
 		}
+		targetWeek := strings.TrimSpace(firstNonEmpty(opts.values["week"], opts.values["target-week"]))
 		if allowGateway {
-			req := memory.PrepareWeeklyRequest{Days: days}
-			if status, body, ok := requestLoopbackGatewayJSON(gwPort, http.MethodPost, "/v1/memory/prepare-weekly", req, 20*time.Second); ok {
+			q := url.Values{}
+			q.Set("days", strconv.Itoa(days))
+			if targetWeek != "" {
+				q.Set("week", targetWeek)
+			}
+			if status, body, ok := requestLoopbackGatewayJSON(gwPort, http.MethodGet, "/v1/memory/prepare-weekly?"+q.Encode(), nil, 30*time.Second); ok {
 				if status < 200 || status >= 300 {
 					return handleGWError(status, body)
 				}
@@ -933,9 +993,12 @@ func executeMemoryCLI(args []string, env cliEnv, stdout, stderr io.Writer) int {
 			return writeErr("Unable to open memory store", 1)
 		}
 		defer cleanup()
-		b, ok := svc.PrepareWeekly(days)
-		if !ok {
-			return writeErr("Vault directory not found", 1)
+		b, err := svc.PrepareWeeklyWithOptions(memory.WeeklyBundleOptions{
+			Days:       days,
+			TargetWeek: targetWeek,
+		})
+		if err != nil {
+			return writeErr(err.Error(), 1)
 		}
 		if wantsJSON {
 			writeJSONVal(b)
@@ -1039,7 +1102,7 @@ func executeMemoryCLI(args []string, env cliEnv, stdout, stderr io.Writer) int {
 				} else {
 					var resp memory.CommitResponse
 					if json.Unmarshal(body, &resp) == nil {
-						writeOut(resp.Output)
+						writeOut(firstNonEmpty(resp.Summary, resp.Output, "Committed daily distillation."))
 					} else {
 						writeOut(strings.TrimSpace(string(body)))
 					}
@@ -1059,7 +1122,7 @@ func executeMemoryCLI(args []string, env cliEnv, stdout, stderr io.Writer) int {
 		if wantsJSON {
 			writeJSONVal(resp)
 		} else {
-			writeOut(resp.Output)
+			writeOut(firstNonEmpty(resp.Summary, resp.Output))
 		}
 		return 0
 
@@ -1106,6 +1169,31 @@ func executeMemoryCLI(args []string, env cliEnv, stdout, stderr io.Writer) int {
 	}
 }
 
+func normalizeVaultComparePath(p string) string {
+	clean := filepath.Clean(strings.TrimSpace(p))
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		clean = resolved
+	}
+	return filepath.Clean(clean)
+}
+
+func decodeInboxItemCompat(body []byte) (memory.InboxItem, bool) {
+	var wrap struct {
+		Item *memory.InboxItem `json:"item"`
+	}
+	if json.Unmarshal(body, &wrap) == nil && wrap.Item != nil && wrap.Item.ID != "" {
+		return *wrap.Item, true
+	}
+	var item memory.InboxItem
+	if json.Unmarshal(body, &item) == nil && item.ID != "" {
+		return item, true
+	}
+	return memory.InboxItem{}, false
+}
+
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {
 		if strings.TrimSpace(v) != "" {
@@ -1132,8 +1220,8 @@ Usage:
   prism-memory inbox delete <id> [--json]
   prism-memory inbox mark-applied [--json]
   prism-memory lint [--json]
-  prism-memory prepare-daily [--since ms] [--days N] [--limit N] [--json]
-  prism-memory prepare-weekly [--days N] [--json]
+  prism-memory prepare-daily [--since ms|--days N|--date YYYY-MM-DD] [--limit N] [--json]
+  prism-memory prepare-weekly [--days N|--week YYYY-Www] [--json]
   prism-memory verify-vault [--json]
   prism-memory diff [--json]
   prism-memory commit-daily [--message msg] [--push] [--mark-inbox-applied] [--cursor ms] [--weekly] [--json]

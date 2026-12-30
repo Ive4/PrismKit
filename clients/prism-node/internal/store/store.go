@@ -78,6 +78,36 @@ type NodeCursor struct {
 	CachedSessionCount int    `json:"cached_session_count"`
 }
 
+// CalendarEntry is a lightweight session summary used for AI Memory calendar coverage and backfill.
+type CalendarEntry struct {
+	GlobalID    string `json:"global_id"`
+	NodeID      string `json:"node_id"`
+	NodeName    string `json:"node_name"`
+	Tool        string `json:"tool"`
+	ProjectName string `json:"project_name"`
+	Title       string `json:"title"`
+	StartedAtMs int64  `json:"started_at_ms"`
+	UpdatedAtMs int64  `json:"updated_at_ms"`
+	TurnCount   int    `json:"turn_count"`
+	TurnRows    int    `json:"turn_rows"`
+	TotalChars  int    `json:"total_chars"`
+}
+
+// IsMeaningful mirrors Swift AISessionCalendarEntry.isMeaningful.
+func (e CalendarEntry) IsMeaningful() bool {
+	effectiveTurns := e.TurnCount
+	if e.TurnRows > effectiveTurns {
+		effectiveTurns = e.TurnRows
+	}
+	if effectiveTurns < 1 {
+		return false
+	}
+	if e.TurnRows > 0 && e.TotalChars < 40 {
+		return false
+	}
+	return true
+}
+
 // Store is a pure-Go persistent SQLite (WAL + FTS5 + CJK bigram) session store.
 type Store struct {
 	mu             sync.Mutex
@@ -1256,6 +1286,213 @@ func (s *Store) DistinctProjects(nodeID string) ([]string, error) {
 		out = append(out, name)
 	}
 	return out, rows.Err()
+}
+
+// DistinctModels returns distinct non-empty model names seen in recent sessions for tools,
+// preserving first-seen casing while deduplicating case-insensitively.
+func (s *Store) DistinctModels(tools []string, limit int) ([]string, error) {
+	cleanedTools := make([]string, 0, len(tools))
+	for _, t := range tools {
+		t = strings.TrimSpace(t)
+		if t != "" {
+			cleanedTools = append(cleanedTools, t)
+		}
+	}
+	if len(cleanedTools) == 0 || limit <= 0 {
+		return []string{}, nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil, errors.New("store closed")
+	}
+
+	placeholders := strings.Repeat("?,", len(cleanedTools))
+	placeholders = placeholders[:len(placeholders)-1]
+	args := make([]any, len(cleanedTools))
+	for i, t := range cleanedTools {
+		args[i] = t
+	}
+	rows, err := s.db.Query(
+		`SELECT models_json FROM sessions WHERE tool IN (`+placeholders+`) AND models_json != '[]' ORDER BY updated_at_ms DESC LIMIT 200;`,
+		args...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	results := make([]string, 0, limit)
+	seen := make(map[string]bool)
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var list []string
+		if err := json.Unmarshal([]byte(raw), &list); err != nil {
+			continue
+		}
+		for _, item := range list {
+			trimmed := strings.TrimSpace(item)
+			if trimmed == "" {
+				continue
+			}
+			key := strings.ToLower(trimmed)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			results = append(results, trimmed)
+			if len(results) >= limit {
+				return results, nil
+			}
+		}
+	}
+	return results, rows.Err()
+}
+
+// CalendarEntries returns lightweight session entries with updated_at_ms in [fromMs, toMs).
+func (s *Store) CalendarEntries(fromMs, toMs int64) ([]CalendarEntry, error) {
+	if toMs <= fromMs {
+		return []CalendarEntry{}, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil, errors.New("store closed")
+	}
+	rows, err := s.db.Query(`
+		SELECT s.global_id, s.node_id, s.node_name, s.tool, s.project_name, s.title,
+		       s.started_at_ms, s.updated_at_ms, s.turn_count,
+		       (SELECT COUNT(*) FROM session_turns t WHERE t.global_id = s.global_id) AS turn_rows,
+		       (SELECT COALESCE(SUM(LENGTH(t.user_text) + LENGTH(t.assistant_text)), 0) FROM session_turns t WHERE t.global_id = s.global_id) AS total_chars
+		FROM sessions s
+		WHERE s.updated_at_ms >= ? AND s.updated_at_ms < ?
+		ORDER BY s.updated_at_ms ASC, s.global_id ASC;
+	`, fromMs, toMs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanCalendarEntries(rows)
+}
+
+// AllCalendarEntries returns lightweight session entries with 0 <= updated_at_ms <= upToMs.
+func (s *Store) AllCalendarEntries(upToMs int64) ([]CalendarEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil, errors.New("store closed")
+	}
+	rows, err := s.db.Query(`
+		SELECT s.global_id, s.node_id, s.node_name, s.tool, s.project_name, s.title,
+		       s.started_at_ms, s.updated_at_ms, s.turn_count,
+		       (SELECT COUNT(*) FROM session_turns t WHERE t.global_id = s.global_id) AS turn_rows,
+		       (SELECT COALESCE(SUM(LENGTH(t.user_text) + LENGTH(t.assistant_text)), 0) FROM session_turns t WHERE t.global_id = s.global_id) AS total_chars
+		FROM sessions s
+		WHERE s.updated_at_ms >= 0 AND s.updated_at_ms <= ?
+		ORDER BY s.updated_at_ms ASC, s.global_id ASC;
+	`, upToMs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanCalendarEntries(rows)
+}
+
+func scanCalendarEntries(rows *sql.Rows) ([]CalendarEntry, error) {
+	out := []CalendarEntry{}
+	for rows.Next() {
+		var e CalendarEntry
+		if err := rows.Scan(
+			&e.GlobalID, &e.NodeID, &e.NodeName, &e.Tool, &e.ProjectName, &e.Title,
+			&e.StartedAtMs, &e.UpdatedAtMs, &e.TurnCount, &e.TurnRows, &e.TotalChars,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// SessionsByGlobalIDs fetches sessions matching ids in chunks of 400.
+// When includeTurns is true, each session's turns are hydrated and TurnCount is raised to at least len(Turns).
+func (s *Store) SessionsByGlobalIDs(ids []string, includeTurns bool) ([]protocol.CanonicalSession, error) {
+	seen := make(map[string]bool, len(ids))
+	unique := make([]string, 0, len(ids))
+	for _, raw := range ids {
+		gid := strings.TrimSpace(raw)
+		if gid == "" || seen[gid] {
+			continue
+		}
+		seen[gid] = true
+		unique = append(unique, gid)
+	}
+	if len(unique) == 0 {
+		return []protocol.CanonicalSession{}, nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil, errors.New("store closed")
+	}
+
+	out := make([]protocol.CanonicalSession, 0, len(unique))
+	const chunkSize = 400
+	for offset := 0; offset < len(unique); offset += chunkSize {
+		end := offset + chunkSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[offset:end]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, len(chunk))
+		for i, gid := range chunk {
+			args[i] = gid
+		}
+		rows, err := s.db.Query(`
+			SELECT global_id, raw_session_id, node_id, node_name, platform, tool, via_orchestrator,
+			       project_path, project_name, git_branch, title, models_json, touched_files_json,
+			       started_at_ms, updated_at_ms, turn_count
+			FROM sessions
+			WHERE global_id IN (`+placeholders+`);
+		`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			sess, err := scanSessionRow(rows)
+			if err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			out = append(out, sess)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+
+	if includeTurns {
+		for i := range out {
+			turns, err := fetchTurnsDB(s.db, out[i].GlobalID)
+			if err != nil {
+				return nil, err
+			}
+			out[i].Turns = turns
+			if len(turns) > out[i].TurnCount {
+				out[i].TurnCount = len(turns)
+			}
+			out[i].NormalizeSlices()
+		}
+	}
+	return out, nil
 }
 
 // GetSessionSummary returns lightweight session metadata plus the highest stored turn_index

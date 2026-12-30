@@ -110,10 +110,11 @@ func ParseSkillSource(rawSource string) (ParsedSkillSource, error) {
 		if len(p) >= 3 && p[0] == '/' && p[2] == ':' {
 			p = p[1:]
 		}
+		localPath := filepath.FromSlash(p)
 		return ParsedSkillSource{
 			Raw:           raw,
-			CloneURL:      raw,
-			DisplaySource: filepath.FromSlash(p),
+			CloneURL:      localPath,
+			DisplaySource: localPath,
 			IsLocal:       true,
 			RepoName:      strings.TrimSuffix(filepath.Base(p), ".git"),
 		}, nil
@@ -738,9 +739,6 @@ func sanitizeSkillName(raw string) string {
 func withPreparedSourceRoot(ctx context.Context, parsed ParsedSkillSource, fn func(rootDir, commit string) error) error {
 	if parsed.IsLocal {
 		localDir := parsed.CloneURL
-		if strings.HasPrefix(strings.ToLower(localDir), "file://") {
-			localDir = parsed.DisplaySource
-		}
 		info, err := os.Stat(localDir)
 		if err != nil || !info.IsDir() {
 			return fmt.Errorf("local repository not found: %s", localDir)

@@ -915,6 +915,179 @@ final class AIMemoryTests: XCTestCase {
         XCTAssertTrue(backlog.contains(where: { $0.dateKey == twoDaysAgoKey && $0.undistilledSessions == 1 }))
     }
 
+    func testMissingDailyStateAndForceBackfillBundle() throws {
+        let root = try makeTempDir("missing-daily")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = root.appendingPathComponent("vault", isDirectory: true)
+        try write(vault.appendingPathComponent("20-Memory/hot.md"), "# Hot\n- task")
+
+        let memStore = try AIMemoryStore(databaseURL: root.appendingPathComponent("memory.sqlite"))
+        let sessStore = try AISessionStore(databaseURL: root.appendingPathComponent("hub.sqlite"))
+
+        guard let d15 = AIMemoryStore.localDayBoundsMs(forDateKey: "2026-11-15") else {
+            return XCTFail("Failed to compute local day bounds")
+        }
+        let sess = CanonicalSession(
+            globalID: "n1:claude:nov15-missing",
+            rawSessionID: "nov15-missing",
+            nodeID: "n1",
+            nodeName: "master",
+            platform: "macos",
+            tool: "claude",
+            title: "Session distilled without daily note",
+            startedAtMs: d15.startMs + 1_000,
+            updatedAtMs: d15.startMs + 2_000,
+            turnCount: 1,
+            turns: [CanonicalTurn(turnIndex: 1, timestampMs: d15.startMs + 1_000, userText: "Long conversation whose daily markdown file was never written", assistantText: "Detailed answer that exceeds forty characters comfortably", toolSummary: [])]
+        )
+        try sessStore.upsertSessions([sess])
+        memStore.recordDistilledSessions([(sess.globalID, sess.updatedAtMs)], targetDate: "2026-11-15", runID: "legacy-watermark")
+
+        var cfg = AIMemoryConfig()
+        cfg.vaultPath = vault.path
+        let month = memStore.buildCalendarMonth(year: 2026, month: 11, vaultURL: vault, config: cfg, sessionStore: sessStore)
+        let day15 = month.days.first { $0.dateKey == "2026-11-15" }
+        XCTAssertEqual(day15?.state, .missingDaily)
+        XCTAssertEqual(month.missingDailyDayKeys, ["2026-11-15"])
+        XCTAssertTrue(month.backfillableDayKeys.contains("2026-11-15"))
+
+        // Default bundle returns 0 sessions because it's already recorded as distilled.
+        let normalBundle = memStore.buildDailyBundle(
+            vaultURL: vault,
+            config: cfg,
+            sessionStore: sessStore,
+            targetDate: "2026-11-15",
+            includeAlreadyDistilled: false
+        )
+        XCTAssertEqual(normalBundle.sessionCount, 0)
+
+        // Force-backfill bundle includes all meaningful sessions and instructs creating the daily note.
+        let forcedBundle = memStore.buildDailyBundle(
+            vaultURL: vault,
+            config: cfg,
+            sessionStore: sessStore,
+            targetDate: "2026-11-15",
+            includeAlreadyDistilled: true
+        )
+        XCTAssertEqual(forcedBundle.sessionCount, 1)
+        XCTAssertEqual(forcedBundle.sessions.first?.globalID, "n1:claude:nov15-missing")
+        XCTAssertTrue(forcedBundle.markdownBrief.contains("Missing Daily Note Backfill"))
+    }
+
+    func testWeeklySummariesTargetedWeekBundleAndSessionFallback() throws {
+        let root = try makeTempDir("weekly-summaries")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = root.appendingPathComponent("vault", isDirectory: true)
+        try write(vault.appendingPathComponent("20-Memory/hot.md"), "# Hot\n- task")
+
+        let memStore = try AIMemoryStore(databaseURL: root.appendingPathComponent("memory.sqlite"))
+        let sessStore = try AISessionStore(databaseURL: root.appendingPathComponent("hub.sqlite"))
+
+        let tz = TimeZone.current
+        let cal = AIMemoryStore.isoWeekCalendar(timeZone: tz)
+        let currentKey = AIMemoryStore.isoWeekKey(from: Date(), timeZone: tz)
+        guard let curBounds = AIMemoryStore.isoWeekBounds(forWeekKey: currentKey, timeZone: tz),
+              let prevMonday = cal.date(byAdding: .weekOfYear, value: -1, to: curBounds.startDate),
+              let prev2Monday = cal.date(byAdding: .weekOfYear, value: -2, to: curBounds.startDate) else {
+            return XCTFail("Failed to compute ISO week bounds")
+        }
+        let prevKey = AIMemoryStore.isoWeekKey(from: prevMonday, timeZone: tz)
+        let prev2Key = AIMemoryStore.isoWeekKey(from: prev2Monday, timeZone: tz)
+        guard let prevBounds = AIMemoryStore.isoWeekBounds(forWeekKey: prevKey, timeZone: tz),
+              let prev2Bounds = AIMemoryStore.isoWeekBounds(forWeekKey: prev2Key, timeZone: tz) else {
+            return XCTFail("Failed to compute previous ISO week bounds")
+        }
+
+        // Previous week (prevKey): has 1 Daily note AND 1 session on another day without a Daily note.
+        try write(vault.appendingPathComponent("20-Memory/daily/\(prevBounds.startKey).md"), "# \(prevBounds.startKey)\nDaily summary content")
+        let sPrevCovered = CanonicalSession(
+            globalID: "n1:claude:prev-covered",
+            rawSessionID: "prev-covered",
+            nodeID: "n1",
+            nodeName: "master",
+            platform: "macos",
+            tool: "claude",
+            title: "Covered by daily note",
+            startedAtMs: prevBounds.startMs + 3_600_000,
+            updatedAtMs: prevBounds.startMs + 3_600_000,
+            turnCount: 1,
+            turns: [CanonicalTurn(turnIndex: 1, timestampMs: prevBounds.startMs + 3_600_000, userText: "Question on Monday already summarized in daily note", assistantText: "Detailed answer that exceeds forty characters", toolSummary: [])]
+        )
+        let sPrevUncovered = CanonicalSession(
+            globalID: "n1:codex:prev-uncovered",
+            rawSessionID: "prev-uncovered",
+            nodeID: "n1",
+            nodeName: "master",
+            platform: "macos",
+            tool: "codex",
+            title: "Uncovered Tuesday session",
+            startedAtMs: prevBounds.startMs + 86_400_000 + 3_600_000,
+            updatedAtMs: prevBounds.startMs + 86_400_000 + 3_600_000,
+            turnCount: 1,
+            turns: [CanonicalTurn(turnIndex: 1, timestampMs: prevBounds.startMs + 86_400_000 + 3_600_000, userText: "Tuesday session without a daily markdown file", assistantText: "Should appear in fallbackSessions for weekly bundle", toolSummary: [])]
+        )
+        // Two weeks ago (prev2Key): 0 Daily notes, 1 session -> sessionsOnly.
+        let sPrev2Only = CanonicalSession(
+            globalID: "n1:claude:prev2-only",
+            rawSessionID: "prev2-only",
+            nodeID: "n1",
+            nodeName: "master",
+            platform: "macos",
+            tool: "claude",
+            title: "Sessions only week",
+            startedAtMs: prev2Bounds.startMs + 3_600_000,
+            updatedAtMs: prev2Bounds.startMs + 3_600_000,
+            turnCount: 1,
+            turns: [CanonicalTurn(turnIndex: 1, timestampMs: prev2Bounds.startMs + 3_600_000, userText: "Week with sessions but zero daily markdown files", assistantText: "Weekly bundle should synthesize from fallback sessions", toolSummary: [])]
+        )
+        // Existing weekly note for current week -> completed.
+        try write(vault.appendingPathComponent("20-Memory/weekly/\(currentKey).md"), "# \(currentKey)\nCompleted weekly review")
+        try sessStore.upsertSessions([sPrevCovered, sPrevUncovered, sPrev2Only])
+
+        var cfg = AIMemoryConfig()
+        cfg.vaultPath = vault.path
+        let summaries = memStore.buildWeeklySummaries(weeks: 4, vaultURL: vault, config: cfg, sessionStore: sessStore, timeZone: tz)
+        XCTAssertEqual(summaries.count, 4)
+
+        let curSum = summaries.first { $0.weekKey == currentKey }
+        let prevSum = summaries.first { $0.weekKey == prevKey }
+        let prev2Sum = summaries.first { $0.weekKey == prev2Key }
+        XCTAssertEqual(curSum?.state, .completed)
+        XCTAssertEqual(curSum?.weeklyNotePath, "20-Memory/weekly/\(currentKey).md")
+        XCTAssertEqual(prevSum?.state, .ready)
+        XCTAssertEqual(prevSum?.dailyNoteCount, 1)
+        XCTAssertEqual(prevSum?.totalSessions, 2)
+        XCTAssertEqual(prev2Sum?.state, .sessionsOnly)
+        XCTAssertEqual(prev2Sum?.dailyNoteCount, 0)
+        XCTAssertEqual(prev2Sum?.totalSessions, 1)
+
+        let prevBundle = memStore.buildWeeklyBundle(
+            vaultURL: vault,
+            config: cfg,
+            days: 7,
+            targetWeek: prevKey,
+            sessionStore: sessStore,
+            timeZone: tz
+        )
+        XCTAssertEqual(prevBundle.targetWeek, prevKey)
+        XCTAssertEqual(prevBundle.suggestedWeeklyPath, "20-Memory/weekly/\(prevKey).md")
+        XCTAssertFalse(prevBundle.weeklyNoteExists)
+        XCTAssertEqual(prevBundle.dailyNotes.count, 1)
+        XCTAssertEqual(prevBundle.fallbackSessions.map(\.globalID), ["n1:codex:prev-uncovered"])
+        XCTAssertTrue(prevBundle.markdownBrief.contains("Sessions Without Daily Notes"))
+
+        let curBundle = memStore.buildWeeklyBundle(
+            vaultURL: vault,
+            config: cfg,
+            days: 7,
+            targetWeek: currentKey,
+            sessionStore: sessStore,
+            timeZone: tz
+        )
+        XCTAssertTrue(curBundle.weeklyNoteExists)
+        XCTAssertTrue(curBundle.markdownBrief.contains("Incremental Update Notice"))
+    }
+
     func testVerifyVaultGuardrailsOnTempGitRepo() throws {
         let vault = try makeTempDir("gitguard")
         defer { try? FileManager.default.removeItem(at: vault) }
@@ -1073,13 +1246,13 @@ final class AIMemoryTests: XCTestCase {
         let vault = root.appendingPathComponent("vault", isDirectory: true)
         try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
 
-        // Legacy config without transport/customACPCommand defaults to .cli
+        // Legacy config without transport/customACPCommand defaults to .acp
         let legacyJSON = Data(#"{"enabled":true,"vaultPath":"/tmp/v","agentRunnerPreset":"codex"}"#.utf8)
         let decodedLegacy = try JSONDecoder().decode(AIMemoryConfig.self, from: legacyJSON)
-        XCTAssertEqual(decodedLegacy.agentRunnerTransport, .cli)
+        XCTAssertEqual(decodedLegacy.agentRunnerTransport, .acp)
         XCTAssertEqual(decodedLegacy.customACPCommand, "")
-        XCTAssertEqual(decodedLegacy.runnerDisplayLabel, "Codex")
-        XCTAssertEqual(decodedLegacy.runnerRecordName, "codex")
+        XCTAssertEqual(decodedLegacy.runnerDisplayLabel, "Codex · ACP")
+        XCTAssertEqual(decodedLegacy.runnerRecordName, "codex (acp)")
 
         // Round-trip .acp + customACPCommand (including whitespace normalization)
         var acpCfg = AIMemoryConfig()
@@ -1834,58 +2007,58 @@ final class AIMemoryTests: XCTestCase {
         let legacyJSON = Data(#"{"enabled":true,"vaultPath":"/tmp/v","agentRunnerPreset":"claude"}"#.utf8)
         let decodedLegacy = try JSONDecoder().decode(AIMemoryConfig.self, from: legacyJSON)
         XCTAssertEqual(decodedLegacy.agentModel, "")
-        XCTAssertEqual(decodedLegacy.agentThinkingLevel, .auto)
-        XCTAssertEqual(decodedLegacy.runnerDisplayLabel, "Claude Code")
-        XCTAssertEqual(decodedLegacy.runnerRecordName, "claude")
+        XCTAssertEqual(decodedLegacy.agentThinkingLevel, "")
+        XCTAssertEqual(decodedLegacy.runnerDisplayLabel, "Claude Code · ACP")
+        XCTAssertEqual(decodedLegacy.runnerRecordName, "claude (acp)")
 
         // 2. Per-preset isolation
         var cfg = AIMemoryConfig()
         cfg.agentRunnerPreset = .claude
         cfg.agentModel = "  sonnet  "
-        cfg.agentThinkingLevel = .high
+        cfg.agentThinkingLevel = "high"
         XCTAssertEqual(cfg.agentModel, "sonnet")
-        XCTAssertEqual(cfg.agentThinkingLevel, .high)
+        XCTAssertEqual(cfg.agentThinkingLevel, "high")
 
         cfg.agentRunnerPreset = .codex
         XCTAssertEqual(cfg.agentModel, "")
-        XCTAssertEqual(cfg.agentThinkingLevel, .auto)
-        cfg.agentModel = "gpt-5.4"
-        cfg.agentThinkingLevel = .xhigh
+        XCTAssertEqual(cfg.agentThinkingLevel, "")
+        cfg.agentModel = "gpt-6-luna"
+        cfg.agentThinkingLevel = "ultra"
 
         cfg.agentRunnerPreset = .claude
         XCTAssertEqual(cfg.agentModel, "sonnet")
-        XCTAssertEqual(cfg.agentThinkingLevel, .high)
+        XCTAssertEqual(cfg.agentThinkingLevel, "high")
 
         cfg.agentRunnerPreset = .codex
-        XCTAssertEqual(cfg.agentModel, "gpt-5.4")
-        XCTAssertEqual(cfg.agentThinkingLevel, .xhigh)
+        XCTAssertEqual(cfg.agentModel, "gpt-6-luna")
+        XCTAssertEqual(cfg.agentThinkingLevel, "ultra")
 
-        // 3. Normalization & clamping + round-trip JSON encode/decode
-        let rawJSON = Data(#"{"agentRunnerPreset":"codex","runnerModelsByPreset":{"claude":"  opus  ","codex":"  gpt-5.4 ","empty":"   "},"runnerThinkingByPreset":{"claude":"none","codex":"max","agy":"none"}}"#.utf8)
+        // 3. Normalization (no rigid enum clamping for codex ultra/persistent/max) + round-trip JSON encode/decode
+        let rawJSON = Data(#"{"agentRunnerPreset":"codex","runnerModelsByPreset":{"claude":"  opus  ","codex":"  gpt-6.3-astra ","empty":"   "},"runnerThinkingByPreset":{"claude":"none","codex":"ultra","agy":"none","custom":"persistent"}}"#.utf8)
         var decodedNorm = try JSONDecoder().decode(AIMemoryConfig.self, from: rawJSON)
-        XCTAssertEqual(decodedNorm.runnerModelsByPreset, ["claude": "opus", "codex": "gpt-5.4"])
-        XCTAssertEqual(decodedNorm.runnerThinkingByPreset["codex"], .xhigh)
+        XCTAssertEqual(decodedNorm.runnerModelsByPreset, ["claude": "opus", "codex": "gpt-6.3-astra"])
+        XCTAssertEqual(decodedNorm.runnerThinkingByPreset["codex"], "ultra")
         XCTAssertNil(decodedNorm.runnerThinkingByPreset["claude"])
-        XCTAssertEqual(decodedNorm.runnerThinkingByPreset["agy"], AIMemoryThinkingLevel.none)
+        XCTAssertEqual(decodedNorm.runnerThinkingByPreset["agy"], "none")
+        XCTAssertEqual(decodedNorm.runnerThinkingByPreset["custom"], "persistent")
 
         let roundTripped = try JSONDecoder().decode(AIMemoryConfig.self, from: JSONEncoder().encode(decodedNorm))
         XCTAssertEqual(roundTripped.runnerModelsByPreset, decodedNorm.runnerModelsByPreset)
         XCTAssertEqual(roundTripped.runnerThinkingByPreset, decodedNorm.runnerThinkingByPreset)
 
-        // Setting .codex to .max clamps to .xhigh; setting .claude to .none clamps to .auto
         decodedNorm.agentRunnerPreset = .codex
-        decodedNorm.agentThinkingLevel = .max
-        XCTAssertEqual(decodedNorm.agentThinkingLevel, .xhigh)
+        decodedNorm.agentThinkingLevel = "max"
+        XCTAssertEqual(decodedNorm.agentThinkingLevel, "max")
         decodedNorm.agentRunnerPreset = .claude
-        decodedNorm.agentThinkingLevel = .none
-        XCTAssertEqual(decodedNorm.agentThinkingLevel, .auto)
+        decodedNorm.agentThinkingLevel = "none"
+        XCTAssertEqual(decodedNorm.agentThinkingLevel, "")
 
         // 4. Display labels, record names, and command previews
         var preview = AIMemoryConfig()
         preview.agentRunnerTransport = .cli
         preview.agentRunnerPreset = .claude
         preview.agentModel = "sonnet"
-        preview.agentThinkingLevel = .high
+        preview.agentThinkingLevel = "high"
         XCTAssertEqual(preview.runnerDisplayLabel, "Claude Code · sonnet · High")
         XCTAssertEqual(preview.runnerRecordName, "claude [sonnet, high]")
         XCTAssertEqual(preview.commandPreview(vaultDisplay: "~/Vault"), "claude --model sonnet --effort high -p - --add-dir ~/Vault")
@@ -1897,18 +2070,18 @@ final class AIMemoryTests: XCTestCase {
 
         preview.agentRunnerTransport = .cli
         preview.agentRunnerPreset = .codex
-        preview.agentModel = "gpt-5.4"
-        preview.agentThinkingLevel = .xhigh
-        XCTAssertEqual(preview.commandPreview(vaultDisplay: "~/Vault"), "codex exec --model gpt-5.4 -c 'model_reasoning_effort=\"xhigh\"' -C ~/Vault -")
+        preview.agentModel = "gpt-6-luna"
+        preview.agentThinkingLevel = "ultra"
+        XCTAssertEqual(preview.commandPreview(vaultDisplay: "~/Vault"), "codex exec --model gpt-6-luna -c 'model_reasoning_effort=\"ultra\"' -C ~/Vault -")
 
         preview.agentRunnerPreset = .agy
-        preview.agentModel = "gemini-2.5-pro"
-        preview.agentThinkingLevel = .none
-        XCTAssertEqual(preview.commandPreview(vaultDisplay: "~/Vault"), "agy --dangerously-skip-permissions --add-dir ~/Vault --model gemini-2.5-pro --effort none -p \"<prompt>\"")
+        preview.agentModel = "gemini-4-neon-high"
+        preview.agentThinkingLevel = "none"
+        XCTAssertEqual(preview.commandPreview(vaultDisplay: "~/Vault"), "agy --dangerously-skip-permissions --add-dir ~/Vault --model gemini-4-neon-high --effort none -p \"<prompt>\"")
 
         preview.agentRunnerPreset = .custom
         preview.agentModel = "custom-m"
-        preview.agentThinkingLevel = .medium
+        preview.agentThinkingLevel = "medium"
         preview.customRunnerCommand = "my-agent --model {model} --effort {thinking_level} --vault {vault_path} --prompt {prompt_file}"
         XCTAssertEqual(preview.commandPreview(vaultDisplay: "~/Vault"), "my-agent --model custom-m --effort medium --vault {vault_path} --prompt {prompt_file}")
 
@@ -1918,24 +2091,24 @@ final class AIMemoryTests: XCTestCase {
 
         // 5. buildCLIArguments across presets
         XCTAssertEqual(
-            AIMemoryAgentRunner.buildCLIArguments(preset: .claude, vaultPath: "/v", taskKind: .daily, model: "", thinkingLevel: .auto),
+            AIMemoryAgentRunner.buildCLIArguments(preset: .claude, vaultPath: "/v", taskKind: .daily, model: "", thinkingLevel: ""),
             ["-p", "-", "--add-dir", "/v"]
         )
         XCTAssertEqual(
-            AIMemoryAgentRunner.buildCLIArguments(preset: .claude, vaultPath: "/v", taskKind: .daily, model: "sonnet", thinkingLevel: .high),
+            AIMemoryAgentRunner.buildCLIArguments(preset: .claude, vaultPath: "/v", taskKind: .daily, model: "sonnet", thinkingLevel: "high"),
             ["--model", "sonnet", "--effort", "high", "-p", "-", "--add-dir", "/v"]
         )
         XCTAssertEqual(
-            AIMemoryAgentRunner.buildCLIArguments(preset: .codex, vaultPath: "/v", taskKind: .daily, model: "gpt-5.4", thinkingLevel: .xhigh),
-            ["exec", "--model", "gpt-5.4", "-c", "model_reasoning_effort=\"xhigh\"", "-C", "/v", "-"]
+            AIMemoryAgentRunner.buildCLIArguments(preset: .codex, vaultPath: "/v", taskKind: .daily, model: "gpt-6.3-astra", thinkingLevel: "ultra"),
+            ["exec", "--model", "gpt-6.3-astra", "-c", "model_reasoning_effort=\"ultra\"", "-C", "/v", "-"]
         )
-        let agyArgs = AIMemoryAgentRunner.buildCLIArguments(preset: .agy, vaultPath: "/v", taskKind: .daily, model: "gemini-2.5-pro", thinkingLevel: .none)
+        let agyArgs = AIMemoryAgentRunner.buildCLIArguments(preset: .agy, vaultPath: "/v", taskKind: .daily, model: "gemini-4-neon-high", thinkingLevel: "none")
         let pIndex = try XCTUnwrap(agyArgs.firstIndex(of: "-p"))
         let modelIndex = try XCTUnwrap(agyArgs.firstIndex(of: "--model"))
         let effortIndex = try XCTUnwrap(agyArgs.firstIndex(of: "--effort"))
         XCTAssertLessThan(modelIndex, pIndex)
         XCTAssertLessThan(effortIndex, pIndex)
-        XCTAssertEqual(agyArgs[modelIndex + 1], "gemini-2.5-pro")
+        XCTAssertEqual(agyArgs[modelIndex + 1], "gemini-4-neon-high")
         XCTAssertEqual(agyArgs[effortIndex + 1], "none")
 
         // 6. renderCustomCommand placeholder expansion & escaping
@@ -1944,7 +2117,7 @@ final class AIMemoryTests: XCTestCase {
             promptPath: "/tmp/p'1.md",
             vaultPath: "/tmp/my vault",
             model: "sonnet[1m]",
-            thinkingLevel: .max
+            thinkingLevel: "max"
         )
         XCTAssertEqual(
             rendered,
@@ -1965,7 +2138,7 @@ final class AIMemoryTests: XCTestCase {
             XCTFail("Expected fake ACP binary to resolve")
         }
         acpResolveCfg.agentModel = "claude-sonnet"
-        acpResolveCfg.agentThinkingLevel = .high
+        acpResolveCfg.agentThinkingLevel = "high"
         if case .success(let spec) = AIMemoryACPClient.resolveCommand(config: acpResolveCfg, vaultURL: vault) {
             XCTAssertEqual(spec.arguments, ["--vault", vault.path, "claude-sonnet", "high"])
         } else {
@@ -2003,7 +2176,7 @@ final class AIMemoryTests: XCTestCase {
         cliCfg.agentRunnerPreset = .custom
         cliCfg.agentRunnerTransport = .cli
         cliCfg.agentModel = "sonnet"
-        cliCfg.agentThinkingLevel = .high
+        cliCfg.agentThinkingLevel = "high"
         cliCfg.customRunnerCommand = "'\(cliScript.path)' '\(cliTraceURL.path)' --model {model} --effort {thinking_level}"
 
         let cliCode = runner.run(
@@ -2104,7 +2277,7 @@ final class AIMemoryTests: XCTestCase {
         acpModernCfg.agentRunnerPreset = .custom
         acpModernCfg.agentRunnerTransport = .acp
         acpModernCfg.agentModel = "Gemini 2.5 Pro"
-        acpModernCfg.agentThinkingLevel = .xhigh
+        acpModernCfg.agentThinkingLevel = "xhigh"
         acpModernCfg.customACPCommand = "'\(acpModern.path)' '\(acpTraceURL.path)'"
 
         let modernCode = runner.run(
@@ -2195,6 +2368,527 @@ final class AIMemoryTests: XCTestCase {
         XCTAssertEqual(setModelParams["modelId"] as? String, "claude-opus-4-6")
     }
 
+    func testDynamicModelDiscoveryParsersAndACPCapabilities() throws {
+        // 1. parseAgyModelsOutput strips ANSI codes and spinner carriage returns
+        let agyRaw = "\u{1B}[32m⠋ Fetching available models...\r⠙ Fetching available models...\r\u{1B}[0mgemini-4-neon-high            Gemini Neon (High)\nclaude-opus-5-5-high          Claude Opus 5.5 (High)\nERROR: ignore me\nI1230 00:01:00.123 1 main.go:1] log line\ngemini-4-neon-high            Duplicate Ignored\n"
+        let agyModels = AIMemoryModelDiscovery.parseAgyModelsOutput(agyRaw)
+        XCTAssertEqual(agyModels.map(\.id), ["gemini-4-neon-high", "claude-opus-5-5-high"])
+        XCTAssertEqual(agyModels.map(\.title), ["Gemini Neon (High)", "Claude Opus 5.5 (High)"])
+
+        // 2. parseCodexAppServerModelList parses live RPC data + ultra/persistent efforts
+        let codexRPC: [String: Any] = [
+            "data": [
+                [
+                    "id": "gpt-6.3-astra",
+                    "displayName": "GPT-6.3-Astra",
+                    "defaultReasoningEffort": "medium",
+                    "supportedReasoningEfforts": [
+                        ["reasoningEffort": "low", "description": "Fast"],
+                        ["reasoningEffort": "ultra", "description": "Ultra deep"],
+                        ["reasoningEffort": "persistent", "description": "Persistent"],
+                    ],
+                ],
+            ],
+        ]
+        let codexLive = AIMemoryModelDiscovery.parseCodexAppServerModelList(codexRPC)
+        XCTAssertEqual(codexLive.count, 1)
+        XCTAssertEqual(codexLive[0].id, "gpt-6.3-astra")
+        XCTAssertEqual(codexLive[0].supportedThinkingLevels.map(\.id), ["low", "ultra", "persistent"])
+
+        // 3. parseCodexModelsCache filters visibility == "list" and sorts by priority
+        let cacheJSON = Data(#"""
+        {
+          "models": [
+            {"slug": "hidden-model", "display_name": "Hidden", "visibility": "hide", "priority": 1, "supported_reasoning_levels": [{"effort": "low"}]},
+            {"slug": "gpt-5.6-luna", "display_name": "GPT-5.6-Luna", "visibility": "list", "priority": 4, "supported_reasoning_levels": [{"effort": "low"}, {"effort": "max"}]},
+            {"slug": "gpt-6-luna", "display_name": "GPT-6-Luna", "visibility": "list", "priority": 2, "supported_reasoning_levels": [{"effort": "medium"}, {"effort": "xhigh"}]}
+          ]
+        }
+        """#.utf8)
+        let cachedModels = AIMemoryModelDiscovery.parseCodexModelsCache(cacheJSON)
+        XCTAssertEqual(cachedModels.map(\.id), ["gpt-6-luna", "gpt-5.6-luna"])
+        XCTAssertEqual(cachedModels[0].supportedThinkingLevels.map(\.id), ["medium", "xhigh"])
+        XCTAssertEqual(cachedModels[1].supportedThinkingLevels.map(\.id), ["low", "max"])
+
+        // 4. parseCodexConfigModel stops before [section]
+        let toml = "# comment\nmodel = \"gpt-6-luna\" # inline\n[profiles.fast]\nmodel = \"other\"\n"
+        XCTAssertEqual(AIMemoryModelDiscovery.parseCodexConfigModel(toml), "gpt-6-luna")
+
+        // 5. parseClaudeSettings + parseAnthropicModelsResponse + parseLinePerModelOutput
+        let claudeSettingsData = Data(#"""
+        {
+          "model": "claude-sonnet-5-5",
+          "env": {
+            "ANTHROPIC_MODEL": "claude-opus-5-5",
+            "ANTHROPIC_API_KEY": "sk-test",
+            "ANTHROPIC_BASE_URL": "https://proxy.example.com"
+          }
+        }
+        """#.utf8)
+        let parsedClaude = AIMemoryModelDiscovery.parseClaudeSettings(claudeSettingsData)
+        XCTAssertEqual(parsedClaude.models, ["claude-sonnet-5-5", "claude-opus-5-5"])
+        XCTAssertEqual(parsedClaude.apiKey, "sk-test")
+        XCTAssertEqual(parsedClaude.baseURL, "https://proxy.example.com")
+
+        let anthropicData = Data(#"{"data":[{"id":"claude-sonnet-5-5","display_name":"Claude Sonnet 5.5"}]}"#.utf8)
+        let anthropicModels = AIMemoryModelDiscovery.parseAnthropicModelsResponse(anthropicData)
+        XCTAssertEqual(anthropicModels.map(\.id), ["claude-sonnet-5-5"])
+        XCTAssertEqual(anthropicModels.map(\.title), ["Claude Sonnet 5.5"])
+
+        let opencodeModels = AIMemoryModelDiscovery.parseLinePerModelOutput("opencode/big-pickle\nopencode/flint-v1.1-free\nnot a model id\n")
+        XCTAssertEqual(opencodeModels.map(\.id), ["opencode/big-pickle", "opencode/flint-v1.1-free"])
+
+        // 6. Prefix matching handles agy CLI `gemini-4-neon-high` -> agy ACP `gemini-4-neon`
+        XCTAssertEqual(
+            AIMemoryACPClient.matchOptionValue(
+                desired: "gemini-4-neon-high",
+                candidates: [
+                    (value: "gemini-4-neon", name: "Gemini Neon"),
+                    (value: "gemini-4-carbon", name: "Gemini Carbon"),
+                ]
+            ),
+            "gemini-4-neon"
+        )
+
+        // 7. ACP discoverCapabilities with configOptions + cascading thought_level refresh & legacy models fallback
+        let root = try makeTempDir("acp-discover")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = root.appendingPathComponent("vault", isDirectory: true)
+        try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
+
+        let modernScript = root.appendingPathComponent("acp_discover_modern.py")
+        try write(modernScript, #"""
+        #!/usr/bin/env python3
+        import json, sys
+        def send(o):
+            sys.stdout.write(json.dumps(o) + "\n")
+            sys.stdout.flush()
+        for line in sys.stdin:
+            if not line.strip(): continue
+            msg = json.loads(line)
+            m = msg.get("method")
+            rid = msg.get("id")
+            if m == "initialize":
+                send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentInfo":{"name":"MockModern","version":"1.0"}}})
+            elif m == "session/new":
+                send({
+                    "jsonrpc":"2.0","id":rid,
+                    "result":{
+                        "sessionId":"disc-1",
+                        "configOptions":[
+                            {"id":"model","category":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini Neon"},{"value":"claude-opus-5-5","name":"Claude Opus 5.5"}]},
+                            {"id":"thought_level","category":"thought_level","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]}
+                        ]
+                    }
+                })
+            elif m == "session/set_config_option":
+                send({
+                    "jsonrpc":"2.0","id":rid,
+                    "result":{
+                        "configOptions":[
+                            {"id":"model","category":"model","currentValue":"claude-opus-5-5","options":[{"value":"gemini-4-neon","name":"Gemini Neon"},{"value":"claude-opus-5-5","name":"Claude Opus 5.5"}]},
+                            {"id":"thought_level","category":"thought_level","currentValue":"medium","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"max","name":"Max"}]}
+                        ]
+                    }
+                })
+        """#)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: modernScript.path)
+
+        var modernCfg = AIMemoryConfig()
+        modernCfg.vaultPath = vault.path
+        modernCfg.agentRunnerPreset = .custom
+        modernCfg.agentRunnerTransport = .acp
+        modernCfg.customACPCommand = "'\(modernScript.path)'"
+
+        switch AIMemoryACPClient.discoverCapabilities(config: modernCfg, vaultURL: vault, selectedModel: "claude-opus-5-5") {
+        case .success(let catalog):
+            XCTAssertEqual(catalog.models.map(\.id), ["gemini-4-neon", "claude-opus-5-5"])
+            XCTAssertEqual(catalog.defaultThinkingLevels.map(\.id), ["low", "medium", "max"])
+            XCTAssertEqual(catalog.sourceLabel, "ACP (MockModern)")
+        case .failure(let err):
+            XCTFail("Expected modern ACP discovery to succeed: \(err)")
+        }
+
+        let legacyScript = root.appendingPathComponent("acp_discover_legacy.py")
+        try write(legacyScript, #"""
+        #!/usr/bin/env python3
+        import json, sys
+        def send(o):
+            sys.stdout.write(json.dumps(o) + "\n")
+            sys.stdout.flush()
+        for line in sys.stdin:
+            if not line.strip(): continue
+            msg = json.loads(line)
+            m = msg.get("method")
+            rid = msg.get("id")
+            if m == "initialize":
+                send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentInfo":{"name":"MockLegacy","version":"0.9"}}})
+            elif m == "session/new":
+                send({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"disc-legacy","models":{"availableModels":[{"modelId":"legacy-a","name":"Legacy A"}]}}})
+        """#)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: legacyScript.path)
+
+        var legacyCfg = AIMemoryConfig()
+        legacyCfg.vaultPath = vault.path
+        legacyCfg.agentRunnerPreset = .custom
+        legacyCfg.agentRunnerTransport = .acp
+        legacyCfg.customACPCommand = "'\(legacyScript.path)'"
+
+        switch AIMemoryACPClient.discoverCapabilities(config: legacyCfg, vaultURL: vault) {
+        case .success(let catalog):
+            XCTAssertEqual(catalog.models.map(\.id), ["legacy-a"])
+            XCTAssertEqual(catalog.models.map(\.title), ["Legacy A"])
+            XCTAssertTrue(catalog.defaultThinkingLevels.isEmpty)
+        case .failure(let err):
+            XCTFail("Expected legacy ACP discovery to succeed: \(err)")
+        }
+    }
+
+    func testBatchConcurrencyConfigNormalizationAndBackwardCompat() throws {
+        // Default is 4
+        XCTAssertEqual(AIMemoryConfig().batchConcurrency, 4)
+
+        // Legacy JSON missing batchConcurrency decodes to 4
+        let legacyJSON = #"{"vaultPath":"/tmp/vault","hotMaxLines":50}"#
+        let decodedLegacy = try JSONDecoder().decode(AIMemoryConfig.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decodedLegacy.batchConcurrency, 4)
+
+        // Clamping lower and upper bounds on decode and normalized()
+        let lowJSON = #"{"batchConcurrency":0}"#
+        let decodedLow = try JSONDecoder().decode(AIMemoryConfig.self, from: Data(lowJSON.utf8))
+        XCTAssertEqual(decodedLow.batchConcurrency, AIMemoryConfig.minBatchConcurrency)
+
+        let highJSON = #"{"batchConcurrency":42}"#
+        let decodedHigh = try JSONDecoder().decode(AIMemoryConfig.self, from: Data(highJSON.utf8))
+        XCTAssertEqual(decodedHigh.batchConcurrency, AIMemoryConfig.maxBatchConcurrency)
+
+        var cfg = AIMemoryConfig()
+        cfg.batchConcurrency = -3
+        XCTAssertEqual(cfg.normalized().batchConcurrency, 1)
+        cfg.batchConcurrency = 99
+        XCTAssertEqual(cfg.normalized().batchConcurrency, 8)
+    }
+
+    func testUniqueRunIDWithQualifier() {
+        let fixedDate = Date(timeIntervalSince1970: 1_796_000_000)
+        let plain = AIMemoryAgentRunner.makeRunID(taskKind: .daily, date: fixedDate)
+        XCTAssertFalse(plain.hasSuffix("-"))
+        XCTAssertTrue(plain.hasPrefix("daily-"))
+
+        let idA = AIMemoryAgentRunner.makeRunID(taskKind: .daily, date: fixedDate, qualifier: "2026-12-01")
+        let idB = AIMemoryAgentRunner.makeRunID(taskKind: .daily, date: fixedDate, qualifier: "2026-12-01")
+        XCTAssertTrue(idA.contains("2026-12-01"))
+        XCTAssertTrue(idB.contains("2026-12-01"))
+        XCTAssertNotEqual(idA, idB, "Qualified run IDs must be unique even at the same second")
+    }
+
+    func testWorktreeIsolationAndDeterministicMerge() throws {
+        let root = try makeTempDir("wt-merge")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = root.appendingPathComponent("vault", isDirectory: true)
+        let wt1 = root.appendingPathComponent("wt-1", isDirectory: true)
+        let wt2 = root.appendingPathComponent("wt-2", isDirectory: true)
+
+        try write(vault.appendingPathComponent("AGENTS.md"), "# Rules\n")
+        try write(vault.appendingPathComponent("20-Memory/hot.md"), "# Hot\n- base item\n")
+        try write(vault.appendingPathComponent("log.md"), "# Log\n- initial entry\n")
+        try write(vault.appendingPathComponent("index.md"), """
+        # Index
+
+        ## Section A
+        - a0
+
+        ## Section B
+        - b0
+
+        ## Section C
+        - c0
+        """)
+
+        git(vault, "init")
+        git(vault, "config", "user.email", "test@prismkit.local")
+        git(vault, "config", "user.name", "Test")
+        git(vault, "add", "-A")
+        git(vault, "commit", "-m", "init")
+
+        guard let baseCommit = AIMemoryVaultEngine.headCommitFullHash(vaultURL: vault) else {
+            return XCTFail("Expected valid HEAD commit")
+        }
+
+        guard case .success = AIMemoryVaultEngine.createDetachedWorktree(vaultURL: vault, worktreeURL: wt1, baseCommit: baseCommit),
+              case .success = AIMemoryVaultEngine.createDetachedWorktree(vaultURL: vault, worktreeURL: wt2, baseCommit: baseCommit) else {
+            return XCTFail("Failed to create detached worktrees")
+        }
+        defer {
+            AIMemoryVaultEngine.removeWorktree(vaultURL: vault, worktreeURL: wt1)
+            AIMemoryVaultEngine.removeWorktree(vaultURL: vault, worktreeURL: wt2)
+        }
+
+        // wt1 (older date): adds daily-01, appends log, edits Section A, tries to edit hot.md (should be skipped)
+        try write(wt1.appendingPathComponent("20-Memory/daily/2026-12-01.md"), "# 2026-12-01\nDay 1 notes\n")
+        try write(wt1.appendingPathComponent("log.md"), "# Log\n- initial entry\n- 2026-12-01 compiled\n")
+        try write(wt1.appendingPathComponent("index.md"), """
+        # Index
+
+        ## Section A
+        - a0
+        - a1 from day 1
+
+        ## Section B
+        - b0
+
+        ## Section C
+        - c0
+        """)
+        try write(wt1.appendingPathComponent("20-Memory/hot.md"), "# Hot\n- stale update from day 1\n")
+
+        // wt2 (latest date): adds daily-02, appends log, edits Section C, edits hot.md (allowed)
+        try write(wt2.appendingPathComponent("20-Memory/daily/2026-12-02.md"), "# 2026-12-02\nDay 2 notes\n")
+        try write(wt2.appendingPathComponent("log.md"), "# Log\n- initial entry\n- 2026-12-02 compiled\n")
+        try write(wt2.appendingPathComponent("index.md"), """
+        # Index
+
+        ## Section A
+        - a0
+
+        ## Section B
+        - b0
+
+        ## Section C
+        - c0
+        - c1 from day 2
+        """)
+        try write(wt2.appendingPathComponent("20-Memory/hot.md"), "# Hot\n- latest update from day 2\n")
+
+        let delta1 = AIMemoryVaultEngine.extractWorktreeDelta(worktreeURL: wt1, baseCommit: baseCommit)
+        let delta2 = AIMemoryVaultEngine.extractWorktreeDelta(worktreeURL: wt2, baseCommit: baseCommit)
+
+        let res1 = AIMemoryVaultEngine.mergeWorktreeDelta(delta1, into: vault, allowHotUpdate: false)
+        guard case .merged(let applied1) = res1 else {
+            return XCTFail("Expected wt1 to merge cleanly, got \(res1)")
+        }
+        XCTAssertTrue(applied1.contains("20-Memory/daily/2026-12-01.md"))
+        XCTAssertTrue(applied1.contains("log.md"))
+        XCTAssertFalse(applied1.contains("20-Memory/hot.md"), "Older worker must not overwrite hot.md")
+
+        let res2 = AIMemoryVaultEngine.mergeWorktreeDelta(delta2, into: vault, allowHotUpdate: true)
+        guard case .merged(let applied2) = res2 else {
+            return XCTFail("Expected wt2 to merge cleanly, got \(res2)")
+        }
+        XCTAssertTrue(applied2.contains("20-Memory/daily/2026-12-02.md"))
+        XCTAssertTrue(applied2.contains("20-Memory/hot.md"))
+
+        let finalLog = try String(contentsOf: vault.appendingPathComponent("log.md"), encoding: .utf8)
+        XCTAssertTrue(finalLog.contains("- 2026-12-01 compiled"))
+        XCTAssertTrue(finalLog.contains("- 2026-12-02 compiled"))
+
+        let finalIndex = try String(contentsOf: vault.appendingPathComponent("index.md"), encoding: .utf8)
+        XCTAssertTrue(finalIndex.contains("- a1 from day 1"))
+        XCTAssertTrue(finalIndex.contains("- c1 from day 2"))
+
+        let finalHot = try String(contentsOf: vault.appendingPathComponent("20-Memory/hot.md"), encoding: .utf8)
+        XCTAssertTrue(finalHot.contains("latest update from day 2"))
+        XCTAssertFalse(finalHot.contains("stale update from day 1"))
+
+        let verify = AIMemoryVaultEngine.verifyVault(vaultURL: vault, hotMaxLines: 50)
+        XCTAssertTrue(verify.passed, "Merged vault must pass guardrails: \(verify.violations)")
+    }
+
+    func testWorktreeMergeConflictRollback() throws {
+        let root = try makeTempDir("wt-conflict")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = root.appendingPathComponent("vault", isDirectory: true)
+        let wt1 = root.appendingPathComponent("wt-1", isDirectory: true)
+        let wt2 = root.appendingPathComponent("wt-2", isDirectory: true)
+
+        try write(vault.appendingPathComponent("10-Wiki/shared.md"), "# Shared\nstatus: original\n")
+        git(vault, "init")
+        git(vault, "config", "user.email", "test@prismkit.local")
+        git(vault, "config", "user.name", "Test")
+        git(vault, "add", "-A")
+        git(vault, "commit", "-m", "init")
+
+        guard let baseCommit = AIMemoryVaultEngine.headCommitFullHash(vaultURL: vault) else {
+            return XCTFail("Expected valid HEAD commit")
+        }
+
+        guard case .success = AIMemoryVaultEngine.createDetachedWorktree(vaultURL: vault, worktreeURL: wt1, baseCommit: baseCommit),
+              case .success = AIMemoryVaultEngine.createDetachedWorktree(vaultURL: vault, worktreeURL: wt2, baseCommit: baseCommit) else {
+            return XCTFail("Failed to create detached worktrees")
+        }
+        defer {
+            AIMemoryVaultEngine.removeWorktree(vaultURL: vault, worktreeURL: wt1)
+            AIMemoryVaultEngine.removeWorktree(vaultURL: vault, worktreeURL: wt2)
+        }
+
+        try write(wt1.appendingPathComponent("10-Wiki/shared.md"), "# Shared\nstatus: from-worker-1\n")
+        try write(wt2.appendingPathComponent("20-Memory/daily/2026-12-02.md"), "# Day 2\nshould rollback\n")
+        try write(wt2.appendingPathComponent("10-Wiki/shared.md"), "# Shared\nstatus: from-worker-2\n")
+
+        let delta1 = AIMemoryVaultEngine.extractWorktreeDelta(worktreeURL: wt1, baseCommit: baseCommit)
+        let delta2 = AIMemoryVaultEngine.extractWorktreeDelta(worktreeURL: wt2, baseCommit: baseCommit)
+
+        XCTAssertEqual(
+            AIMemoryVaultEngine.mergeWorktreeDelta(delta1, into: vault, allowHotUpdate: false),
+            .merged(appliedPaths: ["10-Wiki/shared.md"])
+        )
+
+        let res2 = AIMemoryVaultEngine.mergeWorktreeDelta(delta2, into: vault, allowHotUpdate: false)
+        XCTAssertEqual(res2, .conflict(paths: ["10-Wiki/shared.md"]))
+
+        let sharedAfter = try String(contentsOf: vault.appendingPathComponent("10-Wiki/shared.md"), encoding: .utf8)
+        XCTAssertEqual(sharedAfter, "# Shared\nstatus: from-worker-1\n")
+        XCTAssertFalse(sharedAfter.contains("<<<<<<<"), "Must never write conflict markers into main vault")
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: vault.appendingPathComponent("20-Memory/daily/2026-12-02.md").path),
+            "Newly created files from a conflicted merge must be rolled back"
+        )
+    }
+
+    func testCLIVerifyVaultRespectsPrismMemoryVaultEnv() throws {
+        let root = try makeTempDir("cli-env-vault")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mainVault = root.appendingPathComponent("main-vault", isDirectory: true)
+        let wtVault = root.appendingPathComponent("wt-vault", isDirectory: true)
+
+        try write(mainVault.appendingPathComponent("20-Memory/hot.md"), "# Hot\n- ok\n")
+        try write(wtVault.appendingPathComponent("20-Memory/hot.md"), (1...80).map { "- line \($0)" }.joined(separator: "\n"))
+
+        var cfg = AIMemoryConfig()
+        cfg.vaultPath = mainVault.path
+        cfg.hotMaxLines = 50
+
+        let previous = ProcessInfo.processInfo.environment["PRISM_MEMORY_VAULT"]
+        setenv("PRISM_MEMORY_VAULT", wtVault.path, 1)
+        defer {
+            if let previous {
+                setenv("PRISM_MEMORY_VAULT", previous, 1)
+            } else {
+                unsetenv("PRISM_MEMORY_VAULT")
+            }
+        }
+
+        var out = ""
+        let code = AIMemoryCLI.execute(
+            args: ["verify-vault", "--json"],
+            config: cfg,
+            useGateway: false,
+            writeStdout: { out += $0 },
+            writeStderr: { _ in }
+        )
+        XCTAssertEqual(code, 1, "CLI should verify PRISM_MEMORY_VAULT (which violates hot_line_limit)")
+        let report = try JSONDecoder().decode(AIMemoryVerifyReport.self, from: Data(out.utf8))
+        XCTAssertEqual(URL(fileURLWithPath: report.vaultPath).standardizedFileURL.path, wtVault.standardizedFileURL.path)
+        XCTAssertFalse(report.passed)
+        XCTAssertEqual(report.violations.first?.rule, "hot_line_limit")
+    }
+
+    @MainActor
+    func testParallelBackfillEndToEndWithMockCLI() async throws {
+        let root = try makeTempDir("parallel-backfill")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = root.appendingPathComponent("vault", isDirectory: true)
+        try write(vault.appendingPathComponent("20-Memory/hot.md"), "# Hot\n- baseline\n")
+        try write(vault.appendingPathComponent("log.md"), "# Log\n- initial\n")
+
+        git(vault, "init")
+        git(vault, "config", "user.email", "test@prismkit.local")
+        git(vault, "config", "user.name", "Test")
+        git(vault, "add", "-A")
+        git(vault, "commit", "-m", "init")
+
+        let dates = ["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04"]
+        let sessDB = root.appendingPathComponent("hub.sqlite")
+        let sessStore = try AISessionStore(databaseURL: sessDB)
+        for (idx, d) in dates.enumerated() {
+            guard let bounds = AIMemoryStore.localDayBoundsMs(forDateKey: d) else {
+                return XCTFail("Invalid date bounds for \(d)")
+            }
+            let s = CanonicalSession(
+                globalID: "n1:claude:par-\(idx)",
+                rawSessionID: "par-\(idx)",
+                nodeID: "n1",
+                nodeName: "mac",
+                platform: "macos",
+                tool: "claude",
+                title: "Parallel session \(d)",
+                startedAtMs: bounds.startMs + 1_000,
+                updatedAtMs: bounds.startMs + 2_000,
+                turnCount: 1,
+                turns: [CanonicalTurn(
+                    turnIndex: 1,
+                    timestampMs: bounds.startMs + 1_000,
+                    userText: "Detailed question for \(d) about parallel distillation performance",
+                    assistantText: "Detailed assistant answer for \(d) exceeding forty characters easily.",
+                    toolSummary: []
+                )]
+            )
+            try sessStore.upsertSessions([s])
+        }
+
+        let mockScript = root.appendingPathComponent("mock_worker.py")
+        try write(mockScript, #"""
+        #!/usr/bin/env python3
+        import os, re, time
+        vault = os.environ["PRISM_MEMORY_VAULT"]
+        prompt_path = os.environ["PRISM_MEMORY_PROMPT_FILE"]
+        text = open(prompt_path, "r", encoding="utf-8").read()
+        m = re.search(r"Daily Distillation Bundle \((\d{4}-\d{2}-\d{2})\)", text)
+        date_key = m.group(1)
+        time.sleep(0.35)
+        daily_dir = os.path.join(vault, "20-Memory", "daily")
+        os.makedirs(daily_dir, exist_ok=True)
+        with open(os.path.join(daily_dir, f"{date_key}.md"), "w", encoding="utf-8") as f:
+            f.write(f"# {date_key}\nCompiled in parallel worker.\n")
+        with open(os.path.join(vault, "log.md"), "a", encoding="utf-8") as f:
+            f.write(f"- {date_key} parallel compiled\n")
+        print(f"done {date_key}")
+        """#)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockScript.path)
+
+        var cfg = AIMemoryConfig()
+        cfg.vaultPath = vault.path
+        cfg.agentRunnerPreset = .custom
+        cfg.agentRunnerTransport = .cli
+        cfg.customRunnerCommand = "python3 '\(mockScript.path)'"
+        cfg.batchConcurrency = 4
+
+        let memDB = root.appendingPathComponent("memory.sqlite")
+        let controller = AIMemoryController(
+            config: cfg,
+            databaseURL: memDB,
+            sessionStoreProvider: { try? AISessionStore(databaseURL: sessDB) }
+        )
+
+        let start = Date()
+        await controller.runBatchBackfillAndWait(keys: dates, isWeekly: false, pushAtEnd: false)
+        let elapsed = Date().timeIntervalSince(start)
+
+        XCTAssertEqual(controller.backfillQueue.completedDates.sorted(), dates)
+        XCTAssertTrue(controller.backfillQueue.failedDates.isEmpty, "Unexpected failures: \(controller.backfillQueue.failedDates)")
+        XCTAssertFalse(controller.backfillQueue.isRunning)
+        XCTAssertEqual(controller.backfillQueue.concurrency, 4)
+
+        for d in dates {
+            let dailyFile = vault.appendingPathComponent("20-Memory/daily/\(d).md")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: dailyFile.path), "Missing daily file for \(d)")
+        }
+
+        let logText = try String(contentsOf: vault.appendingPathComponent("log.md"), encoding: .utf8)
+        for d in dates {
+            XCTAssertTrue(logText.contains("- \(d) parallel compiled"), "Missing log entry for \(d)")
+        }
+
+        // Main vault must be clean (all 4 merged & committed) and no extra worktrees left behind
+        let statusRes = AIMemoryVaultEngine.runGit(vaultURL: vault, args: ["status", "--porcelain"])
+        XCTAssertTrue(statusRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "Vault should be clean: \(statusRes.stdout)")
+        let wtListRes = AIMemoryVaultEngine.runGit(vaultURL: vault, args: ["worktree", "list", "--porcelain"])
+        let wtCount = wtListRes.stdout.components(separatedBy: "\n").filter { $0.hasPrefix("worktree ") }.count
+        XCTAssertEqual(wtCount, 1, "Only main worktree should remain after parallel backfill")
+        // Verify genuinely faster than naive 4 * 0.35s serial sleep (allow generous margin for git overhead)
+        XCTAssertLessThan(elapsed, 15.0)
+    }
+
     private final class MockMemoryGatewayDelegate: AIMemoryGatewayDelegate, @unchecked Sendable {
         let store: AIMemoryStore
         let config: AIMemoryConfig
@@ -2243,7 +2937,7 @@ final class AIMemoryTests: XCTestCase {
             store.runLint(vaultURL: URL(fileURLWithPath: config.vaultPath), hotMaxLines: config.hotMaxLines)
         }
         func memoryGatewayPrepareDaily(sinceCursorMs: Int64?, days: Int?, targetDate: String?, limit: Int) -> AIMemoryDailyBundle? { nil }
-        func memoryGatewayPrepareWeekly(days: Int) -> AIMemoryWeeklyBundle? { nil }
+        func memoryGatewayPrepareWeekly(days: Int, targetWeek: String?) -> AIMemoryWeeklyBundle? { nil }
         func memoryGatewayVerify() -> AIMemoryVerifyReport? { nil }
         func memoryGatewayDiff() -> AIMemoryDiffReport? { nil }
         func memoryGatewayCommitDaily(body: Data) -> Result<[String: Any], NSError> { .success(["ok": true]) }

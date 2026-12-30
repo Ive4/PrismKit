@@ -62,6 +62,7 @@ final class PerformancePopoverModel: ObservableObject {
     @Published var isLauncherVisible = false
     @Published var launcherPage: PopoverLauncherPage = .primary
     @Published var isEditingLauncher = false
+    @Published var isKeepAwakePickerPresented = false
     @Published var selectedSwapIndex: Int?
     @Published var localModelRunningCount: Int = 0
     @Published var localModelGatewayRunning = false
@@ -102,6 +103,7 @@ final class PerformancePopoverModel: ObservableObject {
     func selectTab(_ tab: PerformancePopoverTab, animated: Bool = true, effectLevel: PerformanceEffectLevel = .standard) {
         if isLauncherVisible {
             exitLauncherEditing()
+            isKeepAwakePickerPresented = false
             isLauncherVisible = false
         }
         guard selectedTab != tab else { return }
@@ -124,6 +126,7 @@ final class PerformancePopoverModel: ObservableObject {
     func setLauncherVisible(_ visible: Bool, animated: Bool = true, effectLevel: PerformanceEffectLevel = .standard) {
         if !visible {
             exitLauncherEditing()
+            isKeepAwakePickerPresented = false
         } else {
             refreshLauncherLiveStatus()
         }
@@ -142,6 +145,17 @@ final class PerformancePopoverModel: ObservableObject {
 
     func toggleLauncher(effectLevel: PerformanceEffectLevel = .standard) {
         setLauncherVisible(!isLauncherVisible, effectLevel: effectLevel)
+    }
+
+    func setKeepAwakePickerPresented(_ presented: Bool, animated: Bool = true, effectLevel: PerformanceEffectLevel = .standard) {
+        guard isKeepAwakePickerPresented != presented else { return }
+        if animated && effectLevel != .off && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            withAnimation(.easeOut(duration: 0.16)) {
+                isKeepAwakePickerPresented = presented
+            }
+        } else {
+            isKeepAwakePickerPresented = presented
+        }
     }
 
     func exitLauncherEditing() {
@@ -263,6 +277,7 @@ final class PerformancePopoverModel: ObservableObject {
         lastMeasuredBodyHeights.removeAll()
         isLauncherVisible = false
         isEditingLauncher = false
+        isKeepAwakePickerPresented = false
         selectedSwapIndex = nil
         actionNotice = nil
     }
@@ -536,6 +551,15 @@ struct PerformancePopoverView: View {
                 }
             }
 
+            if model.isKeepAwakePickerPresented {
+                KeepAwakeDurationDialog(
+                    model: model,
+                    keepAwake: KeepAwakeManager.shared
+                )
+                .transition(effectiveEffectLevel == .off ? .identity : .opacity)
+                .zIndex(1)
+            }
+
             if let notice = model.actionNotice {
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark.circle.fill")
@@ -559,6 +583,7 @@ struct PerformancePopoverView: View {
                 .padding(.horizontal, 14)
                 .padding(.bottom, 10)
                 .transition(effectiveEffectLevel == .off ? .identity : .move(edge: .bottom).combined(with: .opacity))
+                .zIndex(2)
             }
         }
         .foregroundStyle(palette.primaryText)

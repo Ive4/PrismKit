@@ -1400,6 +1400,7 @@ final class AIMemoryStore: @unchecked Sendable {
         dateKey: String,
         entries: [AISessionCalendarEntry],
         dailyNotePath: String?,
+        vaultAvailable: Bool,
         todayKey: String,
         lastCursor: Int64,
         distilledMap: [String: Int64],
@@ -1441,9 +1442,9 @@ final class AIMemoryStore: @unchecked Sendable {
 
         let state: AIMemoryDayDistillState
         if entries.isEmpty {
-            state = .empty
+            state = hasDailyNote ? .distilled : .empty
         } else if undistilledCount == 0 {
-            state = .distilled
+            state = (vaultAvailable && !hasDailyNote) ? .missingDaily : .distilled
         } else if distilledCount > 0 || hasDailyNote {
             state = .partial
         } else {
@@ -1481,6 +1482,7 @@ final class AIMemoryStore: @unchecked Sendable {
                 month: month,
                 days: [],
                 pendingDayKeys: [],
+                missingDailyDayKeys: [],
                 totalSessionsInMonth: 0,
                 totalUndistilledInMonth: 0,
                 distilledDayCount: 0
@@ -1508,6 +1510,7 @@ final class AIMemoryStore: @unchecked Sendable {
         var days: [AIMemoryCalendarDaySummary] = []
         days.reserveCapacity(bounds.dayCount)
         var pendingDayKeys: [String] = []
+        var missingDailyDayKeys: [String] = []
         var totalSessions = 0
         var totalUndistilled = 0
         var distilledDayCount = 0
@@ -1518,6 +1521,7 @@ final class AIMemoryStore: @unchecked Sendable {
                 dateKey: dateKey,
                 entries: grouped[dateKey] ?? [],
                 dailyNotePath: dailyPaths[dateKey],
+                vaultAvailable: vaultURL != nil,
                 todayKey: todayKey,
                 lastCursor: lastCursor,
                 distilledMap: snapshot.distilledMap,
@@ -1532,6 +1536,9 @@ final class AIMemoryStore: @unchecked Sendable {
             if !summary.isFuture && summary.undistilledSessions > 0 {
                 pendingDayKeys.append(dateKey)
             }
+            if !summary.isFuture && summary.state == .missingDaily {
+                missingDailyDayKeys.append(dateKey)
+            }
             days.append(summary)
         }
 
@@ -1540,6 +1547,7 @@ final class AIMemoryStore: @unchecked Sendable {
             month: month,
             days: days,
             pendingDayKeys: pendingDayKeys,
+            missingDailyDayKeys: missingDailyDayKeys,
             totalSessionsInMonth: totalSessions,
             totalUndistilledInMonth: totalUndistilled,
             distilledDayCount: distilledDayCount
@@ -1585,6 +1593,7 @@ final class AIMemoryStore: @unchecked Sendable {
                 dateKey: dateKey,
                 entries: grouped[dateKey] ?? [],
                 dailyNotePath: dailyPaths[dateKey],
+                vaultAvailable: vaultURL != nil,
                 todayKey: todayKey,
                 lastCursor: lastCursor,
                 distilledMap: snapshot.distilledMap,
@@ -1669,6 +1678,7 @@ final class AIMemoryStore: @unchecked Sendable {
         sinceCursorMs: Int64? = nil,
         days: Int? = nil,
         targetDate: String? = nil,
+        includeAlreadyDistilled: Bool = false,
         maxSessions: Int = 50
     ) -> AIMemoryDailyBundle {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
@@ -1713,18 +1723,23 @@ final class AIMemoryStore: @unchecked Sendable {
                 }
                 let dayEntries = sessionStore.calendarEntries(fromMs: bounds.startMs, toMs: bounds.endMs)
                     .filter(\.isMeaningful)
-                let undistilledEntries = dayEntries.filter { entry in
-                    !isSessionDistilled(
-                        globalID: entry.globalID,
-                        updatedAtMs: entry.updatedAtMs,
-                        distilledMap: snapshot.distilledMap,
-                        isMigrated: snapshot.isMigrated,
-                        legacyWatermark: lastCursor,
-                        noteRows: snapshot.noteRows
-                    )
+                let candidateEntries: [AISessionCalendarEntry]
+                if includeAlreadyDistilled {
+                    candidateEntries = dayEntries
+                } else {
+                    candidateEntries = dayEntries.filter { entry in
+                        !isSessionDistilled(
+                            globalID: entry.globalID,
+                            updatedAtMs: entry.updatedAtMs,
+                            distilledMap: snapshot.distilledMap,
+                            isMigrated: snapshot.isMigrated,
+                            legacyWatermark: lastCursor,
+                            noteRows: snapshot.noteRows
+                        )
+                    }
                 }
-                totalUndistilledForScope = undistilledEntries.count
-                let selectedIDs = Array(undistilledEntries.prefix(max(1, maxSessions))).map(\.globalID)
+                totalUndistilledForScope = candidateEntries.count
+                let selectedIDs = Array(candidateEntries.prefix(max(1, maxSessions))).map(\.globalID)
                 let hydrated = sessionStore.sessionsByGlobalIDs(selectedIDs, includeTurns: true)
                 for s in hydrated {
                     guard isMeaningfulSession(s) else { continue }
@@ -1850,6 +1865,11 @@ final class AIMemoryStore: @unchecked Sendable {
             md.append("")
             md.append("`\(dailyFile)` already exists. Append or merge these newly synced or updated sessions into the existing daily note without deleting or overwriting previous sections.")
             md.append("")
+        } else if isTargetedDate && includeAlreadyDistilled {
+            md.append("## Missing Daily Note Backfill")
+            md.append("")
+            md.append("`\(dailyFile)` is missing even though sessions on `\(activeTargetDate)` were previously marked distilled. Create `\(dailyFile)` from all meaningful sessions listed below.")
+            md.append("")
         }
         if totalUndistilledForScope > digestItems.count {
             md.append("> Batch notice: This bundle includes \(digestItems.count) of \(totalUndistilledForScope) undistilled session(s) for this scope. Remaining sessions stay marked pending for subsequent runs.")
@@ -1913,26 +1933,223 @@ final class AIMemoryStore: @unchecked Sendable {
         )
     }
 
+    // MARK: - ISO Week Helpers & Weekly Reviews
+
+    static func isoWeekCalendar(timeZone: TimeZone = .current) -> Calendar {
+        var cal = Calendar(identifier: .iso8601)
+        cal.timeZone = timeZone
+        return cal
+    }
+
+    static func isoWeekKey(from date: Date, timeZone: TimeZone = .current) -> String {
+        let cal = isoWeekCalendar(timeZone: timeZone)
+        let comps = cal.dateComponents([.yearForWeekOfYear, .weekOfYear], from: date)
+        return String(format: "%04d-W%02d", comps.yearForWeekOfYear ?? 1970, comps.weekOfYear ?? 1)
+    }
+
+    static func isoWeekBounds(
+        forWeekKey weekKey: String,
+        timeZone: TimeZone = .current
+    ) -> (normalizedKey: String, startDate: Date, endDate: Date, startKey: String, endKey: String, startMs: Int64, endMs: Int64)? {
+        let upper = weekKey.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let parts = upper.components(separatedBy: "-W")
+        guard parts.count == 2,
+              let year = Int(parts[0]),
+              let week = Int(parts[1]),
+              year >= 1970, year <= 2200,
+              week >= 1, week <= 53 else {
+            return nil
+        }
+        let cal = isoWeekCalendar(timeZone: timeZone)
+        var comps = DateComponents()
+        comps.yearForWeekOfYear = year
+        comps.weekOfYear = week
+        comps.weekday = 2 // Monday in ISO 8601
+        guard let startDate = cal.date(from: comps) else { return nil }
+        let normalizedKey = String(format: "%04d-W%02d", year, week)
+        guard isoWeekKey(from: startDate, timeZone: timeZone) == normalizedKey,
+              let endDate = cal.date(byAdding: .day, value: 7, to: startDate),
+              let sunday = cal.date(byAdding: .day, value: 6, to: startDate) else {
+            return nil
+        }
+        let startKey = localDateKey(from: startDate, calendar: cal)
+        let endKey = localDateKey(from: sunday, calendar: cal)
+        let startMs = Int64((startDate.timeIntervalSince1970 * 1000).rounded())
+        let endMs = Int64((endDate.timeIntervalSince1970 * 1000).rounded())
+        return (normalizedKey, startDate, endDate, startKey, endKey, startMs, endMs)
+    }
+
+    private func existingWeeklyNotePaths(vaultURL: URL?) -> [String: String] {
+        guard let vaultURL else { return [:] }
+        let weeklyDir = vaultURL.appendingPathComponent("20-Memory/weekly", isDirectory: true)
+        guard let files = try? FileManager.default.contentsOfDirectory(at: weeklyDir, includingPropertiesForKeys: nil) else {
+            return [:]
+        }
+        var result: [String: String] = [:]
+        var isExact: Set<String> = []
+        for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            guard file.pathExtension.lowercased() == "md" else { continue }
+            let name = file.lastPathComponent
+            let stem = file.deletingPathExtension().lastPathComponent
+            let upper = stem.uppercased()
+            let parts = upper.components(separatedBy: "-W")
+            guard parts.count >= 2,
+                  let year = Int(parts[0]), parts[0].count == 4 else { continue }
+            let weekDigits = parts[1].prefix(while: \.isNumber)
+            guard !weekDigits.isEmpty, let week = Int(weekDigits), week >= 1, week <= 53 else { continue }
+            let normKey = String(format: "%04d-W%02d", year, week)
+            let relPath = "20-Memory/weekly/\(name)"
+            if stem.uppercased() == normKey {
+                result[normKey] = relPath
+                isExact.insert(normKey)
+            } else if !isExact.contains(normKey), result[normKey] == nil {
+                result[normKey] = relPath
+            }
+        }
+        return result
+    }
+
+    func buildWeeklySummaries(
+        weeks: Int = 12,
+        vaultURL: URL?,
+        config: AIMemoryConfig,
+        sessionStore: AISessionStore?,
+        timeZone: TimeZone = .current
+    ) -> [AIMemoryWeeklySummary] {
+        let safeWeeks = max(1, min(weeks, 52))
+        let cal = Self.isoWeekCalendar(timeZone: timeZone)
+        let currentKey = Self.isoWeekKey(from: Date(), timeZone: timeZone)
+        guard let currentBounds = Self.isoWeekBounds(forWeekKey: currentKey, timeZone: timeZone) else {
+            return []
+        }
+
+        ensureDistilledSessionsMigrated(sessionStore: sessionStore, calendar: cal)
+        let dailyPaths = existingDailyNotePaths(vaultURL: vaultURL, config: config)
+        let weeklyPaths = existingWeeklyNotePaths(vaultURL: vaultURL)
+
+        var weekSpecs: [(key: String, startKey: String, endKey: String, startMs: Int64, endMs: Int64)] = []
+        weekSpecs.reserveCapacity(safeWeeks)
+        for offset in 0..<safeWeeks {
+            guard let monday = cal.date(byAdding: .weekOfYear, value: -offset, to: currentBounds.startDate) else { continue }
+            let key = Self.isoWeekKey(from: monday, timeZone: timeZone)
+            guard let b = Self.isoWeekBounds(forWeekKey: key, timeZone: timeZone) else { continue }
+            weekSpecs.append((b.normalizedKey, b.startKey, b.endKey, b.startMs, b.endMs))
+        }
+        guard let oldestStartMs = weekSpecs.last?.startMs else { return [] }
+
+        let entries = sessionStore?.calendarEntries(fromMs: oldestStartMs, toMs: currentBounds.endMs).filter(\.isMeaningful) ?? []
+        var entriesByWeek: [String: [AISessionCalendarEntry]] = [:]
+        for entry in entries {
+            let date = Date(timeIntervalSince1970: TimeInterval(entry.updatedAtMs) / 1000.0)
+            let wKey = Self.isoWeekKey(from: date, timeZone: timeZone)
+            entriesByWeek[wKey, default: []].append(entry)
+        }
+
+        let lastCursor = lastDailyCursorMs()
+        let snapshot = lock.withLock {
+            (
+                isMigrated: getMetaLocked(Self.distilledMigrationMetaKey) == "1",
+                distilledMap: distilledSessionWatermarksLocked(),
+                noteRows: loadNoteReferenceRowsLocked()
+            )
+        }
+
+        return weekSpecs.map { spec in
+            let matchingDailyPaths = dailyPaths.keys
+                .filter { $0 >= spec.startKey && $0 <= spec.endKey }
+                .sorted()
+                .compactMap { dailyPaths[$0] }
+            let wEntries = entriesByWeek[spec.key] ?? []
+            let undistilledCount = wEntries.filter { entry in
+                !isSessionDistilled(
+                    globalID: entry.globalID,
+                    updatedAtMs: entry.updatedAtMs,
+                    distilledMap: snapshot.distilledMap,
+                    isMigrated: snapshot.isMigrated,
+                    legacyWatermark: lastCursor,
+                    noteRows: snapshot.noteRows
+                )
+            }.count
+            let weeklyPath = weeklyPaths[spec.key]
+            let hasWeeklyNote = weeklyPath != nil
+            let state: AIMemoryWeekDistillState
+            if hasWeeklyNote {
+                state = .completed
+            } else if !matchingDailyPaths.isEmpty {
+                state = .ready
+            } else if !wEntries.isEmpty {
+                state = .sessionsOnly
+            } else {
+                state = .empty
+            }
+            return AIMemoryWeeklySummary(
+                weekKey: spec.key,
+                startDateKey: spec.startKey,
+                endDateKey: spec.endKey,
+                dailyNoteCount: matchingDailyPaths.count,
+                dailyNotePaths: matchingDailyPaths,
+                totalSessions: wEntries.count,
+                undistilledSessions: undistilledCount,
+                hasWeeklyNote: hasWeeklyNote,
+                weeklyNotePath: weeklyPath,
+                state: state,
+                isCurrentWeek: spec.key == currentKey
+            )
+        }
+    }
+
     func buildWeeklyBundle(
         vaultURL: URL,
         config: AIMemoryConfig,
-        days: Int = 7
+        days: Int = 7,
+        targetWeek: String? = nil,
+        sessionStore: AISessionStore? = nil,
+        timeZone: TimeZone = .current
     ) -> AIMemoryWeeklyBundle {
         let safeDays = max(1, min(days, 31))
-        let cutoff = Calendar.current.date(byAdding: .day, value: -safeDays, to: Date()) ?? Date()
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.dateFormat = "yyyy-MM-dd"
-        let cutoffStr = df.string(from: cutoff)
+        let cal = Self.isoWeekCalendar(timeZone: timeZone)
+        let currentWeekKey = Self.isoWeekKey(from: Date(), timeZone: timeZone)
+        let trimmedWeek = targetWeek?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedWeekBounds = (trimmedWeek?.isEmpty == false)
+            ? Self.isoWeekBounds(forWeekKey: trimmedWeek!, timeZone: timeZone)
+            : nil
+
+        let startKey: String
+        let endKey: String
+        let rangeStartMs: Int64
+        let rangeEndMs: Int64
+        let activeWeekKey: String
+
+        if let b = resolvedWeekBounds {
+            activeWeekKey = b.normalizedKey
+            startKey = b.startKey
+            endKey = b.endKey
+            rangeStartMs = b.startMs
+            rangeEndMs = b.endMs
+        } else {
+            let today = cal.startOfDay(for: Date())
+            let cutoff = cal.date(byAdding: .day, value: -safeDays, to: today) ?? today
+            let tomorrow = cal.date(byAdding: .day, value: 1, to: today) ?? Date()
+            activeWeekKey = currentWeekKey
+            startKey = Self.localDateKey(from: cutoff, calendar: cal)
+            endKey = Self.localDateKey(from: today, calendar: cal)
+            rangeStartMs = Int64((cutoff.timeIntervalSince1970 * 1000).rounded())
+            rangeEndMs = Int64((tomorrow.timeIntervalSince1970 * 1000).rounded())
+        }
 
         let dailyDir = vaultURL.appendingPathComponent("20-Memory/daily", isDirectory: true)
         var dailyNotes: [AIMemoryContextSection] = []
+        var coveredDateKeys: Set<String> = []
         if let files = try? FileManager.default.contentsOfDirectory(at: dailyDir, includingPropertiesForKeys: nil) {
             for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
                 guard file.pathExtension.lowercased() == "md" else { continue }
                 let stem = file.deletingPathExtension().lastPathComponent
                 let datePrefix = String(stem.prefix(10))
-                if datePrefix >= cutoffStr, let raw = try? String(contentsOf: file, encoding: .utf8) {
+                let matchesRange = resolvedWeekBounds != nil
+                    ? (datePrefix >= startKey && datePrefix <= endKey)
+                    : (datePrefix >= startKey)
+                if matchesRange, let raw = try? String(contentsOf: file, encoding: .utf8) {
+                    coveredDateKeys.insert(datePrefix)
                     let body = AIMemoryVaultEngine.parseFrontmatter(raw).body
                     let clipped = body.count > 4000 ? String(body.prefix(4000)) + "\n... [truncated]" : body
                     dailyNotes.append(AIMemoryContextSection(
@@ -1943,6 +2160,42 @@ final class AIMemoryStore: @unchecked Sendable {
                     ))
                 }
             }
+        }
+
+        let weeklyPaths = existingWeeklyNotePaths(vaultURL: vaultURL)
+        let suggestedWeeklyPath = weeklyPaths[activeWeekKey] ?? "20-Memory/weekly/\(activeWeekKey).md"
+        let weeklyNoteExists = FileManager.default.fileExists(atPath: vaultURL.appendingPathComponent(suggestedWeeklyPath).path)
+
+        var fallbackSessions: [AISessionDigestItem] = []
+        let shouldIncludeFallbackSessions = (resolvedWeekBounds != nil) || dailyNotes.isEmpty
+        if shouldIncludeFallbackSessions, let sessionStore {
+            let entries = sessionStore.calendarEntries(fromMs: rangeStartMs, toMs: rangeEndMs)
+                .filter(\.isMeaningful)
+                .filter { entry in
+                    let dKey = Self.localDateKey(fromMs: entry.updatedAtMs, calendar: cal)
+                    return !coveredDateKeys.contains(dKey)
+                }
+            let selectedIDs = Array(entries.prefix(40)).map(\.globalID)
+            let hydrated = sessionStore.sessionsByGlobalIDs(selectedIDs, includeTurns: true)
+            for s in hydrated where isMeaningfulSession(s) {
+                let firstUser = s.turns.first?.userText ?? ""
+                let snippet = AISessionSanitizer.previewText(firstUser.isEmpty ? s.title : firstUser, maxChars: 160)
+                fallbackSessions.append(AISessionDigestItem(
+                    globalID: s.globalID,
+                    nodeID: s.nodeID,
+                    nodeName: s.nodeName,
+                    tool: s.tool,
+                    viaOrchestrator: s.viaOrchestrator,
+                    projectName: s.projectName,
+                    projectPath: s.projectPath,
+                    title: s.title,
+                    turnCount: max(s.turnCount, s.turns.count),
+                    updatedAtMs: s.updatedAtMs,
+                    models: s.models,
+                    snippet: snippet
+                ))
+            }
+            fallbackSessions.sort { $0.updatedAtMs > $1.updatedAtMs }
         }
 
         var seedIdeas: [String] = []
@@ -1964,17 +2217,44 @@ final class AIMemoryStore: @unchecked Sendable {
         let lint = runLint(vaultURL: vaultURL, hotMaxLines: config.hotMaxLines)
 
         var md: [String] = []
-        md.append("# Weekly Synthesis Bundle (last \(safeDays) days)")
+        if resolvedWeekBounds != nil {
+            md.append("# Weekly Synthesis Bundle (\(activeWeekKey): \(startKey) ~ \(endKey))")
+        } else {
+            md.append("# Weekly Synthesis Bundle (last \(safeDays) days)")
+        }
         md.append("")
+        md.append("- Target weekly note: `\(suggestedWeeklyPath)` (exists: `\(weeklyNoteExists ? "yes" : "no")`)")
+        md.append("- Date range: `\(startKey)` ~ `\(endKey)`")
         md.append("- Daily notes: `\(dailyNotes.count)`")
+        if !fallbackSessions.isEmpty {
+            md.append("- Sessions without Daily notes (fallback): `\(fallbackSessions.count)`")
+        }
         md.append("- Seed ideas (`#idea/seed`): `\(seedIdeas.count)`")
         md.append("- Pending inbox: `\(pending.count)`")
         md.append("- Lint health: `\(lint.healthLevel)` (\(lint.issues.count) issue(s))")
         md.append("")
+        if weeklyNoteExists {
+            md.append("## Incremental Update Notice")
+            md.append("")
+            md.append("`\(suggestedWeeklyPath)` already exists. Merge and refine insights without deleting existing validated conclusions.")
+            md.append("")
+        }
         md.append("## Daily Notes")
-        for n in dailyNotes {
-            md.append("### \(n.title) (`\(n.path)`)")
-            md.append(n.content)
+        if dailyNotes.isEmpty {
+            md.append("- (no daily notes found for this period)")
+        } else {
+            for n in dailyNotes {
+                md.append("### \(n.title) (`\(n.path)`)")
+                md.append(n.content)
+                md.append("")
+            }
+        }
+        if !fallbackSessions.isEmpty {
+            md.append("")
+            md.append("## Sessions Without Daily Notes (\(fallbackSessions.count))")
+            for item in fallbackSessions {
+                md.append("- `\(item.globalID)` [\(item.tool) / \(item.projectName.isEmpty ? "general" : item.projectName)] (\(item.turnCount) turns): **\(item.title)** — \(item.snippet)")
+            }
             md.append("")
         }
         if !seedIdeas.isEmpty {
@@ -1996,7 +2276,13 @@ final class AIMemoryStore: @unchecked Sendable {
             recentLogLines: recentLogLines,
             inboxItems: pending,
             lintReport: lint,
-            markdownBrief: md.joined(separator: "\n")
+            markdownBrief: md.joined(separator: "\n"),
+            targetWeek: activeWeekKey,
+            startDate: startKey,
+            endDate: endKey,
+            suggestedWeeklyPath: suggestedWeeklyPath,
+            weeklyNoteExists: weeklyNoteExists,
+            fallbackSessions: fallbackSessions
         )
     }
 

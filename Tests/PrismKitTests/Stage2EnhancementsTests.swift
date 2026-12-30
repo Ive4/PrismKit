@@ -86,6 +86,145 @@ struct Stage2EnhancementsTests {
         #expect(KeepAwakeDuration.hour1.seconds == 3600)
         #expect(KeepAwakeDuration.hours2.seconds == 7200)
         #expect(KeepAwakeDuration.indefinite.seconds == nil)
+        #expect(KeepAwakeDuration.selectableCases == [.minutes15, .minutes30, .hour1, .hours2, .indefinite])
+        #expect(KeepAwakeDuration.off.shortLabel == "")
+        #expect(KeepAwakeDuration.minutes15.shortLabel == "15M")
+        #expect(KeepAwakeDuration.minutes30.shortLabel == "30M")
+        #expect(KeepAwakeDuration.hour1.shortLabel == "1H")
+        #expect(KeepAwakeDuration.hours2.shortLabel == "2H")
+        #expect(KeepAwakeDuration.indefinite.shortLabel == "∞")
+    }
+
+    @Test func testKeepAwakeCompactBadge() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+
+        #expect(
+            KeepAwakeManager.compactBadge(
+                isActive: false,
+                manualMode: .hour1,
+                expiresAt: now.addingTimeInterval(3600),
+                activeRuleAppName: nil,
+                now: now
+            ) == nil
+        )
+        #expect(
+            KeepAwakeManager.compactBadge(
+                isActive: true,
+                manualMode: .hour1,
+                expiresAt: now.addingTimeInterval(3600),
+                activeRuleAppName: nil,
+                now: now
+            ) == "1H"
+        )
+        #expect(
+            KeepAwakeManager.compactBadge(
+                isActive: true,
+                manualMode: .hour1,
+                expiresAt: now.addingTimeInterval(3530),
+                activeRuleAppName: nil,
+                now: now
+            ) == "59M"
+        )
+        #expect(
+            KeepAwakeManager.compactBadge(
+                isActive: true,
+                manualMode: .hours2,
+                expiresAt: now.addingTimeInterval(7200),
+                activeRuleAppName: nil,
+                now: now
+            ) == "2H"
+        )
+        #expect(
+            KeepAwakeManager.compactBadge(
+                isActive: true,
+                manualMode: .hours2,
+                expiresAt: now.addingTimeInterval(5400),
+                activeRuleAppName: nil,
+                now: now
+            ) == "1H30M"
+        )
+        #expect(
+            KeepAwakeManager.compactBadge(
+                isActive: true,
+                manualMode: .minutes15,
+                expiresAt: now.addingTimeInterval(45),
+                activeRuleAppName: nil,
+                now: now
+            ) == "45S"
+        )
+        #expect(
+            KeepAwakeManager.compactBadge(
+                isActive: true,
+                manualMode: .indefinite,
+                expiresAt: nil,
+                activeRuleAppName: nil,
+                now: now
+            ) == "∞"
+        )
+        #expect(
+            KeepAwakeManager.compactBadge(
+                isActive: true,
+                manualMode: .off,
+                expiresAt: nil,
+                activeRuleAppName: "Zoom",
+                now: now
+            ) == L("自动")
+        )
+    }
+
+    @Test @MainActor func testKeepAwakeSessionPersistenceAcrossRestart() {
+        let suiteName = "PrismKitTests.KeepAwakePersistence.\(UUID().uuidString)"
+        guard let suite = UserDefaults(suiteName: suiteName) else {
+            Issue.record("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { suite.removePersistentDomain(forName: suiteName) }
+
+        // 1. Timed session survives prepareForQuit and resumes on restart
+        let manager1 = KeepAwakeManager(defaults: suite, acquireAssertions: false)
+        manager1.start(.hour1)
+        #expect(KeepAwakeManager.hasPersistedSession(defaults: suite))
+        manager1.prepareForQuit()
+        #expect(KeepAwakeManager.hasPersistedSession(defaults: suite))
+
+        let manager2 = KeepAwakeManager(defaults: suite, acquireAssertions: false)
+        #expect(manager2.isActive)
+        #expect(manager2.manualMode == .hour1)
+        #expect(manager2.expiresAt != nil)
+        #expect(manager2.compactBadge == "1H")
+
+        // 2. Explicit off clears persisted session
+        manager2.start(.off)
+        #expect(!KeepAwakeManager.hasPersistedSession(defaults: suite))
+
+        let manager3 = KeepAwakeManager(defaults: suite, acquireAssertions: false)
+        #expect(!manager3.isActive)
+        #expect(manager3.manualMode == .off)
+
+        // 3. Expired session is discarded and cleared
+        let now = Date()
+        KeepAwakeManager.savePersistedSession(
+            KeepAwakePersistedSession(mode: .minutes30, expiresAt: now.addingTimeInterval(-60)),
+            defaults: suite
+        )
+        #expect(!KeepAwakeManager.hasPersistedSession(defaults: suite, now: now))
+        let manager4 = KeepAwakeManager(defaults: suite, acquireAssertions: false, now: now)
+        #expect(!manager4.isActive)
+        #expect(suite.data(forKey: KeepAwakeManager.persistedSessionDefaultsKey) == nil)
+
+        // 4. Indefinite session survives prepareForQuit and clears on stop()
+        let manager5 = KeepAwakeManager(defaults: suite, acquireAssertions: false)
+        manager5.start(.indefinite)
+        manager5.prepareForQuit()
+        #expect(KeepAwakeManager.hasPersistedSession(defaults: suite))
+
+        let manager6 = KeepAwakeManager(defaults: suite, acquireAssertions: false)
+        #expect(manager6.isActive)
+        #expect(manager6.manualMode == .indefinite)
+        #expect(manager6.expiresAt == nil)
+        #expect(manager6.compactBadge == "∞")
+        manager6.stop()
+        #expect(!KeepAwakeManager.hasPersistedSession(defaults: suite))
     }
 
     // MARK: - QuitGuardState & QuitGuard

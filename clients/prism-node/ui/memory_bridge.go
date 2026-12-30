@@ -2,8 +2,10 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -13,6 +15,14 @@ import (
 	"github.com/lingcore/prismkit/clients/prism-node/internal/config"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/memory"
 )
+
+// DetectedVaultInfo describes a discovered local Obsidian/Tolaria vault directory.
+type DetectedVaultInfo struct {
+	Path        string `json:"path"`
+	HasAgentsMD bool   `json:"has_agents_md"`
+	HasGit      bool   `json:"has_git"`
+	Source      string `json:"source,omitempty"`
+}
 
 // SkillDirStatus describes per-directory installation status for an Agent Skill.
 type SkillDirStatus struct {
@@ -34,35 +44,70 @@ type MemoryToolStatus struct {
 
 // MemorySnapshot caches the non-blocking AI Memory state refreshed off the Gio frame loop.
 type MemorySnapshot struct {
-	Status           memory.StatusSummary
-	Lint             *memory.LintReport
-	Context          *memory.ContextResponse
-	Inbox            []memory.InboxItem
-	Notes            []memory.NoteRecord
-	Runs             []memory.RunRecord
-	Activity         []memory.ActivityItem
-	Distill          memory.DistillSnapshot
-	Diff             *memory.DiffReport
-	SessionLinks     map[string]memory.SessionMemoryLink
-	ToolStatus       MemoryToolStatus
-	WikiSkill        memory.WikiSkillStatus
-	DiscoveredSkills []memory.WikiSkillSummary
-	DetectedVaults   []string
+	Status                 memory.StatusSummary
+	Lint                   *memory.LintReport
+	Context                *memory.ContextResponse
+	Inbox                  []memory.InboxItem
+	Notes                  []memory.NoteRecord
+	NoteSearchTotal        int
+	NoteSearchQuery        string
+	NoteSearchLayer        string
+	IsSearchingNotes       bool
+	Runs                   []memory.RunRecord
+	Activity               []memory.ActivityItem
+	Distill                memory.DistillSnapshot
+	Diff                   *memory.DiffReport
+	VerifyReport           *memory.VerifyReport
+	SessionLinks           map[string]memory.SessionMemoryLink
+	ToolStatus             MemoryToolStatus
+	WikiSkill              memory.WikiSkillStatus
+	IsSyncingWikiSkill     bool
+	DiscoveredSkills       []memory.WikiSkillSummary
+	DetectedVaults         []string
+	DetectedVaultInfos     []DetectedVaultInfo
+	CalendarYear           int
+	CalendarMonthNum       int
+	CalendarMonth          memory.CalendarMonthSummary
+	SelectedCalendarDate   string
+	SelectedDayEntries     []memory.CalendarDaySessionItem
+	RecentBacklogDays      []memory.CalendarDaySummary
+	WeeklySummaries        []memory.WeeklySummary
+	SelectedWeekKey        string
+	BackfillQueue          memory.BackfillQueueState
+	RunnerCatalog          *memory.RunnerCatalog
+	IsLoadingRunnerCatalog bool
+	ActiveThinkingOptions  []memory.ThinkingOption
+	IsTestingACP           bool
+	ACPTestResult          *memory.ACPTestResult
 }
 
 // memoryViewCache coordinates async refreshes off the Gio UI goroutine.
 type memoryViewCache struct {
-	mu           sync.RWMutex
-	snap         MemorySnapshot
-	refreshing   bool
-	initialized  bool
-	lastRefresh  time.Time
-	lastCtxProj  string
-	lastNotePath string
-	noteDetail   *memory.NoteRecord
-	noteLinks    *memory.LinksResponse
-	noteLoading  bool
-	distillPoll  bool
+	mu            sync.RWMutex
+	snap          MemorySnapshot
+	refreshing    bool
+	initialized   bool
+	lastRefresh   time.Time
+	lastCtxProj   string
+	lastNotePath  string
+	noteDetail    *memory.NoteRecord
+	noteLinks     *memory.LinksResponse
+	noteLoading   bool
+	distillPoll   bool
+	calReqSeq     uint64
+	searchReqSeq  uint64
+	catalogReqSeq uint64
+}
+
+func (mc *memoryViewCache) ensureCalendarYM() (int, int) {
+	now := time.Now().Local()
+	y, m := mc.snap.CalendarYear, mc.snap.CalendarMonthNum
+	if y <= 0 || m < 1 || m > 12 {
+		y, m = now.Year(), int(now.Month())
+		mc.snap.CalendarYear = y
+		mc.snap.CalendarMonthNum = m
+	}
+	return y, m
 }
 
 func (mc *memoryViewCache) snapshot() MemorySnapshot {
@@ -95,6 +140,10 @@ func (mc *memoryViewCache) triggerRefresh(app UIController, invalidate func(), c
 	}
 	mc.refreshing = true
 	mc.lastCtxProj = ctxProject
+	calYear, calMonth := mc.ensureCalendarYM()
+	selDate := mc.snap.SelectedCalendarDate
+	searchQ := mc.snap.NoteSearchQuery
+	searchL := mc.snap.NoteSearchLayer
 	mc.mu.Unlock()
 
 	go func() {
@@ -109,13 +158,21 @@ func (mc *memoryViewCache) triggerRefresh(app UIController, invalidate func(), c
 			}
 		}()
 		st := app.MemoryStatus()
+		distill := app.MemoryDistillSnapshot()
+		backfill := app.MemoryBackfillSnapshot()
 		var lint *memory.LintReport
 		var ctxResp *memory.ContextResponse
 		var inbox []memory.InboxItem
 		var notes []memory.NoteRecord
+		var noteTotal int
 		var runs []memory.RunRecord
 		var activity []memory.ActivityItem
 		var diff *memory.DiffReport
+		var verifyRep *memory.VerifyReport
+		var calSummary memory.CalendarMonthSummary
+		var dayEntries []memory.CalendarDaySessionItem
+		var backlog []memory.CalendarDaySummary
+		var weeklySums []memory.WeeklySummary
 		if st.VaultExists {
 			if r, err := app.MemoryLint(); err == nil {
 				lint = r
@@ -126,44 +183,132 @@ func (mc *memoryViewCache) triggerRefresh(app UIController, invalidate func(), c
 			if items, err := app.MemoryListInbox(""); err == nil {
 				inbox = items
 			}
-			if res, err := app.MemorySearch(memory.SearchFilter{Limit: 400}); err == nil {
+			filter := memory.SearchFilter{Limit: 2000}
+			if strings.TrimSpace(searchQ) != "" {
+				filter.Query = strings.TrimSpace(searchQ)
+			}
+			if searchL != "" && searchL != "all" {
+				filter.Layer = searchL
+			}
+			if res, err := app.MemorySearch(filter); err == nil {
 				notes = res.Items
+				noteTotal = res.TotalMatched
+				if noteTotal == 0 {
+					noteTotal = len(notes)
+				}
 			}
 			if r, err := app.MemoryListRuns(20); err == nil {
 				runs = r
 			}
 			activity = app.MemoryRecentActivity(8)
+			if st.GitDirtyCount > 0 || distill.Running || distill.HasResult || distill.AwaitingCommitTargetDate != "" || distill.AwaitingCommitTargetWeek != "" {
+				if v, err := app.MemoryVerify(); err == nil {
+					verifyRep = v
+				}
+			}
 			if st.GitDirtyCount > 0 {
 				if d, err := app.MemoryDiff(); err == nil {
 					diff = d
+					if verifyRep == nil && d.VerifyReport.OK {
+						vr := d.VerifyReport
+						verifyRep = &vr
+					}
+				}
+			}
+			if cm, err := app.MemoryCalendarMonth(calYear, calMonth); err == nil {
+				calSummary = cm
+			}
+			if bl, err := app.MemoryRecentBacklogDays(14); err == nil {
+				backlog = bl
+			}
+			if ws, err := app.MemoryWeeklySummaries(12); err == nil {
+				weeklySums = ws
+			}
+			if selDate != "" {
+				if entries, err := app.MemoryCalendarDayEntries(selDate); err == nil {
+					dayEntries = entries
 				}
 			}
 		}
-		distill := app.MemoryDistillSnapshot()
 		links := app.MemorySessionLinks()
 		tools := app.MemoryToolStatus()
 		wikiSkill := app.MemoryWikiSkillStatus()
-		vaults := detectCandidateVaults()
+		vaultInfos := detectCandidateVaultInfos()
+		vaults := make([]string, 0, len(vaultInfos))
+		for _, vi := range vaultInfos {
+			vaults = append(vaults, vi.Path)
+		}
+		var cachedCat *memory.RunnerCatalog
+		if cat, ok := app.MemoryCachedRunnerCatalog(); ok {
+			c := cat
+			cachedCat = &c
+		}
+		thinkingOpts := app.MemoryActiveThinkingOptions()
+		lastACP := app.MemoryLastACPTestResult()
 
 		mc.mu.Lock()
-		prevDiscovered := mc.snap.DiscoveredSkills
-		mc.snap = MemorySnapshot{
-			Status:           st,
-			Lint:             lint,
-			Context:          ctxResp,
-			Inbox:            inbox,
-			Notes:            notes,
-			Runs:             runs,
-			Activity:         activity,
-			Distill:          distill,
-			Diff:             diff,
-			SessionLinks:     links,
-			ToolStatus:       tools,
-			WikiSkill:        wikiSkill,
-			DiscoveredSkills: prevDiscovered,
-			DetectedVaults:   vaults,
+		prev := mc.snap
+		finalCat := prev.RunnerCatalog
+		if cachedCat != nil {
+			finalCat = cachedCat
 		}
-		needPoll := distill.Running && !mc.distillPoll
+		finalACP := prev.ACPTestResult
+		if lastACP != nil {
+			finalACP = lastACP
+		}
+		// Keep calendar state from concurrent month switches if the user changed it mid-refresh.
+		finalYear, finalMonth := prev.CalendarYear, prev.CalendarMonthNum
+		finalCal := prev.CalendarMonth
+		if finalYear == calYear && finalMonth == calMonth {
+			finalCal = calSummary
+		}
+		finalDayEntries := prev.SelectedDayEntries
+		if prev.SelectedCalendarDate == selDate {
+			finalDayEntries = dayEntries
+		}
+		finalNotes, finalTotal := notes, noteTotal
+		if prev.IsSearchingNotes || prev.NoteSearchQuery != searchQ || prev.NoteSearchLayer != searchL {
+			finalNotes = prev.Notes
+			finalTotal = prev.NoteSearchTotal
+		}
+		mc.snap = MemorySnapshot{
+			Status:                 st,
+			Lint:                   lint,
+			Context:                ctxResp,
+			Inbox:                  inbox,
+			Notes:                  finalNotes,
+			NoteSearchTotal:        finalTotal,
+			NoteSearchQuery:        prev.NoteSearchQuery,
+			NoteSearchLayer:        prev.NoteSearchLayer,
+			IsSearchingNotes:       prev.IsSearchingNotes,
+			Runs:                   runs,
+			Activity:               activity,
+			Distill:                distill,
+			Diff:                   diff,
+			VerifyReport:           verifyRep,
+			SessionLinks:           links,
+			ToolStatus:             tools,
+			WikiSkill:              wikiSkill,
+			IsSyncingWikiSkill:     prev.IsSyncingWikiSkill,
+			DiscoveredSkills:       prev.DiscoveredSkills,
+			DetectedVaults:         vaults,
+			DetectedVaultInfos:     vaultInfos,
+			CalendarYear:           finalYear,
+			CalendarMonthNum:       finalMonth,
+			CalendarMonth:          finalCal,
+			SelectedCalendarDate:   prev.SelectedCalendarDate,
+			SelectedDayEntries:     finalDayEntries,
+			RecentBacklogDays:      backlog,
+			WeeklySummaries:        weeklySums,
+			SelectedWeekKey:        prev.SelectedWeekKey,
+			BackfillQueue:          backfill,
+			RunnerCatalog:          finalCat,
+			IsLoadingRunnerCatalog: prev.IsLoadingRunnerCatalog,
+			ActiveThinkingOptions:  thinkingOpts,
+			IsTestingACP:           prev.IsTestingACP,
+			ACPTestResult:          finalACP,
+		}
+		needPoll := (distill.Running || backfill.IsRunning) && !mc.distillPoll
 		if needPoll {
 			mc.distillPoll = true
 		}
@@ -172,6 +317,18 @@ func (mc *memoryViewCache) triggerRefresh(app UIController, invalidate func(), c
 			go mc.pollDistillLoop(app, invalidate, ctxProject)
 		}
 	}()
+}
+
+func (mc *memoryViewCache) ensurePolling(app UIController, invalidate func()) {
+	mc.mu.Lock()
+	if mc.distillPoll {
+		mc.mu.Unlock()
+		return
+	}
+	mc.distillPoll = true
+	ctxProject := mc.lastCtxProj
+	mc.mu.Unlock()
+	go mc.pollDistillLoop(app, invalidate, ctxProject)
 }
 
 func (mc *memoryViewCache) pollDistillLoop(app UIController, invalidate func(), ctxProject string) {
@@ -184,15 +341,391 @@ func (mc *memoryViewCache) pollDistillLoop(app UIController, invalidate func(), 
 	defer ticker.Stop()
 	for range ticker.C {
 		d := app.MemoryDistillSnapshot()
-		mc.updateDistill(d)
+		bf := app.MemoryBackfillSnapshot()
+		mc.mu.Lock()
+		mc.snap.Distill = d
+		mc.snap.BackfillQueue = bf
+		mc.mu.Unlock()
 		if invalidate != nil {
 			invalidate()
 		}
-		if !d.Running {
+		if !d.Running && !bf.IsRunning {
 			mc.triggerRefresh(app, invalidate, ctxProject, true)
+			mc.refreshCalendarAndBacklog(app, invalidate)
 			return
 		}
 	}
+}
+
+func (mc *memoryViewCache) refreshCalendarAndBacklog(app UIController, invalidate func()) {
+	mc.mu.Lock()
+	y, m := mc.ensureCalendarYM()
+	selDate := mc.snap.SelectedCalendarDate
+	mc.calReqSeq++
+	seq := mc.calReqSeq
+	mc.mu.Unlock()
+
+	go func() {
+		cm, cmErr := app.MemoryCalendarMonth(y, m)
+		bl, blErr := app.MemoryRecentBacklogDays(14)
+		ws, wsErr := app.MemoryWeeklySummaries(12)
+		var entries []memory.CalendarDaySessionItem
+		var entriesErr error
+		if selDate != "" {
+			entries, entriesErr = app.MemoryCalendarDayEntries(selDate)
+		}
+		mc.mu.Lock()
+		if mc.calReqSeq == seq {
+			if cmErr == nil {
+				mc.snap.CalendarMonth = cm
+			}
+			if blErr == nil {
+				mc.snap.RecentBacklogDays = bl
+			}
+			if wsErr == nil {
+				mc.snap.WeeklySummaries = ws
+			}
+			if selDate != "" && entriesErr == nil && mc.snap.SelectedCalendarDate == selDate {
+				mc.snap.SelectedDayEntries = entries
+			}
+		}
+		mc.mu.Unlock()
+		if invalidate != nil {
+			invalidate()
+		}
+	}()
+}
+
+func (mc *memoryViewCache) shiftCalendarMonth(app UIController, invalidate func(), delta int) {
+	mc.mu.Lock()
+	y, m := mc.ensureCalendarYM()
+	t := time.Date(y, time.Month(m)+time.Month(delta), 1, 0, 0, 0, 0, time.Local)
+	mc.snap.CalendarYear = t.Year()
+	mc.snap.CalendarMonthNum = int(t.Month())
+	mc.mu.Unlock()
+	if invalidate != nil {
+		invalidate()
+	}
+	mc.refreshCalendarAndBacklog(app, invalidate)
+}
+
+func (mc *memoryViewCache) jumpCalendarToToday(app UIController, invalidate func()) {
+	now := time.Now().Local()
+	todayKey := now.Format("2006-01-02")
+	mc.mu.Lock()
+	mc.snap.CalendarYear = now.Year()
+	mc.snap.CalendarMonthNum = int(now.Month())
+	mc.snap.SelectedCalendarDate = todayKey
+	mc.mu.Unlock()
+	if invalidate != nil {
+		invalidate()
+	}
+	mc.refreshCalendarAndBacklog(app, invalidate)
+}
+
+func (mc *memoryViewCache) selectCalendarDateAndMonth(app UIController, invalidate func(), dateKey string) {
+	trimmed := strings.TrimSpace(dateKey)
+	if trimmed == "" {
+		mc.selectCalendarDate(app, invalidate, "")
+		return
+	}
+	monthChanged := false
+	if t, err := time.ParseInLocation("2006-01-02", trimmed, time.Local); err == nil {
+		mc.mu.Lock()
+		curY, curM := mc.ensureCalendarYM()
+		if curY != t.Year() || curM != int(t.Month()) {
+			mc.snap.CalendarYear = t.Year()
+			mc.snap.CalendarMonthNum = int(t.Month())
+			monthChanged = true
+		}
+		mc.snap.SelectedCalendarDate = trimmed
+		mc.mu.Unlock()
+	}
+	if monthChanged {
+		if invalidate != nil {
+			invalidate()
+		}
+		mc.refreshCalendarAndBacklog(app, invalidate)
+		return
+	}
+	mc.selectCalendarDate(app, invalidate, trimmed)
+}
+
+func (mc *memoryViewCache) selectCalendarDate(app UIController, invalidate func(), dateKey string) {
+	trimmed := strings.TrimSpace(dateKey)
+	mc.mu.Lock()
+	mc.snap.SelectedCalendarDate = trimmed
+	if trimmed == "" {
+		mc.snap.SelectedDayEntries = nil
+		mc.mu.Unlock()
+		if invalidate != nil {
+			invalidate()
+		}
+		return
+	}
+	mc.mu.Unlock()
+	if invalidate != nil {
+		invalidate()
+	}
+	go func(target string) {
+		entries, err := app.MemoryCalendarDayEntries(target)
+		if err != nil {
+			return
+		}
+		mc.mu.Lock()
+		if mc.snap.SelectedCalendarDate == target {
+			mc.snap.SelectedDayEntries = entries
+		}
+		mc.mu.Unlock()
+		if invalidate != nil {
+			invalidate()
+		}
+	}(trimmed)
+}
+
+func (mc *memoryViewCache) selectWeekKey(weekKey string) {
+	mc.mu.Lock()
+	mc.snap.SelectedWeekKey = strings.TrimSpace(weekKey)
+	mc.mu.Unlock()
+}
+
+func (mc *memoryViewCache) refreshRunnerCatalog(app UIController, invalidate func(), force bool) {
+	mc.mu.Lock()
+	mc.catalogReqSeq++
+	seq := mc.catalogReqSeq
+	mc.snap.IsLoadingRunnerCatalog = true
+	mc.mu.Unlock()
+	if invalidate != nil {
+		invalidate()
+	}
+	go func() {
+		cat := app.MemoryRunnerCatalog(force)
+		thinking := app.MemoryActiveThinkingOptions()
+		mc.mu.Lock()
+		if mc.catalogReqSeq == seq {
+			c := cat
+			mc.snap.RunnerCatalog = &c
+			mc.snap.ActiveThinkingOptions = thinking
+			mc.snap.IsLoadingRunnerCatalog = false
+		}
+		mc.mu.Unlock()
+		if invalidate != nil {
+			invalidate()
+		}
+	}()
+}
+
+func (mc *memoryViewCache) testACPConnection(app UIController, invalidate func()) {
+	mc.mu.Lock()
+	if mc.snap.IsTestingACP {
+		mc.mu.Unlock()
+		return
+	}
+	mc.snap.IsTestingACP = true
+	mc.mu.Unlock()
+	if invalidate != nil {
+		invalidate()
+	}
+	go func() {
+		res := app.MemoryTestACP()
+		mc.mu.Lock()
+		r := res
+		mc.snap.ACPTestResult = &r
+		mc.snap.IsTestingACP = false
+		mc.mu.Unlock()
+		if invalidate != nil {
+			invalidate()
+		}
+	}()
+}
+
+func (mc *memoryViewCache) searchNotesAsync(app UIController, invalidate func(), query, layer string) {
+	q := strings.TrimSpace(query)
+	l := strings.TrimSpace(layer)
+	if l == "" {
+		l = "all"
+	}
+	mc.mu.Lock()
+	mc.searchReqSeq++
+	seq := mc.searchReqSeq
+	mc.snap.NoteSearchQuery = q
+	mc.snap.NoteSearchLayer = l
+	mc.snap.IsSearchingNotes = true
+	mc.mu.Unlock()
+	if invalidate != nil {
+		invalidate()
+	}
+	go func() {
+		filter := memory.SearchFilter{
+			Query: q,
+			Limit: 2000,
+		}
+		if l != "all" {
+			filter.Layer = l
+		}
+		res, err := app.MemorySearch(filter)
+		mc.mu.Lock()
+		if mc.searchReqSeq == seq {
+			mc.snap.IsSearchingNotes = false
+			if err == nil && res != nil {
+				mc.snap.Notes = res.Items
+				total := res.TotalMatched
+				if total == 0 {
+					total = len(res.Items)
+				}
+				mc.snap.NoteSearchTotal = total
+			}
+		}
+		mc.mu.Unlock()
+		if invalidate != nil {
+			invalidate()
+		}
+	}()
+}
+
+func (mc *memoryViewCache) startBackfill(app UIController, invalidate func(), opts memory.BackfillStartOptions) {
+	go func() {
+		if err := app.MemoryStartBackfill(opts); err != nil {
+			app.ShowErrorToast("启动批量补齐失败：" + err.Error())
+			if invalidate != nil {
+				invalidate()
+			}
+			return
+		}
+		bf := app.MemoryBackfillSnapshot()
+		mc.mu.Lock()
+		mc.snap.BackfillQueue = bf
+		mc.mu.Unlock()
+		mc.ensurePolling(app, invalidate)
+		if invalidate != nil {
+			invalidate()
+		}
+	}()
+}
+
+func (mc *memoryViewCache) cancelBackfill(app UIController, invalidate func()) {
+	go func() {
+		app.MemoryCancelBackfill()
+		bf := app.MemoryBackfillSnapshot()
+		mc.mu.Lock()
+		mc.snap.BackfillQueue = bf
+		mc.mu.Unlock()
+		if invalidate != nil {
+			invalidate()
+		}
+	}()
+}
+
+func (mc *memoryViewCache) resumeBackfill(app UIController, invalidate func()) {
+	go func() {
+		if err := app.MemoryResumeBackfill(); err != nil {
+			app.ShowErrorToast("续跑批量补齐失败：" + err.Error())
+			if invalidate != nil {
+				invalidate()
+			}
+			return
+		}
+		bf := app.MemoryBackfillSnapshot()
+		mc.mu.Lock()
+		mc.snap.BackfillQueue = bf
+		mc.mu.Unlock()
+		mc.ensurePolling(app, invalidate)
+		if invalidate != nil {
+			invalidate()
+		}
+	}()
+}
+
+func (mc *memoryViewCache) clearBackfill(app UIController, invalidate func()) {
+	go func() {
+		app.MemoryClearBackfill()
+		bf := app.MemoryBackfillSnapshot()
+		mc.mu.Lock()
+		mc.snap.BackfillQueue = bf
+		mc.mu.Unlock()
+		if invalidate != nil {
+			invalidate()
+		}
+	}()
+}
+
+func (mc *memoryViewCache) selectBackfillLogDate(app UIController, invalidate func(), key string) {
+	mc.mu.Lock()
+	mc.snap.BackfillQueue.SelectedLogDate = key
+	mc.mu.Unlock()
+	if invalidate != nil {
+		invalidate()
+	}
+	go func() {
+		app.MemorySelectBackfillLogDate(key)
+		bf := app.MemoryBackfillSnapshot()
+		mc.mu.Lock()
+		mc.snap.BackfillQueue = bf
+		mc.mu.Unlock()
+		if invalidate != nil {
+			invalidate()
+		}
+	}()
+}
+
+func (mc *memoryViewCache) launchDistillTask(app UIController, invalidate func(), errLabel string, fn func() error) {
+	go func() {
+		if err := fn(); err != nil {
+			app.ShowErrorToast(errLabel + "：" + err.Error())
+			if invalidate != nil {
+				invalidate()
+			}
+			return
+		}
+		d := app.MemoryDistillSnapshot()
+		mc.updateDistill(d)
+		mc.ensurePolling(app, invalidate)
+		if invalidate != nil {
+			invalidate()
+		}
+	}()
+}
+
+func (mc *memoryViewCache) startDistillWithOptions(app UIController, invalidate func(), opts memory.DistillStartOptions) {
+	mc.launchDistillTask(app, invalidate, "启动整理失败", func() error {
+		return app.MemoryStartDistillWithOptions(opts)
+	})
+}
+
+func (mc *memoryViewCache) startFixBrokenLinks(app UIController, invalidate func(), issues []memory.LintIssue) {
+	mc.launchDistillTask(app, invalidate, "启动断链修复失败", func() error {
+		return app.MemoryStartFixBrokenLinks(issues)
+	})
+}
+
+func (mc *memoryViewCache) startFixGuardrails(app UIController, invalidate func()) {
+	mc.launchDistillTask(app, invalidate, "启动红线修复失败", func() error {
+		return app.MemoryStartFixGuardrails()
+	})
+}
+
+func (mc *memoryViewCache) startFixLintIssues(app UIController, invalidate func(), cat memory.LintFixCategory, issues []memory.LintIssue) {
+	mc.launchDistillTask(app, invalidate, "启动体检修复失败", func() error {
+		return app.MemoryStartFixLintIssues(cat, issues)
+	})
+}
+
+func (mc *memoryViewCache) startFixAllHealthIssues(app UIController, invalidate func()) {
+	mc.launchDistillTask(app, invalidate, "启动全量体检修复失败", func() error {
+		return app.MemoryStartFixAllHealthIssues()
+	})
+}
+
+func (mc *memoryViewCache) startFixHealthErrors(app UIController, invalidate func()) {
+	mc.launchDistillTask(app, invalidate, "启动错误修复失败", func() error {
+		return app.MemoryStartFixHealthErrors()
+	})
+}
+
+func (mc *memoryViewCache) setSyncingWikiSkill(v bool) {
+	mc.mu.Lock()
+	mc.snap.IsSyncingWikiSkill = v
+	mc.mu.Unlock()
 }
 
 func (mc *memoryViewCache) loadNote(app UIController, invalidate func(), relPath string, force bool) (*memory.NoteRecord, *memory.LinksResponse, bool) {
@@ -231,14 +764,21 @@ func (mc *memoryViewCache) loadNote(app UIController, invalidate func(), relPath
 
 func (mc *memoryViewCache) refreshDiff(app UIController, invalidate func()) {
 	go func() {
-		d, err := app.MemoryDiff()
-		if err == nil {
-			mc.mu.Lock()
+		d, dErr := app.MemoryDiff()
+		v, vErr := app.MemoryVerify()
+		mc.mu.Lock()
+		if dErr == nil {
 			mc.snap.Diff = d
-			mc.mu.Unlock()
-			if invalidate != nil {
-				invalidate()
-			}
+		}
+		if vErr == nil {
+			mc.snap.VerifyReport = v
+		} else if dErr == nil && d != nil && d.VerifyReport.OK {
+			vr := d.VerifyReport
+			mc.snap.VerifyReport = &vr
+		}
+		mc.mu.Unlock()
+		if invalidate != nil {
+			invalidate()
 		}
 	}()
 }
@@ -268,46 +808,15 @@ func (mc *memoryViewCache) setWikiSkillError(msg string) {
 }
 
 func memoryWeekdayLabel(wd int) string {
-	switch wd {
-	case 0:
-		return "周日"
-	case 1:
-		return "周一"
-	case 2:
-		return "周二"
-	case 3:
-		return "周三"
-	case 4:
-		return "周四"
-	case 5:
-		return "周五"
-	case 6:
-		return "周六"
-	default:
-		return "周日"
-	}
+	return (config.MemoryConfig{}).WeekdayTitle(wd)
 }
 
 func memoryScheduleSummary(cfg config.MemoryConfig) string {
-	return fmt.Sprintf(
-		"每日 %02d:%02d · 每%s %02d:%02d（主力机）",
-		cfg.DailyDistillHour,
-		cfg.DailyDistillMinute,
-		memoryWeekdayLabel(cfg.WeeklyDistillWeekday),
-		cfg.WeeklyDistillHour,
-		cfg.WeeklyDistillMinute,
-	)
+	return cfg.ScheduleSummaryText()
 }
 
 func memoryScheduleSettingsSubtitle(cfg config.MemoryConfig) string {
-	return fmt.Sprintf(
-		"主力机每天 %02d:%02d 运行今日整理，每%s %02d:%02d 运行每周升维",
-		cfg.DailyDistillHour,
-		cfg.DailyDistillMinute,
-		memoryWeekdayLabel(cfg.WeeklyDistillWeekday),
-		cfg.WeeklyDistillHour,
-		cfg.WeeklyDistillMinute,
-	)
+	return cfg.ScheduleSettingsSubtitle()
 }
 
 func parseClockHHMM(raw string) (hour, minute int, ok bool) {
@@ -456,19 +965,7 @@ func memoryRunnerCommandPreview(cfg config.MemoryConfig) string {
 	if vault == "" {
 		vault = "<vault>"
 	}
-	switch strings.ToLower(strings.TrimSpace(cfg.AgentRunnerPreset)) {
-	case config.MemoryRunnerCodex:
-		return fmt.Sprintf("codex exec -C %s -", vault)
-	case config.MemoryRunnerAGY:
-		return fmt.Sprintf("agy --mode accept-edits --add-dir %s -p \"<prompt>\"", vault)
-	case config.MemoryRunnerCustom:
-		if strings.TrimSpace(cfg.CustomRunnerCommand) != "" {
-			return cfg.CustomRunnerCommand
-		}
-		return "my-agent --prompt {prompt_file} --vault {vault_path}"
-	default:
-		return fmt.Sprintf("claude -p - --add-dir %s", vault)
-	}
+	return cfg.CommandPreview(vault)
 }
 
 func abbreviateHomePath(p string) string {
@@ -605,14 +1102,67 @@ func countLintErrorsAndWarnings(lint *memory.LintReport) (errs, warns, lowConf i
 	return errs, warns, lowConf
 }
 
-func detectCandidateVaults() []string {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
+func parseAllTolariaVaultPaths(data []byte) []string {
+	var raw any
+	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil
 	}
 	var out []string
 	seen := make(map[string]bool)
-	add := func(cand string) {
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" || seen[p] {
+			return
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	if active := config.ParseTolariaVaultPath(data); active != "" {
+		add(active)
+	}
+	if obj, ok := raw.(map[string]any); ok {
+		if list, ok := obj["vaults"].([]any); ok {
+			for _, item := range list {
+				if m, ok := item.(map[string]any); ok {
+					if p, ok := m["path"].(string); ok {
+						add(p)
+					}
+				} else if s, ok := item.(string); ok {
+					add(s)
+				}
+			}
+		}
+	}
+	if arr, ok := raw.([]any); ok {
+		for _, item := range arr {
+			if m, ok := item.(map[string]any); ok {
+				if p, ok := m["path"].(string); ok {
+					add(p)
+				}
+			} else if s, ok := item.(string); ok {
+				add(s)
+			}
+		}
+	}
+	return out
+}
+
+func inspectVaultInfo(cand, source string) DetectedVaultInfo {
+	_, agentsErr := os.Stat(filepath.Join(cand, "AGENTS.md"))
+	_, gitErr := os.Stat(filepath.Join(cand, ".git"))
+	return DetectedVaultInfo{
+		Path:        cand,
+		HasAgentsMD: agentsErr == nil,
+		HasGit:      gitErr == nil,
+		Source:      source,
+	}
+}
+
+func detectCandidateVaultInfos() []DetectedVaultInfo {
+	home, _ := os.UserHomeDir()
+	var out []DetectedVaultInfo
+	seen := make(map[string]bool)
+	add := func(cand, source string) {
 		cand = strings.TrimSpace(cand)
 		if cand == "" {
 			return
@@ -624,13 +1174,133 @@ func detectCandidateVaults() []string {
 			return
 		}
 		seen[cand] = true
-		out = append(out, cand)
+		out = append(out, inspectVaultInfo(cand, source))
 	}
-	add(config.DetectDefaultVaultPath(home))
-	for _, sub := range []string{"Documents/Ive4-Vualt", "Documents/LLM-Wiki", "Documents/Obsidian", "Notes"} {
-		add(filepath.Join(home, sub))
+
+	var tolariaFiles []string
+	if home != "" {
+		tolariaFiles = append(tolariaFiles,
+			filepath.Join(home, ".config", "com.tolaria.app", "vaults.json"),
+			filepath.Join(home, "AppData", "Roaming", "com.tolaria.app", "vaults.json"),
+		)
+	}
+	if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+		tolariaFiles = append(tolariaFiles, filepath.Join(appData, "com.tolaria.app", "vaults.json"))
+	}
+	for _, tf := range tolariaFiles {
+		data, err := os.ReadFile(tf)
+		if err != nil {
+			continue
+		}
+		for _, p := range parseAllTolariaVaultPaths(data) {
+			add(p, "tolaria")
+		}
+	}
+	if home != "" {
+		add(config.DetectDefaultVaultPath(home), "default")
+		for _, sub := range []string{"Documents/Ive4-Vualt", "Documents/LLM-Wiki", "Documents/Obsidian", "Notes"} {
+			add(filepath.Join(home, sub), "default")
+		}
 	}
 	return out
+}
+
+func detectCandidateVaults() []string {
+	infos := detectCandidateVaultInfos()
+	out := make([]string, 0, len(infos))
+	for _, vi := range infos {
+		out = append(out, vi.Path)
+	}
+	return out
+}
+
+func escapeAppleScriptString(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	return s
+}
+
+func escapePowerShellSingleQuoted(s string) string {
+	return strings.ReplaceAll(s, "'", "''")
+}
+
+// pickDirectoryDialog opens a native OS folder selection dialog off the UI frame loop.
+// Returns (selectedPath, true) when confirmed, or ("", false) when cancelled or unavailable.
+func pickDirectoryDialog(title, initialDir string) (string, bool) {
+	if strings.TrimSpace(title) == "" {
+		title = "选择目录"
+	}
+	initialDir = strings.TrimSpace(initialDir)
+	if initialDir != "" {
+		if fi, err := os.Stat(initialDir); err != nil || !fi.IsDir() {
+			initialDir = ""
+		}
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		script := fmt.Sprintf(`POSIX path of (choose folder with prompt "%s"`, escapeAppleScriptString(title))
+		if initialDir != "" {
+			script += fmt.Sprintf(` default location POSIX file "%s"`, escapeAppleScriptString(initialDir))
+		}
+		script += ")"
+		out, err := exec.Command("osascript", "-e", script).Output()
+		if err != nil {
+			return "", false
+		}
+		chosen := strings.TrimSpace(string(out))
+		if chosen == "" {
+			return "", false
+		}
+		return filepath.Clean(chosen), true
+	case "windows":
+		ps := `Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; `
+		ps += fmt.Sprintf(`$f.Description = '%s'; `, escapePowerShellSingleQuoted(title))
+		if initialDir != "" {
+			ps += fmt.Sprintf(`$f.SelectedPath = '%s'; `, escapePowerShellSingleQuoted(initialDir))
+		}
+		ps += `if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $f.SelectedPath }`
+		out, err := exec.Command("powershell", "-NoProfile", "-Sta", "-Command", ps).Output()
+		if err != nil {
+			return "", false
+		}
+		chosen := strings.TrimSpace(string(out))
+		if chosen == "" {
+			return "", false
+		}
+		return filepath.Clean(chosen), true
+	default:
+		if _, err := exec.LookPath("zenity"); err == nil {
+			args := []string{"--file-selection", "--directory", "--title=" + title}
+			if initialDir != "" {
+				args = append(args, "--filename="+initialDir+string(os.PathSeparator))
+			}
+			out, err := exec.Command("zenity", args...).Output()
+			if err != nil {
+				return "", false
+			}
+			chosen := strings.TrimSpace(string(out))
+			if chosen == "" {
+				return "", false
+			}
+			return filepath.Clean(chosen), true
+		}
+		if _, err := exec.LookPath("kdialog"); err == nil {
+			start := initialDir
+			if start == "" {
+				start, _ = os.UserHomeDir()
+			}
+			out, err := exec.Command("kdialog", "--getexistingdirectory", start, "--title", title).Output()
+			if err != nil {
+				return "", false
+			}
+			chosen := strings.TrimSpace(string(out))
+			if chosen == "" {
+				return "", false
+			}
+			return filepath.Clean(chosen), true
+		}
+		return "", false
+	}
 }
 
 func countPendingSessionsByLink(links map[string]memory.SessionMemoryLink) int {

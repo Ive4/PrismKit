@@ -6,11 +6,13 @@ import (
 	"image"
 	"image/color"
 	"strings"
+	"time"
 
 	"gioui.org/font"
 	"gioui.org/io/key"
 	"gioui.org/io/pointer"
 	"gioui.org/layout"
+	"gioui.org/op"
 	"gioui.org/unit"
 	"gioui.org/widget"
 	"gioui.org/widget/material"
@@ -30,28 +32,35 @@ type paletteItem struct {
 
 type overlaysState struct {
 	// Command Palette (Ctrl/⌘K)
-	paletteOpen     bool
-	paletteScrimBtn widget.Clickable
-	paletteEd       widget.Editor
-	paletteList     widget.List
-	paletteIdx      int
-	paletteBtns     []*widget.Clickable
+	paletteOpen      bool
+	paletteScrimBtn  widget.Clickable
+	paletteEd        widget.Editor
+	paletteList      widget.List
+	paletteIdx       int
+	paletteBtns      []*widget.Clickable
 	paletteNeedFocus bool
+	paletteLastQuery string
+	palettePending   bool
+	paletteDueAt     time.Time
+	paletteSearchSeq uint64
+	paletteUnified   *memory.UnifiedSearchResult
+	paletteUnifiedQ  string
 
 	// Distill-to-Memory Sheet
-	distillOpen     bool
-	distillScrimBtn widget.Clickable
-	distillCloseBtn widget.Clickable
-	distillCancelBtn widget.Clickable
-	distillSubmitBtn widget.Clickable
-	distillKind      string
-	distillKindBtns  [6]widget.Clickable
-	distillTitleEd   widget.Editor
-	distillContentEd widget.Editor
-	distillWhyEd     widget.Editor
-	distillTargetEd  widget.Editor
+	distillOpen         bool
+	distillScrimBtn     widget.Clickable
+	distillCloseBtn     widget.Clickable
+	distillCancelBtn    widget.Clickable
+	distillSubmitBtn    widget.Clickable
+	distillKind         string
+	distillKindBtns     [6]widget.Clickable
+	distillTitleEd      widget.Editor
+	distillContentEd    widget.Editor
+	distillWhyEd        widget.Editor
+	distillTargetEd     widget.Editor
 	distillSessionID    string
 	distillSessionTitle string
+	distillProject      string
 	distillTurnIdx      int
 	distillSubmitting   bool
 	distillPendingClose bool
@@ -89,7 +98,40 @@ func (u *uiWidgets) openCommandPalette() {
 	u.overlays.paletteOpen = true
 	u.overlays.paletteIdx = 0
 	u.overlays.paletteEd.SetText("")
+	u.overlays.paletteLastQuery = ""
+	u.overlays.palettePending = false
 	u.overlays.paletteNeedFocus = true
+}
+
+func (u *uiWidgets) triggerPaletteUnifiedSearch(app UIController, q string) {
+	ov := &u.overlays
+	trimmed := strings.TrimSpace(q)
+	if trimmed == "" {
+		u.asyncMu.Lock()
+		ov.paletteSearchSeq++
+		ov.paletteUnified = nil
+		ov.paletteUnifiedQ = ""
+		u.asyncMu.Unlock()
+		return
+	}
+	u.asyncMu.Lock()
+	ov.paletteSearchSeq++
+	seq := ov.paletteSearchSeq
+	u.asyncMu.Unlock()
+	go func(query string, mySeq uint64) {
+		res, err := app.MemorySearchUnified(query, 8)
+		if err != nil {
+			return
+		}
+		u.asyncMu.Lock()
+		if ov.paletteSearchSeq == mySeq {
+			r := res
+			ov.paletteUnified = &r
+			ov.paletteUnifiedQ = query
+		}
+		u.asyncMu.Unlock()
+		u.requestInvalidate()
+	}(trimmed, seq)
 }
 
 func (u *uiWidgets) openDistillSheet(sess protocol.CanonicalSession, turn *protocol.CanonicalTurn) {
@@ -99,6 +141,7 @@ func (u *uiWidgets) openDistillSheet(sess protocol.CanonicalSession, turn *proto
 	ov.distillOpen = true
 	ov.distillSessionID = sess.GlobalID
 	ov.distillSessionTitle = sess.Title
+	ov.distillProject = strings.TrimSpace(sess.ProjectName)
 	ov.distillKind = memory.ProposalFact
 	title := sess.Title
 	content := ""
@@ -148,7 +191,9 @@ func (u *uiWidgets) openPairingSheet(target *protocol.DiscoveredNode) {
 }
 
 func (u *uiWidgets) buildPaletteItems(app UIController, snap MemorySnapshot, q string) []paletteItem {
-	k := strings.ToLower(strings.TrimSpace(q))
+	ov := &u.overlays
+	trimmed := strings.TrimSpace(q)
+	k := strings.ToLower(trimmed)
 	match := func(s string) bool {
 		return k == "" || strings.Contains(strings.ToLower(s), k)
 	}
@@ -156,7 +201,7 @@ func (u *uiWidgets) buildPaletteItems(app UIController, snap MemorySnapshot, q s
 	allCmds := []paletteItem{
 		{"命令", iconSparkles, "运行今日整理", "整理", func() { u.startDistillFromUI(app, false) }},
 		{"命令", iconRefresh, "立即同步全部设备", shortcutModLabel("R"), func() { u.triggerSyncAll(app) }},
-		{"命令", iconPlus, "新建记忆条目", "收件箱", func() { u.setPage(pageInbox); u.inbox.startNewDraft("PrismKit") }},
+		{"命令", iconPlus, "新建记忆条目", "收件箱", func() { u.setPage(pageInbox); u.inbox.startNewDraft(u.defaultInboxProject(app)) }},
 		{"命令", iconDevices, "配对新设备", "设备", func() { u.setPage(pageDevices); u.openPairingSheet(nil) }},
 		{"命令", iconLayers, "打开上下文预览", shortcutModLabel("6"), func() { u.setPage(pageContext) }},
 		{"命令", iconSettings, "打开设置", shortcutModLabel(","), func() { u.setPage(pageSettings) }},
@@ -166,65 +211,107 @@ func (u *uiWidgets) buildPaletteItems(app UIController, snap MemorySnapshot, q s
 			cmds = append(cmds, c)
 		}
 	}
-	sums := app.SessionSummaries()
-	maxSess := 4
-	if k != "" {
-		maxSess = 6
-	}
-	for _, s := range sums {
-		if len(sessItems) >= maxSess {
-			break
-		}
-		if match(s.Title + " " + s.ProjectName + " " + s.Tool) {
+
+	u.asyncMu.Lock()
+	unified := ov.paletteUnified
+	unifiedQ := ov.paletteUnifiedQ
+	u.asyncMu.Unlock()
+	useUnified := k != "" && unified != nil && unifiedQ == trimmed
+
+	if useUnified {
+		for _, s := range unified.Sessions {
 			id := s.GlobalID
 			sessItems = append(sessItems, paletteItem{
 				Group: "会话",
-				Icon:  iconChat,
+				Icon:  toolVecIcon(s.Tool),
 				Label: condStr(strings.TrimSpace(s.Title) != "", s.Title, "未命名会话"),
 				Hint:  fmt.Sprintf("%s · %s", s.Tool, formatRelativeMs(s.UpdatedAtMs)),
 				Run:   func() { u.openSessionByID(id) },
 			})
 		}
-	}
-	if snap.Status.VaultExists {
-		maxNotes := 3
-		if k != "" {
-			maxNotes = 6
+		for _, n := range unified.Notes {
+			np := n.Path
+			noteItems = append(noteItems, paletteItem{
+				Group: "知识库",
+				Icon:  iconDoc,
+				Label: n.Title,
+				Hint:  n.Path,
+				Run:   func() { u.openNoteByPath(np) },
+			})
 		}
-		for _, n := range snap.Notes {
-			if len(noteItems) >= maxNotes {
+		for _, it := range unified.InboxItems {
+			id := it.ID
+			st := it.Status
+			inboxItems = append(inboxItems, paletteItem{
+				Group: "收件箱",
+				Icon:  iconInbox,
+				Label: it.Title,
+				Hint:  memoryKindLabel(it.Kind),
+				Run:   func() { u.openInboxByID(id, st) },
+			})
+		}
+	} else {
+		sums := app.SessionSummaries()
+		maxSess := 4
+		if k != "" {
+			maxSess = 6
+		}
+		for _, s := range sums {
+			if len(sessItems) >= maxSess {
 				break
 			}
-			if match(n.Title + " " + n.Path + " " + n.Snippet) {
-				np := n.Path
-				noteItems = append(noteItems, paletteItem{
-					Group: "知识库",
-					Icon:  iconDoc,
-					Label: n.Title,
-					Hint:  n.Path,
-					Run:   func() { u.openNoteByPath(np) },
+			if match(s.Title + " " + s.ProjectName + " " + s.Tool) {
+				id := s.GlobalID
+				sessItems = append(sessItems, paletteItem{
+					Group: "会话",
+					Icon:  toolVecIcon(s.Tool),
+					Label: condStr(strings.TrimSpace(s.Title) != "", s.Title, "未命名会话"),
+					Hint:  fmt.Sprintf("%s · %s", s.Tool, formatRelativeMs(s.UpdatedAtMs)),
+					Run:   func() { u.openSessionByID(id) },
 				})
 			}
 		}
-		if k != "" {
-			for _, it := range snap.Inbox {
-				if len(inboxItems) >= 4 {
+		if snap.Status.VaultExists {
+			maxNotes := 3
+			if k != "" {
+				maxNotes = 6
+			}
+			for _, n := range snap.Notes {
+				if len(noteItems) >= maxNotes {
 					break
 				}
-				if match(it.Title + " " + it.Content) {
-					id := it.ID
-					st := it.Status
-					inboxItems = append(inboxItems, paletteItem{
-						Group: "收件箱",
-						Icon:  iconInbox,
-						Label: it.Title,
-						Hint:  memoryKindLabel(it.Kind),
-						Run:   func() { u.openInboxByID(id, st) },
+				if match(n.Title + " " + n.Path + " " + n.Snippet) {
+					np := n.Path
+					noteItems = append(noteItems, paletteItem{
+						Group: "知识库",
+						Icon:  iconDoc,
+						Label: n.Title,
+						Hint:  n.Path,
+						Run:   func() { u.openNoteByPath(np) },
 					})
+				}
+			}
+			if k != "" {
+				for _, it := range snap.Inbox {
+					if len(inboxItems) >= 4 {
+						break
+					}
+					if match(it.Title + " " + it.Content) {
+						id := it.ID
+						st := it.Status
+						inboxItems = append(inboxItems, paletteItem{
+							Group: "收件箱",
+							Icon:  iconInbox,
+							Label: it.Title,
+							Hint:  memoryKindLabel(it.Kind),
+							Run:   func() { u.openInboxByID(id, st) },
+						})
+					}
 				}
 			}
 		}
 	}
+
 	if k == "" {
 		if len(cmds) > 3 {
 			cmds = cmds[:3]
@@ -253,6 +340,27 @@ func (u *uiWidgets) layoutCommandPalette(gtx layout.Context, th *material.Theme,
 		ov.paletteNeedFocus = false
 		gtx.Execute(key.FocusCmd{Tag: &ov.paletteEd})
 	}
+
+	rawQuery := strings.TrimSpace(ov.paletteEd.Text())
+	if rawQuery != ov.paletteLastQuery {
+		ov.paletteLastQuery = rawQuery
+		if rawQuery == "" {
+			ov.palettePending = false
+			u.triggerPaletteUnifiedSearch(app, "")
+		} else {
+			ov.palettePending = true
+			ov.paletteDueAt = gtx.Now.Add(140 * time.Millisecond)
+			gtx.Execute(op.InvalidateCmd{At: ov.paletteDueAt})
+		}
+	} else if ov.palettePending {
+		if !gtx.Now.Before(ov.paletteDueAt) {
+			ov.palettePending = false
+			u.triggerPaletteUnifiedSearch(app, rawQuery)
+		} else {
+			gtx.Execute(op.InvalidateCmd{At: ov.paletteDueAt})
+		}
+	}
+
 	items := u.buildPaletteItems(app, snap, ov.paletteEd.Text())
 	if ov.paletteIdx >= len(items) {
 		ov.paletteIdx = maxInt(0, len(items)-1)
@@ -471,6 +579,7 @@ func (u *uiWidgets) layoutDistillSheet(gtx layout.Context, th *material.Theme, p
 				Title:           title,
 				Content:         strings.TrimSpace(ov.distillContentEd.Text()),
 				Why:             strings.TrimSpace(ov.distillWhyEd.Text()),
+				Project:         ov.distillProject,
 				TargetPath:      strings.TrimSpace(ov.distillTargetEd.Text()),
 				SessionGlobalID: ov.distillSessionID,
 			}
@@ -541,8 +650,11 @@ func (u *uiWidgets) layoutDistillSheet(gtx layout.Context, th *material.Theme, p
 								}))
 							}
 							srcSub := ov.distillSessionID
+							if ov.distillProject != "" {
+								srcSub = ov.distillProject + " · " + srcSub
+							}
 							if ov.distillTurnIdx > 0 {
-								srcSub = fmt.Sprintf("第 %d 轮 · %s", ov.distillTurnIdx, ov.distillSessionID)
+								srcSub = fmt.Sprintf("第 %d 轮 · %s", ov.distillTurnIdx, srcSub)
 							}
 							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawSingleLineLabel(gtx, th, "类型", 11.2, font.Medium, p.TextSecondary) }),

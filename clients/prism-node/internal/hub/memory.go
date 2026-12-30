@@ -124,6 +124,17 @@ func (h *Hub) MemoryDeleteInbox(id string) bool {
 	return h.memory.DeleteInboxItem(id)
 }
 
+func (h *Hub) MemoryDeleteInboxItem(id string) bool {
+	return h.MemoryDeleteInbox(id)
+}
+
+func (h *Hub) MemoryMarkPendingInboxApplied() int {
+	if h.memory == nil {
+		return 0
+	}
+	return h.memory.MarkPendingInboxApplied()
+}
+
 func (h *Hub) MemoryLint() (memory.LintReport, bool) {
 	if h.memory == nil {
 		return memory.LintReport{}, false
@@ -138,11 +149,25 @@ func (h *Hub) MemoryPrepareDaily(sinceCursorMs *int64, days *int, limit int) (me
 	return h.memory.PrepareDaily(sinceCursorMs, days, limit)
 }
 
+func (h *Hub) MemoryPrepareDailyWithDate(opts memory.DailyBundleOptions) (memory.DailyBundle, error) {
+	if h.memory == nil {
+		return memory.DailyBundle{}, nil
+	}
+	return h.memory.PrepareDailyWithOptions(opts)
+}
+
 func (h *Hub) MemoryPrepareWeekly(days int) (memory.WeeklyBundle, bool) {
 	if h.memory == nil {
 		return memory.WeeklyBundle{}, false
 	}
 	return h.memory.PrepareWeekly(days)
+}
+
+func (h *Hub) MemoryPrepareWeeklyWithWeek(opts memory.WeeklyBundleOptions) (memory.WeeklyBundle, error) {
+	if h.memory == nil {
+		return memory.WeeklyBundle{}, nil
+	}
+	return h.memory.PrepareWeeklyWithOptions(opts)
 }
 
 func (h *Hub) MemoryVerifyVault() (memory.VerifyReport, bool) {
@@ -171,6 +196,10 @@ func (h *Hub) MemoryStartDistill(weekly bool) error {
 	return h.memory.StartDistill(weekly)
 }
 
+func (h *Hub) MemoryStartDistillWithOptions(opts memory.DistillStartOptions) error {
+	return h.memory.StartDistillWithOptions(opts)
+}
+
 func (h *Hub) MemoryStopDistill() {
 	if h.memory != nil {
 		h.memory.StopDistill()
@@ -191,6 +220,13 @@ func (h *Hub) MemoryRuns(limit int) []memory.RunRecord {
 	return h.memory.Runs(limit)
 }
 
+func (h *Hub) MemoryReadPromptFile(path string) (string, error) {
+	if h.memory == nil {
+		return "", nil
+	}
+	return h.memory.ReadPromptFile(path)
+}
+
 func (h *Hub) MemoryRecentActivity(limit int) []memory.ActivityItem {
 	if h.memory == nil {
 		return []memory.ActivityItem{}
@@ -203,6 +239,149 @@ func (h *Hub) MemoryCopyablePrompt(weekly bool) string {
 		return ""
 	}
 	return h.memory.CopyablePrompt(weekly)
+}
+
+func (h *Hub) MemoryCopyablePromptForTarget(opts memory.DistillStartOptions) (string, error) {
+	if h.memory == nil {
+		return "", nil
+	}
+	return h.memory.CopyablePromptForTarget(opts)
+}
+
+// Calendar & Weekly Coverage
+
+func (h *Hub) MemoryCalendarMonth(year, month int) (memory.CalendarMonthSummary, error) {
+	if h.memory == nil {
+		return memory.CalendarMonthSummary{}, nil
+	}
+	return h.memory.CalendarMonth(year, month)
+}
+
+func (h *Hub) MemoryRecentBacklogDays(days int) ([]memory.CalendarDaySummary, error) {
+	if h.memory == nil {
+		return []memory.CalendarDaySummary{}, nil
+	}
+	return h.memory.RecentBacklogDays(days)
+}
+
+func (h *Hub) MemoryCalendarDayEntries(dateKey string) ([]memory.CalendarDaySessionItem, error) {
+	if h.memory == nil {
+		return []memory.CalendarDaySessionItem{}, nil
+	}
+	return h.memory.CalendarEntriesForDate(dateKey)
+}
+
+func (h *Hub) MemoryWeeklySummaries(weeks int) ([]memory.WeeklySummary, error) {
+	if h.memory == nil {
+		return []memory.WeeklySummary{}, nil
+	}
+	return h.memory.WeeklySummaries(weeks)
+}
+
+// Batch Backfill Queue
+
+func (h *Hub) MemoryStartBackfill(opts memory.BackfillStartOptions) error {
+	return h.memory.StartBatchBackfill(opts)
+}
+
+func (h *Hub) MemoryCancelBackfill() {
+	if h.memory != nil {
+		h.memory.CancelBatchBackfill()
+	}
+}
+
+func (h *Hub) MemoryResumeBackfill() error {
+	return h.memory.ResumeBatchBackfillFromFailure()
+}
+
+func (h *Hub) MemoryClearBackfill() {
+	if h.memory != nil {
+		h.memory.ClearBackfillQueueStatus()
+	}
+}
+
+func (h *Hub) MemorySelectBackfillLogDate(key string) {
+	if h.memory != nil {
+		h.memory.SelectBackfillLogDate(key)
+	}
+}
+
+func (h *Hub) MemoryBackfillSnapshot() memory.BackfillQueueState {
+	if h.memory == nil {
+		return memory.BackfillQueueState{}
+	}
+	return h.memory.BackfillSnapshot()
+}
+
+// Health AI Fix Workflows
+
+func (h *Hub) MemoryStartFixBrokenLinks(issues []memory.LintIssue) error {
+	return h.memory.StartFixBrokenLinks(issues)
+}
+
+func (h *Hub) MemoryStartFixGuardrails() error {
+	return h.memory.StartFixGuardrails()
+}
+
+func (h *Hub) MemoryStartFixLintIssues(category memory.LintFixCategory, issues []memory.LintIssue) error {
+	return h.memory.StartFixLintIssues(category, issues)
+}
+
+func (h *Hub) MemoryStartFixAllHealthIssues() error {
+	return h.memory.StartFixAllHealthIssues()
+}
+
+func (h *Hub) MemoryStartFixHealthErrors() error {
+	return h.memory.StartFixHealthErrors()
+}
+
+// Runner Model Discovery & ACP Connectivity
+
+func (h *Hub) MemoryRunnerCatalog(ctx context.Context, force bool) memory.RunnerCatalog {
+	if h.memory == nil {
+		return memory.RunnerCatalog{}
+	}
+	return h.memory.RunnerCatalog(ctx, force)
+}
+
+func (h *Hub) MemoryCachedRunnerCatalog() (memory.RunnerCatalog, bool) {
+	if h.memory == nil {
+		return memory.RunnerCatalog{}, false
+	}
+	return h.memory.CachedRunnerCatalog()
+}
+
+func (h *Hub) MemoryActiveThinkingOptions() []memory.ThinkingOption {
+	if h.memory == nil {
+		return []memory.ThinkingOption{}
+	}
+	return h.memory.ActiveThinkingOptions()
+}
+
+func (h *Hub) MemoryTestACP(ctx context.Context) memory.ACPTestResult {
+	if h.memory == nil {
+		return memory.ACPTestResult{OK: false, Error: "memory service unavailable"}
+	}
+	return h.memory.TestACPConnection(ctx)
+}
+
+func (h *Hub) MemoryLastACPTestResult() *memory.ACPTestResult {
+	if h.memory == nil {
+		return nil
+	}
+	return h.memory.LastACPTestResult()
+}
+
+// MemorySearchUnified delegates to memory.Service.SearchUnified.
+func (h *Hub) MemorySearchUnified(query string, limit int) (memory.UnifiedSearchResult, error) {
+	if h.memory == nil {
+		return memory.UnifiedSearchResult{
+			Sessions:   []protocol.CanonicalSession{},
+			Notes:      []memory.NoteRecord{},
+			InboxItems: []memory.InboxItem{},
+		}, nil
+	}
+	return h.memory.SearchUnified(query, limit)
 }
 
 func (h *Hub) MemorySessionLinks(sessions []protocol.CanonicalSession) map[string]memory.SessionMemoryLink {

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"time"
 
 	"github.com/lingcore/prismkit/clients/prism-node/internal/memory"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/skill"
@@ -143,6 +144,106 @@ func (a *NodeApp) MemoryDistillSnapshot() memory.DistillSnapshot {
 
 func (a *NodeApp) MemoryCopyablePrompt(weekly bool) string {
 	return a.hub.MemoryCopyablePrompt(weekly)
+}
+
+func (a *NodeApp) MemoryCopyablePromptForTarget(opts memory.DistillStartOptions) (string, error) {
+	return a.hub.MemoryCopyablePromptForTarget(opts)
+}
+
+func (a *NodeApp) MemorySearchUnified(query string, limit int) (memory.UnifiedSearchResult, error) {
+	return a.hub.MemorySearchUnified(query, limit)
+}
+
+func (a *NodeApp) MemoryDeleteInboxItem(id string) bool {
+	return a.hub.MemoryDeleteInboxItem(id)
+}
+
+func (a *NodeApp) MemoryStartDistillWithOptions(opts memory.DistillStartOptions) error {
+	return a.hub.MemoryStartDistillWithOptions(opts)
+}
+
+func (a *NodeApp) MemoryCalendarMonth(year, month int) (memory.CalendarMonthSummary, error) {
+	return a.hub.MemoryCalendarMonth(year, month)
+}
+
+func (a *NodeApp) MemoryCalendarDayEntries(dateKey string) ([]memory.CalendarDaySessionItem, error) {
+	return a.hub.MemoryCalendarDayEntries(dateKey)
+}
+
+func (a *NodeApp) MemoryRecentBacklogDays(days int) ([]memory.CalendarDaySummary, error) {
+	return a.hub.MemoryRecentBacklogDays(days)
+}
+
+func (a *NodeApp) MemoryWeeklySummaries(weeks int) ([]memory.WeeklySummary, error) {
+	return a.hub.MemoryWeeklySummaries(weeks)
+}
+
+func (a *NodeApp) MemoryStartBackfill(opts memory.BackfillStartOptions) error {
+	return a.hub.MemoryStartBackfill(opts)
+}
+
+func (a *NodeApp) MemoryCancelBackfill() {
+	a.hub.MemoryCancelBackfill()
+}
+
+func (a *NodeApp) MemoryResumeBackfill() error {
+	return a.hub.MemoryResumeBackfill()
+}
+
+func (a *NodeApp) MemoryClearBackfill() {
+	a.hub.MemoryClearBackfill()
+}
+
+func (a *NodeApp) MemorySelectBackfillLogDate(key string) {
+	a.hub.MemorySelectBackfillLogDate(key)
+}
+
+func (a *NodeApp) MemoryBackfillSnapshot() memory.BackfillQueueState {
+	return a.hub.MemoryBackfillSnapshot()
+}
+
+func (a *NodeApp) MemoryStartFixBrokenLinks(issues []memory.LintIssue) error {
+	return a.hub.MemoryStartFixBrokenLinks(issues)
+}
+
+func (a *NodeApp) MemoryStartFixGuardrails() error {
+	return a.hub.MemoryStartFixGuardrails()
+}
+
+func (a *NodeApp) MemoryStartFixLintIssues(category memory.LintFixCategory, issues []memory.LintIssue) error {
+	return a.hub.MemoryStartFixLintIssues(category, issues)
+}
+
+func (a *NodeApp) MemoryStartFixAllHealthIssues() error {
+	return a.hub.MemoryStartFixAllHealthIssues()
+}
+
+func (a *NodeApp) MemoryStartFixHealthErrors() error {
+	return a.hub.MemoryStartFixHealthErrors()
+}
+
+func (a *NodeApp) MemoryRunnerCatalog(force bool) memory.RunnerCatalog {
+	ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
+	defer cancel()
+	return a.hub.MemoryRunnerCatalog(ctx, force)
+}
+
+func (a *NodeApp) MemoryCachedRunnerCatalog() (memory.RunnerCatalog, bool) {
+	return a.hub.MemoryCachedRunnerCatalog()
+}
+
+func (a *NodeApp) MemoryActiveThinkingOptions() []memory.ThinkingOption {
+	return a.hub.MemoryActiveThinkingOptions()
+}
+
+func (a *NodeApp) MemoryTestACP() memory.ACPTestResult {
+	ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
+	defer cancel()
+	return a.hub.MemoryTestACP(ctx)
+}
+
+func (a *NodeApp) MemoryLastACPTestResult() *memory.ACPTestResult {
+	return a.hub.MemoryLastACPTestResult()
 }
 
 func convertSkillStatuses(in []skill.DirStatus) []SkillDirStatus {

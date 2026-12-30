@@ -79,7 +79,7 @@ final class AIMemoryACPClient: @unchecked Sendable {
                 ))
             }
             let modelValue = config.agentModel
-            let effortValue = config.effectiveThinkingLevel.cliValue(for: .custom) ?? ""
+            let effortValue = config.thinkingCLIValue(for: .custom) ?? ""
             var parts: [String] = []
             for token in AIMemoryAgentRunner.splitShellArguments(raw) {
                 let isBareModel = token == "{model}"
@@ -208,6 +208,205 @@ final class AIMemoryACPClient: @unchecked Sendable {
         ))
     }
 
+    static func discoverCapabilities(
+        config: AIMemoryConfig,
+        vaultURL: URL,
+        selectedModel: String = "",
+        timeoutSec: TimeInterval = 8
+    ) -> Result<AIMemoryRunnerCatalog, NSError> {
+        let spec: ACPCommandSpec
+        switch resolveCommand(config: config, vaultURL: vaultURL) {
+        case .success(let resolved):
+            spec = resolved
+        case .failure(let err):
+            return .failure(err)
+        }
+
+        let client = AIMemoryACPClient()
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: spec.executable)
+        proc.arguments = spec.arguments
+        if FileManager.default.fileExists(atPath: vaultURL.path) {
+            proc.currentDirectoryURL = vaultURL
+        }
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = AIMemoryAgentRunner.searchPATH
+        proc.environment = env
+
+        let stdinPipe = Pipe()
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        proc.standardInput = stdinPipe
+        proc.standardOutput = stdoutPipe
+        proc.standardError = stderrPipe
+
+        let stderrBuffer = Locked<String>("")
+        let stderrHandle = stderrPipe.fileHandleForReading
+        stderrHandle.readabilityHandler = { fh in
+            let data = fh.availableData
+            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
+            stderrBuffer.update { buf in
+                buf += text
+                if buf.count > 4_000 {
+                    buf = String(buf.suffix(4_000))
+                }
+            }
+        }
+
+        do {
+            try proc.run()
+        } catch {
+            stderrHandle.readabilityHandler = nil
+            return .failure(makeError(code: 1, message: L("启动 ACP 进程失败：%@", error.localizedDescription)))
+        }
+
+        client.attach(process: proc, stdinWriter: stdinPipe.fileHandleForWriting)
+        client.startStdoutReader(handle: stdoutPipe.fileHandleForReading, vaultURL: vaultURL) { _ in }
+
+        defer {
+            stderrHandle.readabilityHandler = nil
+            client.shutdown(process: proc)
+        }
+
+        let initParams: [String: Any] = [
+            "protocolVersion": 1,
+            "clientCapabilities": [
+                "fs": [
+                    "readTextFile": true,
+                    "writeTextFile": true,
+                ],
+                "terminal": false,
+            ],
+            "clientInfo": [
+                "name": "PrismKit",
+                "version": AppVersion.current,
+            ],
+        ]
+
+        guard let initResp = client.sendRequest(method: "initialize", params: initParams, timeout: timeoutSec) else {
+            let errText = stderrBuffer.get().trimmingCharacters(in: .whitespacesAndNewlines)
+            let detail = errText.isEmpty ? L("等待 initialize 响应超时或进程提前退出。") : errText
+            return .failure(makeError(code: 1, message: L("ACP 握手失败：%@", detail)))
+        }
+        if let rpcErr = initResp["error"] as? [String: Any] {
+            let msg = (rpcErr["message"] as? String) ?? "unknown error"
+            return .failure(makeError(code: 1, message: L("ACP initialize 返回错误：%@", msg)))
+        }
+        let initResult = initResp["result"] as? [String: Any]
+        let agentInfo = initResult?["agentInfo"] as? [String: Any]
+        let agentName = (agentInfo?["name"] as? String) ?? "ACP Agent"
+
+        let sessionCwd = FileManager.default.fileExists(atPath: vaultURL.path)
+            ? vaultURL.path
+            : FileManager.default.homeDirectoryForCurrentUser.path
+        let newSessionParams: [String: Any] = [
+            "cwd": sessionCwd,
+            "mcpServers": [[String: Any]](),
+        ]
+        guard let sessionResp = client.sendRequest(method: "session/new", params: newSessionParams, timeout: timeoutSec) else {
+            let errText = stderrBuffer.get().trimmingCharacters(in: .whitespacesAndNewlines)
+            let detail = errText.isEmpty ? L("ACP session/new 响应超时。") : errText
+            return .failure(makeError(code: 1, message: detail))
+        }
+        if let rpcErr = sessionResp["error"] as? [String: Any] {
+            let msg = (rpcErr["message"] as? String) ?? "unknown error"
+            return .failure(makeError(code: 1, message: L("ACP session/new 返回错误：%@", msg)))
+        }
+        let sessionResult = sessionResp["result"] as? [String: Any]
+        let sessionID = (sessionResult?["sessionId"] as? String)
+            ?? (sessionResult?["session_id"] as? String)
+            ?? ""
+
+        var configOptions = (sessionResult?["configOptions"] as? [[String: Any]])
+            ?? (sessionResult?["config_options"] as? [[String: Any]])
+
+        // Refresh configOptions for the selected model if it differs from currentValue.
+        let trimmedSelected = selectedModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sessionID.isEmpty,
+           !trimmedSelected.isEmpty,
+           let modelOpt = findConfigOption(in: configOptions ?? [], category: "model", idCandidates: ["model"]) {
+            let matchedValue = matchOptionValue(desired: trimmedSelected, candidates: modelOpt.values)
+            if let currentOpt = (configOptions ?? []).first(where: { ($0["id"] as? String) == modelOpt.id }),
+               let currentValue = currentOpt["currentValue"] as? String,
+               currentValue.caseInsensitiveCompare(matchedValue) != .orderedSame {
+                if let setResp = client.sendRequest(
+                    method: "session/set_config_option",
+                    params: [
+                        "sessionId": sessionID,
+                        "configId": modelOpt.id,
+                        "value": matchedValue,
+                    ],
+                    timeout: timeoutSec
+                ),
+                   setResp["error"] == nil,
+                   let setResult = setResp["result"] as? [String: Any],
+                   let updated = (setResult["configOptions"] as? [[String: Any]])
+                    ?? (setResult["config_options"] as? [[String: Any]]) {
+                    configOptions = updated
+                }
+            }
+        }
+
+        let thinkingIDCandidates = ["thought_level", "reasoning_effort", "effort", "thinking", "thinking_level", "reasoning"]
+        let thinkingOptions: [AIMemoryThinkingOption]
+        if let thinkingOpt = findConfigOption(
+            in: configOptions ?? [],
+            category: "thought_level",
+            idCandidates: thinkingIDCandidates
+        ) {
+            thinkingOptions = thinkingOpt.values.map {
+                AIMemoryThinkingOption(
+                    id: $0.value,
+                    title: $0.name.isEmpty ? AIMemoryThinkingOption.displayTitle(for: $0.value) : $0.name,
+                    description: ""
+                )
+            }
+        } else {
+            thinkingOptions = []
+        }
+
+        let discoveredModels: [AIMemoryDiscoveredModel]
+        if let modelOpt = findConfigOption(in: configOptions ?? [], category: "model", idCandidates: ["model"]),
+           !modelOpt.values.isEmpty {
+            discoveredModels = modelOpt.values.map {
+                AIMemoryDiscoveredModel(
+                    id: $0.value,
+                    title: $0.name.isEmpty ? $0.value : $0.name,
+                    description: "",
+                    defaultThinkingLevel: "",
+                    supportedThinkingLevels: []
+                )
+            }
+        } else if let modelsInfo = sessionResult?["models"] as? [String: Any] {
+            let availableRaw = (modelsInfo["availableModels"] as? [[String: Any]])
+                ?? (modelsInfo["available_models"] as? [[String: Any]])
+                ?? []
+            discoveredModels = availableRaw.compactMap { entry in
+                guard let id = (entry["modelId"] as? String) ?? (entry["model_id"] as? String),
+                      !id.isEmpty else { return nil }
+                let name = ((entry["name"] as? String) ?? id).trimmingCharacters(in: .whitespacesAndNewlines)
+                return AIMemoryDiscoveredModel(
+                    id: id,
+                    title: name.isEmpty ? id : name,
+                    description: "",
+                    defaultThinkingLevel: "",
+                    supportedThinkingLevels: []
+                )
+            }
+        } else {
+            discoveredModels = []
+        }
+
+        return .success(AIMemoryRunnerCatalog(
+            cacheKey: config.catalogCacheKey,
+            models: discoveredModels,
+            defaultThinkingLevels: thinkingOptions,
+            sourceLabel: "ACP (\(agentName))",
+            errorMessage: nil,
+            fetchedAt: Date()
+        ))
+    }
+
     func cancel() {
         let (sid, proc, writer): (String?, Process?, FileHandle?) = lock.withLock {
             cancelled = true
@@ -236,13 +435,14 @@ final class AIMemoryACPClient: @unchecked Sendable {
         vaultURL: URL,
         prompt: String,
         model: String = "",
-        thinkingLevel: AIMemoryThinkingLevel = .auto,
+        thinkingLevel: String = "",
         preset: AIMemoryRunnerPreset = .custom,
         extraEnv: [String: String] = [:],
         onOutput: @escaping @Sendable (String) -> Void
     ) -> Int32 {
         let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        let desiredEffort = thinkingLevel.cliValue(for: preset)
+        let normalizedEffort = preset.normalizedThinkingToken(thinkingLevel)
+        let desiredEffort: String? = normalizedEffort.isEmpty ? nil : normalizedEffort
 
         lock.withLock {
             cancelled = false
@@ -693,7 +893,7 @@ final class AIMemoryACPClient: @unchecked Sendable {
         return (id: id, values: values)
     }
 
-    private static func matchOptionValue(
+    static func matchOptionValue(
         desired: String,
         candidates: [(value: String, name: String)],
         aliases: [String: [String]] = [:]
@@ -718,6 +918,11 @@ final class AIMemoryACPClient: @unchecked Sendable {
                     return match.value
                 }
             }
+        }
+        // Prefix fallback: handles switching e.g. agy CLI `gemini-4-neon-high` -> agy ACP `gemini-4-neon`.
+        let prefixMatches = candidates.filter { lowerDesired.hasPrefix($0.value.lowercased() + "-") }
+        if let best = prefixMatches.max(by: { $0.value.count < $1.value.count }) {
+            return best.value
         }
         return desired
     }

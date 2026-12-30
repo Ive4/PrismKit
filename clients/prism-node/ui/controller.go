@@ -102,12 +102,14 @@ type UIController interface {
 	MemoryReindex() (*memory.ReindexResult, error)
 	MemoryContext(project string, maxChars int) (*memory.ContextResponse, error)
 	MemorySearch(filter memory.SearchFilter) (*memory.SearchResponse, error)
+	MemorySearchUnified(query string, limit int) (memory.UnifiedSearchResult, error)
 	MemoryGetNote(relPath string) (*memory.NoteRecord, error)
 	MemoryGetLinks(relPath string) (*memory.LinksResponse, error)
 	MemoryListInbox(status string) ([]memory.InboxItem, error)
 	MemoryPropose(req memory.ProposeRequest) (*memory.InboxItem, error)
 	MemoryUpdateInbox(req memory.InboxUpdateRequest) (*memory.InboxItem, error)
 	MemoryUpdateInboxStatus(id, status string) error
+	MemoryDeleteInboxItem(id string) bool
 	MemoryLint() (*memory.LintReport, error)
 	MemoryDiff() (*memory.DiffReport, error)
 	MemoryVerify() (*memory.VerifyReport, error)
@@ -117,9 +119,31 @@ type UIController interface {
 	MemoryRecentActivity(limit int) []memory.ActivityItem
 	MemorySessionLinks() map[string]memory.SessionMemoryLink
 	MemoryStartDistill(weekly bool) error
+	MemoryStartDistillWithOptions(opts memory.DistillStartOptions) error
 	MemoryStopDistill()
 	MemoryDistillSnapshot() memory.DistillSnapshot
 	MemoryCopyablePrompt(weekly bool) string
+	MemoryCopyablePromptForTarget(opts memory.DistillStartOptions) (string, error)
+	MemoryCalendarMonth(year, month int) (memory.CalendarMonthSummary, error)
+	MemoryCalendarDayEntries(dateKey string) ([]memory.CalendarDaySessionItem, error)
+	MemoryRecentBacklogDays(days int) ([]memory.CalendarDaySummary, error)
+	MemoryWeeklySummaries(weeks int) ([]memory.WeeklySummary, error)
+	MemoryStartBackfill(opts memory.BackfillStartOptions) error
+	MemoryCancelBackfill()
+	MemoryResumeBackfill() error
+	MemoryClearBackfill()
+	MemorySelectBackfillLogDate(key string)
+	MemoryBackfillSnapshot() memory.BackfillQueueState
+	MemoryStartFixBrokenLinks(issues []memory.LintIssue) error
+	MemoryStartFixGuardrails() error
+	MemoryStartFixLintIssues(category memory.LintFixCategory, issues []memory.LintIssue) error
+	MemoryStartFixAllHealthIssues() error
+	MemoryStartFixHealthErrors() error
+	MemoryRunnerCatalog(force bool) memory.RunnerCatalog
+	MemoryCachedRunnerCatalog() (memory.RunnerCatalog, bool)
+	MemoryActiveThinkingOptions() []memory.ThinkingOption
+	MemoryTestACP() memory.ACPTestResult
+	MemoryLastACPTestResult() *memory.ACPTestResult
 	MemoryToolStatus() MemoryToolStatus
 	MemoryInstallAllTools() error
 	MemoryWikiSkillStatus() memory.WikiSkillStatus

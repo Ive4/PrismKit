@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: MIT
 package memory
 
-import "github.com/lingcore/prismkit/clients/prism-node/internal/config"
+import (
+	"sort"
+
+	"github.com/lingcore/prismkit/clients/prism-node/internal/config"
+	"github.com/lingcore/prismkit/clients/prism-node/internal/protocol"
+	"github.com/lingcore/prismkit/clients/prism-node/internal/store"
+)
 
 // Config aliases config.MemoryConfig for convenience across internal/memory callers.
 type Config = config.MemoryConfig
@@ -19,6 +25,358 @@ const (
 	RunnerAGY    = config.MemoryRunnerAGY
 	RunnerCustom = config.MemoryRunnerCustom
 )
+
+// RunnerTransport selects how an agent runner executes (ACP JSON-RPC or CLI subprocess).
+type RunnerTransport string
+
+const (
+	TransportACP RunnerTransport = config.MemoryTransportACP
+	TransportCLI RunnerTransport = config.MemoryTransportCLI
+)
+
+// AgentTaskKind identifies the task type executed by an AI Memory agent run.
+type AgentTaskKind string
+
+const (
+	TaskDaily          AgentTaskKind = "daily"
+	TaskWeekly         AgentTaskKind = "weekly"
+	TaskFixBrokenLinks AgentTaskKind = "fix_broken_links"
+	TaskFixGuardrails  AgentTaskKind = "fix_guardrails"
+	TaskFixLintIssues  AgentTaskKind = "fix_lint_issues"
+)
+
+// DisplayTitle returns the localized badge title matching Swift AIMemoryAgentTaskKind.badgeTitle.
+func (k AgentTaskKind) DisplayTitle() string {
+	switch k {
+	case TaskDaily:
+		return "每日"
+	case TaskWeekly:
+		return "每周"
+	case TaskFixBrokenLinks:
+		return "修断链"
+	case TaskFixGuardrails:
+		return "修红线"
+	case TaskFixLintIssues:
+		return "修体检"
+	default:
+		return string(k)
+	}
+}
+
+// IsDistill reports whether the task is a daily or weekly distillation run.
+func (k AgentTaskKind) IsDistill() bool {
+	return k == TaskDaily || k == TaskWeekly
+}
+
+// IsHealthFixTask reports whether the task is one of the automated Vault repair tasks.
+func (k AgentTaskKind) IsHealthFixTask() bool {
+	return k == TaskFixBrokenLinks || k == TaskFixGuardrails || k == TaskFixLintIssues
+}
+
+// RunIDPrefix returns the run ID prefix for this task kind.
+func (k AgentTaskKind) RunIDPrefix() string {
+	switch k {
+	case TaskDaily, TaskWeekly, TaskFixBrokenLinks, TaskFixGuardrails, TaskFixLintIssues:
+		return string(k)
+	default:
+		return "run"
+	}
+}
+
+// LintFixCategory enumerates repairable Vault lint categories matching Swift AIMemoryLintFixCategory.
+type LintFixCategory string
+
+const (
+	LintFixBrokenLink         LintFixCategory = "broken_link"
+	LintFixHotOverLimit       LintFixCategory = "hot_over_limit"
+	LintFixUnprocessedRaw     LintFixCategory = "unprocessed_raw"
+	LintFixUnindexedWiki      LintFixCategory = "unindexed_wiki"
+	LintFixOrphanNote         LintFixCategory = "orphan_note"
+	LintFixMissingFrontmatter LintFixCategory = "missing_frontmatter"
+	LintFixLowConfidence      LintFixCategory = "low_confidence"
+)
+
+// ThinkingOption describes a selectable reasoning/thinking depth option.
+type ThinkingOption struct {
+	ID          string `json:"id"`
+	Title       string `json:"title"`
+	Description string `json:"description"`
+}
+
+// DiscoveredModel describes a model advertised by ACP or a local runner CLI.
+type DiscoveredModel struct {
+	ID                      string           `json:"id"`
+	Title                   string           `json:"title"`
+	Description             string           `json:"description"`
+	DefaultThinkingLevel    string           `json:"default_thinking_level"`
+	SupportedThinkingLevels []ThinkingOption `json:"supported_thinking_levels"`
+}
+
+// RunnerCatalog caches discovered models and thinking options for a runner preset + transport.
+type RunnerCatalog struct {
+	CacheKey              string            `json:"cache_key"`
+	Models                []DiscoveredModel `json:"models"`
+	DefaultThinkingLevels []ThinkingOption  `json:"default_thinking_levels"`
+	SourceLabel           string            `json:"source_label"`
+	ErrorMessage          string            `json:"error_message,omitempty"`
+	FetchedAtMs           int64             `json:"fetched_at_ms"`
+}
+
+// ACPTestResult summarizes an ACP handshake connectivity check.
+type ACPTestResult struct {
+	OK              bool   `json:"ok"`
+	ProtocolVersion int    `json:"protocol_version,omitempty"`
+	AgentName       string `json:"agent_name,omitempty"`
+	AgentVersion    string `json:"agent_version,omitempty"`
+	DisplayCommand  string `json:"display_command,omitempty"`
+	Summary         string `json:"summary,omitempty"`
+	Error           string `json:"error,omitempty"`
+}
+
+// DayDistillState matches Swift AIMemoryDayDistillState raw values.
+type DayDistillState string
+
+const (
+	DayStateEmpty        DayDistillState = "empty"
+	DayStateDistilled    DayDistillState = "distilled"
+	DayStatePartial      DayDistillState = "partial"
+	DayStatePending      DayDistillState = "pending"
+	DayStateMissingDaily DayDistillState = "missingDaily"
+)
+
+// CalendarDaySummary summarizes session and daily-note distillation coverage for one calendar day.
+type CalendarDaySummary struct {
+	DateKey             string          `json:"date_key"`
+	TotalSessions       int             `json:"total_sessions"`
+	DistilledSessions   int             `json:"distilled_sessions"`
+	UndistilledSessions int             `json:"undistilled_sessions"`
+	LateSyncedSessions  int             `json:"late_synced_sessions"`
+	HasDailyNote        bool            `json:"has_daily_note"`
+	DailyNotePath       string          `json:"daily_note_path,omitempty"`
+	DeviceBreakdown     map[string]int  `json:"device_breakdown"`
+	ToolBreakdown       map[string]int  `json:"tool_breakdown"`
+	State               DayDistillState `json:"state"`
+	IsToday             bool            `json:"is_today"`
+	IsFuture            bool            `json:"is_future"`
+}
+
+// CalendarMonthSummary aggregates calendar day summaries for a single month.
+type CalendarMonthSummary struct {
+	Year                  int                  `json:"year"`
+	Month                 int                  `json:"month"`
+	Days                  []CalendarDaySummary `json:"days"`
+	PendingDayKeys        []string             `json:"pending_day_keys"`
+	MissingDailyDayKeys   []string             `json:"missing_daily_day_keys"`
+	TotalSessionsInMonth  int                  `json:"total_sessions_in_month"`
+	TotalUndistilledInMon int                  `json:"total_undistilled_in_month"`
+	DistilledDayCount     int                  `json:"distilled_day_count"`
+}
+
+// BackfillableDayKeys returns the sorted union of pending and missing-daily day keys.
+func (m CalendarMonthSummary) BackfillableDayKeys() []string {
+	seen := make(map[string]bool, len(m.PendingDayKeys)+len(m.MissingDailyDayKeys))
+	out := make([]string, 0, len(m.PendingDayKeys)+len(m.MissingDailyDayKeys))
+	for _, k := range m.PendingDayKeys {
+		if k != "" && !seen[k] {
+			seen[k] = true
+			out = append(out, k)
+		}
+	}
+	for _, k := range m.MissingDailyDayKeys {
+		if k != "" && !seen[k] {
+			seen[k] = true
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// WeekDistillState matches Swift AIMemoryWeekDistillState raw values.
+type WeekDistillState string
+
+const (
+	WeekStateEmpty        WeekDistillState = "empty"
+	WeekStateCompleted    WeekDistillState = "completed"
+	WeekStateReady        WeekDistillState = "ready"
+	WeekStateSessionsOnly WeekDistillState = "sessionsOnly"
+)
+
+// WeeklySummary summarizes daily notes, sessions, and weekly synthesis status for one ISO week.
+type WeeklySummary struct {
+	WeekKey             string           `json:"week_key"`
+	StartDateKey        string           `json:"start_date_key"`
+	EndDateKey          string           `json:"end_date_key"`
+	DailyNoteCount      int              `json:"daily_note_count"`
+	DailyNotePaths      []string         `json:"daily_note_paths"`
+	TotalSessions       int              `json:"total_sessions"`
+	UndistilledSessions int              `json:"undistilled_sessions"`
+	HasWeeklyNote       bool             `json:"has_weekly_note"`
+	WeeklyNotePath      string           `json:"weekly_note_path,omitempty"`
+	State               WeekDistillState `json:"state"`
+	IsCurrentWeek       bool             `json:"is_current_week"`
+}
+
+// CalendarDaySessionItem pairs a session calendar entry with its per-session distilled flag.
+type CalendarDaySessionItem struct {
+	Entry     store.CalendarEntry `json:"entry"`
+	Distilled bool                `json:"distilled"`
+}
+
+// BackfillQueueState tracks serial or parallel batch backfill progress.
+type BackfillQueueState struct {
+	IsRunning       bool              `json:"is_running"`
+	IsWeekly        bool              `json:"is_weekly"`
+	Concurrency     int               `json:"concurrency"`
+	Dates           []string          `json:"dates"`
+	CurrentIndex    int               `json:"current_index"`
+	CurrentDate     string            `json:"current_date,omitempty"`
+	ActiveDates     []string          `json:"active_dates"`
+	CompletedDates  []string          `json:"completed_dates"`
+	SkippedDates    []string          `json:"skipped_dates"`
+	FailedDate      string            `json:"failed_date,omitempty"`
+	FailedDates     map[string]string `json:"failed_dates"`
+	FailureReason   string            `json:"failure_reason,omitempty"`
+	PushAtEnd       bool              `json:"push_at_end"`
+	CancelRequested bool              `json:"cancel_requested"`
+	WorkerLogs      map[string]string `json:"worker_logs"`
+	SelectedLogDate string            `json:"selected_log_date,omitempty"`
+}
+
+// TotalCount returns the total number of queued dates/weeks.
+func (q BackfillQueueState) TotalCount() int {
+	return len(q.Dates)
+}
+
+// FinishedCount returns the count of completed and skipped items.
+func (q BackfillQueueState) FinishedCount() int {
+	return len(q.CompletedDates) + len(q.SkippedDates)
+}
+
+// FailedCount returns the count of failed items.
+func (q BackfillQueueState) FailedCount() int {
+	if len(q.FailedDates) > 0 {
+		return len(q.FailedDates)
+	}
+	if q.FailedDate != "" {
+		return 1
+	}
+	return 0
+}
+
+// CurrentKey returns the active key being processed (CurrentDate or first ActiveDate).
+func (q BackfillQueueState) CurrentKey() string {
+	if q.CurrentDate != "" {
+		return q.CurrentDate
+	}
+	if len(q.ActiveDates) > 0 {
+		return q.ActiveDates[0]
+	}
+	return ""
+}
+
+// IsDateActive reports whether dateKey is currently executing.
+func (q BackfillQueueState) IsDateActive(dateKey string) bool {
+	if !q.IsRunning || dateKey == "" {
+		return false
+	}
+	if q.CurrentDate == dateKey {
+		return true
+	}
+	for _, d := range q.ActiveDates {
+		if d == dateKey {
+			return true
+		}
+	}
+	return false
+}
+
+// IsDateFailed reports whether dateKey failed.
+func (q BackfillQueueState) IsDateFailed(dateKey string) bool {
+	if dateKey == "" {
+		return false
+	}
+	if _, ok := q.FailedDates[dateKey]; ok {
+		return true
+	}
+	return q.FailedDate == dateKey
+}
+
+// RemainingDates returns queued dates not yet completed or skipped.
+func (q BackfillQueueState) RemainingDates() []string {
+	done := make(map[string]bool, len(q.CompletedDates)+len(q.SkippedDates))
+	for _, d := range q.CompletedDates {
+		done[d] = true
+	}
+	for _, d := range q.SkippedDates {
+		done[d] = true
+	}
+	out := make([]string, 0, len(q.Dates))
+	for _, d := range q.Dates {
+		if !done[d] {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// UnifiedSearchResult aggregates matches across sessions, Vault notes, and Staging Inbox items.
+type UnifiedSearchResult struct {
+	Sessions   []protocol.CanonicalSession `json:"sessions"`
+	Notes      []NoteRecord                `json:"notes"`
+	InboxItems []InboxItem                 `json:"inbox_items"`
+}
+
+// DistilledSessionSnapshot records a session's updated_at_ms watermark when marked distilled.
+type DistilledSessionSnapshot struct {
+	GlobalID    string `json:"global_id"`
+	UpdatedAtMs int64  `json:"updated_at_ms"`
+}
+
+// DailyBundleOptions configures daily bundle generation for either incremental cursor or a specific date.
+type DailyBundleOptions struct {
+	TargetDate    string `json:"target_date,omitempty"`
+	SinceCursorMs *int64 `json:"since_cursor_ms,omitempty"`
+	Days          *int   `json:"days,omitempty"`
+	Limit         int    `json:"limit,omitempty"`
+	ProjectFilter string `json:"project_filter,omitempty"`
+}
+
+// WeeklyBundleOptions configures weekly synthesis bundle generation for a rolling window or ISO week.
+type WeeklyBundleOptions struct {
+	TargetWeek string `json:"target_week,omitempty"`
+	Days       int    `json:"days,omitempty"`
+}
+
+// DistillStartOptions configures a single daily or weekly distillation run.
+type DistillStartOptions struct {
+	Kind                    AgentTaskKind `json:"kind,omitempty"`
+	TargetDate              string        `json:"target_date,omitempty"`
+	TargetWeek              string        `json:"target_week,omitempty"`
+	SinceCursorMs           *int64        `json:"since_cursor_ms,omitempty"`
+	Days                    *int          `json:"days,omitempty"`
+	Limit                   int           `json:"limit,omitempty"`
+	AutoCommit              *bool         `json:"auto_commit,omitempty"`
+	Push                    *bool         `json:"push,omitempty"`
+	TaskHint                string        `json:"task_hint,omitempty"`
+	IncludeAlreadyDistilled bool          `json:"include_already_distilled,omitempty"`
+}
+
+// BackfillStartOptions configures a batch daily/weekly backfill queue run.
+type BackfillStartOptions struct {
+	Keys        []string `json:"keys"`
+	IsWeekly    bool     `json:"is_weekly"`
+	Concurrency int      `json:"concurrency,omitempty"`
+	PushAtEnd   bool     `json:"push_at_end"`
+}
+
+// HealthFixRequest configures an automated Vault health repair task.
+type HealthFixRequest struct {
+	TaskKind   AgentTaskKind     `json:"task_kind"`
+	Categories []LintFixCategory `json:"categories,omitempty"`
+	NotePaths  []string          `json:"note_paths,omitempty"`
+	AutoCommit bool              `json:"auto_commit"`
+}
 
 // Vault knowledge layers.
 const (
@@ -228,34 +586,43 @@ type SessionDigestItem struct {
 
 // DailyBundle contains deterministic incremental material for a daily distillation run.
 type DailyBundle struct {
-	OK                 bool                `json:"ok"`
-	VaultPath          string              `json:"vault_path"`
-	DeviceRole         string              `json:"device_role"`
-	DeviceID           string              `json:"device_id"`
-	SinceCursorMs      int64               `json:"since_cursor_ms"`
-	NextCursorMs       int64               `json:"next_cursor_ms"`
-	SessionCount       int                 `json:"session_count"`
-	Sessions           []SessionDigestItem `json:"sessions"`
-	InboxItems         []InboxItem         `json:"inbox_items"`
-	UnprocessedRaw     []string            `json:"unprocessed_raw"`
-	LintSummary        LintReport          `json:"lint_summary"`
-	HotLineCount       int                 `json:"hot_line_count"`
-	HotMaxLines        int                 `json:"hot_max_lines"`
-	SuggestedDailyPath string              `json:"suggested_daily_path"`
-	MarkdownBrief      string              `json:"markdown_brief"`
+	OK                       bool                `json:"ok"`
+	VaultPath                string              `json:"vault_path"`
+	DeviceRole               string              `json:"device_role"`
+	DeviceID                 string              `json:"device_id"`
+	SinceCursorMs            int64               `json:"since_cursor_ms"`
+	NextCursorMs             int64               `json:"next_cursor_ms"`
+	SessionCount             int                 `json:"session_count"`
+	Sessions                 []SessionDigestItem `json:"sessions"`
+	InboxItems               []InboxItem         `json:"inbox_items"`
+	UnprocessedRaw           []string            `json:"unprocessed_raw"`
+	LintSummary              LintReport          `json:"lint_summary"`
+	HotLineCount             int                 `json:"hot_line_count"`
+	HotMaxLines              int                 `json:"hot_max_lines"`
+	SuggestedDailyPath       string              `json:"suggested_daily_path"`
+	MarkdownBrief            string              `json:"markdown_brief"`
+	TargetDate               string              `json:"target_date,omitempty"`
+	DailyNoteExists          bool                `json:"daily_note_exists"`
+	TotalUndistilledForScope int                 `json:"total_undistilled_for_scope"`
 }
 
 // WeeklyBundle contains deterministic synthesis material for a weekly run.
 type WeeklyBundle struct {
-	OK             bool             `json:"ok"`
-	VaultPath      string           `json:"vault_path"`
-	Days           int              `json:"days"`
-	DailyNotes     []ContextSection `json:"daily_notes"`
-	SeedIdeas      []string         `json:"seed_ideas"`
-	RecentLogLines []string         `json:"recent_log_lines"`
-	InboxItems     []InboxItem      `json:"inbox_items"`
-	LintReport     LintReport       `json:"lint_report"`
-	MarkdownBrief  string           `json:"markdown_brief"`
+	OK                  bool                `json:"ok"`
+	VaultPath           string              `json:"vault_path"`
+	Days                int                 `json:"days"`
+	DailyNotes          []ContextSection    `json:"daily_notes"`
+	SeedIdeas           []string            `json:"seed_ideas"`
+	RecentLogLines      []string            `json:"recent_log_lines"`
+	InboxItems          []InboxItem         `json:"inbox_items"`
+	LintReport          LintReport          `json:"lint_report"`
+	MarkdownBrief       string              `json:"markdown_brief"`
+	TargetWeek          string              `json:"target_week,omitempty"`
+	StartDate           string              `json:"start_date,omitempty"`
+	EndDate             string              `json:"end_date,omitempty"`
+	SuggestedWeeklyPath string              `json:"suggested_weekly_path,omitempty"`
+	WeeklyNoteExists    bool                `json:"weekly_note_exists"`
+	FallbackSessions    []SessionDigestItem `json:"fallback_sessions,omitempty"`
 }
 
 // DiffFileStat summarizes changes for a single file inside DiffReport.
@@ -306,9 +673,9 @@ type StatusSummary struct {
 // SessionMemoryLink tracks how a session maps to Staging Inbox proposals and Vault notes.
 type SessionMemoryLink struct {
 	Status     string   `json:"status"` // "pending" | "proposed" | "distilled"
-	InboxIDs   []string `json:"inbox_ids"`
-	NotePaths  []string `json:"note_paths"`
-	NoteTitles []string `json:"note_titles"`
+	InboxIDs   []string `json:"inbox_item_ids"`
+	NotePaths  []string `json:"linked_note_paths"`
+	NoteTitles []string `json:"linked_note_titles"`
 }
 
 // RunRecord persists metadata for a single daily/weekly distillation run in runs/*.json.
@@ -331,6 +698,7 @@ type RunRecord struct {
 
 // ActivityItem represents a recent entry parsed from <vault>/log.md or run history.
 type ActivityItem struct {
+	ID         string `json:"id,omitempty"`
 	Timestamp  string `json:"timestamp"`
 	Summary    string `json:"summary"`
 	Kind       string `json:"kind,omitempty"`
@@ -388,6 +756,7 @@ type CommitRequest struct {
 type CommitResponse struct {
 	OK           bool   `json:"ok"`
 	Output       string `json:"output"`
+	Summary      string `json:"summary,omitempty"`
 	CommitHash   string `json:"commit_hash,omitempty"`
 	AppliedInbox int    `json:"applied_inbox"`
 	CursorMs     int64  `json:"cursor_ms"`
@@ -414,14 +783,22 @@ type RunsResponse struct {
 
 // DistillSnapshot captures live agent runner progress for the desktop UI.
 type DistillSnapshot struct {
-	Running   bool       `json:"running"`
-	Kind      string     `json:"kind"` // "daily" | "weekly" | ""
-	Runner    string     `json:"runner"`
-	Log       string     `json:"log"`
-	ExitCode  int        `json:"exit_code"`
-	HasResult bool       `json:"has_result"`
-	Succeeded bool       `json:"succeeded"`
-	LastRun   *RunRecord `json:"last_run,omitempty"`
+	Running                  bool          `json:"running"`
+	Kind                     string        `json:"kind"` // "daily" | "weekly" | ""
+	ActiveAgentTask          AgentTaskKind `json:"active_agent_task,omitempty"`
+	LastAgentTask            AgentTaskKind `json:"last_agent_task,omitempty"`
+	ActiveTargetDate         string        `json:"active_target_date,omitempty"`
+	AwaitingCommitTargetDate string        `json:"awaiting_commit_target_date,omitempty"`
+	AwaitingCommitTargetWeek string        `json:"awaiting_commit_target_week,omitempty"`
+	Runner                   string        `json:"runner"`
+	Log                      string        `json:"log"`
+	ExitCode                 int           `json:"exit_code"`
+	HasResult                bool          `json:"has_result"`
+	Succeeded                bool          `json:"succeeded"`
+	LastRunSucceeded         *bool         `json:"last_run_succeeded,omitempty"`
+	LastExitCode             *int          `json:"last_exit_code,omitempty"`
+	ErrorSummary             string        `json:"error_summary,omitempty"`
+	LastRun                  *RunRecord    `json:"last_run,omitempty"`
 }
 
 // WikiSkillSummary describes a discovered, synced, or custom project-scoped Wiki Skill.

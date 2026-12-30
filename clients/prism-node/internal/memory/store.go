@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/lingcore/prismkit/clients/prism-node/internal/config"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/protocol"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/store"
 	_ "modernc.org/sqlite"
@@ -136,6 +138,16 @@ CREATE TABLE IF NOT EXISTS inbox_items (
 );
 
 CREATE INDEX IF NOT EXISTS idx_inbox_status_created ON inbox_items(status, created_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS distilled_sessions (
+	session_global_id TEXT PRIMARY KEY,
+	distilled_updated_at_ms INTEGER NOT NULL,
+	target_date TEXT NOT NULL DEFAULT '',
+	run_id TEXT NOT NULL DEFAULT '',
+	distilled_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_distilled_sessions_date ON distilled_sessions(target_date);
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("init memory schema: %w", err)
@@ -940,34 +952,78 @@ func (s *Store) BuildContext(vaultPath string, cfg Config, project string, maxCh
 
 func (s *Store) findSimilarNoteLocked(title string) (notePath, noteTitle string) {
 	trimmed := strings.TrimSpace(title)
-	if trimmed == "" || s.db == nil {
+	if len([]rune(trimmed)) < 2 || s.db == nil {
 		return "", ""
 	}
-	// Strip noisy punctuation and take up to first 6 meaningful tokens for OR similarity query.
-	ftsQ := buildSimilarTitleFTSQuery(trimmed)
-	if ftsQ == "" {
-		return "", ""
-	}
-	row := s.db.QueryRow(`
-		SELECT n.path, n.title
-		FROM notes n
-		JOIN notes_fts f ON f.path = n.path
-		WHERE notes_fts MATCH ? AND n.layer IN ('wiki', 'memory')
-		ORDER BY bm25(notes_fts) ASC
+
+	// 1. Direct normalized title substring match in non-raw/non-template notes first.
+	lowerQuery := strings.ToLower(trimmed)
+	escaped := store.EscapeLikePattern(trimmed)
+	var directPath, directTitle string
+	if err := s.db.QueryRow(`
+		SELECT path, title FROM notes
+		WHERE layer NOT IN ('raw', 'templates')
+		  AND (LOWER(title) = LOWER(?) OR LOWER(title) LIKE LOWER(?) ESCAPE '\' OR LOWER(?) LIKE ('%' || LOWER(title) || '%'))
+		ORDER BY CASE WHEN LOWER(title) = LOWER(?) THEN 0 ELSE 1 END, LENGTH(title) ASC
 		LIMIT 1;
-	`, ftsQ)
-	var p, t string
-	if err := row.Scan(&p, &t); err != nil {
+	`, trimmed, "%"+escaped+"%", lowerQuery, trimmed).Scan(&directPath, &directTitle); err == nil {
+		if len([]rune(directTitle)) >= 2 {
+			return directPath, directTitle
+		}
+	}
+
+	// 2. FTS5 title-column similarity search (supports CJK bigrams + ASCII words).
+	if store.ContainsSingleCharCJKToken(trimmed) {
 		return "", ""
 	}
-	return p, t
+	uniqueTokens := extractUniqueTitleTokens(trimmed, 6)
+	if len(uniqueTokens) < 2 {
+		return "", ""
+	}
+	orParts := make([]string, 0, len(uniqueTokens))
+	queryTokenSet := make(map[string]bool, len(uniqueTokens))
+	for _, tok := range uniqueTokens {
+		esc := strings.ReplaceAll(tok, `"`, `""`)
+		orParts = append(orParts, `title : "`+esc+`"`)
+		queryTokenSet[strings.ToLower(tok)] = true
+	}
+	orExpr := strings.Join(orParts, " OR ")
+	var p, t string
+	if err := s.db.QueryRow(`
+		SELECT n.path, n.title FROM notes n
+		JOIN notes_fts f ON f.path = n.path
+		WHERE n.layer NOT IN ('raw', 'templates')
+		  AND notes_fts MATCH ?
+		ORDER BY bm25(notes_fts, 10.0, 5.0, 2.0, 0.5) ASC
+		LIMIT 1;
+	`, orExpr).Scan(&p, &t); err != nil {
+		return "", ""
+	}
+	candidateTokens := make(map[string]bool)
+	for _, tok := range strings.Fields(store.TokenizeForFTS(t)) {
+		candidateTokens[strings.ToLower(tok)] = true
+	}
+	overlap := 0
+	for qTok := range queryTokenSet {
+		if candidateTokens[qTok] {
+			overlap++
+		}
+	}
+	minOverlap := 2
+	if len(queryTokenSet) < minOverlap {
+		minOverlap = len(queryTokenSet)
+	}
+	if overlap >= minOverlap {
+		return p, t
+	}
+	return "", ""
 }
 
-func buildSimilarTitleFTSQuery(title string) string {
+func extractUniqueTitleTokens(title string, maxTokens int) []string {
 	var parts []string
 	seen := map[string]bool{}
 	for _, tok := range strings.Fields(store.TokenizeForFTS(title)) {
-		clean := strings.TrimSpace(tok)
+		clean := strings.TrimSpace(strings.ReplaceAll(tok, `"`, ""))
 		if len([]rune(clean)) < 2 {
 			continue
 		}
@@ -986,16 +1042,12 @@ func buildSimilarTitleFTSQuery(title string) string {
 			continue
 		}
 		seen[low] = true
-		esc := strings.ReplaceAll(clean, `"`, `""`)
-		parts = append(parts, `"`+esc+`"`)
-		if len(parts) >= 6 {
+		parts = append(parts, clean)
+		if maxTokens > 0 && len(parts) >= maxTokens {
 			break
 		}
 	}
-	if len(parts) == 0 {
-		return ""
-	}
-	return strings.Join(parts, " OR ")
+	return parts
 }
 
 // Propose inserts a new Staging Inbox item and attaches FTS5 similar-note detection if found.
@@ -1207,6 +1259,97 @@ func (s *Store) MarkPendingInboxApplied() int {
 	return int(n)
 }
 
+// MarkInboxAppliedIDs marks pending proposals with the given IDs as applied in chunked batches of 400.
+func (s *Store) MarkInboxAppliedIDs(ids []string) (int, error) {
+	seen := make(map[string]bool, len(ids))
+	uniqueIDs := make([]string, 0, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id != "" && !seen[id] {
+			seen[id] = true
+			uniqueIDs = append(uniqueIDs, id)
+		}
+	}
+	if len(uniqueIDs) == 0 {
+		return 0, nil
+	}
+	now := time.Now().UnixMilli()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return 0, errors.New("memory store closed")
+	}
+	total := 0
+	const chunkSize = 400
+	for offset := 0; offset < len(uniqueIDs); offset += chunkSize {
+		end := offset + chunkSize
+		if end > len(uniqueIDs) {
+			end = len(uniqueIDs)
+		}
+		chunk := uniqueIDs[offset:end]
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, now)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		res, err := s.db.Exec(
+			`UPDATE inbox_items SET status = 'applied', updated_at_ms = ? WHERE status = 'pending' AND id IN (`+placeholders+`);`,
+			args...,
+		)
+		if err != nil {
+			return total, err
+		}
+		n, _ := res.RowsAffected()
+		total += int(n)
+	}
+	return total, nil
+}
+
+// UpdateRunRecordCommit patches commit_hash and applied_inbox_count on <dataDir>/runs/<runID>.json.
+func (s *Store) UpdateRunRecordCommit(runID, commitHash string, appliedInbox int) error {
+	if s.dbPath == "" || s.dbPath == ":memory:" || strings.HasPrefix(s.dbPath, "file:") {
+		return errors.New("store has no backing filesystem directory for runs")
+	}
+	runsDir := filepath.Join(filepath.Dir(s.dbPath), "runs")
+	return UpdateRunRecordFileCommit(runsDir, runID, commitHash, appliedInbox)
+}
+
+// UpdateRunRecordFileCommit atomically updates commit_hash and applied_inbox_count in <runsDir>/<runID>.json.
+func UpdateRunRecordFileCommit(runsDir, runID, commitHash string, appliedInbox int) error {
+	trimmedID := strings.TrimSpace(runID)
+	if trimmedID == "" || strings.Contains(trimmedID, "/") || strings.Contains(trimmedID, `\`) || strings.Contains(trimmedID, "..") {
+		return fmt.Errorf("invalid run id: %q", runID)
+	}
+	dest := filepath.Join(runsDir, trimmedID+".json")
+	raw, err := os.ReadFile(dest)
+	if err != nil {
+		return err
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return fmt.Errorf("decode run record %s: %w", trimmedID, err)
+	}
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	payload["commit_hash"] = strings.TrimSpace(commitHash)
+	payload["applied_inbox_count"] = appliedInbox
+	encoded, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := dest + ".tmp"
+	if err := os.WriteFile(tmp, encoded, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, dest); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
 // DeleteInboxItem removes an inbox proposal by ID.
 func (s *Store) DeleteInboxItem(id string) bool {
 	s.mu.Lock()
@@ -1222,210 +1365,1204 @@ func (s *Store) DeleteInboxItem(id string) bool {
 	return n > 0
 }
 
-// SessionDistillStates derives per-session distillation state from inbox items, note sources, and watermark.
+// Distilled Session Tracking & Watermark Migration
+
+const distilledMigrationMetaKey = "distilled_sessions_migrated_v1"
+
+// HasDistilledSessionTracking reports whether per-session distillation tracking is active.
+func (s *Store) HasDistilledSessionTracking() (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return false, errors.New("memory store closed")
+	}
+	if s.getMetaLocked(distilledMigrationMetaKey) == "1" {
+		return true, nil
+	}
+	var count int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM distilled_sessions;`).Scan(&count); err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+// EnsureDistilledSessionsMigrated performs the one-time legacy watermark import into distilled_sessions.
+func (s *Store) EnsureDistilledSessionsMigrated(sessionStore *store.Store) error {
+	s.mu.Lock()
+	alreadyMigrated := s.getMetaLocked(distilledMigrationMetaKey) == "1"
+	s.mu.Unlock()
+	if alreadyMigrated {
+		return nil
+	}
+	cursor := s.LastDailyCursorMs()
+	if cursor <= 0 || sessionStore == nil {
+		return nil
+	}
+	legacyEntries, err := sessionStore.AllCalendarEntries(cursor)
+	if err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return errors.New("memory store closed")
+	}
+	if s.getMetaLocked(distilledMigrationMetaKey) == "1" {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.Prepare(`
+		INSERT OR IGNORE INTO distilled_sessions (
+			session_global_id, distilled_updated_at_ms, target_date, run_id, distilled_at_ms
+		) VALUES (?, ?, ?, ?, ?);
+	`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	for _, entry := range legacyEntries {
+		dateKey := LocalDateKey(entry.UpdatedAtMs, time.Local)
+		if _, err := stmt.Exec(entry.GlobalID, entry.UpdatedAtMs, dateKey, "legacy-watermark", cursor); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO memory_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value;`,
+		distilledMigrationMetaKey, "1",
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// DistilledSessionWatermarks returns session_global_id -> distilled_updated_at_ms.
+func (s *Store) DistilledSessionWatermarks() (map[string]int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil, errors.New("memory store closed")
+	}
+	return s.distilledSessionWatermarksLocked(), nil
+}
+
+func (s *Store) distilledSessionWatermarksLocked() map[string]int64 {
+	out := make(map[string]int64)
+	if s.db == nil {
+		return out
+	}
+	rows, err := s.db.Query(`SELECT session_global_id, distilled_updated_at_ms FROM distilled_sessions;`)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var gid string
+		var ms int64
+		if rows.Scan(&gid, &ms) == nil {
+			out[gid] = ms
+		}
+	}
+	return out
+}
+
+// RecordDistilledSessions records distilled watermarks using MAX(existing, new) semantics.
+func (s *Store) RecordDistilledSessions(snapshots []DistilledSessionSnapshot, targetDate, runID string) error {
+	nowMs := time.Now().UnixMilli()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return errors.New("memory store closed")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.Prepare(`
+		INSERT INTO distilled_sessions (
+			session_global_id, distilled_updated_at_ms, target_date, run_id, distilled_at_ms
+		) VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(session_global_id) DO UPDATE SET
+			distilled_updated_at_ms = MAX(distilled_sessions.distilled_updated_at_ms, excluded.distilled_updated_at_ms),
+			target_date = excluded.target_date,
+			run_id = excluded.run_id,
+			distilled_at_ms = excluded.distilled_at_ms;
+	`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	for _, snap := range snapshots {
+		gid := strings.TrimSpace(snap.GlobalID)
+		if gid == "" {
+			continue
+		}
+		if _, err := stmt.Exec(gid, snap.UpdatedAtMs, targetDate, runID, nowMs); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO memory_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value;`,
+		distilledMigrationMetaKey, "1",
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+type noteReferenceRow struct {
+	path    string
+	title   string
+	sources []string
+	body    string
+}
+
+func (s *Store) loadNoteReferenceRowsLocked() []noteReferenceRow {
+	var rowsOut []noteReferenceRow
+	if s.db == nil {
+		return rowsOut
+	}
+	rows, err := s.db.Query(`SELECT path, title, sources_json, body FROM notes;`)
+	if err != nil {
+		return rowsOut
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r noteReferenceRow
+		var sourcesJSON string
+		if rows.Scan(&r.path, &r.title, &sourcesJSON, &r.body) == nil {
+			r.sources = decodeStringArray(sourcesJSON)
+			rowsOut = append(rowsOut, r)
+		}
+	}
+	return rowsOut
+}
+
+func isSessionReferencedInNotes(globalID string, noteRows []noteReferenceRow) bool {
+	if globalID == "" {
+		return false
+	}
+	for _, r := range noteRows {
+		for _, src := range r.sources {
+			if src == globalID || strings.Contains(src, globalID) {
+				return true
+			}
+		}
+		if strings.Contains(r.body, globalID) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSessionDistilled(
+	globalID string,
+	updatedAtMs int64,
+	distilledMap map[string]int64,
+	isMigrated bool,
+	legacyWatermark int64,
+	noteRows []noteReferenceRow,
+) bool {
+	if dMs, ok := distilledMap[globalID]; ok && dMs >= updatedAtMs {
+		return true
+	}
+	if isSessionReferencedInNotes(globalID, noteRows) {
+		return true
+	}
+	if !isMigrated && len(distilledMap) == 0 && legacyWatermark > 0 && updatedAtMs > 0 && updatedAtMs <= legacyWatermark {
+		return true
+	}
+	return false
+}
+
+type distillSnapshotState struct {
+	isMigrated   bool
+	distilledMap map[string]int64
+	noteRows     []noteReferenceRow
+	lastCursor   int64
+}
+
+func (s *Store) loadDistillSnapshotState() distillSnapshotState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	watermark, _ := strconv.ParseInt(s.getMetaLocked("last_daily_cursor_ms"), 10, 64)
+	return distillSnapshotState{
+		isMigrated:   s.getMetaLocked(distilledMigrationMetaKey) == "1",
+		distilledMap: s.distilledSessionWatermarksLocked(),
+		noteRows:     s.loadNoteReferenceRowsLocked(),
+		lastCursor:   watermark,
+	}
+}
+
+// SessionDistillStates derives per-session distillation state matching Swift priority:
+// pending inbox proposals (proposed) take precedence over note/tracked/legacy (distilled).
 func (s *Store) SessionDistillStates(sessions []protocol.CanonicalSession) map[string]SessionMemoryLink {
 	out := make(map[string]SessionMemoryLink, len(sessions))
 	if len(sessions) == 0 {
 		return out
 	}
 
-	cursor := s.LastDailyCursorMs()
-
 	s.mu.Lock()
-	inboxBySession := map[string][]InboxItem{}
+	watermark, _ := strconv.ParseInt(s.getMetaLocked("last_daily_cursor_ms"), 10, 64)
+	pendingInboxBySession := map[string][]string{}
 	if s.db != nil {
-		rows, err := s.db.Query(`SELECT id, status, session_global_id FROM inbox_items WHERE session_global_id != '';`)
+		rows, err := s.db.Query(`SELECT id, session_global_id FROM inbox_items WHERE status = 'pending' AND session_global_id != '';`)
 		if err == nil {
 			for rows.Next() {
-				var it InboxItem
-				if rows.Scan(&it.ID, &it.Status, &it.SessionGlobalID) == nil {
-					inboxBySession[it.SessionGlobalID] = append(inboxBySession[it.SessionGlobalID], it)
+				var id, sid string
+				if rows.Scan(&id, &sid) == nil {
+					pendingInboxBySession[sid] = append(pendingInboxBySession[sid], id)
 				}
 			}
 			_ = rows.Close()
 		}
 	}
-
-	type noteRef struct {
-		path    string
-		title   string
-		sources string
-		body    string
-	}
-	var noteRefs []noteRef
-	if s.db != nil {
-		rows, err := s.db.Query(`SELECT path, title, sources_json, body FROM notes;`)
-		if err == nil {
-			for rows.Next() {
-				var nr noteRef
-				if rows.Scan(&nr.path, &nr.title, &nr.sources, &nr.body) == nil {
-					noteRefs = append(noteRefs, nr)
-				}
-			}
-			_ = rows.Close()
-		}
-	}
+	isMigrated := s.getMetaLocked(distilledMigrationMetaKey) == "1"
+	distilledMap := s.distilledSessionWatermarksLocked()
+	noteRows := s.loadNoteReferenceRowsLocked()
 	s.mu.Unlock()
 
 	for _, sess := range sessions {
 		gid := sess.GlobalID
-		link := SessionMemoryLink{
-			Status:     DistillPending,
-			InboxIDs:   []string{},
-			NotePaths:  []string{},
-			NoteTitles: []string{},
+		pendingIDs := pendingInboxBySession[gid]
+		if pendingIDs == nil {
+			pendingIDs = []string{}
 		}
-		hasApplied := false
-		hasPending := false
-		for _, it := range inboxBySession[gid] {
-			link.InboxIDs = append(link.InboxIDs, it.ID)
-			switch it.Status {
-			case InboxApplied:
-				hasApplied = true
-			case InboxPending:
-				hasPending = true
+		notePaths := []string{}
+		noteTitles := []string{}
+		seenPaths := map[string]bool{}
+		if gid != "" {
+			for _, nr := range noteRows {
+				matched := false
+				for _, src := range nr.sources {
+					if src == gid || strings.Contains(src, gid) {
+						matched = true
+						break
+					}
+				}
+				if !matched && strings.Contains(nr.body, gid) {
+					matched = true
+				}
+				if matched && !seenPaths[nr.path] {
+					seenPaths[nr.path] = true
+					notePaths = append(notePaths, nr.path)
+					noteTitles = append(noteTitles, nr.title)
+				}
 			}
 		}
-		for _, nr := range noteRefs {
-			if gid != "" && (strings.Contains(nr.sources, gid) || strings.Contains(nr.body, gid)) {
-				link.NotePaths = append(link.NotePaths, nr.path)
-				link.NoteTitles = append(link.NoteTitles, nr.title)
-			}
-		}
+
+		dMs, hasTracked := distilledMap[gid]
+		trackedDistilled := hasTracked && dMs >= sess.UpdatedAtMs
+		legacyDistilled := !isMigrated && len(distilledMap) == 0 && watermark > 0 && sess.UpdatedAtMs > 0 && sess.UpdatedAtMs <= watermark
+
+		status := DistillPending
 		switch {
-		case len(link.NotePaths) > 0 || hasApplied || (cursor > 0 && sess.UpdatedAtMs > 0 && sess.UpdatedAtMs <= cursor):
-			link.Status = DistillDistilled
-		case hasPending:
-			link.Status = DistillProposed
-		default:
-			link.Status = DistillPending
+		case len(pendingIDs) > 0:
+			status = DistillProposed
+		case len(notePaths) > 0 || trackedDistilled || legacyDistilled:
+			status = DistillDistilled
 		}
-		out[gid] = link
+
+		out[gid] = SessionMemoryLink{
+			Status:     status,
+			InboxIDs:   pendingIDs,
+			NotePaths:  notePaths,
+			NoteTitles: noteTitles,
+		}
 	}
 	return out
 }
 
+// Date & ISO-Week Helpers (local timezone semantics matching Swift)
+
+func resolveLocation(loc *time.Location) *time.Location {
+	if loc == nil {
+		return time.Local
+	}
+	return loc
+}
+
+// LocalDateKey formats a Unix millisecond timestamp as YYYY-MM-DD in loc.
+func LocalDateKey(ms int64, loc *time.Location) string {
+	if ms < 0 {
+		return "1970-01-01"
+	}
+	t := time.UnixMilli(ms).In(resolveLocation(loc))
+	return fmt.Sprintf("%04d-%02d-%02d", t.Year(), int(t.Month()), t.Day())
+}
+
+func localDateKeyFromTime(t time.Time, loc *time.Location) string {
+	lt := t.In(resolveLocation(loc))
+	return fmt.Sprintf("%04d-%02d-%02d", lt.Year(), int(lt.Month()), lt.Day())
+}
+
+// LocalDayBoundsMs returns [startMs, endMs) for a YYYY-MM-DD date in loc.
+func LocalDayBoundsMs(dateKey string, loc *time.Location) (startMs, endMs int64, ok bool) {
+	parts := strings.Split(strings.TrimSpace(dateKey), "-")
+	if len(parts) != 3 {
+		return 0, 0, false
+	}
+	year, errY := strconv.Atoi(parts[0])
+	month, errM := strconv.Atoi(parts[1])
+	day, errD := strconv.Atoi(parts[2])
+	if errY != nil || errM != nil || errD != nil || month < 1 || month > 12 || day < 1 || day > 31 {
+		return 0, 0, false
+	}
+	l := resolveLocation(loc)
+	start := time.Date(year, time.Month(month), day, 0, 0, 0, 0, l)
+	if start.Year() != year || int(start.Month()) != month || start.Day() != day {
+		return 0, 0, false
+	}
+	end := time.Date(year, time.Month(month), day+1, 0, 0, 0, 0, l)
+	return start.UnixMilli(), end.UnixMilli(), true
+}
+
+// LocalMonthBoundsMs returns [startMs, endMs) for the given calendar month in loc.
+func LocalMonthBoundsMs(year, month int, loc *time.Location) (startMs, endMs int64) {
+	if month < 1 || month > 12 {
+		return 0, 0
+	}
+	l := resolveLocation(loc)
+	start := time.Date(year, time.Month(month), 1, 0, 0, 0, 0, l)
+	end := time.Date(year, time.Month(month)+1, 1, 0, 0, 0, 0, l)
+	return start.UnixMilli(), end.UnixMilli()
+}
+
+func localMonthDayCount(year, month int, loc *time.Location) int {
+	if month < 1 || month > 12 {
+		return 0
+	}
+	l := resolveLocation(loc)
+	return time.Date(year, time.Month(month)+1, 0, 0, 0, 0, 0, l).Day()
+}
+
+// ISOWeekKey formats t as ISO 8601 week key YYYY-Www.
+func ISOWeekKey(t time.Time) string {
+	y, w := t.ISOWeek()
+	return fmt.Sprintf("%04d-W%02d", y, w)
+}
+
+// ISOWeekBounds resolves an ISO 8601 week key (YYYY-Www) into inclusive date keys and [startMs, endMs) in loc.
+func ISOWeekBounds(weekKey string, loc *time.Location) (startDate, endDate string, startMs, endMs int64, ok bool) {
+	upper := strings.ToUpper(strings.TrimSpace(weekKey))
+	parts := strings.Split(upper, "-W")
+	if len(parts) != 2 {
+		return "", "", 0, 0, false
+	}
+	year, errY := strconv.Atoi(parts[0])
+	week, errW := strconv.Atoi(parts[1])
+	if errY != nil || errW != nil || year < 1970 || year > 2200 || week < 1 || week > 53 {
+		return "", "", 0, 0, false
+	}
+	l := resolveLocation(loc)
+	// ISO week 1 always contains January 4.
+	jan4 := time.Date(year, time.January, 4, 0, 0, 0, 0, l)
+	weekday := int(jan4.Weekday())
+	if weekday == 0 {
+		weekday = 7 // Sunday = 7 in ISO 8601
+	}
+	week1Monday := time.Date(year, time.January, jan4.Day()-(weekday-1), 0, 0, 0, 0, l)
+	monday := time.Date(week1Monday.Year(), week1Monday.Month(), week1Monday.Day()+(week-1)*7, 0, 0, 0, 0, l)
+	normalizedKey := fmt.Sprintf("%04d-W%02d", year, week)
+	if ISOWeekKey(monday) != normalizedKey {
+		return "", "", 0, 0, false
+	}
+	sunday := time.Date(monday.Year(), monday.Month(), monday.Day()+6, 0, 0, 0, 0, l)
+	nextMonday := time.Date(monday.Year(), monday.Month(), monday.Day()+7, 0, 0, 0, 0, l)
+	return localDateKeyFromTime(monday, l), localDateKeyFromTime(sunday, l), monday.UnixMilli(), nextMonday.UnixMilli(), true
+}
+
+func preferredDailyFilename(dateKey string, cfg Config) string {
+	devID := strings.TrimSpace(cfg.DeviceID)
+	if devID == "" {
+		if h, err := os.Hostname(); err == nil && strings.TrimSpace(h) != "" {
+			devID = h
+		} else {
+			devID = "node"
+		}
+	}
+	if cfg.DeviceRole == DeviceRolePrimary {
+		return dateKey + ".md"
+	}
+	return dateKey + "-" + sanitizeFilenameSegment(devID) + ".md"
+}
+
+func isValidDatePrefix(s string) bool {
+	if len(s) != 10 || s[4] != '-' || s[7] != '-' {
+		return false
+	}
+	for i := 0; i < 10; i++ {
+		if i == 4 || i == 7 {
+			continue
+		}
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func existingDailyNotePaths(vaultPath, preferredSuffix string) map[string]string {
+	result := map[string]string{}
+	if strings.TrimSpace(vaultPath) == "" {
+		return result
+	}
+	dailyDir := filepath.Join(vaultPath, "20-Memory", "daily")
+	entries, err := os.ReadDir(dailyDir)
+	if err != nil {
+		return result
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	exactMatch := map[string]bool{}
+	for _, e := range entries {
+		if e.IsDir() || strings.ToLower(filepath.Ext(e.Name())) != ".md" {
+			continue
+		}
+		name := e.Name()
+		stem := strings.TrimSuffix(name, filepath.Ext(name))
+		if len(stem) < 10 {
+			continue
+		}
+		dateKey := stem[:10]
+		if !isValidDatePrefix(dateKey) {
+			continue
+		}
+		preferred := dateKey + ".md"
+		if preferredSuffix != "" {
+			preferred = dateKey + preferredSuffix
+		}
+		relPath := "20-Memory/daily/" + name
+		if name == preferred {
+			result[dateKey] = relPath
+			exactMatch[dateKey] = true
+		} else if !exactMatch[dateKey] {
+			if _, exists := result[dateKey]; !exists {
+				result[dateKey] = relPath
+			}
+		}
+	}
+	return result
+}
+
+func existingWeeklyNotePaths(vaultPath string) map[string]string {
+	result := map[string]string{}
+	if strings.TrimSpace(vaultPath) == "" {
+		return result
+	}
+	weeklyDir := filepath.Join(vaultPath, "20-Memory", "weekly")
+	entries, err := os.ReadDir(weeklyDir)
+	if err != nil {
+		return result
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	exactMatch := map[string]bool{}
+	for _, e := range entries {
+		if e.IsDir() || strings.ToLower(filepath.Ext(e.Name())) != ".md" {
+			continue
+		}
+		name := e.Name()
+		stem := strings.TrimSuffix(name, filepath.Ext(name))
+		upper := strings.ToUpper(stem)
+		parts := strings.Split(upper, "-W")
+		if len(parts) < 2 || len(parts[0]) != 4 {
+			continue
+		}
+		year, errY := strconv.Atoi(parts[0])
+		if errY != nil {
+			continue
+		}
+		weekDigits := parts[1]
+		end := 0
+		for end < len(weekDigits) && weekDigits[end] >= '0' && weekDigits[end] <= '9' {
+			end++
+		}
+		if end == 0 {
+			continue
+		}
+		week, errW := strconv.Atoi(weekDigits[:end])
+		if errW != nil || week < 1 || week > 53 {
+			continue
+		}
+		normKey := fmt.Sprintf("%04d-W%02d", year, week)
+		relPath := "20-Memory/weekly/" + name
+		if upper == normKey {
+			result[normKey] = relPath
+			exactMatch[normKey] = true
+		} else if !exactMatch[normKey] {
+			if _, exists := result[normKey]; !exists {
+				result[normKey] = relPath
+			}
+		}
+	}
+	return result
+}
+
+// Calendar & Weekly Queries
+
+func summarizeCalendarDay(
+	dateKey string,
+	entries []store.CalendarEntry,
+	dailyNotePath string,
+	vaultAvailable bool,
+	todayKey string,
+	snap distillSnapshotState,
+) CalendarDaySummary {
+	hasDailyNote := dailyNotePath != ""
+	distilledCount := 0
+	undistilledCount := 0
+	lateSyncedCount := 0
+	deviceBreakdown := map[string]int{}
+	toolBreakdown := map[string]int{}
+
+	for _, entry := range entries {
+		deviceLabel := entry.NodeName
+		if deviceLabel == "" {
+			deviceLabel = entry.NodeID
+		}
+		if deviceLabel != "" {
+			deviceBreakdown[deviceLabel]++
+		}
+		if entry.Tool != "" {
+			toolBreakdown[strings.ToLower(entry.Tool)]++
+		}
+		if isSessionDistilled(entry.GlobalID, entry.UpdatedAtMs, snap.distilledMap, snap.isMigrated, snap.lastCursor, snap.noteRows) {
+			distilledCount++
+		} else {
+			undistilledCount++
+			if hasDailyNote || (snap.lastCursor > 0 && entry.UpdatedAtMs <= snap.lastCursor) {
+				lateSyncedCount++
+			}
+		}
+	}
+
+	state := DayStateEmpty
+	switch {
+	case len(entries) == 0:
+		if hasDailyNote {
+			state = DayStateDistilled
+		}
+	case undistilledCount == 0:
+		if vaultAvailable && !hasDailyNote {
+			state = DayStateMissingDaily
+		} else {
+			state = DayStateDistilled
+		}
+	case distilledCount > 0 || hasDailyNote:
+		state = DayStatePartial
+	default:
+		state = DayStatePending
+	}
+
+	return CalendarDaySummary{
+		DateKey:             dateKey,
+		TotalSessions:       len(entries),
+		DistilledSessions:   distilledCount,
+		UndistilledSessions: undistilledCount,
+		LateSyncedSessions:  lateSyncedCount,
+		HasDailyNote:        hasDailyNote,
+		DailyNotePath:       dailyNotePath,
+		DeviceBreakdown:     deviceBreakdown,
+		ToolBreakdown:       toolBreakdown,
+		State:               state,
+		IsToday:             dateKey == todayKey,
+		IsFuture:            dateKey > todayKey,
+	}
+}
+
+// BuildCalendarMonth computes per-day distillation coverage for the given calendar month.
+func (s *Store) BuildCalendarMonth(year, month int, sessionStore *store.Store, vaultPath string, loc *time.Location) (CalendarMonthSummary, error) {
+	l := resolveLocation(loc)
+	if err := s.EnsureDistilledSessionsMigrated(sessionStore); err != nil {
+		return CalendarMonthSummary{}, err
+	}
+	dayCount := localMonthDayCount(year, month, l)
+	if dayCount == 0 {
+		return CalendarMonthSummary{
+			Year:                year,
+			Month:               month,
+			Days:                []CalendarDaySummary{},
+			PendingDayKeys:      []string{},
+			MissingDailyDayKeys: []string{},
+		}, nil
+	}
+	startMs, endMs := LocalMonthBoundsMs(year, month, l)
+	grouped := map[string][]store.CalendarEntry{}
+	if sessionStore != nil {
+		entries, err := sessionStore.CalendarEntries(startMs, endMs)
+		if err != nil {
+			return CalendarMonthSummary{}, err
+		}
+		for _, entry := range entries {
+			if !entry.IsMeaningful() {
+				continue
+			}
+			key := LocalDateKey(entry.UpdatedAtMs, l)
+			grouped[key] = append(grouped[key], entry)
+		}
+	}
+
+	vaultAvailable := strings.TrimSpace(vaultPath) != ""
+	dailyPaths := existingDailyNotePaths(vaultPath, "")
+	todayKey := localDateKeyFromTime(time.Now(), l)
+	snap := s.loadDistillSnapshotState()
+
+	days := make([]CalendarDaySummary, 0, dayCount)
+	pendingKeys := []string{}
+	missingDailyKeys := []string{}
+	totalSessions := 0
+	totalUndistilled := 0
+	distilledDayCount := 0
+
+	for day := 1; day <= dayCount; day++ {
+		dateKey := fmt.Sprintf("%04d-%02d-%02d", year, month, day)
+		summary := summarizeCalendarDay(dateKey, grouped[dateKey], dailyPaths[dateKey], vaultAvailable, todayKey, snap)
+		totalSessions += summary.TotalSessions
+		totalUndistilled += summary.UndistilledSessions
+		if summary.State == DayStateDistilled {
+			distilledDayCount++
+		}
+		if !summary.IsFuture && summary.UndistilledSessions > 0 {
+			pendingKeys = append(pendingKeys, dateKey)
+		}
+		if !summary.IsFuture && summary.State == DayStateMissingDaily {
+			missingDailyKeys = append(missingDailyKeys, dateKey)
+		}
+		days = append(days, summary)
+	}
+
+	return CalendarMonthSummary{
+		Year:                  year,
+		Month:                 month,
+		Days:                  days,
+		PendingDayKeys:        pendingKeys,
+		MissingDailyDayKeys:   missingDailyKeys,
+		TotalSessionsInMonth:  totalSessions,
+		TotalUndistilledInMon: totalUndistilled,
+		DistilledDayCount:     distilledDayCount,
+	}, nil
+}
+
+// RecentBacklogDays returns past days within the last `days` window that still have undistilled sessions.
+func (s *Store) RecentBacklogDays(days int, sessionStore *store.Store, vaultPath string, loc *time.Location) ([]CalendarDaySummary, error) {
+	if sessionStore == nil || days <= 0 {
+		return []CalendarDaySummary{}, nil
+	}
+	l := resolveLocation(loc)
+	if err := s.EnsureDistilledSessionsMigrated(sessionStore); err != nil {
+		return nil, err
+	}
+	now := time.Now().In(l)
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, l)
+	start := time.Date(today.Year(), today.Month(), today.Day()-days, 0, 0, 0, 0, l)
+	entries, err := sessionStore.CalendarEntries(start.UnixMilli(), today.UnixMilli())
+	if err != nil {
+		return nil, err
+	}
+	grouped := map[string][]store.CalendarEntry{}
+	for _, entry := range entries {
+		if !entry.IsMeaningful() {
+			continue
+		}
+		key := LocalDateKey(entry.UpdatedAtMs, l)
+		grouped[key] = append(grouped[key], entry)
+	}
+	if len(grouped) == 0 {
+		return []CalendarDaySummary{}, nil
+	}
+
+	keys := make([]string, 0, len(grouped))
+	for k := range grouped {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	vaultAvailable := strings.TrimSpace(vaultPath) != ""
+	dailyPaths := existingDailyNotePaths(vaultPath, "")
+	todayKey := localDateKeyFromTime(today, l)
+	snap := s.loadDistillSnapshotState()
+
+	out := []CalendarDaySummary{}
+	for _, dateKey := range keys {
+		if dateKey >= todayKey {
+			continue
+		}
+		summary := summarizeCalendarDay(dateKey, grouped[dateKey], dailyPaths[dateKey], vaultAvailable, todayKey, snap)
+		if summary.UndistilledSessions > 0 {
+			out = append(out, summary)
+		}
+	}
+	return out, nil
+}
+
+// CalendarEntriesForDate returns meaningful sessions on dateKey with per-session distilled flags (newest first).
+func (s *Store) CalendarEntriesForDate(dateKey string, sessionStore *store.Store, loc *time.Location) ([]CalendarDaySessionItem, error) {
+	if sessionStore == nil {
+		return []CalendarDaySessionItem{}, nil
+	}
+	l := resolveLocation(loc)
+	startMs, endMs, ok := LocalDayBoundsMs(dateKey, l)
+	if !ok {
+		return []CalendarDaySessionItem{}, nil
+	}
+	if err := s.EnsureDistilledSessionsMigrated(sessionStore); err != nil {
+		return nil, err
+	}
+	entries, err := sessionStore.CalendarEntries(startMs, endMs)
+	if err != nil {
+		return nil, err
+	}
+	snap := s.loadDistillSnapshotState()
+	items := make([]CalendarDaySessionItem, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsMeaningful() {
+			continue
+		}
+		distilled := isSessionDistilled(entry.GlobalID, entry.UpdatedAtMs, snap.distilledMap, snap.isMigrated, snap.lastCursor, snap.noteRows)
+		items = append(items, CalendarDaySessionItem{
+			Entry:     entry,
+			Distilled: distilled,
+		})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Entry.UpdatedAtMs != items[j].Entry.UpdatedAtMs {
+			return items[i].Entry.UpdatedAtMs > items[j].Entry.UpdatedAtMs
+		}
+		return items[i].Entry.GlobalID < items[j].Entry.GlobalID
+	})
+	return items, nil
+}
+
+// BuildWeeklySummaries returns ISO-week synthesis summaries for the most recent `weeks` weeks (newest first).
+func (s *Store) BuildWeeklySummaries(weeks int, sessionStore *store.Store, vaultPath string, loc *time.Location) ([]WeeklySummary, error) {
+	if weeks < 1 {
+		weeks = 12
+	} else if weeks > 52 {
+		weeks = 52
+	}
+	l := resolveLocation(loc)
+	currentKey := ISOWeekKey(time.Now().In(l))
+	curStartDate, _, curStartMs, curEndMs, ok := ISOWeekBounds(currentKey, l)
+	if !ok {
+		return []WeeklySummary{}, nil
+	}
+	curMonday := time.UnixMilli(curStartMs).In(l)
+	_ = curStartDate
+
+	if err := s.EnsureDistilledSessionsMigrated(sessionStore); err != nil {
+		return nil, err
+	}
+	dailyPaths := existingDailyNotePaths(vaultPath, "")
+	weeklyPaths := existingWeeklyNotePaths(vaultPath)
+
+	type weekSpec struct {
+		key      string
+		startKey string
+		endKey   string
+		startMs  int64
+		endMs    int64
+	}
+	specs := make([]weekSpec, 0, weeks)
+	for offset := 0; offset < weeks; offset++ {
+		monday := time.Date(curMonday.Year(), curMonday.Month(), curMonday.Day()-offset*7, 0, 0, 0, 0, l)
+		key := ISOWeekKey(monday)
+		sDate, eDate, sMs, eMs, wok := ISOWeekBounds(key, l)
+		if !wok {
+			continue
+		}
+		specs = append(specs, weekSpec{key: key, startKey: sDate, endKey: eDate, startMs: sMs, endMs: eMs})
+	}
+	if len(specs) == 0 {
+		return []WeeklySummary{}, nil
+	}
+	oldestStartMs := specs[len(specs)-1].startMs
+
+	entriesByWeek := map[string][]store.CalendarEntry{}
+	if sessionStore != nil {
+		entries, err := sessionStore.CalendarEntries(oldestStartMs, curEndMs)
+		if err != nil {
+			return nil, err
+		}
+		for _, entry := range entries {
+			if !entry.IsMeaningful() {
+				continue
+			}
+			wk := ISOWeekKey(time.UnixMilli(entry.UpdatedAtMs).In(l))
+			entriesByWeek[wk] = append(entriesByWeek[wk], entry)
+		}
+	}
+
+	snap := s.loadDistillSnapshotState()
+	sortedDailyKeys := make([]string, 0, len(dailyPaths))
+	for k := range dailyPaths {
+		sortedDailyKeys = append(sortedDailyKeys, k)
+	}
+	sort.Strings(sortedDailyKeys)
+
+	out := make([]WeeklySummary, 0, len(specs))
+	for _, spec := range specs {
+		matchingDaily := []string{}
+		for _, dk := range sortedDailyKeys {
+			if dk >= spec.startKey && dk <= spec.endKey {
+				matchingDaily = append(matchingDaily, dailyPaths[dk])
+			}
+		}
+		wEntries := entriesByWeek[spec.key]
+		undistilled := 0
+		for _, entry := range wEntries {
+			if !isSessionDistilled(entry.GlobalID, entry.UpdatedAtMs, snap.distilledMap, snap.isMigrated, snap.lastCursor, snap.noteRows) {
+				undistilled++
+			}
+		}
+		weeklyPath := weeklyPaths[spec.key]
+		hasWeekly := weeklyPath != ""
+		state := WeekStateEmpty
+		switch {
+		case hasWeekly:
+			state = WeekStateCompleted
+		case len(matchingDaily) > 0:
+			state = WeekStateReady
+		case len(wEntries) > 0:
+			state = WeekStateSessionsOnly
+		}
+		out = append(out, WeeklySummary{
+			WeekKey:             spec.key,
+			StartDateKey:        spec.startKey,
+			EndDateKey:          spec.endKey,
+			DailyNoteCount:      len(matchingDaily),
+			DailyNotePaths:      matchingDaily,
+			TotalSessions:       len(wEntries),
+			UndistilledSessions: undistilled,
+			HasWeeklyNote:       hasWeekly,
+			WeeklyNotePath:      weeklyPath,
+			State:               state,
+			IsCurrentWeek:       spec.key == currentKey,
+		})
+	}
+	return out, nil
+}
+
 // Daily & Weekly Bundles
 
-// CountUndistilledSessions counts meaningful sessions updated after sinceCursorMs.
-func (s *Store) CountUndistilledSessions(sessionStore *store.Store, sinceCursorMs *int64) int {
+// CountUndistilledSessionsTracked counts meaningful undistilled sessions using distilled_sessions + note references
+// when sinceCursorMs is nil, or sessions changed after *sinceCursorMs when specified.
+func (s *Store) CountUndistilledSessionsTracked(sessionStore *store.Store, sinceCursorMs *int64) (int, error) {
 	if sessionStore == nil {
-		return 0
+		return 0, nil
 	}
-	cursor := s.LastDailyCursorMs()
 	if sinceCursorMs != nil {
-		cursor = *sinceCursorMs
+		sessions, _, _, err := sessionStore.ChangedSessions(*sinceCursorMs, 500, true, "", "")
+		if err != nil {
+			return 0, err
+		}
+		count := 0
+		for _, sess := range sessions {
+			if isMeaningfulSession(sess) {
+				count++
+			}
+		}
+		return count, nil
 	}
-	sessions, _, _, err := sessionStore.ChangedSessions(cursor, 500, true, "", "")
+	if err := s.EnsureDistilledSessionsMigrated(sessionStore); err != nil {
+		return 0, err
+	}
+	entries, err := sessionStore.AllCalendarEntries(math.MaxInt64)
 	if err != nil {
-		return 0
+		return 0, err
 	}
+	if len(entries) == 0 {
+		return 0, nil
+	}
+	snap := s.loadDistillSnapshotState()
 	count := 0
-	for _, sess := range sessions {
-		if isMeaningfulSession(sess) {
+	for _, entry := range entries {
+		if !entry.IsMeaningful() {
+			continue
+		}
+		if !isSessionDistilled(entry.GlobalID, entry.UpdatedAtMs, snap.distilledMap, snap.isMigrated, snap.lastCursor, snap.noteRows) {
 			count++
 		}
 	}
-	return count
+	return count, nil
 }
 
-// BuildDailyBundle collects deterministic incremental distillation inputs.
-func (s *Store) BuildDailyBundle(
+// CountUndistilledSessions counts meaningful undistilled sessions (delegates to CountUndistilledSessionsTracked).
+func (s *Store) CountUndistilledSessions(sessionStore *store.Store, sinceCursorMs *int64) int {
+	n, err := s.CountUndistilledSessionsTracked(sessionStore, sinceCursorMs)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+// DistilledSnapshotsFromBundle extracts session watermark snapshots from a DailyBundle.
+func DistilledSnapshotsFromBundle(bundle DailyBundle) []DistilledSessionSnapshot {
+	out := make([]DistilledSessionSnapshot, 0, len(bundle.Sessions))
+	for _, s := range bundle.Sessions {
+		if s.GlobalID != "" {
+			out = append(out, DistilledSessionSnapshot{
+				GlobalID:    s.GlobalID,
+				UpdatedAtMs: s.UpdatedAtMs,
+			})
+		}
+	}
+	return out
+}
+
+func canonicalToDigestItem(sess protocol.CanonicalSession) SessionDigestItem {
+	firstUser := sess.Title
+	if len(sess.Turns) > 0 && strings.TrimSpace(sess.Turns[0].UserText) != "" {
+		firstUser = sess.Turns[0].UserText
+	}
+	tc := sess.TurnCount
+	if len(sess.Turns) > tc {
+		tc = len(sess.Turns)
+	}
+	models := sess.Models
+	if models == nil {
+		models = []string{}
+	}
+	return SessionDigestItem{
+		GlobalID:        sess.GlobalID,
+		NodeID:          sess.NodeID,
+		NodeName:        sess.NodeName,
+		Tool:            sess.Tool,
+		ViaOrchestrator: sess.ViaOrchestrator,
+		ProjectName:     sess.ProjectName,
+		ProjectPath:     sess.ProjectPath,
+		Title:           sess.Title,
+		TurnCount:       tc,
+		UpdatedAtMs:     sess.UpdatedAtMs,
+		Models:          models,
+		Snippet:         store.PreviewText(firstUser, 160),
+	}
+}
+
+func matchesProjectFilter(projectName, projectPath, filter string) bool {
+	if filter == "" {
+		return true
+	}
+	f := strings.ToLower(strings.TrimSpace(filter))
+	return strings.Contains(strings.ToLower(projectName), f) || strings.Contains(strings.ToLower(projectPath), f)
+}
+
+// BuildDailyBundleWithOptions builds a daily distillation bundle using cfg.VaultPath and opts.
+func (s *Store) BuildDailyBundleWithOptions(sessionStore *store.Store, cfg config.MemoryConfig, opts DailyBundleOptions) (DailyBundle, error) {
+	bundle, _, err := s.BuildDailyBundleForDate(cfg.VaultPath, cfg, sessionStore, opts, false)
+	return bundle, err
+}
+
+// BuildDailyBundleForDate collects deterministic daily distillation inputs and session snapshots for commit tracking.
+func (s *Store) BuildDailyBundleForDate(
 	vaultPath string,
 	cfg Config,
 	sessionStore *store.Store,
-	sinceCursorMs *int64,
-	days *int,
-	maxSessions int,
-) DailyBundle {
+	opts DailyBundleOptions,
+	includeAlreadyDistilled bool,
+) (DailyBundle, []DistilledSessionSnapshot, error) {
+	maxSessions := opts.Limit
 	if maxSessions <= 0 {
 		maxSessions = 50
 	} else if maxSessions > 200 {
 		maxSessions = 200
 	}
 	nowMs := time.Now().UnixMilli()
+	todayStr := localDateKeyFromTime(time.Now(), time.Local)
+	normalizedTarget := strings.TrimSpace(opts.TargetDate)
+	targetStartMs, targetEndMs, isTargetedDate := LocalDayBoundsMs(normalizedTarget, time.Local)
+	activeTargetDate := todayStr
+	if isTargetedDate {
+		activeTargetDate = normalizedTarget
+	}
+
+	devID := strings.TrimSpace(cfg.DeviceID)
+	if devID == "" {
+		if h, err := os.Hostname(); err == nil && strings.TrimSpace(h) != "" {
+			devID = h
+		} else {
+			devID = "node"
+		}
+	}
+	dailyPath := "20-Memory/daily/" + preferredDailyFilename(activeTargetDate, cfg)
+	_, statErr := os.Stat(filepath.Join(vaultPath, filepath.FromSlash(dailyPath)))
+	dailyNoteExists := statErr == nil
+
 	resolvedSince := s.LastDailyCursorMs()
-	if sinceCursorMs != nil {
-		resolvedSince = *sinceCursorMs
-	} else if days != nil && *days > 0 {
-		resolvedSince = nowMs - int64(*days)*86_400_000
+	if opts.SinceCursorMs != nil {
+		resolvedSince = *opts.SinceCursorMs
+	} else if opts.Days != nil && *opts.Days > 0 {
+		resolvedSince = nowMs - int64(*opts.Days)*86_400_000
 	} else if resolvedSince <= 0 {
 		resolvedSince = nowMs - 86_400_000
 	}
 
 	nextCursor := resolvedSince
 	digestItems := []SessionDigestItem{}
+	totalUndistilledForScope := 0
+	allPending := s.ListInbox(InboxPending, 200)
+	scopedPending := allPending
+	projectFilter := strings.TrimSpace(opts.ProjectFilter)
+
 	if sessionStore != nil {
-		limit := maxSessions * 2
-		if limit > 500 {
-			limit = 500
-		}
-		changed, _, _, err := sessionStore.ChangedSessions(resolvedSince, limit, true, "", "")
-		if err == nil {
-			for _, sess := range changed {
+		switch {
+		case isTargetedDate:
+			if err := s.EnsureDistilledSessionsMigrated(sessionStore); err != nil {
+				return DailyBundle{}, nil, err
+			}
+			snap := s.loadDistillSnapshotState()
+			dayEntries, err := sessionStore.CalendarEntries(targetStartMs, targetEndMs)
+			if err != nil {
+				return DailyBundle{}, nil, err
+			}
+			meaningfulDay := make([]store.CalendarEntry, 0, len(dayEntries))
+			for _, e := range dayEntries {
+				if e.IsMeaningful() && matchesProjectFilter(e.ProjectName, "", projectFilter) {
+					meaningfulDay = append(meaningfulDay, e)
+				}
+			}
+			candidates := make([]store.CalendarEntry, 0, len(meaningfulDay))
+			for _, e := range meaningfulDay {
+				if includeAlreadyDistilled || !isSessionDistilled(e.GlobalID, e.UpdatedAtMs, snap.distilledMap, snap.isMigrated, snap.lastCursor, snap.noteRows) {
+					candidates = append(candidates, e)
+				}
+			}
+			totalUndistilledForScope = len(candidates)
+			limit := maxSessions
+			if limit > len(candidates) {
+				limit = len(candidates)
+			}
+			selectedIDs := make([]string, 0, limit)
+			for i := 0; i < limit; i++ {
+				selectedIDs = append(selectedIDs, candidates[i].GlobalID)
+			}
+			hydrated, err := sessionStore.SessionsByGlobalIDs(selectedIDs, true)
+			if err != nil {
+				return DailyBundle{}, nil, err
+			}
+			for _, sess := range hydrated {
+				if !isMeaningfulSession(sess) || !matchesProjectFilter(sess.ProjectName, sess.ProjectPath, projectFilter) {
+					continue
+				}
 				if sess.UpdatedAtMs > nextCursor {
 					nextCursor = sess.UpdatedAtMs
 				}
-				if !isMeaningfulSession(sess) {
-					continue
+				digestItems = append(digestItems, canonicalToDigestItem(sess))
+			}
+			if activeTargetDate != todayStr {
+				dayIDSet := make(map[string]bool, len(meaningfulDay))
+				for _, e := range meaningfulDay {
+					dayIDSet[e.GlobalID] = true
 				}
-				firstUser := sess.Title
-				if len(sess.Turns) > 0 && strings.TrimSpace(sess.Turns[0].UserText) != "" {
-					firstUser = sess.Turns[0].UserText
+				scopedPending = []InboxItem{}
+				for _, it := range allPending {
+					if (it.SessionGlobalID != "" && dayIDSet[it.SessionGlobalID]) || LocalDateKey(it.CreatedAtMs, time.Local) == activeTargetDate {
+						scopedPending = append(scopedPending, it)
+					}
 				}
-				tc := sess.TurnCount
-				if len(sess.Turns) > tc {
-					tc = len(sess.Turns)
+			}
+
+		case opts.SinceCursorMs != nil || opts.Days != nil:
+			limit := maxSessions * 2
+			if limit > 500 {
+				limit = 500
+			}
+			changed, _, _, err := sessionStore.ChangedSessions(resolvedSince, limit, true, "", "")
+			if err != nil {
+				return DailyBundle{}, nil, err
+			}
+			meaningful := make([]protocol.CanonicalSession, 0, len(changed))
+			for _, sess := range changed {
+				if isMeaningfulSession(sess) && matchesProjectFilter(sess.ProjectName, sess.ProjectPath, projectFilter) {
+					meaningful = append(meaningful, sess)
 				}
-				models := sess.Models
-				if models == nil {
-					models = []string{}
+			}
+			totalUndistilledForScope = len(meaningful)
+			for _, sess := range meaningful {
+				if sess.UpdatedAtMs > nextCursor {
+					nextCursor = sess.UpdatedAtMs
 				}
-				digestItems = append(digestItems, SessionDigestItem{
-					GlobalID:        sess.GlobalID,
-					NodeID:          sess.NodeID,
-					NodeName:        sess.NodeName,
-					Tool:            sess.Tool,
-					ViaOrchestrator: sess.ViaOrchestrator,
-					ProjectName:     sess.ProjectName,
-					ProjectPath:     sess.ProjectPath,
-					Title:           sess.Title,
-					TurnCount:       tc,
-					UpdatedAtMs:     sess.UpdatedAtMs,
-					Models:          models,
-					Snippet:         store.PreviewText(firstUser, 160),
-				})
+				digestItems = append(digestItems, canonicalToDigestItem(sess))
 				if len(digestItems) >= maxSessions {
 					break
 				}
+			}
+
+		default:
+			if err := s.EnsureDistilledSessionsMigrated(sessionStore); err != nil {
+				return DailyBundle{}, nil, err
+			}
+			snap := s.loadDistillSnapshotState()
+			allEntries, err := sessionStore.AllCalendarEntries(math.MaxInt64)
+			if err != nil {
+				return DailyBundle{}, nil, err
+			}
+			undistilled := make([]store.CalendarEntry, 0, len(allEntries))
+			for _, e := range allEntries {
+				if !e.IsMeaningful() || !matchesProjectFilter(e.ProjectName, "", projectFilter) {
+					continue
+				}
+				if !isSessionDistilled(e.GlobalID, e.UpdatedAtMs, snap.distilledMap, snap.isMigrated, snap.lastCursor, snap.noteRows) {
+					undistilled = append(undistilled, e)
+				}
+			}
+			totalUndistilledForScope = len(undistilled)
+			limit := maxSessions
+			if limit > len(undistilled) {
+				limit = len(undistilled)
+			}
+			selectedIDs := make([]string, 0, limit)
+			for i := 0; i < limit; i++ {
+				selectedIDs = append(selectedIDs, undistilled[i].GlobalID)
+			}
+			hydrated, err := sessionStore.SessionsByGlobalIDs(selectedIDs, true)
+			if err != nil {
+				return DailyBundle{}, nil, err
+			}
+			for _, sess := range hydrated {
+				if !isMeaningfulSession(sess) || !matchesProjectFilter(sess.ProjectName, sess.ProjectPath, projectFilter) {
+					continue
+				}
+				if sess.UpdatedAtMs > nextCursor {
+					nextCursor = sess.UpdatedAtMs
+				}
+				digestItems = append(digestItems, canonicalToDigestItem(sess))
 			}
 		}
 	}
 	sort.Slice(digestItems, func(i, j int) bool { return digestItems[i].UpdatedAtMs > digestItems[j].UpdatedAtMs })
 
-	pending := s.ListInbox(InboxPending, 200)
 	lint := s.RunLint(vaultPath, cfg.HotMaxLines)
-	todayStr := time.Now().Format("2006-01-02")
-	devID := strings.TrimSpace(cfg.DeviceID)
-	if devID == "" {
-		if h, err := os.Hostname(); err == nil {
-			devID = h
-		} else {
-			devID = "node"
-		}
-	}
-	dailyPath := fmt.Sprintf("20-Memory/daily/%s.md", todayStr)
-	if cfg.DeviceRole != DeviceRolePrimary {
-		dailyPath = fmt.Sprintf("20-Memory/daily/%s-%s.md", todayStr, sanitizeFilenameSegment(devID))
-	}
 
+	existsStr := "no"
+	if dailyNoteExists {
+		existsStr = "yes"
+	}
 	var md []string
-	md = append(md, fmt.Sprintf("# Daily Distillation Bundle (%s)", todayStr), "")
+	md = append(md, fmt.Sprintf("# Daily Distillation Bundle (%s)", activeTargetDate), "")
 	md = append(md, fmt.Sprintf("- Vault: `%s`", vaultPath))
 	md = append(md, fmt.Sprintf("- Device role: `%s` (target: `%s`)", cfg.DeviceRole, dailyPath))
+	md = append(md, fmt.Sprintf("- Target date: `%s` (existing daily note: `%s`)", activeTargetDate, existsStr))
 	md = append(md, fmt.Sprintf("- Session cursor: `%d` -> `%d`", resolvedSince, nextCursor))
 	md = append(md, fmt.Sprintf("- hot.md lines: `%d/%d`", lint.HotLineCount, cfg.HotMaxLines))
 	md = append(md, fmt.Sprintf("- Lint health: `%s` (%d issue(s))", lint.HealthLevel, len(lint.Issues)), "")
+	if dailyNoteExists {
+		md = append(md, "## Incremental Merge Notice", "")
+		md = append(md, fmt.Sprintf("`%s` already exists. Append or merge these newly synced or updated sessions into the existing daily note without deleting or overwriting previous sections.", dailyPath), "")
+	} else if isTargetedDate && includeAlreadyDistilled {
+		md = append(md, "## Missing Daily Note Backfill", "")
+		md = append(md, fmt.Sprintf("`%s` is missing even though sessions on `%s` were previously marked distilled. Create `%s` from all meaningful sessions listed below.", dailyPath, activeTargetDate, dailyPath), "")
+	}
+	if totalUndistilledForScope > len(digestItems) {
+		md = append(md, fmt.Sprintf("> Batch notice: This bundle includes %d of %d undistilled session(s) for this scope. Remaining sessions stay marked pending for subsequent runs.", len(digestItems), totalUndistilledForScope), "")
+	}
 	md = append(md, fmt.Sprintf("## Sessions (%d)", len(digestItems)))
 	if len(digestItems) == 0 {
 		md = append(md, "- (no new meaningful sessions)")
@@ -1438,11 +2575,11 @@ func (s *Store) BuildDailyBundle(
 			md = append(md, fmt.Sprintf("- `%s` [%s / %s] (%d turns): **%s** — %s", it.GlobalID, it.Tool, proj, it.TurnCount, it.Title, it.Snippet))
 		}
 	}
-	md = append(md, "", fmt.Sprintf("## Pending Staging Inbox (%d)", len(pending)))
-	if len(pending) == 0 {
+	md = append(md, "", fmt.Sprintf("## Pending Staging Inbox (%d)", len(scopedPending)))
+	if len(scopedPending) == 0 {
 		md = append(md, "- (empty)")
 	} else {
-		for _, it := range pending {
+		for _, it := range scopedPending {
 			ref := ""
 			if it.SessionGlobalID != "" {
 				ref = fmt.Sprintf(" (session: `%s`)", it.SessionGlobalID)
@@ -1475,35 +2612,103 @@ func (s *Store) BuildDailyBundle(
 		}
 	}
 
-	return DailyBundle{
-		OK:                 true,
-		VaultPath:          vaultPath,
-		DeviceRole:         cfg.DeviceRole,
-		DeviceID:           devID,
-		SinceCursorMs:      resolvedSince,
-		NextCursorMs:       nextCursor,
-		SessionCount:       len(digestItems),
-		Sessions:           digestItems,
-		InboxItems:         pending,
-		UnprocessedRaw:     lint.UnprocessedRaw,
-		LintSummary:        lint,
-		HotLineCount:       lint.HotLineCount,
-		HotMaxLines:        cfg.HotMaxLines,
-		SuggestedDailyPath: dailyPath,
-		MarkdownBrief:      strings.Join(md, "\n"),
+	bundle := DailyBundle{
+		OK:                       true,
+		VaultPath:                vaultPath,
+		DeviceRole:               cfg.DeviceRole,
+		DeviceID:                 devID,
+		SinceCursorMs:            resolvedSince,
+		NextCursorMs:             nextCursor,
+		SessionCount:             len(digestItems),
+		Sessions:                 digestItems,
+		InboxItems:               scopedPending,
+		UnprocessedRaw:           lint.UnprocessedRaw,
+		LintSummary:              lint,
+		HotLineCount:             lint.HotLineCount,
+		HotMaxLines:              cfg.HotMaxLines,
+		SuggestedDailyPath:       dailyPath,
+		MarkdownBrief:            strings.Join(md, "\n"),
+		TargetDate:               activeTargetDate,
+		DailyNoteExists:          dailyNoteExists,
+		TotalUndistilledForScope: totalUndistilledForScope,
 	}
+	return bundle, DistilledSnapshotsFromBundle(bundle), nil
 }
 
-// BuildWeeklyBundle collects deterministic synthesis material across the past days.
-func (s *Store) BuildWeeklyBundle(vaultPath string, cfg Config, days int) WeeklyBundle {
-	if days < 1 {
-		days = 7
-	} else if days > 31 {
-		days = 31
+// BuildDailyBundle collects deterministic incremental distillation inputs (legacy signature).
+func (s *Store) BuildDailyBundle(
+	vaultPath string,
+	cfg Config,
+	sessionStore *store.Store,
+	sinceCursorMs *int64,
+	days *int,
+	maxSessions int,
+) DailyBundle {
+	bundle, _, _ := s.BuildDailyBundleForDate(vaultPath, cfg, sessionStore, DailyBundleOptions{
+		SinceCursorMs: sinceCursorMs,
+		Days:          days,
+		Limit:         maxSessions,
+	}, false)
+	return bundle
+}
+
+// BuildWeeklyBundleWithOptions collects deterministic synthesis material for a rolling window or specific ISO week.
+func (s *Store) BuildWeeklyBundleWithOptions(sessionStore *store.Store, cfg config.MemoryConfig, opts WeeklyBundleOptions) (WeeklyBundle, error) {
+	return s.buildWeeklyBundleInternal(cfg.VaultPath, cfg, sessionStore, opts, time.Local)
+}
+
+func (s *Store) buildWeeklyBundleInternal(
+	vaultPath string,
+	cfg Config,
+	sessionStore *store.Store,
+	opts WeeklyBundleOptions,
+	loc *time.Location,
+) (WeeklyBundle, error) {
+	l := resolveLocation(loc)
+	safeDays := opts.Days
+	if safeDays < 1 {
+		safeDays = 7
+	} else if safeDays > 31 {
+		safeDays = 31
 	}
-	cutoffStr := time.Now().AddDate(0, 0, -days).Format("2006-01-02")
+	now := time.Now().In(l)
+	currentWeekKey := ISOWeekKey(now)
+	trimmedWeek := strings.TrimSpace(opts.TargetWeek)
+	var startKey, endKey, activeWeekKey string
+	var rangeStartMs, rangeEndMs int64
+	hasTargetWeek := false
+	if trimmedWeek != "" {
+		if sd, ed, sm, em, ok := ISOWeekBounds(trimmedWeek, l); ok {
+			hasTargetWeek = true
+			activeWeekKey = strings.ToUpper(trimmedWeek)
+			if len(activeWeekKey) == 6 && strings.Contains(activeWeekKey, "-W") {
+				parts := strings.Split(activeWeekKey, "-W")
+				if len(parts) == 2 {
+					if w, err := strconv.Atoi(parts[1]); err == nil {
+						activeWeekKey = fmt.Sprintf("%s-W%02d", parts[0], w)
+					}
+				}
+			}
+			startKey = sd
+			endKey = ed
+			rangeStartMs = sm
+			rangeEndMs = em
+		}
+	}
+	if !hasTargetWeek {
+		today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, l)
+		cutoff := time.Date(today.Year(), today.Month(), today.Day()-safeDays, 0, 0, 0, 0, l)
+		tomorrow := time.Date(today.Year(), today.Month(), today.Day()+1, 0, 0, 0, 0, l)
+		activeWeekKey = currentWeekKey
+		startKey = localDateKeyFromTime(cutoff, l)
+		endKey = localDateKeyFromTime(today, l)
+		rangeStartMs = cutoff.UnixMilli()
+		rangeEndMs = tomorrow.UnixMilli()
+	}
+
 	dailyDir := filepath.Join(vaultPath, "20-Memory", "daily")
 	dailyNotes := []ContextSection{}
+	coveredDateKeys := map[string]bool{}
 	if entries, err := os.ReadDir(dailyDir); err == nil {
 		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 		for _, e := range entries {
@@ -1515,8 +2720,13 @@ func (s *Store) BuildWeeklyBundle(vaultPath string, cfg Config, days int) Weekly
 			if len(datePrefix) > 10 {
 				datePrefix = datePrefix[:10]
 			}
-			if datePrefix >= cutoffStr {
+			matchesRange := datePrefix >= startKey
+			if hasTargetWeek {
+				matchesRange = datePrefix >= startKey && datePrefix <= endKey
+			}
+			if matchesRange {
 				if raw, rerr := os.ReadFile(filepath.Join(dailyDir, e.Name())); rerr == nil {
+					coveredDateKeys[datePrefix] = true
 					body := ParseFrontmatter(string(raw)).Body
 					runes := []rune(body)
 					trunc := len(runes) > 4000
@@ -1532,6 +2742,49 @@ func (s *Store) BuildWeeklyBundle(vaultPath string, cfg Config, days int) Weekly
 					})
 				}
 			}
+		}
+	}
+
+	weeklyPaths := existingWeeklyNotePaths(vaultPath)
+	suggestedWeeklyPath := weeklyPaths[activeWeekKey]
+	if suggestedWeeklyPath == "" {
+		suggestedWeeklyPath = fmt.Sprintf("20-Memory/weekly/%s.md", activeWeekKey)
+	}
+	_, wStatErr := os.Stat(filepath.Join(vaultPath, filepath.FromSlash(suggestedWeeklyPath)))
+	weeklyNoteExists := wStatErr == nil
+
+	fallbackSessions := []SessionDigestItem{}
+	if (hasTargetWeek || len(dailyNotes) == 0) && sessionStore != nil {
+		entries, err := sessionStore.CalendarEntries(rangeStartMs, rangeEndMs)
+		if err != nil {
+			return WeeklyBundle{}, err
+		}
+		selectedIDs := make([]string, 0, 40)
+		for _, entry := range entries {
+			if !entry.IsMeaningful() {
+				continue
+			}
+			dKey := LocalDateKey(entry.UpdatedAtMs, l)
+			if coveredDateKeys[dKey] {
+				continue
+			}
+			selectedIDs = append(selectedIDs, entry.GlobalID)
+			if len(selectedIDs) >= 40 {
+				break
+			}
+		}
+		if len(selectedIDs) > 0 {
+			hydrated, err := sessionStore.SessionsByGlobalIDs(selectedIDs, true)
+			if err != nil {
+				return WeeklyBundle{}, err
+			}
+			for _, sess := range hydrated {
+				if !isMeaningfulSession(sess) {
+					continue
+				}
+				fallbackSessions = append(fallbackSessions, canonicalToDigestItem(sess))
+			}
+			sort.Slice(fallbackSessions, func(i, j int) bool { return fallbackSessions[i].UpdatedAtMs > fallbackSessions[j].UpdatedAtMs })
 		}
 	}
 
@@ -1562,15 +2815,47 @@ func (s *Store) BuildWeeklyBundle(vaultPath string, cfg Config, days int) Weekly
 	pending := s.ListInbox(InboxPending, 200)
 	lint := s.RunLint(vaultPath, cfg.HotMaxLines)
 
+	wExistsStr := "no"
+	if weeklyNoteExists {
+		wExistsStr = "yes"
+	}
 	var md []string
-	md = append(md, fmt.Sprintf("# Weekly Synthesis Bundle (last %d days)", days), "")
+	if hasTargetWeek {
+		md = append(md, fmt.Sprintf("# Weekly Synthesis Bundle (%s: %s ~ %s)", activeWeekKey, startKey, endKey), "")
+	} else {
+		md = append(md, fmt.Sprintf("# Weekly Synthesis Bundle (last %d days)", safeDays), "")
+	}
+	md = append(md, fmt.Sprintf("- Target weekly note: `%s` (exists: `%s`)", suggestedWeeklyPath, wExistsStr))
+	md = append(md, fmt.Sprintf("- Date range: `%s` ~ `%s`", startKey, endKey))
 	md = append(md, fmt.Sprintf("- Daily notes: `%d`", len(dailyNotes)))
+	if len(fallbackSessions) > 0 {
+		md = append(md, fmt.Sprintf("- Sessions without Daily notes (fallback): `%d`", len(fallbackSessions)))
+	}
 	md = append(md, fmt.Sprintf("- Seed ideas (`#idea/seed`): `%d`", len(seedIdeas)))
 	md = append(md, fmt.Sprintf("- Pending inbox: `%d`", len(pending)))
 	md = append(md, fmt.Sprintf("- Lint health: `%s` (%d issue(s))", lint.HealthLevel, len(lint.Issues)), "")
+	if weeklyNoteExists {
+		md = append(md, "## Incremental Update Notice", "")
+		md = append(md, fmt.Sprintf("`%s` already exists. Merge and refine insights without deleting existing validated conclusions.", suggestedWeeklyPath), "")
+	}
 	md = append(md, "## Daily Notes")
-	for _, n := range dailyNotes {
-		md = append(md, fmt.Sprintf("### %s (`%s`)", n.Title, n.Path), n.Content, "")
+	if len(dailyNotes) == 0 {
+		md = append(md, "- (no daily notes found for this period)")
+	} else {
+		for _, n := range dailyNotes {
+			md = append(md, fmt.Sprintf("### %s (`%s`)", n.Title, n.Path), n.Content, "")
+		}
+	}
+	if len(fallbackSessions) > 0 {
+		md = append(md, "", fmt.Sprintf("## Sessions Without Daily Notes (%d)", len(fallbackSessions)))
+		for _, it := range fallbackSessions {
+			proj := it.ProjectName
+			if proj == "" {
+				proj = "general"
+			}
+			md = append(md, fmt.Sprintf("- `%s` [%s / %s] (%d turns): **%s** — %s", it.GlobalID, it.Tool, proj, it.TurnCount, it.Title, it.Snippet))
+		}
+		md = append(md, "")
 	}
 	if len(seedIdeas) > 0 {
 		md = append(md, "## Seed Ideas")
@@ -1583,16 +2868,28 @@ func (s *Store) BuildWeeklyBundle(vaultPath string, cfg Config, days int) Weekly
 	}
 
 	return WeeklyBundle{
-		OK:             true,
-		VaultPath:      vaultPath,
-		Days:           days,
-		DailyNotes:     dailyNotes,
-		SeedIdeas:      seedIdeas,
-		RecentLogLines: recentLogLines,
-		InboxItems:     pending,
-		LintReport:     lint,
-		MarkdownBrief:  strings.Join(md, "\n"),
-	}
+		OK:                  true,
+		VaultPath:           vaultPath,
+		Days:                safeDays,
+		DailyNotes:          dailyNotes,
+		SeedIdeas:           seedIdeas,
+		RecentLogLines:      recentLogLines,
+		InboxItems:          pending,
+		LintReport:          lint,
+		MarkdownBrief:       strings.Join(md, "\n"),
+		TargetWeek:          activeWeekKey,
+		StartDate:           startKey,
+		EndDate:             endKey,
+		SuggestedWeeklyPath: suggestedWeeklyPath,
+		WeeklyNoteExists:    weeklyNoteExists,
+		FallbackSessions:    fallbackSessions,
+	}, nil
+}
+
+// BuildWeeklyBundle collects deterministic synthesis material across the past days (legacy signature).
+func (s *Store) BuildWeeklyBundle(vaultPath string, cfg Config, days int) WeeklyBundle {
+	bundle, _ := s.buildWeeklyBundleInternal(vaultPath, cfg, nil, WeeklyBundleOptions{Days: days}, time.Local)
+	return bundle
 }
 
 // RunLint executes VaultEngine.RunLint using the currently indexed notes and links.

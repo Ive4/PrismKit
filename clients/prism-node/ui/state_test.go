@@ -18,6 +18,7 @@ import (
 
 	"github.com/lingcore/prismkit/clients/prism-node/internal/config"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/hub"
+	"github.com/lingcore/prismkit/clients/prism-node/internal/memory"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/protocol"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/store"
 )
@@ -769,5 +770,129 @@ func TestFilterFullErrorToastAndConfigFormatting(t *testing.T) {
 	}
 	if client.CurrentToast() != "普通提示" || client.ToastIsError() {
 		t.Fatalf("expected backward-compatible normal toast via IPC, got msg=%q isErr=%v", client.CurrentToast(), client.ToastIsError())
+	}
+}
+
+func TestMemoryStage4ABridgeAndIPCRoutes(t *testing.T) {
+	// Weekday 1..7 alignment (Swift convention)
+	if memoryWeekdayLabel(1) != "周日" || memoryWeekdayLabel(2) != "周一" || memoryWeekdayLabel(7) != "周六" {
+		t.Fatalf("unexpected weekday labels: 1=%s 2=%s 7=%s", memoryWeekdayLabel(1), memoryWeekdayLabel(2), memoryWeekdayLabel(7))
+	}
+
+	// Runner command preview delegates to MemoryConfig.CommandPreview
+	cfg := config.DefaultMemoryConfig()
+	cfg.VaultPath = "/tmp/test-vault"
+	cfg.AgentRunnerPreset = config.MemoryRunnerClaude
+	cfg.AgentRunnerTransport = config.MemoryTransportACP
+	cfg.SetAgentModel(config.MemoryRunnerClaude, "claude-opus-4-6")
+	cfg.SetAgentThinkingLevel(config.MemoryRunnerClaude, "high")
+	preview := memoryRunnerCommandPreview(cfg)
+	if !strings.Contains(preview, "claude-code-acp") || !strings.Contains(preview, "claude-opus-4-6") || !strings.Contains(preview, "high") {
+		t.Fatalf("unexpected ACP command preview: %q", preview)
+	}
+
+	// Tolaria multi-vault parsing + metadata inspection
+	v1 := t.TempDir()
+	v2 := t.TempDir()
+	if err := os.WriteFile(filepath.Join(v1, "AGENTS.md"), []byte("# agents"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(v1, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rawJSON := fmt.Sprintf(`{"activePath":%q,"vaults":[{"path":%q},{"path":%q}]}`, v2, v1, v2)
+	paths := parseAllTolariaVaultPaths([]byte(rawJSON))
+	if len(paths) != 2 || paths[0] != v2 || paths[1] != v1 {
+		t.Fatalf("unexpected parsed tolaria vault paths: %v", paths)
+	}
+	info := inspectVaultInfo(v1, "tolaria")
+	if !info.HasAgentsMD || !info.HasGit || info.Source != "tolaria" {
+		t.Fatalf("unexpected vault info: %+v", info)
+	}
+
+	// IPC roundtrip for Stage 4A endpoints
+	dataDir := t.TempDir()
+	homeDir := t.TempDir()
+	app, err := NewNodeAppWithOptions(hub.Options{
+		DataDir:         dataDir,
+		HomeDir:         homeDir,
+		DisableUDP:      true,
+		DisableAutoSync: true,
+	})
+	if err != nil {
+		t.Fatalf("NewNodeAppWithOptions failed: %v", err)
+	}
+	defer app.Close()
+
+	if err := app.UpdateConfig(func(c *config.NodeConfig) {
+		c.Memory.Enabled = true
+		c.Memory.VaultPath = v1
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ipc, err := startUIIPCServer(app, func() {})
+	if err != nil {
+		t.Fatalf("startUIIPCServer failed: %v", err)
+	}
+	defer ipc.Close()
+
+	client, err := NewRemoteNodeClient(ipc.Addr(), ipc.Token(), nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewRemoteNodeClient failed: %v", err)
+	}
+	defer client.Close()
+
+	// Calendar / Backlog / Weekly / Backfill
+	if _, err := client.MemoryCalendarMonth(2026, 12); err != nil {
+		t.Fatalf("MemoryCalendarMonth failed: %v", err)
+	}
+	if _, err := client.MemoryCalendarDayEntries("2026-12-29"); err != nil {
+		t.Fatalf("MemoryCalendarDayEntries failed: %v", err)
+	}
+	if _, err := client.MemoryRecentBacklogDays(14); err != nil {
+		t.Fatalf("MemoryRecentBacklogDays failed: %v", err)
+	}
+	if _, err := client.MemoryWeeklySummaries(12); err != nil {
+		t.Fatalf("MemoryWeeklySummaries failed: %v", err)
+	}
+	_ = client.MemoryBackfillSnapshot()
+	client.MemorySelectBackfillLogDate("2026-12-29")
+
+	// Targeted prompt POST & GET
+	prompt, err := client.MemoryCopyablePromptForTarget(memory.DistillStartOptions{
+		Kind:       memory.TaskDaily,
+		TargetDate: "2026-12-28",
+	})
+	if err != nil || !strings.Contains(prompt, "2026-12-28") {
+		t.Fatalf("expected targeted prompt with 2026-12-28, got err=%v prompt=%q", err, prompt)
+	}
+
+	// Runner metadata endpoints
+	if opts := client.MemoryActiveThinkingOptions(); opts == nil {
+		t.Fatalf("expected non-nil thinking options slice")
+	}
+	_, _ = client.MemoryCachedRunnerCatalog()
+	_ = client.MemoryLastACPTestResult()
+
+	// Unified search
+	if _, err := client.MemorySearchUnified("hello", 5); err != nil {
+		t.Fatalf("MemorySearchUnified failed: %v", err)
+	}
+
+	// Inbox propose + DELETE roundtrip
+	it, err := client.MemoryPropose(memory.ProposeRequest{
+		Kind:    memory.ProposalFact,
+		Title:   "IPC Delete Test",
+		Content: "temporary item",
+	})
+	if err != nil || it == nil || it.ID == "" {
+		t.Fatalf("MemoryPropose failed: it=%+v err=%v", it, err)
+	}
+	if !client.MemoryDeleteInboxItem(it.ID) {
+		t.Fatalf("expected MemoryDeleteInboxItem(%s) to return true", it.ID)
+	}
+	if client.MemoryDeleteInboxItem(it.ID) {
+		t.Fatalf("expected second MemoryDeleteInboxItem(%s) to return false", it.ID)
 	}
 }
