@@ -896,8 +896,12 @@ func normalizeCustomSources(sources []CustomSource) []CustomSource {
 		}
 		src.DirectoryPath = filepath.Clean(dir)
 		if src.Name == "" {
-			base := filepath.Base(src.DirectoryPath)
-			if base == "" || base == "." || base == string(filepath.Separator) {
+			cleaned := strings.TrimRight(strings.ReplaceAll(src.DirectoryPath, "\\", "/"), "/")
+			base := cleaned
+			if idx := strings.LastIndexByte(cleaned, '/'); idx >= 0 {
+				base = cleaned[idx+1:]
+			}
+			if base == "" || base == "." {
 				src.Name = src.DirectoryPath
 			} else {
 				src.Name = base

@@ -639,15 +639,12 @@ func (u *uiWidgets) layoutDistillSheet(gtx layout.Context, th *material.Theme, p
 					}),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						return layout.Inset{Left: unit.Dp(20), Right: unit.Dp(20), Bottom: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							var kbtns []layout.FlexChild
+							var kindChips []layout.Widget
 							for i, k := range memoryKindsOrder {
-								if i > 0 {
-									kbtns = append(kbtns, layout.Rigid(layout.Spacer{Width: 5}.Layout))
-								}
 								i, k := i, k
-								kbtns = append(kbtns, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								kindChips = append(kindChips, func(gtx layout.Context) layout.Dimensions {
 									return drawFilterChip(gtx, th, p, &ov.distillKindBtns[i], iconNone, memoryKindLabel(k), "", ov.distillKind == k, false)
-								}))
+								})
 							}
 							srcSub := ov.distillSessionID
 							if ov.distillProject != "" {
@@ -659,7 +656,7 @@ func (u *uiWidgets) layoutDistillSheet(gtx layout.Context, th *material.Theme, p
 							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawSingleLineLabel(gtx, th, "类型", 11.2, font.Medium, p.TextSecondary) }),
 								layout.Rigid(layout.Spacer{Height: 5}.Layout),
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions { return layout.Flex{Alignment: layout.Middle}.Layout(gtx, kbtns...) }),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawFlowWrap(gtx, 5, 5, kindChips) }),
 								layout.Rigid(layout.Spacer{Height: 12}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawSingleLineLabel(gtx, th, "标题", 11.2, font.Medium, p.TextSecondary) }),
 								layout.Rigid(layout.Spacer{Height: 4}.Layout),

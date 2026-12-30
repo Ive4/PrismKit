@@ -191,3 +191,23 @@ func TestMarkdownLongCodeBlockChunking(t *testing.T) {
 		t.Fatalf("expected 1 chunk for 40-line code block, got %d", got)
 	}
 }
+
+func TestComputeMarkdownTableColumnWeights(t *testing.T) {
+	headers := []string{"目录", "数量", "说明"}
+	rows := [][]string{
+		{"00_precheck/", "3 份", "发版前只读预检（支付方式 code 化、双开关、历史刷新）"},
+		{"optional/", "11 份", "按环境现状条件执行（与 permission-config-tapd-1001366 重叠的 7 份目录、统计页对齐、旧营销表补丁、RECEIPT_CODE_DEFAULT 修复、停用 6 个旧查询按钮）"},
+	}
+	w := computeMarkdownTableColumnWeights(headers, rows)
+	if len(w) != 3 {
+		t.Fatalf("expected 3 weights, got %v", w)
+	}
+	if !(w[2] > w[0] && w[0] > w[1]) {
+		t.Fatalf("expected w[2] > w[0] > w[1], got %v", w)
+	}
+	for i, val := range w {
+		if val < 6 || val > 36 {
+			t.Fatalf("weight[%d]=%v out of [6, 36]", i, val)
+		}
+	}
+}

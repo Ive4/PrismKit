@@ -730,3 +730,23 @@ func TestDuplicateGlobalIDDeterministicResolution(t *testing.T) {
 		t.Fatalf("LoadSessionDetail picked wrong session: ok=%v det=%+v", ok, det)
 	}
 }
+
+func TestProjectNameFromPath(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{`d:\Projects\yudao-cloud`, "yudao-cloud"},
+		{`C:\Users\L\repo\\`, "repo"},
+		{`/Users/ive4/Projects/PrismKit/`, "PrismKit"},
+		{`/`, ""},
+		{`\`, ""},
+		{`   `, ""},
+		{`standalone`, "standalone"},
+	}
+	for _, tc := range cases {
+		if got := projectNameFromPath(tc.in); got != tc.want {
+			t.Fatalf("projectNameFromPath(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

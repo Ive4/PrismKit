@@ -488,6 +488,42 @@ func parseMarkdownBlocks(raw string) []mdBlock {
 	return blocks
 }
 
+func computeMarkdownTableColumnWeights(headers []string, rows [][]string) []float32 {
+	if len(headers) == 0 {
+		return nil
+	}
+	cellWidth := func(s string) int {
+		w := 0
+		for _, r := range s {
+			if r > 0x7f {
+				w += 2
+			} else {
+				w++
+			}
+		}
+		return w
+	}
+	weights := make([]float32, len(headers))
+	for ci, h := range headers {
+		maxW := cellWidth(h)
+		for _, row := range rows {
+			if ci < len(row) {
+				if cw := cellWidth(row[ci]); cw > maxW {
+					maxW = cw
+				}
+			}
+		}
+		if maxW < 6 {
+			maxW = 6
+		}
+		if maxW > 36 {
+			maxW = 36
+		}
+		weights[ci] = float32(maxW)
+	}
+	return weights
+}
+
 func drawMarkdownSimpleBlock(
 	gtx layout.Context,
 	th *material.Theme,
@@ -563,6 +599,7 @@ func drawMarkdownSimpleBlock(
 		if len(b.headers) == 0 {
 			return layout.Dimensions{}
 		}
+		colWeights := computeMarkdownTableColumnWeights(b.headers, b.rows)
 		return layout.Stack{}.Layout(gtx,
 			layout.Stacked(func(gtx layout.Context) layout.Dimensions {
 				var tableRows []layout.FlexChild
@@ -580,7 +617,8 @@ func drawMarkdownSimpleBlock(
 							cols := make([]layout.FlexChild, len(b.headers))
 							for ci, h := range b.headers {
 								h := h
-								cols[ci] = layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+								wt := colWeights[ci]
+								cols[ci] = layout.Flexed(wt, func(gtx layout.Context) layout.Dimensions {
 									return layout.Inset{Left: 10, Right: 10, Top: 6, Bottom: 6}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 										return drawBodyLabel(gtx, th, h, 11.5, font.SemiBold, p.TextPrimary, 1.3, 0)
 									})
@@ -619,7 +657,8 @@ func drawMarkdownSimpleBlock(
 									if ci < len(row) {
 										cell = row[ci]
 									}
-									cols[ci] = layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+									wt := colWeights[ci]
+									cols[ci] = layout.Flexed(wt, func(gtx layout.Context) layout.Dimensions {
 										return layout.Inset{Left: 10, Right: 10, Top: 6, Bottom: 6}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 											return drawBodyLabel(gtx, th, cell, 12, font.Normal, p.TextSecondary, 1.35, 0)
 										})

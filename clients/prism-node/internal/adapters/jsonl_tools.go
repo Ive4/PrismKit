@@ -860,11 +860,14 @@ func firstString(obj map[string]any, keys ...string) string {
 
 func projectNameFromPath(p string) string {
 	p = strings.TrimSpace(strings.ReplaceAll(p, "\\", "/"))
-	p = strings.TrimSuffix(p, "/")
+	p = strings.TrimRight(p, "/")
 	if p == "" {
 		return ""
 	}
-	return filepath.Base(p)
+	if idx := strings.LastIndexByte(p, '/'); idx >= 0 {
+		return p[idx+1:]
+	}
+	return p
 }
 
 func updateSessionBounds(s *protocol.CanonicalSession, ts int64) {

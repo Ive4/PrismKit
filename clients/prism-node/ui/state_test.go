@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"image"
 	"net/http"
 	"net/url"
 	"os"
@@ -16,6 +17,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"gioui.org/layout"
+	"gioui.org/op"
 
 	"github.com/lingcore/prismkit/clients/prism-node/internal/config"
 	"github.com/lingcore/prismkit/clients/prism-node/internal/hub"
@@ -1181,5 +1185,62 @@ func TestCrossPlatformBase(t *testing.T) {
 		if got := crossPlatformBase(tc.in); got != tc.want {
 			t.Fatalf("crossPlatformBase(%q) = %q, want %q", tc.in, got, tc.want)
 		}
+	}
+}
+
+func TestCrossPlatformShortFilePathAndStem(t *testing.T) {
+	shortCases := []struct {
+		in   string
+		max  int
+		want string
+	}{
+		{`d:\Projects\yudao-cloud\sql\releases\3.2.5\README.md`, 2, "3.2.5/README.md"},
+		{`/Users/ive4/Projects/PrismKit/Sources/App.swift`, 2, "Sources/App.swift"},
+		{`C:\mixed/path\dir/file.txt`, 2, "dir/file.txt"},
+		{`d:\trailing\slash\`, 2, "trailing/slash"},
+		{`README.md`, 2, "README.md"},
+		{`   `, 2, ""},
+	}
+	for _, tc := range shortCases {
+		if got := crossPlatformShortFilePath(tc.in, tc.max); got != tc.want {
+			t.Fatalf("crossPlatformShortFilePath(%q, %d) = %q, want %q", tc.in, tc.max, got, tc.want)
+		}
+	}
+
+	stemCases := []struct {
+		in   string
+		want string
+	}{
+		{`d:\Vault\10-Wiki\Architecture.md`, "Architecture"},
+		{`10-Wiki/Guide/Setup.md`, "Setup"},
+		{`.gitignore`, ".gitignore"},
+		{`plain`, "plain"},
+	}
+	for _, tc := range stemCases {
+		if got := crossPlatformStem(tc.in); got != tc.want {
+			t.Fatalf("crossPlatformStem(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestDrawFlowWrapClampsAndWraps(t *testing.T) {
+	ops := new(op.Ops)
+	gtx := layout.Context{
+		Ops: ops,
+		Constraints: layout.Constraints{
+			Max: image.Pt(200, 500),
+		},
+	}
+	items := []layout.Widget{
+		func(gtx layout.Context) layout.Dimensions { return layout.Dimensions{Size: image.Pt(110, 22)} },
+		func(gtx layout.Context) layout.Dimensions { return layout.Dimensions{Size: image.Pt(120, 22)} },
+		func(gtx layout.Context) layout.Dimensions { return layout.Dimensions{Size: image.Pt(350, 22)} },
+	}
+	dims := drawFlowWrap(gtx, 5, 5, items)
+	if dims.Size.X > 200 {
+		t.Fatalf("expected wrapped width <= 200, got %d", dims.Size.X)
+	}
+	if dims.Size.Y <= 22 {
+		t.Fatalf("expected wrapped height > 22, got %d", dims.Size.Y)
 	}
 }

@@ -918,26 +918,23 @@ func (u *uiWidgets) layoutSessionListColumn(
 					}),
 					layout.Rigid(layout.Spacer{Height: 8}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						filterChips := []layout.Widget{
+							func(gtx layout.Context) layout.Dimensions {
 								return drawFilterChip(gtx, th, p, &s.devChipBtn, iconNone, devLbl, "", s.nodeFilter != "all", true)
-							}),
-							layout.Rigid(layout.Spacer{Width: 4}.Layout),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							},
+							func(gtx layout.Context) layout.Dimensions {
 								return drawFilterChip(gtx, th, p, &s.toolChipBtn, iconNone, toolLbl, "", s.toolFilter != "all", true)
-							}),
-							layout.Rigid(layout.Spacer{Width: 4}.Layout),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							},
+							func(gtx layout.Context) layout.Dimensions {
 								return drawFilterChip(gtx, th, p, &s.projChipBtn, iconNone, projLbl, "", s.projectFilter != "all" && s.projectFilter != "", true)
-							}),
-							layout.Rigid(layout.Spacer{Width: 4}.Layout),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								if !memSnap.Status.VaultExists {
-									return layout.Dimensions{}
-								}
+							},
+						}
+						if memSnap.Status.VaultExists {
+							filterChips = append(filterChips, func(gtx layout.Context) layout.Dimensions {
 								return drawFilterChip(gtx, th, p, &s.distillChipBtn, iconNone, distillLbl, "", s.distillFilter != "all", true)
-							}),
-						)
+							})
+						}
+						return drawFlowWrap(gtx, 4, 4, filterChips)
 					}),
 					layout.Rigid(layout.Spacer{Height: 6}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -1155,27 +1152,33 @@ func (u *uiWidgets) layoutSessionDetailPane(
 					}),
 					layout.Rigid(layout.Spacer{Height: 6}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawToolMark(gtx, th, p, detail.Tool, 16) }),
-							layout.Rigid(layout.Spacer{Width: 5}.Layout),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return drawSingleLineLabel(gtx, th, settingsToolName(detail.Tool), 11.5, font.Normal, p.TextSecondary)
-							}),
-							layout.Rigid(layout.Spacer{Width: 12}.Layout),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawVecIcon(gtx, platformVecIcon(detail.Platform), 12.5, p.TextTertiary) }),
-							layout.Rigid(layout.Spacer{Width: 4}.Layout),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return drawSingleLineLabel(gtx, th, condStr(detail.NodeName != "", detail.NodeName, "本机"), 11.5, font.Normal, p.TextSecondary)
-							}),
-							layout.Rigid(layout.Spacer{Width: 12}.Layout),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						metaItems := []layout.Widget{
+							func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawToolMark(gtx, th, p, detail.Tool, 16) }),
+									layout.Rigid(layout.Spacer{Width: 5}.Layout),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return drawSingleLineLabel(gtx, th, settingsToolName(detail.Tool), 11.5, font.Normal, p.TextSecondary)
+									}),
+								)
+							},
+							func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions { return drawVecIcon(gtx, platformVecIcon(detail.Platform), 12.5, p.TextTertiary) }),
+									layout.Rigid(layout.Spacer{Width: 4}.Layout),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return drawSingleLineLabel(gtx, th, condStr(detail.NodeName != "", detail.NodeName, "本机"), 11.5, font.Normal, p.TextSecondary)
+									}),
+								)
+							},
+							func(gtx layout.Context) layout.Dimensions {
 								return drawSingleLineLabel(gtx, th, fmt.Sprintf("%d 轮", detail.TurnCount), 11.5, font.Normal, p.TextSecondary)
-							}),
-							layout.Rigid(layout.Spacer{Width: 12}.Layout),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							},
+							func(gtx layout.Context) layout.Dimensions {
 								return drawSingleLineLabel(gtx, th, formatFullMs(detail.UpdatedAtMs), 11.5, font.Normal, p.TextSecondary)
-							}),
-						)
+							},
+						}
+						return drawFlowWrap(gtx, 12, 4, metaItems)
 					}),
 					layout.Rigid(layout.Spacer{Height: 12}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -1241,7 +1244,7 @@ func (u *uiWidgets) drawSessionMemoryBanner(gtx layout.Context, th *material.The
 	}
 	switch status {
 	case memory.DistillProposed:
-		var chips []layout.FlexChild
+		var chipWidgets []layout.Widget
 		for i, id := range link.InboxIDs {
 			if i >= 4 {
 				break
@@ -1251,9 +1254,9 @@ func (u *uiWidgets) drawSessionMemoryBanner(gtx layout.Context, th *material.The
 			if btn.Clicked(gtx) {
 				u.openInboxByID(id, "")
 			}
-			chips = append(chips, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			chipWidgets = append(chipWidgets, func(gtx layout.Context) layout.Dimensions {
 				return drawLinkChip(gtx, th, p, btn, iconInbox, id, false)
-			}), layout.Rigid(layout.Spacer{Width: 5}.Layout))
+			})
 		}
 		return drawCard(gtx, p, 10, func(gtx layout.Context) layout.Dimensions {
 			return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12), Top: unit.Dp(10), Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -1267,7 +1270,7 @@ func (u *uiWidgets) drawSessionMemoryBanner(gtx layout.Context, th *material.The
 							}),
 							layout.Rigid(layout.Spacer{Height: 4}.Layout),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return layout.Flex{Alignment: layout.Middle}.Layout(gtx, chips...)
+								return drawFlowWrap(gtx, 5, 5, chipWidgets)
 							}),
 						)
 					}),
@@ -1275,7 +1278,7 @@ func (u *uiWidgets) drawSessionMemoryBanner(gtx layout.Context, th *material.The
 			})
 		})
 	case memory.DistillDistilled:
-		var chips []layout.FlexChild
+		var chipWidgets []layout.Widget
 		for i, np := range link.NotePaths {
 			if i >= 4 {
 				break
@@ -1289,9 +1292,9 @@ func (u *uiWidgets) drawSessionMemoryBanner(gtx layout.Context, th *material.The
 			if btn.Clicked(gtx) {
 				u.openNoteByPath(np)
 			}
-			chips = append(chips, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			chipWidgets = append(chipWidgets, func(gtx layout.Context) layout.Dimensions {
 				return drawLinkChip(gtx, th, p, btn, iconDoc, lbl, false)
-			}), layout.Rigid(layout.Spacer{Width: 5}.Layout))
+			})
 		}
 		return drawCard(gtx, p, 10, func(gtx layout.Context) layout.Dimensions {
 			return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12), Top: unit.Dp(10), Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -1304,9 +1307,9 @@ func (u *uiWidgets) drawSessionMemoryBanner(gtx layout.Context, th *material.The
 								return drawSingleLineLabel(gtx, th, "已整理进知识库", 12, font.SemiBold, p.TextPrimary)
 							}),
 						}
-						if len(chips) > 0 {
+						if len(chipWidgets) > 0 {
 							kids = append(kids, layout.Rigid(layout.Spacer{Height: 4}.Layout), layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return layout.Flex{Alignment: layout.Middle}.Layout(gtx, chips...)
+								return drawFlowWrap(gtx, 5, 5, chipWidgets)
 							}))
 						}
 						return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
@@ -1389,16 +1392,36 @@ func (u *uiWidgets) drawSessionOutlineCard(gtx layout.Context, th *material.Them
 	})
 }
 
-func crossPlatformBase(raw string) string {
+func crossPlatformShortFilePath(raw string, maxComponents int) string {
 	trimmed := strings.TrimSpace(raw)
-	trimmed = strings.TrimRight(trimmed, `/\`)
 	if trimmed == "" {
-		return strings.TrimSpace(raw)
+		return ""
 	}
-	if idx := strings.LastIndexAny(trimmed, `/\`); idx >= 0 {
-		return trimmed[idx+1:]
+	parts := strings.FieldsFunc(trimmed, func(r rune) bool {
+		return r == '/' || r == '\\'
+	})
+	if len(parts) == 0 {
+		return trimmed
 	}
-	return trimmed
+	if maxComponents < 1 {
+		maxComponents = 1
+	}
+	if len(parts) > maxComponents {
+		parts = parts[len(parts)-maxComponents:]
+	}
+	return strings.Join(parts, "/")
+}
+
+func crossPlatformBase(raw string) string {
+	return crossPlatformShortFilePath(raw, 1)
+}
+
+func crossPlatformStem(raw string) string {
+	base := crossPlatformBase(raw)
+	if idx := strings.LastIndexByte(base, '.'); idx > 0 {
+		return base[:idx]
+	}
+	return base
 }
 
 func (u *uiWidgets) drawTouchedFilesRow(gtx layout.Context, th *material.Theme, p Palette, files []string) layout.Dimensions {
@@ -1421,15 +1444,19 @@ func (u *uiWidgets) drawTouchedFilesRow(gtx layout.Context, th *material.Theme, 
 		}
 		if idx <= len(visible) {
 			raw := visible[idx-1]
-			base := crossPlatformBase(raw)
-			if base == "" || base == "." || base == "/" {
-				base = raw
+			short := crossPlatformShortFilePath(raw, 2)
+			if short == "" {
+				short = raw
 			}
+			maxChipW := gtx.Dp(260)
 			return layout.Inset{Right: unit.Dp(5)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				gtx.Constraints.Min = image.Point{}
+				if gtx.Constraints.Max.X <= 0 || gtx.Constraints.Max.X > maxChipW {
+					gtx.Constraints.Max.X = maxChipW
+				}
 				return drawSurfaceBoxStroke(gtx, p.FillSecondary, color.NRGBA{}, 0, 6, func(gtx layout.Context) layout.Dimensions {
 					return layout.Inset{Left: unit.Dp(7), Right: unit.Dp(7), Top: unit.Dp(2.5), Bottom: unit.Dp(2.5)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return drawSingleLineMono(gtx, th, base, 10.5, font.Normal, p.TextSecondary)
+						return drawSingleLineMono(gtx, th, short, 10.5, font.Normal, p.TextSecondary)
 					})
 				})
 			})

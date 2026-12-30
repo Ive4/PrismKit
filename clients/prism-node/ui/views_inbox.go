@@ -789,18 +789,15 @@ func (u *uiWidgets) layoutInbox(gtx layout.Context, th *material.Theme, p Palett
 					})
 					// Kind chips
 					rows = append(rows, func(gtx layout.Context) layout.Dimensions {
-						var kids []layout.FlexChild
+						var kindChips []layout.Widget
 						for i, k := range memoryKindsOrder {
-							if i > 0 {
-								kids = append(kids, layout.Rigid(layout.Spacer{Width: 5}.Layout))
-							}
 							k := k
 							i := i
-							kids = append(kids, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							kindChips = append(kindChips, func(gtx layout.Context) layout.Dimensions {
 								return drawFilterChip(gtx, th, p, &ib.kindBtns[i], iconNone, memoryKindLabel(k), "", ib.draftKind == k, false)
-							}))
+							})
 						}
-						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, kids...)
+						return drawFlowWrap(gtx, 5, 5, kindChips)
 					})
 					// Content editor
 					rows = append(rows, func(gtx layout.Context) layout.Dimensions {

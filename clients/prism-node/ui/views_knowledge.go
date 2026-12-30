@@ -372,20 +372,17 @@ func (u *uiWidgets) layoutKnowledgeBrowse(gtx layout.Context, th *material.Theme
 						kids = append(kids, layout.Rigid(layout.Spacer{Height: 8}.Layout))
 						// Layer chips row
 						kids = append(kids, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							var lkids []layout.FlexChild
+							var layerChips []layout.Widget
 							for i, l := range layers {
-								if i > 0 {
-									lkids = append(lkids, layout.Rigid(layout.Spacer{Width: 4}.Layout))
-								}
 								l := l
 								i := i
 								cnt := snap.Status.CountsByLayer[l]
 								active := kb.smart == "" && rawQuery == "" && kb.layer == l
-								lkids = append(lkids, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								layerChips = append(layerChips, func(gtx layout.Context) layout.Dimensions {
 									return drawFilterChip(gtx, th, p, &kb.layerBtns[i], iconNone, memoryLayerLabel(l), formatIntCompact(cnt), active, false)
-								}))
+								})
 							}
-							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, lkids...)
+							return drawFlowWrap(gtx, 4, 4, layerChips)
 						}))
 						kids = append(kids, layout.Rigid(layout.Spacer{Height: 6}.Layout))
 						// Scrollable subfolder chips + Smart filter row
@@ -629,7 +626,7 @@ func (u *uiWidgets) layoutKnowledgeBrowse(gtx layout.Context, th *material.Theme
 							seenOut[lk.RawTarget] = true
 							chipLbl := lk.Alias
 							if chipLbl == "" {
-								chipLbl = strings.TrimSuffix(filepath.Base(lk.Target), filepath.Ext(lk.Target))
+								chipLbl = crossPlatformStem(lk.Target)
 							}
 							if !lk.Exists {
 								btn := u.getBtn(kb.brokenFixBtns, "brk:"+display.Path+":"+lk.RawTarget)
@@ -665,7 +662,7 @@ func (u *uiWidgets) layoutKnowledgeBrowse(gtx layout.Context, th *material.Theme
 							lk := lk
 							chipLbl := lk.Alias
 							if chipLbl == "" {
-								chipLbl = strings.TrimSuffix(filepath.Base(lk.Target), filepath.Ext(lk.Target))
+								chipLbl = crossPlatformStem(lk.Target)
 							}
 							btn := u.getBtn(kb.brokenFixBtns, "brk:"+display.Path+":"+lk.RawTarget)
 							if btn.Clicked(gtx) && !snap.Distill.Running {
@@ -706,7 +703,7 @@ func (u *uiWidgets) layoutKnowledgeBrowse(gtx layout.Context, th *material.Theme
 							lk := lk
 							chipLbl := lk.Alias
 							if chipLbl == "" {
-								chipLbl = strings.TrimSuffix(filepath.Base(lk.Target), filepath.Ext(lk.Target))
+								chipLbl = crossPlatformStem(lk.Target)
 							}
 							btn := u.getBtn(kb.linkBtns, "in:"+lk.ResolvedPath+":"+lk.Target)
 							if btn.Clicked(gtx) && lk.ResolvedPath != "" {
@@ -1390,7 +1387,11 @@ func drawFlowWrap(gtx layout.Context, hGapDp, vGapDp unit.Dp, items []layout.Wid
 		macro := op.Record(gtx.Ops)
 		dims := w(childGtx)
 		call := macro.Stop()
-		if x > 0 && x+dims.Size.X > maxW {
+		itemW := dims.Size.X
+		if maxW > 0 && itemW > maxW {
+			itemW = maxW
+		}
+		if x > 0 && maxW > 0 && x+itemW > maxW {
 			if x-hGap > maxLineW {
 				maxLineW = x - hGap
 			}
@@ -1398,8 +1399,8 @@ func drawFlowWrap(gtx layout.Context, hGapDp, vGapDp unit.Dp, items []layout.Wid
 			y += lineH + vGap
 			lineH = 0
 		}
-		nodes = append(nodes, placed{call: call, pos: image.Pt(x, y), size: dims.Size})
-		x += dims.Size.X + hGap
+		nodes = append(nodes, placed{call: call, pos: image.Pt(x, y), size: image.Pt(itemW, dims.Size.Y)})
+		x += itemW + hGap
 		if dims.Size.Y > lineH {
 			lineH = dims.Size.Y
 		}
@@ -1414,6 +1415,9 @@ func drawFlowWrap(gtx layout.Context, hGapDp, vGapDp unit.Dp, items []layout.Wid
 		t.Pop()
 	}
 	w := maxLineW
+	if maxW > 0 && w > maxW {
+		w = maxW
+	}
 	if w < gtx.Constraints.Min.X {
 		w = gtx.Constraints.Min.X
 	}

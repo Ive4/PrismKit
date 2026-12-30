@@ -786,7 +786,7 @@ func (u *uiWidgets) settingsSourcesCards(gtx layout.Context, th *material.Theme,
 		raw := strings.TrimSpace(s.newCustomDirEd.Text())
 		if raw != "" {
 			clean := filepath.Clean(raw)
-			src := config.CustomSource{ID: settingsCustomSourceID(clean), Name: filepath.Base(clean), DirectoryPath: clean, Enabled: true}
+			src := config.CustomSource{ID: settingsCustomSourceID(clean), Name: crossPlatformBase(clean), DirectoryPath: clean, Enabled: true}
 			_ = app.UpdateConfig(func(c *config.NodeConfig) { c.CustomSources = append(c.CustomSources, src) })
 			s.newCustomDirEd.SetText("")
 			app.ScanAsync(true)
