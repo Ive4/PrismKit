@@ -116,7 +116,7 @@ struct AIHubSessionsView: View {
                     }
 
                 detailPane
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
                     .background(PrismColors.surfaceBase)
             }
         }
@@ -470,7 +470,7 @@ struct AIHubSessionsView: View {
                             turnsTimeline(session)
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 28)
                     .padding(.top, 16)
                     .padding(.bottom, 32)
@@ -491,29 +491,36 @@ struct AIHubSessionsView: View {
                 Image(systemName: "folder")
                     .font(.system(size: 10.5))
                 Text(verbatim: session.projectName.isEmpty ? session.projectPath : session.projectName)
+                    .truncationMode(.middle)
                 if !session.gitBranch.isEmpty {
                     Text("/").opacity(0.5)
                     Image(systemName: "arrow.triangle.branch")
                         .font(.system(size: 10))
                     Text(verbatim: session.gitBranch)
+                        .truncationMode(.middle)
                 }
             }
             .font(PrismTypography.monospaced(11))
             .foregroundStyle(PrismColors.textTertiary)
             .lineLimit(1)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
             Text(session.title.isEmpty ? L("未命名会话") : session.title)
                 .font(.system(size: 18, weight: .semibold))
                 .foregroundStyle(PrismColors.textPrimary)
                 .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
-            HStack(spacing: 12) {
+            FlowChipWrap(horizontalSpacing: 12, verticalSpacing: 4) {
                 HStack(spacing: 4) {
                     AIHubToolMark(tool: session.tool, size: .small)
                     Text(AISessionToolCatalog.displayName(for: session.tool))
+                        .lineLimit(1)
                     if let orch = session.viaOrchestrator, !orch.isEmpty, orch.lowercased() != session.tool.lowercased() {
                         Text(L("经 %@", AISessionToolCatalog.displayName(for: orch)))
                             .foregroundStyle(PrismColors.textTertiary)
+                            .lineLimit(1)
                     }
                 }
                 HStack(spacing: 4) {
@@ -521,6 +528,7 @@ struct AIHubSessionsView: View {
                         .font(.system(size: 11))
                         .foregroundStyle(PrismColors.textTertiary)
                     Text(session.nodeName.isEmpty ? L("本机") : session.nodeName)
+                        .lineLimit(1)
                 }
                 HStack(spacing: 4) {
                     Image(systemName: "bubble.left")
@@ -528,22 +536,26 @@ struct AIHubSessionsView: View {
                         .foregroundStyle(PrismColors.textTertiary)
                     Text(L("%ld 轮", session.turnCount))
                         .font(PrismTypography.numbers(12, weight: .regular))
+                        .lineLimit(1)
                 }
                 HStack(spacing: 4) {
                     Image(systemName: "clock")
                         .font(.system(size: 11))
                         .foregroundStyle(PrismColors.textTertiary)
                     Text(AIHubFormatter.fullString(fromMs: session.updatedAtMs))
+                        .lineLimit(1)
                 }
                 if !session.models.isEmpty {
                     Text(session.models.joined(separator: ", "))
                         .font(PrismTypography.monospaced(11))
                         .foregroundStyle(PrismColors.textTertiary)
                         .lineLimit(1)
+                        .truncationMode(.tail)
                 }
             }
             .font(.system(size: 12))
             .foregroundStyle(PrismColors.textSecondary)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
             HStack(spacing: 6) {
                 if vaultReady {
@@ -734,11 +746,12 @@ struct AIHubSessionsView: View {
             .padding(.trailing, 4)
 
             ForEach(shown, id: \.self) { file in
-                let short = file.split(separator: "/").suffix(2).joined(separator: "/")
+                let short = AIHubFormatter.shortFilePath(file, maxComponents: 2)
                 Text(verbatim: short.isEmpty ? file : short)
                     .font(PrismTypography.monospaced(11))
                     .foregroundStyle(PrismColors.textSecondary)
                     .lineLimit(1)
+                    .truncationMode(.middle)
                     .padding(.horizontal, 8)
                     .frame(height: 22)
                     .background(RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous).fill(PrismColors.fillSecondary))
@@ -751,6 +764,7 @@ struct AIHubSessionsView: View {
                 }
             }
         }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
     }
 
     private func outlineView(_ session: CanonicalSession) -> some View {
@@ -876,6 +890,7 @@ struct AIHubSessionsView: View {
                             .foregroundStyle(PrismColors.textPrimary)
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
+                            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                     }
                     .padding(.vertical, 4)
                 }
@@ -937,7 +952,8 @@ struct AIHubSessionsView: View {
                                         .font(PrismTypography.monospaced(11))
                                         .foregroundStyle(PrismColors.textSecondary)
                                         .textSelection(.enabled)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                                 }
                             }
                             .padding(.horizontal, 10)
@@ -955,7 +971,7 @@ struct AIHubSessionsView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             .background(shape.fill(PrismColors.surfaceCard))
             .overlay(shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5).allowsHitTesting(false))
         }

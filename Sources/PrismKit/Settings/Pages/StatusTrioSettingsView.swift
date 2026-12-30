@@ -709,47 +709,53 @@ private struct StatusTrioPreviewFlowLayout: Layout {
     var verticalSpacing: CGFloat = 5
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? .infinity
+        let proposedWidth = proposal.width
+        let maxWidth = proposedWidth ?? .greatestFiniteMagnitude
+        let subProposal = ProposedViewSize(width: proposedWidth, height: nil)
         var currentX: CGFloat = 0
         var currentY: CGFloat = 0
         var rowHeight: CGFloat = 0
         var totalWidth: CGFloat = 0
 
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if currentX > 0 && currentX + size.width > maxWidth {
+            let raw = subview.sizeThatFits(subProposal)
+            let itemWidth = proposedWidth.map { min(raw.width, $0) } ?? raw.width
+            if currentX > 0 && currentX + itemWidth > maxWidth + 0.5 {
                 totalWidth = max(totalWidth, currentX - horizontalSpacing)
                 currentX = 0
                 currentY += rowHeight + verticalSpacing
                 rowHeight = 0
             }
-            currentX += size.width + horizontalSpacing
-            rowHeight = max(rowHeight, size.height)
+            currentX += itemWidth + horizontalSpacing
+            rowHeight = max(rowHeight, raw.height)
         }
         if currentX > 0 {
             totalWidth = max(totalWidth, currentX - horizontalSpacing)
         }
         return CGSize(
-            width: proposal.width ?? totalWidth,
+            width: proposedWidth ?? totalWidth,
             height: subviews.isEmpty ? 0 : currentY + rowHeight
         )
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let maxWidth = max(0, bounds.width)
+        let subProposal = ProposedViewSize(width: maxWidth, height: nil)
         var currentX = bounds.minX
         var currentY = bounds.minY
         var rowHeight: CGFloat = 0
 
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if currentX > bounds.minX && currentX + size.width > bounds.maxX {
+            let raw = subview.sizeThatFits(subProposal)
+            let placedSize = CGSize(width: min(raw.width, maxWidth), height: raw.height)
+            if currentX > bounds.minX && currentX + placedSize.width > bounds.maxX + 0.5 {
                 currentX = bounds.minX
                 currentY += rowHeight + verticalSpacing
                 rowHeight = 0
             }
-            subview.place(at: CGPoint(x: currentX, y: currentY), proposal: ProposedViewSize(size))
-            currentX += size.width + horizontalSpacing
-            rowHeight = max(rowHeight, size.height)
+            subview.place(at: CGPoint(x: currentX, y: currentY), proposal: ProposedViewSize(placedSize))
+            currentX += placedSize.width + horizontalSpacing
+            rowHeight = max(rowHeight, placedSize.height)
         }
     }
 }

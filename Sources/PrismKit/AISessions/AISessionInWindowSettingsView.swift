@@ -407,6 +407,9 @@ struct AISessionInWindowSettingsView: View {
                         Text(verbatim: AIHubFormatter.abbreviatePath(prefix))
                             .font(PrismTypography.monospaced(11))
                             .foregroundStyle(PrismColors.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(prefix)
                         Button {
                             config.excludedPathPrefixes.removeAll { $0 == prefix }
                             controller.applyConfig(config)

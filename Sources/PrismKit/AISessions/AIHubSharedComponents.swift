@@ -295,6 +295,14 @@ enum AIHubFormatter {
         }
     }
 
+    static func shortFilePath(_ path: String, maxComponents: Int = 2) -> String {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let parts = trimmed.split(whereSeparator: { $0 == "/" || $0 == "\\" })
+        guard !parts.isEmpty else { return trimmed }
+        return parts.suffix(max(1, maxComponents)).joined(separator: "/")
+    }
+
     static func abbreviatePath(_ path: String) -> String {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
@@ -1074,6 +1082,7 @@ struct AIHubLinkChip: View {
                         .font(.system(size: 11.5, weight: .medium))
                         .strikethrough(isBroken, color: PrismColors.statusDangerText.opacity(0.6))
                         .lineLimit(1)
+                        .truncationMode(.tail)
                 }
                 .foregroundStyle(isBroken ? PrismColors.statusDangerText : PrismColors.textPrimary)
                 .padding(.leading, tool != nil ? 4 : 9)
@@ -1094,6 +1103,7 @@ struct AIHubLinkChip: View {
             }
         }
         .buttonStyle(.plain)
+        .help(title)
         .disabled(isBroken)
     }
 }

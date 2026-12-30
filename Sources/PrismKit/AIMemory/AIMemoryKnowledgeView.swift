@@ -229,7 +229,7 @@ struct AIMemoryKnowledgeView: View {
             }
 
             readerPane
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
                 .background(PrismColors.surfaceBase)
         }
     }
@@ -605,7 +605,7 @@ struct AIMemoryKnowledgeView: View {
                 }
                 .padding(.horizontal, 28)
                 .padding(.vertical, 22)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             }
         } else {
             AIHubEmptyState(
@@ -1180,45 +1180,63 @@ struct AIMemoryKnowledgeView: View {
 // MARK: - Lightweight Wrapping Flow Layout (macOS 14+)
 
 struct FlowChipWrap: Layout {
-    var spacing: CGFloat = 5
+    var horizontalSpacing: CGFloat
+    var verticalSpacing: CGFloat
+
+    init(spacing: CGFloat = 5) {
+        self.horizontalSpacing = spacing
+        self.verticalSpacing = spacing
+    }
+
+    init(horizontalSpacing: CGFloat = 5, verticalSpacing: CGFloat = 5) {
+        self.horizontalSpacing = horizontalSpacing
+        self.verticalSpacing = verticalSpacing
+    }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? .greatestFiniteMagnitude
+        let proposedWidth = proposal.width
+        let maxWidth = proposedWidth ?? .greatestFiniteMagnitude
+        let subProposal = ProposedViewSize(width: proposedWidth, height: nil)
         var currentX: CGFloat = 0
         var currentY: CGFloat = 0
         var lineHeight: CGFloat = 0
         var maxLineWidth: CGFloat = 0
 
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if currentX > 0 && currentX + size.width > maxWidth {
-                maxLineWidth = max(maxLineWidth, currentX - spacing)
+            let raw = subview.sizeThatFits(subProposal)
+            let itemWidth = proposedWidth.map { min(raw.width, $0) } ?? raw.width
+            if currentX > 0 && currentX + itemWidth > maxWidth + 0.5 {
+                maxLineWidth = max(maxLineWidth, currentX - horizontalSpacing)
                 currentX = 0
-                currentY += lineHeight + spacing
+                currentY += lineHeight + verticalSpacing
                 lineHeight = 0
             }
-            currentX += size.width + spacing
-            lineHeight = max(lineHeight, size.height)
+            currentX += itemWidth + horizontalSpacing
+            lineHeight = max(lineHeight, raw.height)
         }
-        maxLineWidth = max(maxLineWidth, max(0, currentX - spacing))
-        return CGSize(width: maxLineWidth, height: currentY + lineHeight)
+        maxLineWidth = max(maxLineWidth, max(0, currentX - horizontalSpacing))
+        let finalWidth = proposedWidth.map { min(maxLineWidth, $0) } ?? maxLineWidth
+        return CGSize(width: finalWidth, height: subviews.isEmpty ? 0 : currentY + lineHeight)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let maxWidth = max(0, bounds.width)
+        let subProposal = ProposedViewSize(width: maxWidth, height: nil)
         var currentX = bounds.minX
         var currentY = bounds.minY
         var lineHeight: CGFloat = 0
 
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if currentX > bounds.minX && currentX + size.width > bounds.maxX {
+            let raw = subview.sizeThatFits(subProposal)
+            let placedSize = CGSize(width: min(raw.width, maxWidth), height: raw.height)
+            if currentX > bounds.minX && currentX + placedSize.width > bounds.maxX + 0.5 {
                 currentX = bounds.minX
-                currentY += lineHeight + spacing
+                currentY += lineHeight + verticalSpacing
                 lineHeight = 0
             }
-            subview.place(at: CGPoint(x: currentX, y: currentY), proposal: ProposedViewSize(size))
-            currentX += size.width + spacing
-            lineHeight = max(lineHeight, size.height)
+            subview.place(at: CGPoint(x: currentX, y: currentY), proposal: ProposedViewSize(placedSize))
+            currentX += placedSize.width + horizontalSpacing
+            lineHeight = max(lineHeight, placedSize.height)
         }
     }
 }

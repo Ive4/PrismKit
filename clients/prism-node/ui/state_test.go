@@ -1164,3 +1164,22 @@ func TestMemoryPassiveRefreshThrottlingAndLinksGating(t *testing.T) {
 		t.Fatalf("expected version-2 entry preserved in detailCache on version 2")
 	}
 }
+
+func TestCrossPlatformBase(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{`d:\Projects\yudao-cloud\src\PageDefinitionDiscovery.java`, "PageDefinitionDiscovery.java"},
+		{`/Users/ive4/Projects/PrismKit/Sources/App.swift`, "App.swift"},
+		{`C:\mixed/path\dir/file.txt`, "file.txt"},
+		{`d:\trailing\slash\`, "slash"},
+		{`README.md`, "README.md"},
+		{`   `, ""},
+	}
+	for _, tc := range cases {
+		if got := crossPlatformBase(tc.in); got != tc.want {
+			t.Fatalf("crossPlatformBase(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

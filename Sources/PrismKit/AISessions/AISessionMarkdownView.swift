@@ -232,7 +232,7 @@ struct AISessionMarkdownView: View {
                 blockView(block)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder
@@ -244,6 +244,7 @@ struct AISessionMarkdownView: View {
                 .foregroundStyle(PrismColors.textPrimary)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 .padding(.top, level <= 2 ? 4 : 2)
 
         case .codeBlock(let language, let code):
@@ -259,6 +260,7 @@ struct AISessionMarkdownView: View {
                     .foregroundStyle(PrismColors.textSecondary)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             }
             .padding(.vertical, 2)
 
@@ -275,6 +277,7 @@ struct AISessionMarkdownView: View {
                             .foregroundStyle(PrismColors.textPrimary)
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
+                            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                     }
                 }
             }
@@ -292,6 +295,7 @@ struct AISessionMarkdownView: View {
                             .foregroundStyle(PrismColors.textPrimary)
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
+                            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                     }
                 }
             }
@@ -312,6 +316,7 @@ struct AISessionMarkdownView: View {
                 .lineSpacing(3)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -351,6 +356,7 @@ struct AISessionMarkdownView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
         .background(shape.fill(PrismColors.surfaceBase))
         .clipShape(shape)
         .overlay(
@@ -362,33 +368,38 @@ struct AISessionMarkdownView: View {
     private func tableView(headers: [String], rows: [[String]]) -> some View {
         let shape = RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
         let colCount = max(headers.count, rows.map(\.count).max() ?? 0)
-        return ScrollView(.horizontal, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 0) {
+        return ScrollView(.horizontal, showsIndicators: true) {
+            Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
+                GridRow {
                     ForEach(0..<colCount, id: \.self) { col in
                         let cell = col < headers.count ? headers[col] : ""
-                        Text(AISessionMarkdownParser.inlineAttributedString(cell))
-                            .font(PrismTypography.metadataEmphasis)
-                            .foregroundStyle(PrismColors.textPrimary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .frame(minWidth: 96, alignment: .leading)
+                        MarkdownTableCellClamp(minWidth: 72, maxWidth: 320) {
+                            Text(AISessionMarkdownParser.inlineAttributedString(cell))
+                                .font(PrismTypography.metadataEmphasis)
+                                .foregroundStyle(PrismColors.textPrimary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                        }
                     }
                 }
                 .background(PrismColors.fillSecondary)
 
                 ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
-                    Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
-                    HStack(spacing: 0) {
+                    Rectangle()
+                        .fill(PrismColors.borderSubtle)
+                        .frame(height: 0.5)
+                        .gridCellUnsizedAxes(.horizontal)
+                    GridRow {
                         ForEach(0..<colCount, id: \.self) { col in
                             let cell = col < row.count ? row[col] : ""
-                            Text(AISessionMarkdownParser.inlineAttributedString(cell))
-                                .font(PrismTypography.callout)
-                                .foregroundStyle(PrismColors.textSecondary)
-                                .textSelection(.enabled)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .frame(minWidth: 96, alignment: .leading)
+                            MarkdownTableCellClamp(minWidth: 72, maxWidth: 320) {
+                                Text(AISessionMarkdownParser.inlineAttributedString(cell))
+                                    .font(PrismTypography.callout)
+                                    .foregroundStyle(PrismColors.textSecondary)
+                                    .textSelection(.enabled)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                            }
                         }
                     }
                     .background(rIdx.isMultiple(of: 2) ? PrismColors.surfaceBase : PrismColors.surfaceCard)
@@ -400,6 +411,7 @@ struct AISessionMarkdownView: View {
                     .allowsHitTesting(false)
             )
         }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
     }
 
     private func headingFont(_ level: Int) -> Font {
@@ -408,5 +420,22 @@ struct AISessionMarkdownView: View {
         case 2: return PrismTypography.sectionTitle
         default: return PrismTypography.headline
         }
+    }
+}
+
+private struct MarkdownTableCellClamp: Layout {
+    var minWidth: CGFloat
+    var maxWidth: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let sub = subviews.first else { return .zero }
+        let cap = min(proposal.width ?? maxWidth, maxWidth)
+        let size = sub.sizeThatFits(ProposedViewSize(width: cap, height: nil))
+        return CGSize(width: max(minWidth, min(size.width, cap)), height: size.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let sub = subviews.first else { return }
+        sub.place(at: bounds.origin, proposal: ProposedViewSize(width: bounds.width, height: bounds.height))
     }
 }

@@ -110,7 +110,7 @@ struct AISessionWorkbenchView: View {
                     }
 
                 mainContent
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
                     .background(PrismColors.surfaceBase.ignoresSafeArea())
             }
 

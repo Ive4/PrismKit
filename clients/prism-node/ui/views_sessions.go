@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"image"
 	"image/color"
-	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
@@ -1390,6 +1389,18 @@ func (u *uiWidgets) drawSessionOutlineCard(gtx layout.Context, th *material.Them
 	})
 }
 
+func crossPlatformBase(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	trimmed = strings.TrimRight(trimmed, `/\`)
+	if trimmed == "" {
+		return strings.TrimSpace(raw)
+	}
+	if idx := strings.LastIndexAny(trimmed, `/\`); idx >= 0 {
+		return trimmed[idx+1:]
+	}
+	return trimmed
+}
+
 func (u *uiWidgets) drawTouchedFilesRow(gtx layout.Context, th *material.Theme, p Palette, files []string) layout.Dimensions {
 	s := &u.sessions
 	limit := 4
@@ -1410,7 +1421,7 @@ func (u *uiWidgets) drawTouchedFilesRow(gtx layout.Context, th *material.Theme, 
 		}
 		if idx <= len(visible) {
 			raw := visible[idx-1]
-			base := filepath.Base(raw)
+			base := crossPlatformBase(raw)
 			if base == "" || base == "." || base == "/" {
 				base = raw
 			}

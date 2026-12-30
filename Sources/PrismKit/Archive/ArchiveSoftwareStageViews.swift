@@ -22,41 +22,49 @@ struct ArchiveFlowLayout: Layout {
     var spacing: CGFloat = 6
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? .infinity
+        let proposedWidth = proposal.width
+        let maxWidth = proposedWidth ?? .greatestFiniteMagnitude
+        let subProposal = ProposedViewSize(width: proposedWidth, height: nil)
         var x: CGFloat = 0
         var y: CGFloat = 0
         var rowHeight: CGFloat = 0
         var usedWidth: CGFloat = 0
 
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x > 0 && x + size.width > maxWidth {
+            let raw = subview.sizeThatFits(subProposal)
+            let itemWidth = proposedWidth.map { min(raw.width, $0) } ?? raw.width
+            if x > 0 && x + itemWidth > maxWidth + 0.5 {
+                usedWidth = max(usedWidth, x - spacing)
                 x = 0
                 y += rowHeight + spacing
                 rowHeight = 0
             }
-            x += size.width + spacing
+            x += itemWidth + spacing
             usedWidth = max(usedWidth, x - spacing)
-            rowHeight = max(rowHeight, size.height)
+            rowHeight = max(rowHeight, raw.height)
         }
-        return CGSize(width: usedWidth, height: y + rowHeight)
+        let finalWidth = proposedWidth.map { min(usedWidth, $0) } ?? usedWidth
+        return CGSize(width: finalWidth, height: subviews.isEmpty ? 0 : y + rowHeight)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let maxWidth = max(0, bounds.width)
+        let subProposal = ProposedViewSize(width: maxWidth, height: nil)
         var x = bounds.minX
         var y = bounds.minY
         var rowHeight: CGFloat = 0
 
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x > bounds.minX && x + size.width > bounds.maxX {
+            let raw = subview.sizeThatFits(subProposal)
+            let placedSize = CGSize(width: min(raw.width, maxWidth), height: raw.height)
+            if x > bounds.minX && x + placedSize.width > bounds.maxX + 0.5 {
                 x = bounds.minX
                 y += rowHeight + spacing
                 rowHeight = 0
             }
-            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
-            x += size.width + spacing
-            rowHeight = max(rowHeight, size.height)
+            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(placedSize))
+            x += placedSize.width + spacing
+            rowHeight = max(rowHeight, placedSize.height)
         }
     }
 }

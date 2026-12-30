@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+import AppKit
+import SwiftUI
 import XCTest
 @testable import PrismKit
 
@@ -460,5 +462,162 @@ final class AISessionDiscoveryAndMarkdownTests: XCTestCase {
         // 5) Invalid / non-JSON body must be rejected.
         XCTAssertNil(AISessionDiscovery.parseTailscaleHealth(data: Data("not json".utf8), statusCode: 200, peer: peer, localNodeID: "mac-local", now: now))
         XCTAssertNil(AISessionDiscovery.parseTailscaleHealth(data: Data(), statusCode: 200, peer: peer, localNodeID: "mac-local", now: now))
+    }
+
+    func testCrossPlatformPathShorteningAndProjectNameInference() {
+        XCTAssertEqual(
+            AIHubFormatter.shortFilePath(#"d:\Projects\yudao-cloud\yudao-module-system\src\PageDefinitionDiscovery.java"#),
+            "src/PageDefinitionDiscovery.java"
+        )
+        XCTAssertEqual(
+            AIHubFormatter.shortFilePath("/Users/ive4/Projects/PrismKit/Sources/App.swift"),
+            "Sources/App.swift"
+        )
+        XCTAssertEqual(
+            AIHubFormatter.shortFilePath(#"C:\mixed/path\dir/file.txt"#),
+            "dir/file.txt"
+        )
+        XCTAssertEqual(
+            AIHubFormatter.shortFilePath(#"d:\trailing\slash\"#),
+            "trailing/slash"
+        )
+        XCTAssertEqual(AIHubFormatter.shortFilePath("README.md"), "README.md")
+        XCTAssertEqual(AIHubFormatter.shortFilePath("   "), "")
+
+        XCTAssertEqual(CanonicalSession.inferProjectName(from: #"d:\Projects\yudao-cloud"#), "yudao-cloud")
+        XCTAssertEqual(CanonicalSession.inferProjectName(from: #"C:\Users\L\repo\"#), "repo")
+        XCTAssertEqual(CanonicalSession.inferProjectName(from: "/Users/ive4/Projects/PrismKit/"), "PrismKit")
+        XCTAssertEqual(CanonicalSession.inferProjectName(from: ""), "")
+    }
+
+    @MainActor
+    func testFlowLayoutsAndSplitPaneNeverOverflowWidth() {
+        struct FrameProbeKey: PreferenceKey {
+            static var defaultValue: [String: CGRect] = [:]
+            static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+                value.merge(nextValue(), uniquingKeysWith: { $1 })
+            }
+        }
+        func probe(_ name: String) -> some View {
+            GeometryReader { g in
+                Color.clear.preference(key: FrameProbeKey.self, value: [name: g.frame(in: .named("root"))])
+            }
+        }
+
+        _ = NSApplication.shared
+        let longPath = String(repeating: #"C:\Users\L\very_long_segment\"#, count: 8) + "output.txt"
+        var captured: [String: CGRect] = [:]
+
+        let root = ZStack(alignment: .bottomLeading) {
+            HStack(spacing: 0) {
+                Color.clear.frame(width: 210).background(probe("sidebar"))
+                HStack(spacing: 0) {
+                    Color.clear.frame(width: 340).background(probe("list"))
+                    ScrollView(.vertical) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            FlowChipWrap(spacing: 5) {
+                                Text(verbatim: longPath)
+                                    .font(PrismTypography.monospaced(11))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .padding(.horizontal, 8)
+                                    .frame(height: 22)
+                            }
+                            .background(probe("flowChipWrap"))
+
+                            ArchiveFlowLayout(spacing: 6) {
+                                Text(verbatim: longPath)
+                                    .font(PrismTypography.monospaced(11))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 8)
+                                    .frame(height: 22)
+                            }
+                            .background(probe("archiveFlow"))
+
+                            LocalModelFlowLayout(horizontalSpacing: 5, verticalSpacing: 5) {
+                                Text(verbatim: longPath)
+                                    .font(PrismTypography.monospaced(11))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 8)
+                                    .frame(height: 22)
+                            }
+                            .background(probe("localModelFlow"))
+                        }
+                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 28)
+                    }
+                    .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+                    .background(probe("detail"))
+                }
+                .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+                .background(probe("main"))
+            }
+        }
+        .coordinateSpace(name: "root")
+        .onPreferenceChange(FrameProbeKey.self) { captured = $0 }
+
+        let host = NSHostingView(rootView: root)
+        host.sizingOptions = []
+        host.frame = NSRect(x: 0, y: 0, width: 1100, height: 700)
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+
+        guard let sidebar = captured["sidebar"],
+              let list = captured["list"],
+              let detail = captured["detail"],
+              let flow = captured["flowChipWrap"],
+              let archive = captured["archiveFlow"],
+              let localModel = captured["localModelFlow"] else {
+            XCTFail("Missing layout probe frames: \(captured.keys.sorted())")
+            return
+        }
+
+        XCTAssertGreaterThanOrEqual(sidebar.minX, 0)
+        XCTAssertEqual(list.minX, 210, accuracy: 1.0)
+        XCTAssertLessThanOrEqual(detail.maxX, 1100.5)
+        XCTAssertLessThanOrEqual(flow.width, detail.width + 0.5)
+        XCTAssertLessThanOrEqual(archive.width, detail.width + 0.5)
+        XCTAssertLessThanOrEqual(localModel.width, detail.width + 0.5)
+    }
+
+    @MainActor
+    func testMarkdownTableAlignsAndStaysBounded() {
+        struct SizeProbeKey: PreferenceKey {
+            static var defaultValue: CGSize = .zero
+            static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
+                let next = nextValue()
+                if next != .zero { value = next }
+            }
+        }
+
+        _ = NSApplication.shared
+        let markdown = """
+        | 目录 | 数量 | 说明 |
+        | --- | --- | --- |
+        | `00_precheck/` | 3 份 | 发版前只读预检（支付方式 code 化、双开关、历史刷新） |
+        | `03_pre_deploy_menu_and_permission/` | 8 份 | 发版前菜单、按钮与页面权限目录（含 `03_08` 目标完成率目录） |
+        | `optional/` | 11 份 | 按环境现状条件执行（与 `permission-config-tapd-1001366` 重叠的 7 份目录、统计页对齐、旧营销表补丁、`RECEIPT_CODE_DEFAULT` 修复、停用 6 个旧查询按钮） |
+        """
+
+        var measured: CGSize = .zero
+        let root = VStack(alignment: .leading, spacing: 0) {
+            AISessionMarkdownView(markdown: markdown)
+                .background(
+                    GeometryReader { g in
+                        Color.clear.preference(key: SizeProbeKey.self, value: g.size)
+                    }
+                )
+        }
+        .onPreferenceChange(SizeProbeKey.self) { measured = $0 }
+
+        let host = NSHostingView(rootView: root)
+        host.sizingOptions = []
+        host.frame = NSRect(x: 0, y: 0, width: 500, height: 600)
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+
+        XCTAssertGreaterThan(measured.width, 0)
+        XCTAssertLessThanOrEqual(measured.width, 500.5)
+        XCTAssertGreaterThan(measured.height, 120.0)
     }
 }

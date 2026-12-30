@@ -530,9 +530,10 @@ struct CanonicalSession: Codable, Equatable, Identifiable, Sendable {
     }
 
     static func inferProjectName(from path: String) -> String {
-        let trimmed = path.trimmingCharacters(in: CharacterSet(charactersIn: "/ \t\n"))
+        let trimmed = path.trimmingCharacters(in: CharacterSet(charactersIn: "/\\ \t\n\r"))
         guard !trimmed.isEmpty else { return "" }
-        return URL(fileURLWithPath: path).lastPathComponent
+        let parts = trimmed.split(whereSeparator: { $0 == "/" || $0 == "\\" })
+        return parts.last.map(String.init) ?? trimmed
     }
 }
 
