@@ -377,18 +377,35 @@ func tailParseJSONLFile(
 		return nil, 0, false
 	}
 
-	rawID := deriveRawSessionID(path, tool)
-	globalID := id.NodeID + ":" + tool + ":" + rawID
-	summary, found, err := stStore.GetSessionSummary(globalID)
-	if err != nil || !found || summary == nil {
-		return nil, 0, false
-	}
-
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, 0, false
 	}
 	defer f.Close()
+
+	rawID := deriveRawSessionID(path, tool)
+	globalID := id.NodeID + ":" + tool + ":" + rawID
+	summary, found, err := stStore.GetSessionSummary(globalID)
+	if (err != nil || !found || summary == nil) && tool == protocol.ToolCodex {
+		// Codex sessions commonly override the filename-derived ID with session_meta.payload.id on line 1.
+		headBuf := make([]byte, 64*1024)
+		n, _ := io.ReadFull(io.LimitReader(f, cur.LastOffset), headBuf)
+		if n > 0 {
+			headLine := headBuf[:n]
+			if nl := bytes.IndexByte(headLine, '\n'); nl >= 0 {
+				headLine = headLine[:nl]
+			}
+			psHead := newJSONLParseState(path, tool, id, rawID, redactSecrets, false)
+			if psHead.processLine(headLine) == nil && psHead.sess.RawSessionID != "" && psHead.sess.RawSessionID != rawID {
+				rawID = psHead.sess.RawSessionID
+				globalID = id.NodeID + ":" + tool + ":" + rawID
+				summary, found, err = stStore.GetSessionSummary(globalID)
+			}
+		}
+	}
+	if err != nil || !found || summary == nil {
+		return nil, 0, false
+	}
 
 	if _, err := f.Seek(cur.LastOffset, io.SeekStart); err != nil {
 		return nil, 0, false

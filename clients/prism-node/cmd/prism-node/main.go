@@ -23,7 +23,7 @@ import (
 	"github.com/lingcore/prismkit/clients/prism-node/internal/service"
 )
 
-const version = "0.2.0"
+const version = "2.0.0"
 
 func main() {
 	if isSessionsBinaryName(os.Args[0]) {

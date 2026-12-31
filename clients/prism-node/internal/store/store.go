@@ -478,6 +478,21 @@ func (s *Store) UpsertSessions(sessions []protocol.CanonicalSession, viaNodeID s
 			} else {
 				ftsTurns = sess.Turns
 			}
+			if sess.ViaOrchestrator == "" && existing.ViaOrchestrator != "" {
+				sess.ViaOrchestrator = existing.ViaOrchestrator
+				if strings.TrimSpace(existing.Title) != "" {
+					sess.Title = existing.Title
+				}
+				if sess.ProjectPath == "" && existing.ProjectPath != "" {
+					sess.ProjectPath = existing.ProjectPath
+					sess.ProjectName = existing.ProjectName
+				}
+				if sess.GitBranch == "" && existing.GitBranch != "" {
+					sess.GitBranch = existing.GitBranch
+				}
+				sess.Models = mergeStringSliceUnique(sess.Models, existing.Models)
+				sess.TouchedFiles = mergeStringSliceUnique(sess.TouchedFiles, existing.TouchedFiles)
+			}
 			sess.TurnCount = effectiveTurnCount
 
 			if sessionsEqual(existing, existingTurns, sess, ftsTurns) && existingTurnsSyncedMs >= nextTurnsSyncedMs {
@@ -638,6 +653,21 @@ func (s *Store) UpsertSessionSummaries(sessions []protocol.CanonicalSession, via
 			}
 			if existing.TurnCount > sess.TurnCount && sess.UpdatedAtMs == existing.UpdatedAtMs {
 				sess.TurnCount = existing.TurnCount
+			}
+			if sess.ViaOrchestrator == "" && existing.ViaOrchestrator != "" {
+				sess.ViaOrchestrator = existing.ViaOrchestrator
+				if strings.TrimSpace(existing.Title) != "" {
+					sess.Title = existing.Title
+				}
+				if sess.ProjectPath == "" && existing.ProjectPath != "" {
+					sess.ProjectPath = existing.ProjectPath
+					sess.ProjectName = existing.ProjectName
+				}
+				if sess.GitBranch == "" && existing.GitBranch != "" {
+					sess.GitBranch = existing.GitBranch
+				}
+				sess.Models = mergeStringSliceUnique(sess.Models, existing.Models)
+				sess.TouchedFiles = mergeStringSliceUnique(sess.TouchedFiles, existing.TouchedFiles)
 			}
 		}
 
