@@ -6,6 +6,13 @@ import Foundation
 
 typealias AISessionHealthProbe = @Sendable (_ node: PairedSessionNode, _ timeout: TimeInterval) async throws -> Void
 
+struct AISessionDayGroup: Identifiable, Equatable, Sendable {
+    var key: String
+    var title: String
+    var items: [CanonicalSession]
+    var id: String { key }
+}
+
 @MainActor
 final class AISessionController: ObservableObject {
     static let healthCheckTimeout: TimeInterval = 3.0
@@ -13,6 +20,8 @@ final class AISessionController: ObservableObject {
     static let healthFailureBackoffInterval: TimeInterval = 300.0
     static let startupOfflineSkipWindow: TimeInterval = 10.0
     static let fullReconcileInterval: TimeInterval = 30 * 60
+    nonisolated static let initialVisibleTurnWindow = 25
+    private static let maxCachedSessionPresentations = 12
     static private(set) var isInstantiated = false
     static let shared: AISessionController = {
         isInstantiated = true
@@ -20,9 +29,11 @@ final class AISessionController: ObservableObject {
     }()
 
     @Published var sessions: [CanonicalSession] = []
+    @Published private(set) var groupedSessions: [AISessionDayGroup] = []
     @Published var recentSessions: [CanonicalSession] = []
     @Published var selectedSessionID: String? = nil
     @Published var selectedSessionDetail: CanonicalSession? = nil
+    @Published private(set) var selectedSessionRenderedTurns: [Int: [AISessionRenderedMarkdownBlock]] = [:]
     @Published var searchQuery: String = ""
     @Published var selectedNodeFilter: String = "all"
     @Published var selectedToolFilter: String = "all"
@@ -90,6 +101,17 @@ final class AISessionController: ObservableObject {
     private var workerPairExpiryTask: Task<Void, Never>?
     private var pendingForceRescan = false
     private var pendingDirtyPaths: Set<String> = []
+    private struct CachedSessionPresentation {
+        var updatedAtMs: Int64
+        var turnCount: Int
+        var detail: CanonicalSession
+        var renderedTurns: [Int: [AISessionRenderedMarkdownBlock]]
+    }
+
+    private var sessionPresentationCache: [String: CachedSessionPresentation] = [:]
+    private var sessionPresentationLRU: [String] = []
+    private var selectSessionTask: Task<Void, Never>?
+    private var renderMoreTask: Task<Void, Never>?
     private var queryRequestToken: UInt64 = 0
     var startupSilentSyncDelayNs: UInt64 = 4_000_000_000
     var healthPollIntervalNs: UInt64 = 60_000_000_000
@@ -192,7 +214,12 @@ final class AISessionController: ObservableObject {
             _ = try await client.checkHealth(hostPort: node.hostPort, timeout: timeout)
         }
         self.nowProvider = nowProvider
-        self.store = try? AISessionStore(databaseURL: dataDirectory.appendingPathComponent("hub.sqlite"))
+        do {
+            self.store = try AISessionStore(databaseURL: dataDirectory.appendingPathComponent("hub.sqlite"))
+        } catch {
+            Log.sync.error("AISessionStore init failed: \(error.localizedDescription, privacy: .public)")
+            self.store = nil
+        }
         if let store {
             let worker = AISessionWorkerServer(dataDirectory: dataDirectory, store: store)
             worker.onBeforeServeSessions = { [weak self] in
@@ -841,12 +868,14 @@ final class AISessionController: ObservableObject {
 
         let base = await Task.detached(priority: .utility) { () -> (
             sessions: [CanonicalSession],
+            groups: [AISessionDayGroup],
             recent: [CanonicalSession],
             stats: [AISessionToolStat],
             projects: [String],
             total: Int,
             localCount: Int,
-            selectedDetail: CanonicalSession?
+            selectedDetail: CanonicalSession?,
+            selectedRendered: [Int: [AISessionRenderedMarkdownBlock]]
         ) in
             let detected = adaptersRef.detectAvailableTools(config: cfg)
             let counts = store.countsByTool()
@@ -868,15 +897,23 @@ final class AISessionController: ObservableObject {
                 limit: 100,
                 includeTurns: false
             ))
+            let groups = Self.groupSessionsByDay(rows)
             let recent = store.querySessions(AISessionQueryFilter(limit: 10, includeTurns: false))
             let projects = store.distinctProjects()
             let total = store.totalSessionCount()
             let localCount = store.totalSessionCount(nodeID: adaptersRef.nodeID)
             let detail = currentSelectedID.flatMap { store.sessionDetail(globalID: $0) }
-            return (rows, recent, stats, projects, total, localCount, detail)
+            let rendered: [Int: [AISessionRenderedMarkdownBlock]]
+            if let detail, cfg.defaultRenderMarkdown {
+                rendered = Self.preRenderTurns(detail.turns, upTo: Self.initialVisibleTurnWindow)
+            } else {
+                rendered = [:]
+            }
+            return (rows, groups, recent, stats, projects, total, localCount, detail, rendered)
         }.value
 
         var mergedRows = base.sessions
+        var mergedGroups = base.groups
         if cfg.syncMode == .liveQueryOnly && rawNodeFilter != "local" && resolvedNodeFilter != adapters.nodeID {
             let matchingNodes = cfg.pairedNodes.filter { node in
                 node.enabled && (resolvedNodeFilter == nil || resolvedNodeFilter == node.nodeID)
@@ -896,24 +933,50 @@ final class AISessionController: ObservableObject {
                     byID[r.globalID] = r
                 }
                 mergedRows = byID.values.sorted { $0.updatedAtMs > $1.updatedAtMs }
+                let rowsSnapshot = mergedRows
+                mergedGroups = await Task.detached(priority: .utility) {
+                    Self.groupSessionsByDay(rowsSnapshot)
+                }.value
             }
         }
 
         self.sessions = mergedRows
+        self.groupedSessions = mergedGroups
         self.recentSessions = base.recent
         self.toolStats = base.stats
         self.availableProjects = base.projects
         self.totalSessionCount = base.total
         self.localSessionCount = base.localCount
 
-        if let currentSelectedID {
+        if let currentSelectedID, self.selectedSessionID == currentSelectedID {
             if let localDetail = base.selectedDetail {
-                self.selectedSessionDetail = localDetail
+                let unchanged = self.selectedSessionDetail?.globalID == localDetail.globalID
+                    && self.selectedSessionDetail?.updatedAtMs == localDetail.updatedAtMs
+                    && self.selectedSessionDetail?.turns.count == localDetail.turns.count
+                if !unchanged {
+                    self.selectedSessionDetail = localDetail
+                    self.selectedSessionRenderedTurns = base.selectedRendered
+                    cachePresentation(detail: localDetail, renderedTurns: base.selectedRendered)
+                }
             } else if cfg.syncMode == .liveQueryOnly,
                       let remoteDetail = await fetchLiveRemoteDetail(globalID: currentSelectedID) {
+                guard self.selectedSessionID == currentSelectedID else { return }
+                let rendered: [Int: [AISessionRenderedMarkdownBlock]]
+                if cfg.defaultRenderMarkdown {
+                    let turns = remoteDetail.turns
+                    rendered = await Task.detached(priority: .userInitiated) {
+                        Self.preRenderTurns(turns, upTo: Self.initialVisibleTurnWindow)
+                    }.value
+                } else {
+                    rendered = [:]
+                }
+                guard self.selectedSessionID == currentSelectedID else { return }
                 self.selectedSessionDetail = remoteDetail
+                self.selectedSessionRenderedTurns = rendered
+                cachePresentation(detail: remoteDetail, renderedTurns: rendered)
             } else {
                 self.selectedSessionDetail = nil
+                self.selectedSessionRenderedTurns = [:]
             }
         }
     }
@@ -1773,37 +1836,209 @@ final class AISessionController: ObservableObject {
 
     // MARK: - Selection & Export
 
+    nonisolated static func groupSessionsByDay(_ sessions: [CanonicalSession]) -> [AISessionDayGroup] {
+        var order: [String] = []
+        var titles: [String: String] = [:]
+        var buckets: [String: [CanonicalSession]] = [:]
+        for session in sessions {
+            let key = AIHubFormatter.dayBucketKey(fromMs: session.updatedAtMs)
+            if buckets[key] == nil {
+                order.append(key)
+                titles[key] = AIHubFormatter.dayBucketTitle(fromMs: session.updatedAtMs)
+            }
+            buckets[key, default: []].append(session)
+        }
+        return order.map { AISessionDayGroup(key: $0, title: titles[$0] ?? $0, items: buckets[$0] ?? []) }
+    }
+
+    nonisolated private static func preRenderTurns(
+        _ turns: [CanonicalTurn],
+        upTo count: Int,
+        existing: [Int: [AISessionRenderedMarkdownBlock]] = [:]
+    ) -> [Int: [AISessionRenderedMarkdownBlock]] {
+        guard count > 0 else { return [:] }
+        var result: [Int: [AISessionRenderedMarkdownBlock]] = [:]
+        for turn in turns.prefix(count) {
+            if existing[turn.turnIndex] != nil { continue }
+            guard !turn.assistantText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            result[turn.turnIndex] = AISessionMarkdownParser.renderBlocks(turn.assistantText)
+        }
+        return result
+    }
+
+    private func cachePresentation(detail: CanonicalSession, renderedTurns: [Int: [AISessionRenderedMarkdownBlock]]) {
+        let id = detail.globalID
+        guard !id.isEmpty else { return }
+        sessionPresentationCache[id] = CachedSessionPresentation(
+            updatedAtMs: detail.updatedAtMs,
+            turnCount: max(detail.turnCount, detail.turns.count),
+            detail: detail,
+            renderedTurns: renderedTurns
+        )
+        sessionPresentationLRU.removeAll { $0 == id }
+        sessionPresentationLRU.append(id)
+        while sessionPresentationLRU.count > Self.maxCachedSessionPresentations {
+            let evicted = sessionPresentationLRU.removeFirst()
+            sessionPresentationCache.removeValue(forKey: evicted)
+        }
+    }
+
+    private func touchPresentationCache(globalID: String) {
+        sessionPresentationLRU.removeAll { $0 == globalID }
+        sessionPresentationLRU.append(globalID)
+    }
+
     func selectSession(_ globalID: String?) {
+        selectSessionTask?.cancel()
+        selectSessionTask = nil
+        renderMoreTask?.cancel()
+        renderMoreTask = nil
+
         selectedSessionID = globalID
         guard let globalID, let store else {
             selectedSessionDetail = nil
+            selectedSessionRenderedTurns = [:]
             isLoadingSessionDetail = false
             return
         }
+
+        let summary = sessions.first { $0.globalID == globalID }
+        if let cached = sessionPresentationCache[globalID],
+           (summary == nil || (cached.updatedAtMs == summary!.updatedAtMs && cached.turnCount >= summary!.turnCount)) {
+            touchPresentationCache(globalID: globalID)
+            selectedSessionDetail = cached.detail
+            selectedSessionRenderedTurns = cached.renderedTurns
+            isLoadingSessionDetail = false
+            return
+        }
+
+        selectedSessionDetail = nil
+        selectedSessionRenderedTurns = [:]
         isLoadingSessionDetail = true
-        let isLiveOnly = configBox.get().syncMode == .liveQueryOnly
-        Task { [weak self] in
-            let status = await Task.detached(priority: .userInitiated) {
-                store.isSessionTurnsHydrated(globalID: globalID)
+
+        let cfg = configBox.get()
+        let isLiveOnly = cfg.syncMode == .liveQueryOnly
+        let shouldRenderMarkdown = cfg.defaultRenderMarkdown
+        let localNodeID = adapters.nodeID
+
+        selectSessionTask = Task { [weak self] in
+            let initial = await Task.detached(priority: .userInitiated) { () -> (
+                session: CanonicalSession?,
+                hydrated: Bool,
+                turnsCursor: Int,
+                rendered: [Int: [AISessionRenderedMarkdownBlock]]
+            ) in
+                let snapshot = store.loadSessionDetailSnapshot(globalID: globalID)
+                let rendered: [Int: [AISessionRenderedMarkdownBlock]]
+                if let session = snapshot.session, shouldRenderMarkdown {
+                    rendered = Self.preRenderTurns(session.turns, upTo: Self.initialVisibleTurnWindow)
+                } else {
+                    rendered = [:]
+                }
+                return (snapshot.session, snapshot.hydrated, snapshot.turnsCursor, rendered)
             }.value
-            guard let self, self.selectedSessionID == globalID else { return }
-            if status.exists && !status.hydrated {
-                _ = await self.hydrateRemoteSessionOnDemand(globalID: globalID, initialCursor: status.turnsCursor)
+
+            guard let self, !Task.isCancelled, self.selectedSessionID == globalID else { return }
+            let isLocalSession = initial.session?.nodeID == localNodeID
+                || initial.session?.nodeID == "local"
+                || globalID.hasPrefix("\(localNodeID):")
+
+            if let localDetail = initial.session, (isLocalSession || initial.hydrated || !localDetail.turns.isEmpty) {
+                self.selectedSessionDetail = localDetail
+                self.selectedSessionRenderedTurns = initial.rendered
+                self.cachePresentation(detail: localDetail, renderedTurns: initial.rendered)
+                self.isLoadingSessionDetail = false
+
+                if !isLocalSession && !initial.hydrated {
+                    let didHydrate = await self.hydrateRemoteSessionOnDemand(globalID: globalID, initialCursor: initial.turnsCursor)
+                    guard didHydrate, !Task.isCancelled, self.selectedSessionID == globalID else { return }
+                    let refreshed = await Task.detached(priority: .userInitiated) { () -> (CanonicalSession?, [Int: [AISessionRenderedMarkdownBlock]]) in
+                        guard let det = store.sessionDetail(globalID: globalID) else { return (nil, [:]) }
+                        let rendered = shouldRenderMarkdown ? Self.preRenderTurns(det.turns, upTo: Self.initialVisibleTurnWindow) : [:]
+                        return (det, rendered)
+                    }.value
+                    guard !Task.isCancelled, self.selectedSessionID == globalID, let det = refreshed.0 else { return }
+                    self.selectedSessionDetail = det
+                    self.selectedSessionRenderedTurns = refreshed.1
+                    self.cachePresentation(detail: det, renderedTurns: refreshed.1)
+                }
+                return
             }
-            let localDetail = await Task.detached(priority: .userInitiated) {
-                store.sessionDetail(globalID: globalID)
-            }.value
-            guard self.selectedSessionID == globalID else { return }
-            if let localDetail, !status.exists || status.hydrated || !localDetail.turns.isEmpty {
-                self.selectedSessionDetail = localDetail
-            } else if isLiveOnly, let remoteDetail = await self.fetchLiveRemoteDetail(globalID: globalID) {
-                guard self.selectedSessionID == globalID else { return }
+
+            if !isLocalSession && initial.session != nil && !initial.hydrated {
+                _ = await self.hydrateRemoteSessionOnDemand(globalID: globalID, initialCursor: initial.turnsCursor)
+                guard !Task.isCancelled, self.selectedSessionID == globalID else { return }
+                let refreshed = await Task.detached(priority: .userInitiated) { () -> (CanonicalSession?, [Int: [AISessionRenderedMarkdownBlock]]) in
+                    guard let det = store.sessionDetail(globalID: globalID) else { return (nil, [:]) }
+                    let rendered = shouldRenderMarkdown ? Self.preRenderTurns(det.turns, upTo: Self.initialVisibleTurnWindow) : [:]
+                    return (det, rendered)
+                }.value
+                guard !Task.isCancelled, self.selectedSessionID == globalID else { return }
+                if let det = refreshed.0 {
+                    self.selectedSessionDetail = det
+                    self.selectedSessionRenderedTurns = refreshed.1
+                    self.cachePresentation(detail: det, renderedTurns: refreshed.1)
+                } else {
+                    self.selectedSessionDetail = initial.session
+                    self.selectedSessionRenderedTurns = initial.rendered
+                }
+                self.isLoadingSessionDetail = false
+                return
+            }
+
+            if isLiveOnly, let remoteDetail = await self.fetchLiveRemoteDetail(globalID: globalID) {
+                guard !Task.isCancelled, self.selectedSessionID == globalID else { return }
+                let rendered: [Int: [AISessionRenderedMarkdownBlock]]
+                if shouldRenderMarkdown {
+                    let turns = remoteDetail.turns
+                    rendered = await Task.detached(priority: .userInitiated) {
+                        Self.preRenderTurns(turns, upTo: Self.initialVisibleTurnWindow)
+                    }.value
+                } else {
+                    rendered = [:]
+                }
+                guard !Task.isCancelled, self.selectedSessionID == globalID else { return }
                 self.selectedSessionDetail = remoteDetail
+                self.selectedSessionRenderedTurns = rendered
+                self.cachePresentation(detail: remoteDetail, renderedTurns: rendered)
             } else {
-                self.selectedSessionDetail = localDetail
+                self.selectedSessionDetail = initial.session
+                self.selectedSessionRenderedTurns = initial.rendered
             }
             if self.selectedSessionID == globalID {
                 self.isLoadingSessionDetail = false
+            }
+        }
+    }
+
+    func ensureRenderedMarkdown(for globalID: String, upToTurnCount count: Int) {
+        guard configBox.get().defaultRenderMarkdown,
+              selectedSessionID == globalID,
+              let detail = selectedSessionDetail,
+              detail.globalID == globalID,
+              !detail.turns.isEmpty else {
+            return
+        }
+        let existing = selectedSessionRenderedTurns
+        let slice = Array(detail.turns.prefix(max(0, count)))
+        let needsWork = slice.contains { turn in
+            existing[turn.turnIndex] == nil && !turn.assistantText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        guard needsWork else { return }
+
+        renderMoreTask?.cancel()
+        renderMoreTask = Task { [weak self] in
+            let renderedDelta = await Task.detached(priority: .userInitiated) {
+                Self.preRenderTurns(slice, upTo: slice.count, existing: existing)
+            }.value
+            guard let self, !Task.isCancelled, self.selectedSessionID == globalID, !renderedDelta.isEmpty else { return }
+            var merged = self.selectedSessionRenderedTurns
+            for (k, v) in renderedDelta {
+                merged[k] = v
+            }
+            self.selectedSessionRenderedTurns = merged
+            if let current = self.selectedSessionDetail, current.globalID == globalID {
+                self.cachePresentation(detail: current, renderedTurns: merged)
             }
         }
     }

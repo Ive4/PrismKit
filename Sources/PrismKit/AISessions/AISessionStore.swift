@@ -129,13 +129,6 @@ final class AISessionStore: @unchecked Sendable {
             turns_target_ms INTEGER NOT NULL DEFAULT 0
         );
 
-        CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at_ms DESC);
-        CREATE INDEX IF NOT EXISTS idx_sessions_updated_asc ON sessions(updated_at_ms ASC, global_id ASC);
-        CREATE INDEX IF NOT EXISTS idx_sessions_pending_turns ON sessions(turns_synced_ms, updated_at_ms DESC);
-        CREATE INDEX IF NOT EXISTS idx_sessions_node ON sessions(node_id, updated_at_ms DESC);
-        CREATE INDEX IF NOT EXISTS idx_sessions_tool ON sessions(tool, updated_at_ms DESC);
-        CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_name, updated_at_ms DESC);
-
         CREATE TABLE IF NOT EXISTS session_turns (
             global_id TEXT NOT NULL,
             turn_index INTEGER NOT NULL,
@@ -182,6 +175,20 @@ final class AISessionStore: @unchecked Sendable {
         try exec(sql)
         try migrateScanCursorsSchema()
         try migrateSyncV2Schema()
+        try createIndexes()
+    }
+
+    private func createIndexes() throws {
+        let sql = """
+        CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_sessions_updated_asc ON sessions(updated_at_ms ASC, global_id ASC);
+        CREATE INDEX IF NOT EXISTS idx_sessions_pending_turns ON sessions(turns_synced_ms, updated_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_sessions_synced ON sessions(synced_at_ms ASC, global_id ASC);
+        CREATE INDEX IF NOT EXISTS idx_sessions_node ON sessions(node_id, updated_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_sessions_tool ON sessions(tool, updated_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_name, updated_at_ms DESC);
+        """
+        try exec(sql)
     }
 
     private func migrateSyncV2Schema() throws {
@@ -211,10 +218,33 @@ final class AISessionStore: @unchecked Sendable {
         if addedTurnsSynced {
             try exec("UPDATE sessions SET turns_synced_ms = updated_at_ms WHERE turn_count = 0 OR EXISTS (SELECT 1 FROM session_turns WHERE session_turns.global_id = sessions.global_id);")
         }
-        try exec("CREATE INDEX IF NOT EXISTS idx_sessions_synced ON sessions(synced_at_ms ASC, global_id ASC);")
-        try exec("CREATE INDEX IF NOT EXISTS idx_sessions_updated_asc ON sessions(updated_at_ms ASC, global_id ASC);")
-        try exec("CREATE INDEX IF NOT EXISTS idx_sessions_pending_turns ON sessions(turns_synced_ms, updated_at_ms DESC);")
-
+        // Repair locally tail-appended rows where updated_at_ms moved past turns_synced_ms without updating hydration state.
+        var needsTailRepair = false
+        try? withStatement("""
+        SELECT 1 FROM sessions
+        WHERE turns_synced_ms < updated_at_ms
+          AND origin_via_node_id = ''
+          AND turns_cursor = -1
+          AND turns_target_ms = 0
+          AND turn_count > 0
+        LIMIT 1;
+        """) { stmt in
+            if sqlite3_step(stmt) == SQLITE_ROW {
+                needsTailRepair = true
+            }
+        }
+        if needsTailRepair {
+            try exec("""
+            UPDATE sessions
+            SET turns_synced_ms = updated_at_ms
+            WHERE turns_synced_ms < updated_at_ms
+              AND origin_via_node_id = ''
+              AND turns_cursor = -1
+              AND turns_target_ms = 0
+              AND turn_count > 0
+              AND (SELECT COUNT(*) FROM session_turns t WHERE t.global_id = sessions.global_id) >= turn_count;
+            """)
+        }
         var cursorColumns = Set<String>()
         try withStatement("PRAGMA table_info(node_cursors);") { stmt in
             while sqlite3_step(stmt) == SQLITE_ROW {
@@ -1097,6 +1127,7 @@ final class AISessionStore: @unchecked Sendable {
                     let modelsJSON = String(data: (try? encoder.encode(mergedModels)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
                     let filesJSON = String(data: (try? encoder.encode(mergedFiles)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
 
+                    let batchSyncMs = nextSyncedAtMsLocked()
                     try withStatement("""
                     UPDATE sessions SET
                         project_path = ?,
@@ -1106,7 +1137,11 @@ final class AISessionStore: @unchecked Sendable {
                         models_json = ?,
                         touched_files_json = ?,
                         updated_at_ms = ?,
-                        turn_count = ?
+                        turn_count = ?,
+                        synced_at_ms = ?,
+                        turns_synced_ms = ?,
+                        turns_cursor = -1,
+                        turns_target_ms = 0
                     WHERE global_id = ?;
                     """) { stmt in
                         bindText(stmt, 1, mergedProjectPath)
@@ -1117,7 +1152,9 @@ final class AISessionStore: @unchecked Sendable {
                         bindText(stmt, 6, filesJSON)
                         sqlite3_bind_int64(stmt, 7, mergedUpdatedAt)
                         sqlite3_bind_int64(stmt, 8, Int64(mergedTurnCount))
-                        bindText(stmt, 9, append.globalID)
+                        sqlite3_bind_int64(stmt, 9, batchSyncMs)
+                        sqlite3_bind_int64(stmt, 10, mergedUpdatedAt)
+                        bindText(stmt, 11, append.globalID)
                         try stepDone(stmt)
                     }
 
@@ -1384,6 +1421,30 @@ final class AISessionStore: @unchecked Sendable {
             session.turns = fetchTurnsLocked(globalID: globalID)
             session.turnCount = max(session.turnCount, session.turns.count)
             return session
+        }
+    }
+
+    func loadSessionDetailSnapshot(globalID: String) -> (session: CanonicalSession?, hydrated: Bool, turnsCursor: Int) {
+        queue.sync {
+            guard var session = fetchSessionRowLocked(globalID: globalID) else {
+                return (nil, false, -1)
+            }
+            var turnsSyncedMs: Int64 = 0
+            var turnsCursor: Int = -1
+            try? withStatement("""
+            SELECT turns_synced_ms, turns_cursor
+            FROM sessions WHERE global_id = ? LIMIT 1;
+            """) { stmt in
+                bindText(stmt, 1, globalID)
+                if sqlite3_step(stmt) == SQLITE_ROW {
+                    turnsSyncedMs = sqlite3_column_int64(stmt, 0)
+                    turnsCursor = Int(sqlite3_column_int64(stmt, 1))
+                }
+            }
+            session.turns = fetchTurnsLocked(globalID: globalID)
+            session.turnCount = max(session.turnCount, session.turns.count)
+            let hydrated = (session.turnCount == 0 || turnsSyncedMs >= session.updatedAtMs)
+            return (session, hydrated, hydrated ? -1 : turnsCursor)
         }
     }
 
@@ -2319,6 +2380,101 @@ final class AISessionStore: @unchecked Sendable {
         flushCJK()
         flushWord()
         return tokens.joined(separator: " ")
+    }
+
+    /// Tokenizes text for memory FTS5 indexing while preserving `tokenizeForFTS` behavior for sessions.
+    /// - CJK runs produce overlapping bigrams (or a single character for 1-char runs).
+    /// - ASCII letter/digit/underscore identifiers emit the original token first, followed by
+    ///   lowercase deduplicated subwords split on `_` and camelCase boundaries (`aB`, `ABc`),
+    ///   dropping pure single-letter fragments (length < 2 unless containing a digit such as `v2`).
+    static func tokenizeForMemoryFTS(_ text: String) -> String {
+        guard !text.isEmpty else { return "" }
+        var tokens: [String] = []
+        var cjkBuffer: [Character] = []
+        var wordBuffer: [Character] = []
+
+        func flushCJK() {
+            guard !cjkBuffer.isEmpty else { return }
+            if cjkBuffer.count == 1 {
+                tokens.append(String(cjkBuffer))
+            } else {
+                for i in 0..<(cjkBuffer.count - 1) {
+                    tokens.append(String(cjkBuffer[i]) + String(cjkBuffer[i + 1]))
+                }
+            }
+            cjkBuffer.removeAll(keepingCapacity: true)
+        }
+
+        func flushWord() {
+            guard !wordBuffer.isEmpty else { return }
+            let raw = String(wordBuffer)
+            wordBuffer.removeAll(keepingCapacity: true)
+            tokens.append(raw)
+
+            let subwords = splitMemorySubwords(raw)
+            if !subwords.isEmpty {
+                var seen: Set<String> = [raw.lowercased()]
+                for sub in subwords {
+                    let lower = sub.lowercased()
+                    guard !lower.isEmpty else { continue }
+                    let hasDigit = lower.unicodeScalars.contains { $0.value >= 0x30 && $0.value <= 0x39 }
+                    guard lower.count >= 2 || hasDigit else { continue }
+                    if seen.insert(lower).inserted {
+                        tokens.append(lower)
+                    }
+                }
+            }
+        }
+
+        for ch in text {
+            if isCJKCharacter(ch) {
+                flushWord()
+                cjkBuffer.append(ch)
+            } else if ch.isLetter || ch.isNumber || ch == "_" {
+                flushCJK()
+                wordBuffer.append(ch)
+            } else {
+                flushCJK()
+                flushWord()
+            }
+        }
+        flushCJK()
+        flushWord()
+        return tokens.joined(separator: " ")
+    }
+
+    private static func splitMemorySubwords(_ token: String) -> [String] {
+        guard token.unicodeScalars.allSatisfy(\.isASCII) else { return [] }
+        let hasSplitCandidate = token.contains("_") || token.unicodeScalars.contains { $0.value >= 0x41 && $0.value <= 0x5A }
+        guard hasSplitCandidate else { return [] }
+
+        var parts: [String] = []
+        for segment in token.split(separator: "_", omittingEmptySubsequences: true) {
+            let scalars = Array(segment.unicodeScalars)
+            guard !scalars.isEmpty else { continue }
+            var start = 0
+            for i in 1..<scalars.count {
+                let prev = scalars[i - 1]
+                let curr = scalars[i]
+                let next: Unicode.Scalar? = (i + 1 < scalars.count) ? scalars[i + 1] : nil
+                let isLowerToUpper = isASCIILower(prev) && isASCIIUpper(curr)
+                let isAcronymBoundary = isASCIIUpper(prev) && isASCIIUpper(curr) && (next.map(isASCIILower) ?? false)
+                if isLowerToUpper || isAcronymBoundary {
+                    parts.append(String(String.UnicodeScalarView(scalars[start..<i])))
+                    start = i
+                }
+            }
+            parts.append(String(String.UnicodeScalarView(scalars[start..<scalars.count])))
+        }
+        return parts
+    }
+
+    private static func isASCIIUpper(_ s: Unicode.Scalar) -> Bool {
+        s.value >= 0x41 && s.value <= 0x5A
+    }
+
+    private static func isASCIILower(_ s: Unicode.Scalar) -> Bool {
+        s.value >= 0x61 && s.value <= 0x7A
     }
 
     static func containsSingleCharCJKToken(_ rawQuery: String) -> Bool {

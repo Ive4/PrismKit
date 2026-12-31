@@ -1,0 +1,408 @@
+{
+  "schema_version": 2,
+  "spec_ref": "docs/superpowers/specs/2026-12-31-prismkit-sag2-memory-retrieval-design.md",
+  "constants": {
+    "max_chunk_chars": 1000,
+    "overlap_line_max_chars": 800,
+    "bm25_weights": [
+      0.0,
+      0.0,
+      10.0,
+      6.0,
+      4.0,
+      1.0
+    ],
+    "bm25_columns": [
+      "chunk_id",
+      "path",
+      "title",
+      "heading_path",
+      "meta_tokens",
+      "body"
+    ],
+    "hop1_top_k_chunks": 40,
+    "anchor_top_k": 6,
+    "anchor_heading_bonus": 0.25,
+    "hop2_max_activated_terms": 8,
+    "hop2_top_k_chunks": 30,
+    "hop2_df_min": 2,
+    "hop2_df_max_ratio": 0.2,
+    "hop2_df_max_floor": 3,
+    "hop2_fusion_weights": {
+      "hop2_norm_score": 0.7,
+      "best_parent_anchor_score": 0.25,
+      "via_terms_bonus_per_term": 0.05,
+      "via_terms_cap": 3
+    }
+  },
+  "chunking_cases": [
+    {
+      "id": "frontmatter_fence_empty_parent",
+      "description": "6-line YAML frontmatter, fenced Python code block containing '# python comment', empty parent H1 heading skipped before H2, H3 child heading, and trailing body.",
+      "path": "10-Wiki/sag2-architecture.md",
+      "frontmatter_offset": -1,
+      "expected_frontmatter_lines": 6,
+      "raw_markdown": "---\ntype: wiki\ntitle: SAG2 Retrieval Spec\ntags: [memory, fts5]\nupdated: 2026-12-31\n---\n\n# Architecture\n\n## Indexing Pipeline\n\nIndex notes deterministically using SQLite FTS5.\n\n```python\n# python comment inside fence MUST NOT become a heading\ndef score_bm25(weights):\n    return -sum(weights)\n```\n\n### Weighting Rules\n\nPass all 6 weights to bm25() with 0.0 for UNINDEXED columns.\n",
+      "expected_chunks": [
+        {
+          "chunk_id": "10-Wiki/sag2-architecture.md#0",
+          "ordinal": 0,
+          "heading_path": "Architecture > Indexing Pipeline",
+          "start_line": 10,
+          "end_line": 18,
+          "char_count": 191,
+          "content": "## Indexing Pipeline\n\nIndex notes deterministically using SQLite FTS5.\n\n```python\n# python comment inside fence MUST NOT become a heading\ndef score_bm25(weights):\n    return -sum(weights)\n```"
+        },
+        {
+          "chunk_id": "10-Wiki/sag2-architecture.md#1",
+          "ordinal": 1,
+          "heading_path": "Architecture > Indexing Pipeline > Weighting Rules",
+          "start_line": 20,
+          "end_line": 22,
+          "char_count": 81,
+          "content": "### Weighting Rules\n\nPass all 6 weights to bm25() with 0.0 for UNINDEXED columns."
+        }
+      ]
+    },
+    {
+      "id": "long_section_overlap_split",
+      "description": "Single section exceeding 1000 Unicode scalars split cleanly across natural lines with 1 non-blank trailing line overlap (< 800 scalars).",
+      "path": "10-Wiki/long-section.md",
+      "frontmatter_offset": -1,
+      "expected_frontmatter_lines": 0,
+      "raw_markdown": "# Long Section\nLine 1: alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha boundary-one.\nLine 2: beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta boundary-two.\nLine 3: gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma boundary-three.\nLine 4: delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta overlap-anchor-line.\nLine 5: epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon post-split-continuation.\nLine 6: zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta final-summary.\n",
+      "expected_chunks": [
+        {
+          "chunk_id": "10-Wiki/long-section.md#0",
+          "ordinal": 0,
+          "heading_path": "Long Section",
+          "start_line": 1,
+          "end_line": 5,
+          "char_count": 898,
+          "content": "# Long Section\nLine 1: alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha boundary-one.\nLine 2: beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta boundary-two.\nLine 3: gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma boundary-three.\nLine 4: delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta overlap-anchor-line."
+        },
+        {
+          "chunk_id": "10-Wiki/long-section.md#1",
+          "ordinal": 1,
+          "heading_path": "Long Section",
+          "start_line": 5,
+          "end_line": 7,
+          "char_count": 665,
+          "content": "Line 4: delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta overlap-anchor-line.\nLine 5: epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon post-split-continuation.\nLine 6: zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta final-summary."
+        }
+      ]
+    },
+    {
+      "id": "empty_body_placeholder",
+      "description": "Frontmatter followed only by whitespace/blank lines produces a single ordinal=0 empty placeholder chunk anchored at max(1, totalLines).",
+      "path": "20-Memory/empty-stub.md",
+      "frontmatter_offset": -1,
+      "expected_frontmatter_lines": 4,
+      "raw_markdown": "---\ntype: stub\ntags: [empty]\n---\n\n  \n",
+      "expected_chunks": [
+        {
+          "chunk_id": "20-Memory/empty-stub.md#0",
+          "ordinal": 0,
+          "heading_path": "",
+          "start_line": 6,
+          "end_line": 6,
+          "char_count": 0,
+          "content": ""
+        }
+      ]
+    },
+    {
+      "id": "crlf_and_tilde_fence",
+      "description": "CRLF line endings normalized to LF before counting lines; optional closing ATX hashes stripped; tilde fence protects '# not a heading'.",
+      "path": "10-Wiki/crlf-tilde.md",
+      "frontmatter_offset": -1,
+      "expected_frontmatter_lines": 3,
+      "raw_markdown": "---\r\ntype: note\r\n---\r\n# Title ###\r\nFirst line with CRLF.\r\n~~~\r\n# not a heading in tilde fence\r\necho ok\r\n~~~\r\nAfter fence.\r\n",
+      "expected_chunks": [
+        {
+          "chunk_id": "10-Wiki/crlf-tilde.md#0",
+          "ordinal": 0,
+          "heading_path": "Title",
+          "start_line": 4,
+          "end_line": 10,
+          "char_count": 93,
+          "content": "# Title ###\nFirst line with CRLF.\n~~~\n# not a heading in tilde fence\necho ok\n~~~\nAfter fence."
+        }
+      ]
+    },
+    {
+      "id": "zero_byte_empty_file",
+      "description": "Completely empty raw markdown produces a single ordinal=0 empty placeholder chunk at L1-L1.",
+      "path": "00-Raw/blank.md",
+      "frontmatter_offset": -1,
+      "expected_frontmatter_lines": 0,
+      "raw_markdown": "",
+      "expected_chunks": [
+        {
+          "chunk_id": "00-Raw/blank.md#0",
+          "ordinal": 0,
+          "heading_path": "",
+          "start_line": 1,
+          "end_line": 1,
+          "char_count": 0,
+          "content": ""
+        }
+      ]
+    }
+  ],
+  "tokenization_cases": [
+    {
+      "id": "camel_acronym",
+      "input": "AIMemoryVaultEngine",
+      "expected": "AIMemoryVaultEngine ai memory vault engine"
+    },
+    {
+      "id": "snake_with_digit_version",
+      "input": "shunsync_v2_key",
+      "expected": "shunsync_v2_key shunsync v2 key"
+    },
+    {
+      "id": "acronym_pascal",
+      "input": "HTMLParser",
+      "expected": "HTMLParser html parser"
+    },
+    {
+      "id": "hyphenated_cli",
+      "input": "prism-memory",
+      "expected": "prism memory"
+    },
+    {
+      "id": "mixed_cjk_acronym",
+      "input": "零证书E2EE协议",
+      "expected": "零证 证书 E2EE 协议"
+    },
+    {
+      "id": "single_cjk_char",
+      "input": "龙",
+      "expected": "龙"
+    },
+    {
+      "id": "cjk_phrase",
+      "input": "双跳检索策略",
+      "expected": "双跳 跳检 检索 索策 策略"
+    },
+    {
+      "id": "single_letter_fragment_drop",
+      "input": "getXValue_a_v2",
+      "expected": "getXValue_a_v2 get value v2"
+    },
+    {
+      "id": "simple_lowercase_no_dup",
+      "input": "sqlite",
+      "expected": "sqlite"
+    },
+    {
+      "id": "empty_string",
+      "input": "",
+      "expected": ""
+    }
+  ],
+  "multihop_eval": {
+    "corpus_stats": {
+      "note_count": 6,
+      "chunk_count_n": 18,
+      "hop2_df_min": 2,
+      "hop2_df_max": 3,
+      "bridge_term_vocab": {
+        "x25519": {
+          "doc": 2,
+          "cnt": 2,
+          "idf": 2.028148
+        },
+        "modernc": {
+          "doc": 2,
+          "cnt": 2,
+          "idf": 2.028148
+        },
+        "m4pro": {
+          "doc": 2,
+          "cnt": 2,
+          "idf": 2.028148
+        }
+      }
+    },
+    "notes": [
+      {
+        "path": "10-Wiki/lan-pairing-e2ee.md",
+        "title": "局域网扫码互传零证书加密方案",
+        "tags": [
+          "security",
+          "pairing",
+          "e2ee"
+        ],
+        "aliases": [
+          "扫码互传",
+          "zero-cert-e2ee"
+        ],
+        "raw_markdown": "---\ntype: wiki\ntags: [security, pairing, e2ee]\naliases: [扫码互传, zero-cert-e2ee]\n---\n\n# 局域网扫码互传\n\n## 二维码密钥交换\n\n手机端扫描二维码后直接解析 URL Fragment 中的密钥参数 `#k=`（x25519），并配合 6 位 PIN 与 Mac 端弹窗审批完成配对。\n这种方式避免在本地安装根证书或触发浏览器 TLS 警告。\n\n## 传输安全边界\n\n所有负载在应用层完成 AES-GCM 加密与 HMAC 校验，局域网中继仅见密文。\n\n## 关联设备约定\n\n端到端验收环境参见 [[mac-workstation-profile]]。\n"
+      },
+      {
+        "path": "10-Wiki/shunsync-protocol-notes.md",
+        "title": "ShunSync 临时文件分享协议实现",
+        "tags": [
+          "shunsync",
+          "crypto",
+          "browser"
+        ],
+        "aliases": [
+          "shunsync_v2_key"
+        ],
+        "raw_markdown": "---\ntype: wiki\ntags: [shunsync, crypto, browser]\naliases: [shunsync_v2_key]\n---\n\n# ShunSync 协议实现\n\n## URL Fragment 派生\n\n浏览器端读取 URL Fragment `#k=`（x25519）参数作为临时会话种子，通过 HKDF 派生出加密密钥 shunsync_v2_key。\n因为 URL Fragment 不会随 HTTP 请求发送到服务器，即使走局域网代理也不会泄露。\n\n## 断线续传\n\n分片校验使用 SHA-256 摘要，客户端重连后仅补传缺失分片。\n\n## 速率控制\n\n菜单栏网速显示采用滑动窗口平滑采样，避免千兆拷贝时数字抖动。\n"
+      },
+      {
+        "path": "10-Wiki/prismnode-sqlite-storage.md",
+        "title": "PrismNode 跨平台纯 Go 存储选型",
+        "tags": [
+          "prismnode",
+          "sqlite",
+          "go"
+        ],
+        "aliases": [
+          "pure-go-sqlite"
+        ],
+        "raw_markdown": "---\ntype: adr\ntags: [prismnode, sqlite, go]\naliases: [pure-go-sqlite]\n---\n\n# PrismNode 存储选型 ADR\n\n## 驱动选择\n\n为了支持 Windows/Linux/macOS 无 CGO 交叉编译，采用 modernc.org/sqlite 驱动并开启 WAL 与 busy_timeout。\nFTS5 与 fts5vocab 均已在目标平台编译验证通过。\n\n## Schema 迁移\n\n通过 memory_meta 表中的 index_schema_version 判断是否单事务重建分块索引。\n\n## 部署背景\n\n多节点同步时各节点独立维护本地派生索引，仅同步源 Markdown Vault。\n"
+      },
+      {
+        "path": "10-Wiki/cross-platform-ci-build.md",
+        "title": "跨平台交叉编译与构建排障",
+        "tags": [
+          "ci",
+          "build",
+          "go"
+        ],
+        "aliases": [
+          "windows-build-fix"
+        ],
+        "raw_markdown": "---\ntype: troubleshooting\ntags: [ci, build, go]\naliases: [windows-build-fix]\n---\n\n# 跨平台构建排障\n\n## CGO 依赖移除\n\n早期 Windows 交叉编译因缺失 gcc 失败，切换为 modernc.org/sqlite 后 CGO_ENABLED=0 可直接产出单文件二进制。\n\n## 签名与校验\n\nmacOS 客户端沿用本地 WinShun Development 证书签名，避免破坏辅助功能授权。\n\n## 打包检查\n\n构建完成后仅保留 dist 产物，清理临时日志与测试 JSON。\n"
+      },
+      {
+        "path": "20-Memory/mac-workstation-profile.md",
+        "title": "主力机环境与硬件画像",
+        "tags": [
+          "devices",
+          "hardware"
+        ],
+        "aliases": [
+          "primary-mac"
+        ],
+        "raw_markdown": "---\ntype: memory-devices\ntags: [devices, hardware]\naliases: [primary-mac]\n---\n\n# 主力机硬件画像\n\n## 硬件配置\n\n主机代号 mbp-m4pro，搭载 Apple M4 Pro 与 48 GB 统一内存，运行 macOS。\n负责每日 22:30 的 daily 复盘与每周日 21:00 的 weekly 汇总。\n\n## 终端工具\n\n默认使用 zsh 与 SwiftPM，仅安装 Xcode Command Line Tools。\n\n## 同步职责\n\n所有 Vault 修改经校验后推送至远端仓库，辅助节点仅维护当日记录。\n"
+      },
+      {
+        "path": "20-Memory/video-gen-study-plan.md",
+        "title": "视频生成 ComfyUI 学习计划",
+        "tags": [
+          "learning",
+          "comfyui",
+          "video"
+        ],
+        "aliases": [
+          "vg-02"
+        ],
+        "raw_markdown": "---\ntype: learning\ntags: [learning, comfyui, video]\naliases: [vg-02]\n---\n\n# Video Generation 学习计划\n\n## VG-01 观察任务\n\n完成固定镜头纸船顺流而下的首轮练习，记录帧率稳定性与画面闪烁。\n\n## VG-02 节点图\n\n在主力机 mbp-m4pro 上核对 ComfyUI 环境并阅读 Wan 2.2 5B 官方模板图。\n\n## 验收记录\n\n提交自画节点图与至少一条端口数据流追踪笔记。\n"
+      }
+    ],
+    "queries": [
+      {
+        "id": "implicit_bridge_x25519",
+        "query": "PIN 根证书",
+        "hops": 2,
+        "bridge_type": "vocab_implicit",
+        "bridge_terms": [
+          "x25519"
+        ],
+        "display_entities": [
+          "#k=",
+          "x25519"
+        ],
+        "expected_paths": [
+          "10-Wiki/lan-pairing-e2ee.md",
+          "10-Wiki/shunsync-protocol-notes.md"
+        ],
+        "required_hop2_paths": [
+          "10-Wiki/shunsync-protocol-notes.md"
+        ],
+        "rationale": "Hop 1 matches lan-pairing-e2ee.md (no wikilink to shunsync-protocol-notes.md); Track B extracts unicode61 vocab token x25519 (from `#k=` x25519) via note_chunks_vocab and activates shunsync-protocol-notes.md."
+      },
+      {
+        "id": "implicit_bridge_sqlite_driver",
+        "query": "WAL busy_timeout",
+        "hops": 2,
+        "bridge_type": "vocab_implicit",
+        "bridge_terms": [
+          "modernc"
+        ],
+        "display_entities": [
+          "modernc.org/sqlite"
+        ],
+        "expected_paths": [
+          "10-Wiki/prismnode-sqlite-storage.md",
+          "10-Wiki/cross-platform-ci-build.md"
+        ],
+        "required_hop2_paths": [
+          "10-Wiki/cross-platform-ci-build.md"
+        ],
+        "rationale": "Hop 1 matches prismnode-sqlite-storage.md; Track B extracts modernc (from modernc.org/sqlite) and bridges to cross-platform-ci-build.md without any [[wikilink]]."
+      },
+      {
+        "id": "implicit_bridge_workstation",
+        "query": "ComfyUI 模板",
+        "hops": 2,
+        "bridge_type": "vocab_implicit",
+        "bridge_terms": [
+          "m4pro"
+        ],
+        "display_entities": [
+          "mbp-m4pro"
+        ],
+        "expected_paths": [
+          "20-Memory/video-gen-study-plan.md",
+          "20-Memory/mac-workstation-profile.md"
+        ],
+        "required_hop2_paths": [
+          "20-Memory/mac-workstation-profile.md"
+        ],
+        "rationale": "Hop 1 matches video-gen-study-plan.md VG-02 chunk; Track B extracts m4pro (from mbp-m4pro, no wikilink from VG study plan) and bridges to mac-workstation-profile.md."
+      },
+      {
+        "id": "explicit_wikilink_bridge",
+        "query": "HMAC 密文",
+        "hops": 2,
+        "bridge_type": "wikilink_explicit",
+        "bridge_terms": [
+          "[[wikilink]]"
+        ],
+        "display_entities": [
+          "[[mac-workstation-profile]]"
+        ],
+        "expected_paths": [
+          "10-Wiki/lan-pairing-e2ee.md",
+          "20-Memory/mac-workstation-profile.md"
+        ],
+        "required_hop2_paths": [
+          "20-Memory/mac-workstation-profile.md"
+        ],
+        "rationale": "Hop 1 hits lan-pairing-e2ee.md; Track A traverses explicit [[mac-workstation-profile]] edge to surface mac-workstation-profile.md."
+      },
+      {
+        "id": "single_hop_direct_hit",
+        "query": "shunsync_v2_key",
+        "hops": 1,
+        "bridge_type": "direct_single_hop",
+        "bridge_terms": [],
+        "display_entities": [
+          "shunsync_v2_key"
+        ],
+        "expected_paths": [
+          "10-Wiki/shunsync-protocol-notes.md"
+        ],
+        "required_hop2_paths": [],
+        "rationale": "Single-hop code-subword search matches shunsync_v2_key directly via FTS5 with zero Hop 2 expansion."
+      }
+    ]
+  }
+}

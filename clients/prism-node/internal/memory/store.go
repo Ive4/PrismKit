@@ -26,6 +26,8 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+const memoryIndexSchemaVersion = "2"
+
 // Store is a pure-Go SQLite (WAL + FTS5 + CJK bigrams) derived index and Staging Inbox store.
 type Store struct {
 	mu     sync.Mutex
@@ -111,6 +113,31 @@ CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
 	tokenize='unicode61'
 );
 
+CREATE TABLE IF NOT EXISTS note_chunks (
+	chunk_id TEXT PRIMARY KEY,
+	path TEXT NOT NULL,
+	ordinal INTEGER NOT NULL,
+	heading_path TEXT NOT NULL DEFAULT '',
+	start_line INTEGER NOT NULL,
+	end_line INTEGER NOT NULL,
+	content TEXT NOT NULL,
+	char_count INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_note_chunks_path ON note_chunks(path, ordinal);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS note_chunks_fts USING fts5(
+	chunk_id UNINDEXED,
+	path UNINDEXED,
+	title,
+	heading_path,
+	meta_tokens,
+	body,
+	tokenize='unicode61'
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS note_chunks_vocab USING fts5vocab(note_chunks_fts, row);
+
 CREATE TABLE IF NOT EXISTS note_links (
 	source_path TEXT NOT NULL,
 	raw_target TEXT NOT NULL,
@@ -160,6 +187,136 @@ CREATE INDEX IF NOT EXISTS idx_distilled_sessions_date ON distilled_sessions(tar
 	if !cols["target_path"] {
 		if _, err := s.db.Exec(`ALTER TABLE inbox_items ADD COLUMN target_path TEXT NOT NULL DEFAULT '';`); err != nil {
 			return fmt.Errorf("migrate inbox target_path: %w", err)
+		}
+	}
+	if err := s.ensureSchemaV2MigratedLocked(); err != nil {
+		return fmt.Errorf("migrate memory schema v2: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) ensureSchemaV2MigratedLocked() error {
+	if s.db == nil {
+		return nil
+	}
+	if s.getMetaLocked("index_schema_version") == memoryIndexSchemaVersion {
+		return nil
+	}
+
+	var noteCount int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM notes;`).Scan(&noteCount); err != nil {
+		return err
+	}
+	if noteCount == 0 {
+		s.setMetaLocked("index_schema_version", memoryIndexSchemaVersion)
+		return nil
+	}
+
+	type legacyNote struct {
+		path      string
+		title     string
+		tags      []string
+		aliases   []string
+		lineCount int
+		body      string
+	}
+	rows, err := s.db.Query(`SELECT path, title, tags_json, aliases_json, line_count, body FROM notes;`)
+	if err != nil {
+		return err
+	}
+	var notes []legacyNote
+	for rows.Next() {
+		var ln legacyNote
+		var tagsJSON, aliasesJSON string
+		if err := rows.Scan(&ln.path, &ln.title, &tagsJSON, &aliasesJSON, &ln.lineCount, &ln.body); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		ln.tags = decodeStringArray(tagsJSON)
+		ln.aliases = decodeStringArray(aliasesJSON)
+		notes = append(notes, ln)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+	}()
+
+	if _, err := tx.Exec(`DELETE FROM note_chunks;`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM note_chunks_fts;`); err != nil {
+		return err
+	}
+
+	for _, ln := range notes {
+		fmOffset := ln.lineCount - ExactLineCount(ln.body)
+		if fmOffset < 0 {
+			fmOffset = 0
+		}
+		chunks := ChunkMarkdownNote(ln.path, ln.body, fmOffset)
+		metaText := joinMetaTokens(ln.aliases, ln.tags)
+		if err := insertNoteChunksTx(tx, ln.title, metaText, chunks); err != nil {
+			return err
+		}
+	}
+
+	if _, err := tx.Exec(`INSERT INTO memory_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value;`,
+		"index_schema_version", memoryIndexSchemaVersion); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	tx = nil
+	return nil
+}
+
+func joinMetaTokens(aliases, tags []string) string {
+	parts := make([]string, 0, len(aliases)+len(tags))
+	for _, a := range aliases {
+		if s := strings.TrimSpace(a); s != "" {
+			parts = append(parts, s)
+		}
+	}
+	for _, t := range tags {
+		if s := strings.TrimSpace(t); s != "" {
+			parts = append(parts, s)
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func insertNoteChunksTx(tx *sql.Tx, title, metaText string, chunks []NoteChunk) error {
+	titleTokens := store.TokenizeForMemoryFTS(title)
+	metaTokens := store.TokenizeForMemoryFTS(metaText)
+	for _, ch := range chunks {
+		if _, err := tx.Exec(`
+			INSERT INTO note_chunks (chunk_id, path, ordinal, heading_path, start_line, end_line, content, char_count)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+		`, ch.ChunkID, ch.Path, ch.Ordinal, ch.HeadingPath, ch.StartLine, ch.EndLine, ch.Content, ch.CharCount); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`
+			INSERT INTO note_chunks_fts (chunk_id, path, title, heading_path, meta_tokens, body)
+			VALUES (?, ?, ?, ?, ?, ?);
+		`,
+			ch.ChunkID,
+			ch.Path,
+			titleTokens,
+			store.TokenizeForMemoryFTS(ch.HeadingPath),
+			metaTokens,
+			store.TokenizeForMemoryFTS(ch.Content),
+		); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -344,7 +501,7 @@ func (s *Store) ReindexVault(vaultPath string, forceFull bool) (ReindexResult, e
 	indexed := 0
 	removed := 0
 	if mustFull {
-		for _, stmt := range []string{`DELETE FROM notes;`, `DELETE FROM notes_fts;`, `DELETE FROM note_links;`} {
+		for _, stmt := range []string{`DELETE FROM notes;`, `DELETE FROM notes_fts;`, `DELETE FROM note_chunks;`, `DELETE FROM note_chunks_fts;`, `DELETE FROM note_links;`} {
 			if _, err := tx.Exec(stmt); err != nil {
 				return ReindexResult{}, err
 			}
@@ -356,6 +513,12 @@ func (s *Store) ReindexVault(vaultPath string, forceFull bool) (ReindexResult, e
 					return ReindexResult{}, err
 				}
 				if _, err := tx.Exec(`DELETE FROM notes_fts WHERE path = ?;`, oldPath); err != nil {
+					return ReindexResult{}, err
+				}
+				if _, err := tx.Exec(`DELETE FROM note_chunks WHERE path = ?;`, oldPath); err != nil {
+					return ReindexResult{}, err
+				}
+				if _, err := tx.Exec(`DELETE FROM note_chunks_fts WHERE path = ?;`, oldPath); err != nil {
 					return ReindexResult{}, err
 				}
 				removed++
@@ -421,6 +584,16 @@ func (s *Store) ReindexVault(vaultPath string, forceFull bool) (ReindexResult, e
 		); err != nil {
 			return ReindexResult{}, err
 		}
+		if _, err := tx.Exec(`DELETE FROM note_chunks WHERE path = ?;`, f.relPath); err != nil {
+			return ReindexResult{}, err
+		}
+		if _, err := tx.Exec(`DELETE FROM note_chunks_fts WHERE path = ?;`, f.relPath); err != nil {
+			return ReindexResult{}, err
+		}
+		chunks := ChunkMarkdownNote(f.relPath, rawText, -1)
+		if err := insertNoteChunksTx(tx, title, joinMetaTokens(parsed.Aliases, parsed.Tags), chunks); err != nil {
+			return ReindexResult{}, err
+		}
 		indexed++
 	}
 
@@ -434,6 +607,9 @@ func (s *Store) ReindexVault(vaultPath string, forceFull bool) (ReindexResult, e
 		return ReindexResult{}, err
 	}
 	if _, err := tx.Exec(`INSERT INTO memory_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value;`, "last_indexed_at_ms", strconv.FormatInt(time.Now().UnixMilli(), 10)); err != nil {
+		return ReindexResult{}, err
+	}
+	if _, err := tx.Exec(`INSERT INTO memory_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value;`, "index_schema_version", memoryIndexSchemaVersion); err != nil {
 		return ReindexResult{}, err
 	}
 
@@ -610,7 +786,9 @@ func (s *Store) AllLinksBySource() (map[string][]LinkInfo, map[string]int) {
 	return bySource, incoming
 }
 
-// SearchNotes executes FTS5 (CJK bigram + prefix) search with structured & smart filters.
+// SearchNotes executes FTS5 chunk-level (code subword + CJK bigram + prefix) search
+// with column-weighted BM25, optional dual-track two-hop expansion, note/passage modes,
+// structured & smart filters.
 func (s *Store) SearchNotes(filter SearchFilter) SearchResponse {
 	trimmed := strings.TrimSpace(filter.Query)
 	limit := filter.Limit
@@ -619,16 +797,25 @@ func (s *Store) SearchNotes(filter SearchFilter) SearchResponse {
 	} else if limit > 500 {
 		limit = 500
 	}
+	mode := normalizeSearchMode(filter.Mode)
+	hops := 1
+	if filter.Hops >= 2 {
+		hops = 2
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.db == nil {
-		return SearchResponse{OK: true, Query: trimmed, Items: []NoteRecord{}}
+		return SearchResponse{OK: true, Query: trimmed, Items: []NoteRecord{}, Hops: 1, Mode: mode}
 	}
+	_ = s.ensureSchemaV2MigratedLocked()
 
 	inc, out := s.fetchLinkCountsLocked()
-	var conds []string
-	var args []any
+	if hops >= 2 && trimmed != "" {
+		return s.searchNotesMultiHopLocked(trimmed, filter, limit, mode, inc, out)
+	}
+
+	conds, args := buildNoteFilterConds(filter)
 
 	useLike := trimmed != "" && store.ContainsSingleCharCJKToken(trimmed)
 	ftsQuery := ""
@@ -637,17 +824,148 @@ func (s *Store) SearchNotes(filter SearchFilter) SearchResponse {
 	}
 	useFTS := trimmed != "" && !useLike && ftsQuery != ""
 
-	join := ""
 	if useFTS {
-		join = " JOIN notes_fts f ON f.path = n.path"
-		conds = append(conds, "notes_fts MATCH ?")
-		args = append(args, ftsQuery)
-	} else if trimmed != "" {
-		pat := "%" + store.EscapeLikePattern(trimmed) + "%"
-		conds = append(conds, `(n.title LIKE ? ESCAPE '\' OR n.path LIKE ? ESCAPE '\' OR n.body LIKE ? ESCAPE '\' OR n.aliases_json LIKE ? ESCAPE '\' OR n.tags_json LIKE ? ESCAPE '\')`)
-		args = append(args, pat, pat, pat, pat, pat)
+		ftsConds := append([]string{"note_chunks_fts MATCH ?"}, conds...)
+		ftsArgs := append([]any{ftsQuery}, args...)
+		querySQL := `SELECT n.path, n.title, n.layer, n.note_type, n.tags_json, n.aliases_json, n.confidence,
+			n.reviewed, n.created, n.updated, n.sources_json, n.line_count, n.mtime_ms, n.size_bytes, n.body,
+			c.chunk_id, c.heading_path, c.start_line, c.end_line, c.content,
+			bm25(note_chunks_fts, 0.0, 0.0, 10.0, 6.0, 4.0, 1.0) AS score_rank
+			FROM note_chunks_fts f
+			JOIN note_chunks c ON c.chunk_id = f.chunk_id
+			JOIN notes n ON n.path = c.path
+			WHERE ` + strings.Join(ftsConds, " AND ") + `
+			ORDER BY score_rank ASC, n.mtime_ms DESC, c.ordinal ASC;`
+
+		rows, err := s.db.Query(querySQL, ftsArgs...)
+		if err != nil {
+			return SearchResponse{OK: true, Query: trimmed, TotalMatched: 0, Items: []NoteRecord{}, Hops: 1, Mode: mode}
+		}
+		defer rows.Close()
+
+		noteIdx := map[string]int{}
+		var ordered []NoteRecord
+		var passages []MatchedChunk
+		wantPassages := mode == "passages" || mode == "hybrid"
+		for rows.Next() {
+			var n NoteRecord
+			var tagsJSON, aliasesJSON, sourcesJSON, body string
+			var reviewed int
+			var chunkID, headingPath, chunkContent string
+			var startLine, endLine int
+			var bm25Val float64
+			if err := rows.Scan(
+				&n.Path, &n.Title, &n.Layer, &n.NoteType, &tagsJSON, &aliasesJSON, &n.Confidence,
+				&reviewed, &n.Created, &n.Updated, &sourcesJSON, &n.LineCount, &n.MtimeMs, &n.SizeBytes, &body,
+				&chunkID, &headingPath, &startLine, &endLine, &chunkContent, &bm25Val,
+			); err != nil {
+				continue
+			}
+			score := -bm25Val
+			if math.IsNaN(score) || math.IsInf(score, 0) {
+				score = 0
+			}
+			chunkSnippet := makeSnippet(chunkContent, trimmed, n.Title)
+			mc := MatchedChunk{
+				ChunkID:     chunkID,
+				Path:        n.Path,
+				HeadingPath: headingPath,
+				StartLine:   startLine,
+				EndLine:     endLine,
+				Snippet:     chunkSnippet,
+				Score:       score,
+				Hop:         1,
+			}
+			if wantPassages && len(passages) < limit {
+				passages = append(passages, mc)
+			}
+
+			if idx, exists := noteIdx[n.Path]; exists {
+				if len(ordered[idx].MatchedChunks) < 3 {
+					ordered[idx].MatchedChunks = append(ordered[idx].MatchedChunks, mc)
+				}
+				continue
+			}
+
+			n.Tags = decodeStringArray(tagsJSON)
+			n.Aliases = decodeStringArray(aliasesJSON)
+			n.Sources = decodeStringArray(sourcesJSON)
+			n.Reviewed = reviewed != 0
+			n.Snippet = formatChunkSnippet(headingPath, startLine, endLine, chunkSnippet)
+			n.IncomingLinkCount = inc[n.Path]
+			n.OutgoingLinkCount = out[n.Path]
+			n.MatchedChunks = []MatchedChunk{mc}
+			noteIdx[n.Path] = len(ordered)
+			ordered = append(ordered, n)
+		}
+
+		total := len(ordered)
+		items := ordered
+		if items == nil {
+			items = []NoteRecord{}
+		} else if len(items) > limit {
+			items = items[:limit]
+		}
+		return SearchResponse{OK: true, Query: trimmed, TotalMatched: total, Items: items, Hops: 1, Mode: mode, Passages: passages}
 	}
 
+	if trimmed != "" {
+		pat := "%" + store.EscapeLikePattern(trimmed) + "%"
+		conds = append([]string{`(n.title LIKE ? ESCAPE '\' OR n.path LIKE ? ESCAPE '\' OR n.body LIKE ? ESCAPE '\' OR n.aliases_json LIKE ? ESCAPE '\' OR n.tags_json LIKE ? ESCAPE '\')`}, conds...)
+		args = append([]any{pat, pat, pat, pat, pat}, args...)
+	}
+
+	where := ""
+	if len(conds) > 0 {
+		where = " WHERE " + strings.Join(conds, " AND ")
+	}
+	order := " ORDER BY n.mtime_ms DESC, n.path ASC"
+
+	var total int
+	countSQL := "SELECT COUNT(*) FROM notes n" + where + ";"
+	_ = s.db.QueryRow(countSQL, args...).Scan(&total)
+
+	querySQL := `SELECT n.path, n.title, n.layer, n.note_type, n.tags_json, n.aliases_json, n.confidence,
+		n.reviewed, n.created, n.updated, n.sources_json, n.line_count, n.mtime_ms, n.size_bytes, n.body
+		FROM notes n` + where + order + fmt.Sprintf(" LIMIT %d;", limit)
+	rows, err := s.db.Query(querySQL, args...)
+	if err != nil {
+		return SearchResponse{OK: true, Query: trimmed, TotalMatched: 0, Items: []NoteRecord{}, Hops: 1, Mode: mode}
+	}
+	defer rows.Close()
+
+	items := []NoteRecord{}
+	for rows.Next() {
+		if n, err := scanNoteRow(rows, trimmed, false, inc, out); err == nil {
+			items = append(items, n)
+		}
+	}
+	var passages []MatchedChunk
+	wantPassages := mode == "passages" || mode == "hybrid"
+	if trimmed != "" && len(items) > 0 {
+		pat := "%" + store.EscapeLikePattern(trimmed) + "%"
+		for i := range items {
+			chunks := s.findMatchingChunksLikeLocked(items[i].Path, items[i].Title, trimmed, pat, 3)
+			if len(chunks) > 0 {
+				items[i].MatchedChunks = chunks
+				top := chunks[0]
+				items[i].Snippet = formatChunkSnippet(top.HeadingPath, top.StartLine, top.EndLine, top.Snippet)
+				if wantPassages {
+					for _, mc := range chunks {
+						if len(passages) < limit {
+							passages = append(passages, mc)
+						}
+					}
+				}
+			}
+		}
+	}
+	return SearchResponse{OK: true, Query: trimmed, TotalMatched: total, Items: items, Hops: 1, Mode: mode, Passages: passages}
+}
+
+func buildNoteFilterConds(filter SearchFilter) ([]string, []any) {
+	var conds []string
+	var args []any
 	layer := strings.TrimSpace(filter.Layer)
 	if layer != "" && !strings.EqualFold(layer, "all") {
 		if strings.Contains(layer, "/") {
@@ -688,36 +1006,48 @@ func (s *Store) SearchNotes(filter SearchFilter) SearchResponse {
 		conds = append(conds, "n.mtime_ms >= ?")
 		args = append(args, cutoffMs)
 	}
+	return conds, args
+}
 
-	where := ""
-	if len(conds) > 0 {
-		where = " WHERE " + strings.Join(conds, " AND ")
-	}
-	order := " ORDER BY n.mtime_ms DESC, n.path ASC"
-	if useFTS {
-		order = " ORDER BY bm25(notes_fts) ASC, n.mtime_ms DESC"
-	}
-
-	var total int
-	countSQL := "SELECT COUNT(*) FROM notes n" + join + where + ";"
-	_ = s.db.QueryRow(countSQL, args...).Scan(&total)
-
-	querySQL := `SELECT n.path, n.title, n.layer, n.note_type, n.tags_json, n.aliases_json, n.confidence,
-		n.reviewed, n.created, n.updated, n.sources_json, n.line_count, n.mtime_ms, n.size_bytes, n.body
-		FROM notes n` + join + where + order + fmt.Sprintf(" LIMIT %d;", limit)
-	rows, err := s.db.Query(querySQL, args...)
+func (s *Store) findMatchingChunksLikeLocked(notePath, noteTitle, query, likePattern string, maxChunks int) []MatchedChunk {
+	rows, err := s.db.Query(`
+		SELECT chunk_id, heading_path, start_line, end_line, content
+		FROM note_chunks
+		WHERE path = ? AND (content LIKE ? ESCAPE '\' OR heading_path LIKE ? ESCAPE '\')
+		ORDER BY ordinal ASC
+		LIMIT ?;
+	`, notePath, likePattern, likePattern, maxChunks)
 	if err != nil {
-		return SearchResponse{OK: true, Query: trimmed, TotalMatched: 0, Items: []NoteRecord{}}
+		return nil
 	}
 	defer rows.Close()
-
-	items := []NoteRecord{}
+	var out []MatchedChunk
 	for rows.Next() {
-		if n, err := scanNoteRow(rows, trimmed, false, inc, out); err == nil {
-			items = append(items, n)
+		var mc MatchedChunk
+		var content string
+		if err := rows.Scan(&mc.ChunkID, &mc.HeadingPath, &mc.StartLine, &mc.EndLine, &content); err != nil {
+			continue
 		}
+		mc.Path = notePath
+		mc.Snippet = makeSnippet(content, query, noteTitle)
+		mc.Score = 1.0
+		mc.Hop = 1
+		out = append(out, mc)
 	}
-	return SearchResponse{OK: true, Query: trimmed, TotalMatched: total, Items: items}
+	return out
+}
+
+func formatChunkSnippet(headingPath string, startLine, endLine int, snippet string) string {
+	var prefix string
+	if strings.TrimSpace(headingPath) != "" {
+		prefix = fmt.Sprintf("[%s · L%d-L%d]", headingPath, startLine, endLine)
+	} else {
+		prefix = fmt.Sprintf("[L%d-L%d]", startLine, endLine)
+	}
+	if strings.TrimSpace(snippet) == "" {
+		return prefix
+	}
+	return prefix + " " + snippet
 }
 
 // GetNote resolves ref (path, stem, or alias) and returns the full note record (body truncated to maxChars).

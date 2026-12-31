@@ -611,6 +611,12 @@ func (s *Server) serveMemory(w http.ResponseWriter, r *http.Request, md MemoryDe
 				reviewed = &b
 			}
 		}
+		hops := 0
+		if v, err := strconv.Atoi(strings.TrimSpace(q.Get("hops"))); err == nil && v > 0 {
+			hops = v
+		}
+		mode := strings.TrimSpace(q.Get("mode"))
+		rerank := strings.TrimSpace(q.Get("rerank"))
 		resp := md.Search(memory.SearchFilter{
 			Query:    q.Get("q"),
 			Layer:    q.Get("layer"),
@@ -619,6 +625,9 @@ func (s *Server) serveMemory(w http.ResponseWriter, r *http.Request, md MemoryDe
 			Reviewed: reviewed,
 			Smart:    q.Get("smart"),
 			Limit:    limit,
+			Hops:     hops,
+			Mode:     mode,
+			Rerank:   rerank,
 		})
 		writeJSON(w, http.StatusOK, resp)
 

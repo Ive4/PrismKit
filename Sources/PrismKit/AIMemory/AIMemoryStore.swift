@@ -1,12 +1,192 @@
 // SPDX-License-Identifier: MIT
 
+import Darwin
 import Foundation
 import SQLite3
 
+private struct NoteSessionReferenceIndex: Sendable {
+    struct Entry: Sendable {
+        let path: String
+        let title: String
+    }
+
+    private struct ColonToken: Sendable {
+        let utf8: [UInt8]
+        let noteIndex: Int
+    }
+
+    let notes: [Entry]
+    private let exactColonTokenNotes: [String: [Int]]
+    private let colonTokens: [ColonToken]
+    private let rawFallbackUTF8: [[UInt8]]
+
+    init(rows: [(path: String, title: String, sources: [String], body: String)]) {
+        var entries: [Entry] = []
+        entries.reserveCapacity(rows.count)
+        var exactMap: [String: [Int]] = [:]
+        var tokenList: [ColonToken] = []
+        var rawList: [[UInt8]] = []
+        rawList.reserveCapacity(rows.count)
+
+        for (noteIndex, row) in rows.enumerated() {
+            entries.append(Entry(path: row.path, title: row.title))
+            var seenTokensForNote = Set<String>()
+
+            func recordTokens(from text: String) {
+                let bytes = Array(text.utf8)
+                var start = 0
+                var hasColon = false
+                let count = bytes.count
+                var i = 0
+                while i <= count {
+                    let isSep = (i == count) || Self.isDelimiter(bytes[i])
+                    if isSep {
+                        if hasColon && i > start {
+                            let slice = Array(bytes[start..<i])
+                            if let tokenStr = String(bytes: slice, encoding: .utf8),
+                               seenTokensForNote.insert(tokenStr).inserted {
+                                exactMap[tokenStr, default: []].append(noteIndex)
+                                tokenList.append(ColonToken(utf8: slice, noteIndex: noteIndex))
+                            }
+                        }
+                        start = i + 1
+                        hasColon = false
+                    } else if bytes[i] == 58 { // ':'
+                        hasColon = true
+                    }
+                    i += 1
+                }
+            }
+
+            var combinedBytes: [UInt8] = []
+            for src in row.sources {
+                recordTokens(from: src)
+                if !combinedBytes.isEmpty { combinedBytes.append(10) }
+                combinedBytes.append(contentsOf: src.utf8)
+            }
+            recordTokens(from: row.body)
+            if !combinedBytes.isEmpty { combinedBytes.append(10) }
+            combinedBytes.append(contentsOf: row.body.utf8)
+            rawList.append(combinedBytes)
+        }
+
+        self.notes = entries
+        self.exactColonTokenNotes = exactMap
+        self.colonTokens = tokenList
+        self.rawFallbackUTF8 = rawList
+    }
+
+    func isReferenced(_ globalID: String) -> Bool {
+        guard !globalID.isEmpty, !notes.isEmpty else { return false }
+        let needle = Array(globalID.utf8)
+        if Self.isDirectColonQuery(needle) {
+            if exactColonTokenNotes[globalID] != nil {
+                return true
+            }
+            for token in colonTokens where token.utf8.count > needle.count {
+                if Self.utf8Contains(haystack: token.utf8, needle: needle) {
+                    return true
+                }
+            }
+            return false
+        }
+        for raw in rawFallbackUTF8 {
+            if Self.utf8Contains(haystack: raw, needle: needle) {
+                return true
+            }
+        }
+        return false
+    }
+
+    func referencedNotes(for globalID: String) -> [(path: String, title: String)] {
+        guard !globalID.isEmpty, !notes.isEmpty else { return [] }
+        let needle = Array(globalID.utf8)
+        var matchedIndices: [Int] = []
+        if Self.isDirectColonQuery(needle) {
+            var seen = Set<Int>()
+            if let exact = exactColonTokenNotes[globalID] {
+                for idx in exact where seen.insert(idx).inserted {
+                    matchedIndices.append(idx)
+                }
+            }
+            for token in colonTokens where token.utf8.count > needle.count && !seen.contains(token.noteIndex) {
+                if Self.utf8Contains(haystack: token.utf8, needle: needle) {
+                    if seen.insert(token.noteIndex).inserted {
+                        matchedIndices.append(token.noteIndex)
+                    }
+                }
+            }
+            matchedIndices.sort()
+        } else {
+            for (idx, raw) in rawFallbackUTF8.enumerated() {
+                if Self.utf8Contains(haystack: raw, needle: needle) {
+                    matchedIndices.append(idx)
+                }
+            }
+        }
+        return matchedIndices.map { (path: notes[$0].path, title: notes[$0].title) }
+    }
+
+    private static func isDirectColonQuery(_ bytes: [UInt8]) -> Bool {
+        var hasColon = false
+        for b in bytes {
+            if isDelimiter(b) { return false }
+            if b == 58 { hasColon = true }
+        }
+        return hasColon
+    }
+
+    private static func isDelimiter(_ byte: UInt8) -> Bool {
+        if byte <= 0x20 { return true }
+        switch byte {
+        case 96, // `
+             39, // '
+             34, // "
+             40, // (
+             41, // )
+             91, // [
+             93, // ]
+             123, // {
+             125, // }
+             60, // <
+             62, // >
+             44, // ,
+             59, // ;
+             124: // |
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func utf8Contains(haystack: [UInt8], needle: [UInt8]) -> Bool {
+        guard !needle.isEmpty, haystack.count >= needle.count else { return false }
+        return haystack.withUnsafeBufferPointer { hBuf in
+            guard let hBase = hBuf.baseAddress else { return false }
+            return needle.withUnsafeBufferPointer { nBuf in
+                guard let nBase = nBuf.baseAddress else { return false }
+                return Darwin.memmem(hBase, hBuf.count, nBase, nBuf.count) != nil
+            }
+        }
+    }
+}
+
 final class AIMemoryStore: @unchecked Sendable {
+    private static let indexSchemaVersionKey = "index_schema_version"
+    private static let indexSchemaVersion = "2"
+
     let databaseURL: URL
-    private let lock = NSLock()
+    let lock = NSLock()
+    private let searchConfigBox = Locked<AIMemoryConfig?>(nil)
     private var db: OpaquePointer?
+
+    func setSearchConfig(_ config: AIMemoryConfig) {
+        searchConfigBox.set(config.normalized())
+    }
+    private var cachedNoteRefIndex: NoteSessionReferenceIndex?
+    private var cachedNoteRefDataVersion: Int64 = -1
+    private var cachedNoteRefLocalGen: UInt64 = 0
+    private var localNotesMutationGen: UInt64 = 0
 
     init(databaseURL: URL = AIMemoryConfigStore.defaultDatabaseURL) throws {
         self.databaseURL = databaseURL
@@ -73,6 +253,31 @@ final class AIMemoryStore: @unchecked Sendable {
                 tokenize='unicode61'
             );
 
+            CREATE TABLE IF NOT EXISTS note_chunks (
+                chunk_id TEXT PRIMARY KEY,
+                path TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                heading_path TEXT NOT NULL DEFAULT '',
+                start_line INTEGER NOT NULL,
+                end_line INTEGER NOT NULL,
+                char_count INTEGER NOT NULL,
+                content TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_note_chunks_path ON note_chunks(path, ordinal);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS note_chunks_fts USING fts5(
+                chunk_id UNINDEXED,
+                path UNINDEXED,
+                title,
+                heading_path,
+                meta_tokens,
+                body,
+                tokenize='unicode61'
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS note_chunks_vocab USING fts5vocab(note_chunks_fts, row);
+
             CREATE TABLE IF NOT EXISTS note_links (
                 source_path TEXT NOT NULL,
                 raw_target TEXT NOT NULL,
@@ -124,6 +329,122 @@ final class AIMemoryStore: @unchecked Sendable {
             }
             if !hasTargetPath {
                 try exec("ALTER TABLE inbox_items ADD COLUMN target_path TEXT NOT NULL DEFAULT '';")
+            }
+
+            try ensureChunkSchemaMigratedLocked()
+        }
+    }
+
+    func ensureChunkSchemaMigratedLocked() throws {
+        if getMetaLocked(Self.indexSchemaVersionKey) == Self.indexSchemaVersion {
+            return
+        }
+
+        var noteCount = 0
+        try withStatement("SELECT COUNT(*) FROM notes;") { stmt in
+            if sqlite3_step(stmt) == SQLITE_ROW {
+                noteCount = Int(sqlite3_column_int(stmt, 0))
+            }
+        }
+
+        if noteCount == 0 {
+            setMetaLocked(Self.indexSchemaVersionKey, value: Self.indexSchemaVersion)
+            return
+        }
+
+        var rows: [(path: String, title: String, aliases: [String], tags: [String], lineCount: Int, body: String)] = []
+        rows.reserveCapacity(noteCount)
+        try withStatement("SELECT path, title, aliases_json, tags_json, line_count, body FROM notes;") { stmt in
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                rows.append((
+                    path: colString(stmt, 0),
+                    title: colString(stmt, 1),
+                    aliases: decodeJSONStringArray(colString(stmt, 2)),
+                    tags: decodeJSONStringArray(colString(stmt, 3)),
+                    lineCount: Int(sqlite3_column_int(stmt, 4)),
+                    body: colString(stmt, 5)
+                ))
+            }
+        }
+
+        try exec("BEGIN IMMEDIATE TRANSACTION;")
+        do {
+            try exec("DELETE FROM note_chunks; DELETE FROM note_chunks_fts;")
+            for row in rows {
+                let bodyLines = AIMemoryVaultEngine.exactLineCount(row.body)
+                let fmOffset = max(0, row.lineCount - bodyLines)
+                let chunks = AIMemoryChunker.chunkMarkdownNote(
+                    relPath: row.path,
+                    rawOrBody: row.body,
+                    frontmatterOffset: fmOffset
+                )
+                try insertChunksLocked(
+                    title: row.title,
+                    aliases: row.aliases,
+                    tags: row.tags,
+                    chunks: chunks
+                )
+            }
+            setMetaLocked(Self.indexSchemaVersionKey, value: Self.indexSchemaVersion)
+            try exec("COMMIT;")
+        } catch {
+            try? exec("ROLLBACK;")
+            throw error
+        }
+    }
+
+    private func deleteChunksLocked(path: String) throws {
+        try withStatement("DELETE FROM note_chunks WHERE path = ?;") { stmt in
+            bindText(stmt, 1, path)
+            try stepDone(stmt)
+        }
+        try withStatement("DELETE FROM note_chunks_fts WHERE path = ?;") { stmt in
+            bindText(stmt, 1, path)
+            try stepDone(stmt)
+        }
+    }
+
+    private func insertChunksLocked(
+        title: String,
+        aliases: [String],
+        tags: [String],
+        chunks: [AIMemoryNoteChunk]
+    ) throws {
+        guard !chunks.isEmpty else { return }
+        let titleTokens = AISessionStore.tokenizeForMemoryFTS(title)
+        let metaTokens = AISessionStore.tokenizeForMemoryFTS((aliases + tags).joined(separator: " "))
+
+        try withStatement("""
+        INSERT INTO note_chunks(chunk_id, path, ordinal, heading_path, start_line, end_line, char_count, content)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+        """) { chunkStmt in
+            try withStatement("""
+            INSERT INTO note_chunks_fts(chunk_id, path, title, heading_path, meta_tokens, body)
+            VALUES (?, ?, ?, ?, ?, ?);
+            """) { ftsStmt in
+                for chunk in chunks {
+                    sqlite3_reset(chunkStmt)
+                    sqlite3_clear_bindings(chunkStmt)
+                    bindText(chunkStmt, 1, chunk.chunkID)
+                    bindText(chunkStmt, 2, chunk.path)
+                    sqlite3_bind_int(chunkStmt, 3, Int32(chunk.ordinal))
+                    bindText(chunkStmt, 4, chunk.headingPath)
+                    sqlite3_bind_int(chunkStmt, 5, Int32(chunk.startLine))
+                    sqlite3_bind_int(chunkStmt, 6, Int32(chunk.endLine))
+                    sqlite3_bind_int(chunkStmt, 7, Int32(chunk.charCount))
+                    bindText(chunkStmt, 8, chunk.content)
+                    try stepDone(chunkStmt)
+
+                    sqlite3_reset(ftsStmt)
+                    sqlite3_clear_bindings(ftsStmt)
+                    bindText(ftsStmt, 1, chunk.chunkID)
+                    bindText(ftsStmt, 2, chunk.path)
+                    bindText(ftsStmt, 3, titleTokens)
+                    bindText(ftsStmt, 4, AISessionStore.tokenizeForMemoryFTS(chunk.headingPath))
+                    bindText(ftsStmt, 5, metaTokens)
+                    bindText(ftsStmt, 6, AISessionStore.tokenizeForMemoryFTS(chunk.content))
+                    try stepDone(ftsStmt)
+                }
             }
         }
     }
@@ -243,7 +564,7 @@ final class AIMemoryStore: @unchecked Sendable {
             try exec("BEGIN IMMEDIATE TRANSACTION;")
             do {
                 if mustFull {
-                    try exec("DELETE FROM notes; DELETE FROM notes_fts; DELETE FROM note_links;")
+                    try exec("DELETE FROM notes; DELETE FROM notes_fts; DELETE FROM note_chunks; DELETE FROM note_chunks_fts; DELETE FROM note_links;")
                 } else {
                     var toRemove: [String] = []
                     for oldPath in existingCursors.keys where !diskPaths.contains(oldPath) {
@@ -258,6 +579,7 @@ final class AIMemoryStore: @unchecked Sendable {
                             bindText(stmt, 1, p)
                             try stepDone(stmt)
                         }
+                        try deleteChunksLocked(path: p)
                         removedCount += 1
                     }
                 }
@@ -328,6 +650,18 @@ final class AIMemoryStore: @unchecked Sendable {
                         bindText(stmt, 5, AISessionStore.tokenizeForFTS(parsed.body))
                         try stepDone(stmt)
                     }
+                    try deleteChunksLocked(path: file.relPath)
+                    let chunks = AIMemoryChunker.chunkMarkdownNote(
+                        relPath: file.relPath,
+                        rawOrBody: rawText,
+                        frontmatterOffset: -1
+                    )
+                    try insertChunksLocked(
+                        title: title,
+                        aliases: parsed.aliases,
+                        tags: parsed.tags,
+                        chunks: chunks
+                    )
                     indexedCount += 1
                 }
 
@@ -336,9 +670,14 @@ final class AIMemoryStore: @unchecked Sendable {
                     try rebuildLinksLocked()
                 }
 
+                setMetaLocked(Self.indexSchemaVersionKey, value: Self.indexSchemaVersion)
                 setMetaLocked("vault_path", value: stdVault.path)
                 setMetaLocked("last_indexed_at_ms", value: String(Int64(Date().timeIntervalSince1970 * 1000)))
                 try exec("COMMIT;")
+                if mustFull || removedCount > 0 || indexedCount > 0 {
+                    localNotesMutationGen &+= 1
+                    cachedNoteRefIndex = nil
+                }
             } catch {
                 try? exec("ROLLBACK;")
                 throw error
@@ -483,18 +822,42 @@ final class AIMemoryStore: @unchecked Sendable {
         noteType: String? = nil,
         tag: String? = nil,
         reviewed: Bool? = nil,
-        limit: Int = 20
+        limit: Int = 20,
+        hops: Int? = nil,
+        mode: String = "notes",
+        rerank: String = "auto",
+        rerankSettings: AIMemoryRerankSettings? = nil,
+        reranker: AIMemoryReranker = .shared
     ) -> AIMemorySearchResponse {
+        let storedConfig = searchConfigBox.get()
+        let resolvedHops = hops.map { max(1, min($0, 2)) } ?? (storedConfig?.defaultSearchHops ?? 1)
+        let normalizedRerank = Self.normalizeRerankMode(rerank)
+        let effectiveRerankSettings = rerankSettings ?? storedConfig.map { AIMemoryRerankSettings.fromConfig($0) }
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let safeLimit = max(1, min(limit, 200))
+        let effectiveHops = (resolvedHops >= 2 && !trimmed.isEmpty) ? 2 : 1
+        let normalizedMode = Self.normalizeSearchMode(mode)
+        let wantsPassages = (normalizedMode == "passages" || normalizedMode == "hybrid")
+        let shouldCaptureRerank = !trimmed.isEmpty && normalizedRerank != "off" && (effectiveRerankSettings?.isActive == true)
 
-        return lock.withLock {
+        let phase2: (response: AIMemorySearchResponse, rerankPool: [(chunk: AIMemoryMatchedChunk, note: AIMemoryNoteRecord)]) = lock.withLock {
+            try? ensureChunkSchemaMigratedLocked()
             let linkCounts = fetchLinkCountsLocked()
-            var sql = """
-            SELECT n.path, n.title, n.layer, n.note_type, n.tags_json, n.aliases_json, n.confidence,
-                   n.reviewed, n.created, n.updated, n.sources_json, n.line_count, n.mtime_ms, n.size_bytes, n.body
-            FROM notes n
-            """
+
+            if effectiveHops >= 2 {
+                return searchNotesMultiHopLocked(
+                    query: trimmed,
+                    layer: layer,
+                    noteType: noteType,
+                    tag: tag,
+                    reviewed: reviewed,
+                    limit: safeLimit,
+                    mode: normalizedMode,
+                    linkCounts: linkCounts,
+                    captureTopChunksForRerank: shouldCaptureRerank
+                )
+            }
+
             var conditions: [String] = []
             var strings: [String] = []
             var ints: [Int64] = []
@@ -503,39 +866,133 @@ final class AIMemoryStore: @unchecked Sendable {
             let ftsQuery = trimmed.isEmpty ? "" : AISessionStore.buildFTSMatchQuery(trimmed)
             let useFTS = !trimmed.isEmpty && !useLikeFallback && !ftsQuery.isEmpty
 
-            if useFTS {
-                sql += " JOIN notes_fts f ON f.path = n.path"
-                conditions.append("notes_fts MATCH ?")
-                strings.append(ftsQuery)
-            } else if !trimmed.isEmpty {
+            if !useFTS && !trimmed.isEmpty {
                 let escaped = AISessionStore.escapeLikePattern(trimmed)
                 let pat = "%\(escaped)%"
                 conditions.append("(n.title LIKE ? ESCAPE '\\' OR n.path LIKE ? ESCAPE '\\' OR n.body LIKE ? ESCAPE '\\' OR n.aliases_json LIKE ? ESCAPE '\\' OR n.tags_json LIKE ? ESCAPE '\\')")
                 strings.append(contentsOf: [pat, pat, pat, pat, pat])
             }
 
-            if let layer, !layer.isEmpty, layer.lowercased() != "all" {
-                conditions.append("LOWER(n.layer) = LOWER(?)")
-                strings.append(layer)
-            }
-            if let noteType, !noteType.isEmpty {
-                conditions.append("LOWER(n.note_type) = LOWER(?)")
-                strings.append(noteType)
-            }
-            if let tag, !tag.isEmpty {
-                let escapedTag = AISessionStore.escapeLikePattern(tag)
-                conditions.append("LOWER(n.tags_json) LIKE LOWER(?) ESCAPE '\\'")
-                strings.append("%\"\(escapedTag)\"%")
-            }
-            if let reviewed {
-                conditions.append("n.reviewed = ?")
-                ints.append(reviewed ? 1 : 0)
+            appendStructuredFilters(
+                layer: layer,
+                noteType: noteType,
+                tag: tag,
+                reviewed: reviewed,
+                conditions: &conditions,
+                strings: &strings,
+                ints: &ints
+            )
+
+            if useFTS {
+                let ftsConditions = ["note_chunks_fts MATCH ?"] + conditions
+                let ftsStrings = [ftsQuery] + strings
+                let whereClause = " WHERE " + ftsConditions.joined(separator: " AND ")
+                let sql = """
+                SELECT c.chunk_id, c.path, c.heading_path, c.start_line, c.end_line, c.content,
+                       bm25(note_chunks_fts, 0.0, 0.0, 10.0, 6.0, 4.0, 1.0),
+                       n.path, n.title, n.layer, n.note_type, n.tags_json, n.aliases_json, n.confidence,
+                       n.reviewed, n.created, n.updated, n.sources_json, n.line_count, n.mtime_ms, n.size_bytes, n.body
+                FROM note_chunks_fts
+                JOIN note_chunks c ON c.chunk_id = note_chunks_fts.chunk_id
+                JOIN notes n ON n.path = c.path
+                \(whereClause)
+                ORDER BY bm25(note_chunks_fts, 0.0, 0.0, 10.0, 6.0, 4.0, 1.0) ASC, n.mtime_ms DESC, c.ordinal ASC;
+                """
+
+                var orderedPaths: [String] = []
+                var notesByPath: [String: AIMemoryNoteRecord] = [:]
+                var matchedChunksByPath: [String: [AIMemoryMatchedChunk]] = [:]
+                var allPassages: [AIMemoryMatchedChunk] = []
+                var rerankPool: [(chunk: AIMemoryMatchedChunk, note: AIMemoryNoteRecord)] = []
+
+                try? withStatement(sql) { stmt in
+                    var bindIdx: Int32 = 1
+                    for s in ftsStrings { bindText(stmt, bindIdx, s); bindIdx += 1 }
+                    for v in ints { sqlite3_bind_int64(stmt, bindIdx, v); bindIdx += 1 }
+                    while sqlite3_step(stmt) == SQLITE_ROW {
+                        let chunkID = colString(stmt, 0)
+                        let path = colString(stmt, 1)
+                        let headingPath = colString(stmt, 2)
+                        let startLine = Int(sqlite3_column_int(stmt, 3))
+                        let endLine = Int(sqlite3_column_int(stmt, 4))
+                        let chunkContent = colString(stmt, 5)
+                        let score = -sqlite3_column_double(stmt, 6)
+
+                        if notesByPath[path] == nil {
+                            var note = decodeNoteRow(stmt, query: trimmed, includeBody: false, linkCounts: linkCounts, columnOffset: 7)
+                            let excerpt = makeSnippet(body: chunkContent, query: trimmed, fallbackTitle: note.title)
+                            let formattedSnippet = formatChunkSnippet(
+                                headingPath: headingPath,
+                                startLine: startLine,
+                                endLine: endLine,
+                                excerpt: excerpt
+                            )
+                            note.snippet = formattedSnippet
+                            let matched = AIMemoryMatchedChunk(
+                                chunkID: chunkID,
+                                path: path,
+                                headingPath: headingPath,
+                                startLine: startLine,
+                                endLine: endLine,
+                                snippet: excerpt,
+                                score: score,
+                                hop: 1,
+                                viaTerms: nil
+                            )
+                            orderedPaths.append(path)
+                            notesByPath[path] = note
+                            matchedChunksByPath[path] = [matched]
+                            if wantsPassages { allPassages.append(matched) }
+                            if shouldCaptureRerank && rerankPool.count < AIMemoryReranker.maxCandidates {
+                                rerankPool.append((matched, note))
+                            }
+                        } else if (matchedChunksByPath[path]?.count ?? 0) < 3 || wantsPassages || (shouldCaptureRerank && rerankPool.count < AIMemoryReranker.maxCandidates) {
+                            let noteRecord = notesByPath[path]!
+                            let excerpt = makeSnippet(body: chunkContent, query: trimmed, fallbackTitle: noteRecord.title)
+                            let matched = AIMemoryMatchedChunk(
+                                chunkID: chunkID,
+                                path: path,
+                                headingPath: headingPath,
+                                startLine: startLine,
+                                endLine: endLine,
+                                snippet: excerpt,
+                                score: score,
+                                hop: 1,
+                                viaTerms: nil
+                            )
+                            if (matchedChunksByPath[path]?.count ?? 0) < 3 {
+                                matchedChunksByPath[path, default: []].append(matched)
+                            }
+                            if wantsPassages { allPassages.append(matched) }
+                            if shouldCaptureRerank && rerankPool.count < AIMemoryReranker.maxCandidates {
+                                rerankPool.append((matched, noteRecord))
+                            }
+                        }
+                    }
+                }
+
+                let total = orderedPaths.count
+                let items = orderedPaths.prefix(safeLimit).compactMap { path -> AIMemoryNoteRecord? in
+                    guard var note = notesByPath[path] else { return nil }
+                    note.matchedChunks = matchedChunksByPath[path]
+                    return note
+                }
+
+                let resp = AIMemorySearchResponse(
+                    ok: true,
+                    query: trimmed,
+                    totalMatched: total,
+                    items: items,
+                    hops: 1,
+                    mode: normalizedMode,
+                    passages: wantsPassages ? Array(allPassages.prefix(safeLimit)) : nil
+                )
+                return (resp, rerankPool)
             }
 
             let whereClause = conditions.isEmpty ? "" : " WHERE " + conditions.joined(separator: " AND ")
-            let orderClause = useFTS ? " ORDER BY bm25(notes_fts) ASC, n.mtime_ms DESC" : " ORDER BY n.mtime_ms DESC, n.path ASC"
-
-            let countSQL = "SELECT COUNT(*) FROM notes n" + (useFTS ? " JOIN notes_fts f ON f.path = n.path" : "") + whereClause + ";"
+            let orderClause = " ORDER BY n.mtime_ms DESC, n.path ASC"
+            let countSQL = "SELECT COUNT(*) FROM notes n" + whereClause + ";"
             var total = 0
             try? withStatement(countSQL) { stmt in
                 var bindIdx: Int32 = 1
@@ -546,9 +1003,13 @@ final class AIMemoryStore: @unchecked Sendable {
                 }
             }
 
-            let finalSQL = sql + whereClause + orderClause + " LIMIT \(safeLimit);"
+            let sql = """
+            SELECT n.path, n.title, n.layer, n.note_type, n.tags_json, n.aliases_json, n.confidence,
+                   n.reviewed, n.created, n.updated, n.sources_json, n.line_count, n.mtime_ms, n.size_bytes, n.body
+            FROM notes n
+            """ + whereClause + orderClause + " LIMIT \(safeLimit);"
             var items: [AIMemoryNoteRecord] = []
-            try? withStatement(finalSQL) { stmt in
+            try? withStatement(sql) { stmt in
                 var bindIdx: Int32 = 1
                 for s in strings { bindText(stmt, bindIdx, s); bindIdx += 1 }
                 for v in ints { sqlite3_bind_int64(stmt, bindIdx, v); bindIdx += 1 }
@@ -557,8 +1018,87 @@ final class AIMemoryStore: @unchecked Sendable {
                 }
             }
 
-            return AIMemorySearchResponse(ok: true, query: trimmed, totalMatched: total, items: items)
+            var allPassages: [AIMemoryMatchedChunk] = []
+            var rerankPool: [(chunk: AIMemoryMatchedChunk, note: AIMemoryNoteRecord)] = []
+            if !trimmed.isEmpty && !items.isEmpty {
+                let pat = "%\(AISessionStore.escapeLikePattern(trimmed))%"
+                for idx in items.indices {
+                    let notePath = items[idx].path
+                    let noteTitle = items[idx].title
+                    var chunks: [AIMemoryMatchedChunk] = []
+                    try? withStatement("""
+                    SELECT chunk_id, path, heading_path, start_line, end_line, content
+                    FROM note_chunks
+                    WHERE path = ? AND (content LIKE ? ESCAPE '\\' OR heading_path LIKE ? ESCAPE '\\')
+                    ORDER BY ordinal ASC
+                    LIMIT 3;
+                    """) { stmt in
+                        bindText(stmt, 1, notePath)
+                        bindText(stmt, 2, pat)
+                        bindText(stmt, 3, pat)
+                        while sqlite3_step(stmt) == SQLITE_ROW {
+                            let chunkID = colString(stmt, 0)
+                            let path = colString(stmt, 1)
+                            let headingPath = colString(stmt, 2)
+                            let startLine = Int(sqlite3_column_int(stmt, 3))
+                            let endLine = Int(sqlite3_column_int(stmt, 4))
+                            let content = colString(stmt, 5)
+                            let excerpt = makeSnippet(body: content, query: trimmed, fallbackTitle: noteTitle)
+                            chunks.append(AIMemoryMatchedChunk(
+                                chunkID: chunkID,
+                                path: path,
+                                headingPath: headingPath,
+                                startLine: startLine,
+                                endLine: endLine,
+                                snippet: excerpt,
+                                score: 1.0,
+                                hop: 1,
+                                viaTerms: nil
+                            ))
+                        }
+                    }
+                    if let first = chunks.first {
+                        items[idx].matchedChunks = chunks
+                        items[idx].snippet = formatChunkSnippet(
+                            headingPath: first.headingPath,
+                            startLine: first.startLine,
+                            endLine: first.endLine,
+                            excerpt: first.snippet
+                        )
+                        if wantsPassages { allPassages.append(contentsOf: chunks) }
+                        if shouldCaptureRerank {
+                            for ch in chunks where rerankPool.count < AIMemoryReranker.maxCandidates {
+                                rerankPool.append((ch, items[idx]))
+                            }
+                        }
+                    }
+                }
+            }
+
+            let resp = AIMemorySearchResponse(
+                ok: true,
+                query: trimmed,
+                totalMatched: total,
+                items: items,
+                hops: 1,
+                mode: normalizedMode,
+                passages: wantsPassages ? Array(allPassages.prefix(safeLimit)) : nil
+            )
+            return (resp, rerankPool)
         }
+
+        if shouldCaptureRerank, let settings = effectiveRerankSettings {
+            return applyRerankIfPossible(
+                query: trimmed,
+                baseResponse: phase2.response,
+                rerankPool: phase2.rerankPool,
+                limit: safeLimit,
+                mode: normalizedMode,
+                settings: settings,
+                reranker: reranker
+            )
+        }
+        return phase2.response
     }
 
     func getNote(ref: String, maxChars: Int = 20_000) -> AIMemoryNoteRecord? {
@@ -853,7 +1393,18 @@ final class AIMemoryStore: @unchecked Sendable {
         }
     }
 
-    private func loadNoteReferenceRowsLocked() -> [(path: String, title: String, sources: [String], body: String)] {
+    private func loadNoteReferenceIndexLocked() -> NoteSessionReferenceIndex {
+        var dataVersion: Int64 = 0
+        try? withStatement("PRAGMA data_version;") { stmt in
+            if sqlite3_step(stmt) == SQLITE_ROW {
+                dataVersion = sqlite3_column_int64(stmt, 0)
+            }
+        }
+        if let cached = cachedNoteRefIndex,
+           cachedNoteRefDataVersion == dataVersion,
+           cachedNoteRefLocalGen == localNotesMutationGen {
+            return cached
+        }
         var noteRows: [(path: String, title: String, sources: [String], body: String)] = []
         try? withStatement("SELECT path, title, sources_json, body FROM notes;") { stmt in
             while sqlite3_step(stmt) == SQLITE_ROW {
@@ -865,20 +1416,11 @@ final class AIMemoryStore: @unchecked Sendable {
                 ))
             }
         }
-        return noteRows
-    }
-
-    private func isSessionReferenced(
-        globalID: String,
-        in noteRows: [(path: String, title: String, sources: [String], body: String)]
-    ) -> Bool {
-        guard !globalID.isEmpty else { return false }
-        for row in noteRows {
-            if row.sources.contains(where: { $0 == globalID || $0.contains(globalID) }) || row.body.contains(globalID) {
-                return true
-            }
-        }
-        return false
+        let index = NoteSessionReferenceIndex(rows: noteRows)
+        cachedNoteRefIndex = index
+        cachedNoteRefDataVersion = dataVersion
+        cachedNoteRefLocalGen = localNotesMutationGen
+        return index
     }
 
     private func isSessionDistilled(
@@ -887,12 +1429,12 @@ final class AIMemoryStore: @unchecked Sendable {
         distilledMap: [String: Int64],
         isMigrated: Bool,
         legacyWatermark: Int64,
-        noteRows: [(path: String, title: String, sources: [String], body: String)]
+        noteRefIndex: NoteSessionReferenceIndex
     ) -> Bool {
         if let dMs = distilledMap[globalID], dMs >= updatedAtMs {
             return true
         }
-        if isSessionReferenced(globalID: globalID, in: noteRows) {
+        if noteRefIndex.isReferenced(globalID) {
             return true
         }
         if !isMigrated && distilledMap.isEmpty && legacyWatermark > 0 && updatedAtMs <= legacyWatermark {
@@ -907,7 +1449,12 @@ final class AIMemoryStore: @unchecked Sendable {
     ) -> [String: AISessionMemoryLink] {
         guard !sessions.isEmpty else { return [:] }
         let watermark = lastDailyCursorMs ?? lastDailyCursorMsInternal()
-        return lock.withLock {
+        let snapshot = lock.withLock { () -> (
+            pendingInboxBySession: [String: [String]],
+            isMigrated: Bool,
+            distilledMap: [String: Int64],
+            noteRefIndex: NoteSessionReferenceIndex
+        ) in
             var pendingInboxBySession: [String: [String]] = [:]
             try? withStatement("SELECT id, session_global_id FROM inbox_items WHERE status = 'pending' AND session_global_id != '';") { stmt in
                 while sqlite3_step(stmt) == SQLITE_ROW {
@@ -916,56 +1463,47 @@ final class AIMemoryStore: @unchecked Sendable {
                     pendingInboxBySession[sid, default: []].append(id)
                 }
             }
-
-            let isMigrated = getMetaLocked(Self.distilledMigrationMetaKey) == "1"
-            let distilledMap = distilledSessionWatermarksLocked()
-            let noteRows = loadNoteReferenceRowsLocked()
-
-            var result: [String: AISessionMemoryLink] = [:]
-            result.reserveCapacity(sessions.count)
-
-            for session in sessions {
-                let gid = session.globalID
-                let pendingIDs = pendingInboxBySession[gid] ?? []
-                var notePaths: [String] = []
-                var noteTitles: [String] = []
-                var seenPaths: Set<String> = []
-
-                if !gid.isEmpty {
-                    for row in noteRows {
-                        let matchedSource = row.sources.contains(where: { $0 == gid || $0.contains(gid) })
-                        let matchedBody = matchedSource ? false : row.body.contains(gid)
-                        if (matchedSource || matchedBody), seenPaths.insert(row.path).inserted {
-                            notePaths.append(row.path)
-                            noteTitles.append(row.title)
-                        }
-                    }
-                }
-
-                let trackedDistilled: Bool = {
-                    if let dMs = distilledMap[gid], dMs >= session.updatedAtMs { return true }
-                    return false
-                }()
-                let legacyDistilled = (!isMigrated && distilledMap.isEmpty && watermark > 0 && session.updatedAtMs <= watermark)
-
-                let status: AISessionDistillStatus
-                if !pendingIDs.isEmpty {
-                    status = .proposed
-                } else if !notePaths.isEmpty || trackedDistilled || legacyDistilled {
-                    status = .distilled
-                } else {
-                    status = .pending
-                }
-
-                result[gid] = AISessionMemoryLink(
-                    status: status,
-                    inboxItemIDs: pendingIDs,
-                    linkedNotePaths: notePaths,
-                    linkedNoteTitles: noteTitles
-                )
-            }
-            return result
+            return (
+                pendingInboxBySession: pendingInboxBySession,
+                isMigrated: getMetaLocked(Self.distilledMigrationMetaKey) == "1",
+                distilledMap: distilledSessionWatermarksLocked(),
+                noteRefIndex: loadNoteReferenceIndexLocked()
+            )
         }
+
+        var result: [String: AISessionMemoryLink] = [:]
+        result.reserveCapacity(sessions.count)
+
+        for session in sessions {
+            let gid = session.globalID
+            let pendingIDs = snapshot.pendingInboxBySession[gid] ?? []
+            let matchedNotes = snapshot.noteRefIndex.referencedNotes(for: gid)
+            let notePaths = matchedNotes.map(\.path)
+            let noteTitles = matchedNotes.map(\.title)
+
+            let trackedDistilled: Bool = {
+                if let dMs = snapshot.distilledMap[gid], dMs >= session.updatedAtMs { return true }
+                return false
+            }()
+            let legacyDistilled = (!snapshot.isMigrated && snapshot.distilledMap.isEmpty && watermark > 0 && session.updatedAtMs <= watermark)
+
+            let status: AISessionDistillStatus
+            if !pendingIDs.isEmpty {
+                status = .proposed
+            } else if !notePaths.isEmpty || trackedDistilled || legacyDistilled {
+                status = .distilled
+            } else {
+                status = .pending
+            }
+
+            result[gid] = AISessionMemoryLink(
+                status: status,
+                inboxItemIDs: pendingIDs,
+                linkedNotePaths: notePaths,
+                linkedNoteTitles: noteTitles
+            )
+        }
+        return result
     }
 
     private func lastDailyCursorMsInternal() -> Int64 {
@@ -1405,7 +1943,7 @@ final class AIMemoryStore: @unchecked Sendable {
         lastCursor: Int64,
         distilledMap: [String: Int64],
         isMigrated: Bool,
-        noteRows: [(path: String, title: String, sources: [String], body: String)]
+        noteRefIndex: NoteSessionReferenceIndex
     ) -> AIMemoryCalendarDaySummary {
         let hasDailyNote = dailyNotePath != nil
         var distilledCount = 0
@@ -1428,7 +1966,7 @@ final class AIMemoryStore: @unchecked Sendable {
                 distilledMap: distilledMap,
                 isMigrated: isMigrated,
                 legacyWatermark: lastCursor,
-                noteRows: noteRows
+                noteRefIndex: noteRefIndex
             )
             if distilled {
                 distilledCount += 1
@@ -1503,7 +2041,7 @@ final class AIMemoryStore: @unchecked Sendable {
             (
                 isMigrated: getMetaLocked(Self.distilledMigrationMetaKey) == "1",
                 distilledMap: distilledSessionWatermarksLocked(),
-                noteRows: loadNoteReferenceRowsLocked()
+                noteRefIndex: loadNoteReferenceIndexLocked()
             )
         }
 
@@ -1526,7 +2064,7 @@ final class AIMemoryStore: @unchecked Sendable {
                 lastCursor: lastCursor,
                 distilledMap: snapshot.distilledMap,
                 isMigrated: snapshot.isMigrated,
-                noteRows: snapshot.noteRows
+                noteRefIndex: snapshot.noteRefIndex
             )
             totalSessions += summary.totalSessions
             totalUndistilled += summary.undistilledSessions
@@ -1583,7 +2121,7 @@ final class AIMemoryStore: @unchecked Sendable {
             (
                 isMigrated: getMetaLocked(Self.distilledMigrationMetaKey) == "1",
                 distilledMap: distilledSessionWatermarksLocked(),
-                noteRows: loadNoteReferenceRowsLocked()
+                noteRefIndex: loadNoteReferenceIndexLocked()
             )
         }
 
@@ -1598,7 +2136,7 @@ final class AIMemoryStore: @unchecked Sendable {
                 lastCursor: lastCursor,
                 distilledMap: snapshot.distilledMap,
                 isMigrated: snapshot.isMigrated,
-                noteRows: snapshot.noteRows
+                noteRefIndex: snapshot.noteRefIndex
             )
             if summary.undistilledSessions > 0 {
                 result.append(summary)
@@ -1622,7 +2160,7 @@ final class AIMemoryStore: @unchecked Sendable {
             (
                 isMigrated: getMetaLocked(Self.distilledMigrationMetaKey) == "1",
                 distilledMap: distilledSessionWatermarksLocked(),
-                noteRows: loadNoteReferenceRowsLocked()
+                noteRefIndex: loadNoteReferenceIndexLocked()
             )
         }
         return entries
@@ -1634,7 +2172,7 @@ final class AIMemoryStore: @unchecked Sendable {
                     distilledMap: snapshot.distilledMap,
                     isMigrated: snapshot.isMigrated,
                     legacyWatermark: lastCursor,
-                    noteRows: snapshot.noteRows
+                    noteRefIndex: snapshot.noteRefIndex
                 )
                 return AIMemoryCalendarDaySessionItem(entry: entry, distilled: distilled)
             }
@@ -1656,7 +2194,7 @@ final class AIMemoryStore: @unchecked Sendable {
             (
                 isMigrated: getMetaLocked(Self.distilledMigrationMetaKey) == "1",
                 distilledMap: distilledSessionWatermarksLocked(),
-                noteRows: loadNoteReferenceRowsLocked()
+                noteRefIndex: loadNoteReferenceIndexLocked()
             )
         }
         return entries.filter { entry in
@@ -1666,7 +2204,7 @@ final class AIMemoryStore: @unchecked Sendable {
                 distilledMap: snapshot.distilledMap,
                 isMigrated: snapshot.isMigrated,
                 legacyWatermark: lastCursor,
-                noteRows: snapshot.noteRows
+                noteRefIndex: snapshot.noteRefIndex
             )
         }.count
     }
@@ -1718,7 +2256,7 @@ final class AIMemoryStore: @unchecked Sendable {
                     (
                         isMigrated: getMetaLocked(Self.distilledMigrationMetaKey) == "1",
                         distilledMap: distilledSessionWatermarksLocked(),
-                        noteRows: loadNoteReferenceRowsLocked()
+                        noteRefIndex: loadNoteReferenceIndexLocked()
                     )
                 }
                 let dayEntries = sessionStore.calendarEntries(fromMs: bounds.startMs, toMs: bounds.endMs)
@@ -1734,7 +2272,7 @@ final class AIMemoryStore: @unchecked Sendable {
                             distilledMap: snapshot.distilledMap,
                             isMigrated: snapshot.isMigrated,
                             legacyWatermark: lastCursor,
-                            noteRows: snapshot.noteRows
+                            noteRefIndex: snapshot.noteRefIndex
                         )
                     }
                 }
@@ -1803,7 +2341,7 @@ final class AIMemoryStore: @unchecked Sendable {
                     (
                         isMigrated: getMetaLocked(Self.distilledMigrationMetaKey) == "1",
                         distilledMap: distilledSessionWatermarksLocked(),
-                        noteRows: loadNoteReferenceRowsLocked()
+                        noteRefIndex: loadNoteReferenceIndexLocked()
                     )
                 }
                 let undistilledEntries = sessionStore.allCalendarEntries()
@@ -1815,7 +2353,7 @@ final class AIMemoryStore: @unchecked Sendable {
                             distilledMap: snapshot.distilledMap,
                             isMigrated: snapshot.isMigrated,
                             legacyWatermark: lastCursor,
-                            noteRows: snapshot.noteRows
+                            noteRefIndex: snapshot.noteRefIndex
                         )
                     }
                 totalUndistilledForScope = undistilledEntries.count
@@ -2050,7 +2588,7 @@ final class AIMemoryStore: @unchecked Sendable {
             (
                 isMigrated: getMetaLocked(Self.distilledMigrationMetaKey) == "1",
                 distilledMap: distilledSessionWatermarksLocked(),
-                noteRows: loadNoteReferenceRowsLocked()
+                noteRefIndex: loadNoteReferenceIndexLocked()
             )
         }
 
@@ -2067,7 +2605,7 @@ final class AIMemoryStore: @unchecked Sendable {
                     distilledMap: snapshot.distilledMap,
                     isMigrated: snapshot.isMigrated,
                     legacyWatermark: lastCursor,
-                    noteRows: snapshot.noteRows
+                    noteRefIndex: snapshot.noteRefIndex
                 )
             }.count
             let weeklyPath = weeklyPaths[spec.key]
@@ -2304,7 +2842,7 @@ final class AIMemoryStore: @unchecked Sendable {
 
     // MARK: - SQLite Helpers
 
-    private func fetchLinkCountsLocked() -> (incoming: [String: Int], outgoing: [String: Int]) {
+    func fetchLinkCountsLocked() -> (incoming: [String: Int], outgoing: [String: Int]) {
         var incoming: [String: Int] = [:]
         var outgoing: [String: Int] = [:]
         try? withStatement("SELECT source_path, COUNT(*) FROM note_links GROUP BY source_path;") { stmt in
@@ -2320,31 +2858,33 @@ final class AIMemoryStore: @unchecked Sendable {
         return (incoming, outgoing)
     }
 
-    private func decodeNoteRow(
+    func decodeNoteRow(
         _ stmt: OpaquePointer,
         query: String,
         includeBody: Bool,
-        linkCounts: (incoming: [String: Int], outgoing: [String: Int])
+        linkCounts: (incoming: [String: Int], outgoing: [String: Int]),
+        columnOffset: Int32 = 0
     ) -> AIMemoryNoteRecord {
-        let path = colString(stmt, 0)
-        let title = colString(stmt, 1)
-        let body = colString(stmt, 14)
+        let o = columnOffset
+        let path = colString(stmt, o + 0)
+        let title = colString(stmt, o + 1)
+        let body = colString(stmt, o + 14)
         let snippet = makeSnippet(body: body, query: query, fallbackTitle: title)
         return AIMemoryNoteRecord(
             path: path,
             title: title,
-            layer: colString(stmt, 2),
-            noteType: colString(stmt, 3),
-            tags: decodeJSONStringArray(colString(stmt, 4)),
-            aliases: decodeJSONStringArray(colString(stmt, 5)),
-            confidence: colString(stmt, 6),
-            reviewed: sqlite3_column_int(stmt, 7) != 0,
-            created: colString(stmt, 8),
-            updated: colString(stmt, 9),
-            sources: decodeJSONStringArray(colString(stmt, 10)),
-            lineCount: Int(sqlite3_column_int(stmt, 11)),
-            mtimeMs: sqlite3_column_int64(stmt, 12),
-            sizeBytes: sqlite3_column_int64(stmt, 13),
+            layer: colString(stmt, o + 2),
+            noteType: colString(stmt, o + 3),
+            tags: decodeJSONStringArray(colString(stmt, o + 4)),
+            aliases: decodeJSONStringArray(colString(stmt, o + 5)),
+            confidence: colString(stmt, o + 6),
+            reviewed: sqlite3_column_int(stmt, o + 7) != 0,
+            created: colString(stmt, o + 8),
+            updated: colString(stmt, o + 9),
+            sources: decodeJSONStringArray(colString(stmt, o + 10)),
+            lineCount: Int(sqlite3_column_int(stmt, o + 11)),
+            mtimeMs: sqlite3_column_int64(stmt, o + 12),
+            sizeBytes: sqlite3_column_int64(stmt, o + 13),
             snippet: snippet,
             incomingLinkCount: linkCounts.incoming[path] ?? 0,
             outgoingLinkCount: linkCounts.outgoing[path] ?? 0,
@@ -2352,7 +2892,22 @@ final class AIMemoryStore: @unchecked Sendable {
         )
     }
 
-    private func makeSnippet(body: String, query: String, fallbackTitle: String) -> String {
+    func formatChunkSnippet(
+        headingPath: String,
+        startLine: Int,
+        endLine: Int,
+        excerpt: String
+    ) -> String {
+        let prefix: String
+        if headingPath.isEmpty {
+            prefix = "[L\(startLine)-L\(endLine)]"
+        } else {
+            prefix = "[\(headingPath) · L\(startLine)-L\(endLine)]"
+        }
+        return excerpt.isEmpty ? prefix : "\(prefix) \(excerpt)"
+    }
+
+    func makeSnippet(body: String, query: String, fallbackTitle: String) -> String {
         let compact = body.replacingOccurrences(of: "\n", with: " ")
             .replacingOccurrences(of: "  ", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2393,7 +2948,7 @@ final class AIMemoryStore: @unchecked Sendable {
         }
     }
 
-    private func withStatement(_ sql: String, _ body: (OpaquePointer) throws -> Void) throws {
+    func withStatement(_ sql: String, _ body: (OpaquePointer) throws -> Void) throws {
         var stmt: OpaquePointer?
         let rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
         guard rc == SQLITE_OK, let stmt else {
@@ -2412,7 +2967,7 @@ final class AIMemoryStore: @unchecked Sendable {
         }
     }
 
-    private func bindText(_ stmt: OpaquePointer, _ index: Int32, _ value: String) {
+    func bindText(_ stmt: OpaquePointer, _ index: Int32, _ value: String) {
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         sqlite3_bind_text(stmt, index, value, -1, transient)
     }
@@ -2425,12 +2980,12 @@ final class AIMemoryStore: @unchecked Sendable {
         }
     }
 
-    private func colString(_ stmt: OpaquePointer, _ index: Int32) -> String {
+    func colString(_ stmt: OpaquePointer, _ index: Int32) -> String {
         guard let ptr = sqlite3_column_text(stmt, index) else { return "" }
         return String(cString: ptr)
     }
 
-    private func colOptionalString(_ stmt: OpaquePointer, _ index: Int32) -> String? {
+    func colOptionalString(_ stmt: OpaquePointer, _ index: Int32) -> String? {
         guard sqlite3_column_type(stmt, index) != SQLITE_NULL else { return nil }
         return colString(stmt, index)
     }

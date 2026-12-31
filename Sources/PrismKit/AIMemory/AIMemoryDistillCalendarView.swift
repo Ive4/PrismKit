@@ -16,20 +16,52 @@ struct AIMemoryDistillCalendarCard: View {
         [L("一"), L("二"), L("三"), L("四"), L("五"), L("六"), L("日")]
     }
 
-    private var monthSummary: AIMemoryCalendarMonthSummary? {
-        memoryController.calendarMonth
-    }
-
     private var year: Int {
-        monthSummary?.year ?? memoryController.displayedCalendarYear
+        memoryController.displayedCalendarYear
     }
 
     private var month: Int {
-        monthSummary?.month ?? memoryController.displayedCalendarMonth
+        memoryController.displayedCalendarMonth
+    }
+
+    private var monthSummary: AIMemoryCalendarMonthSummary? {
+        guard let m = memoryController.calendarMonth, m.year == year, m.month == month else {
+            return nil
+        }
+        return m
     }
 
     private var days: [AIMemoryCalendarDaySummary] {
-        monthSummary?.days ?? []
+        if let summary = monthSummary {
+            return summary.days
+        }
+        var comps = DateComponents()
+        comps.year = year
+        comps.month = month
+        comps.day = 1
+        let cal = Calendar.current
+        guard let firstDate = cal.date(from: comps),
+              let range = cal.range(of: .day, in: .month, for: firstDate) else {
+            return []
+        }
+        let todayKey = AIMemoryController.todayDateKey()
+        return range.map { day in
+            let dateKey = String(format: "%04d-%02d-%02d", year, month, day)
+            return AIMemoryCalendarDaySummary(
+                dateKey: dateKey,
+                totalSessions: 0,
+                distilledSessions: 0,
+                undistilledSessions: 0,
+                lateSyncedSessions: 0,
+                hasDailyNote: false,
+                dailyNotePath: nil,
+                deviceBreakdown: [:],
+                toolBreakdown: [:],
+                state: .empty,
+                isToday: dateKey == todayKey,
+                isFuture: dateKey > todayKey
+            )
+        }
     }
 
     private var pendingDayKeys: [String] {

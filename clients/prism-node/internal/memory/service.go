@@ -47,6 +47,7 @@ type Service struct {
 	sessionStore *store.Store
 	runsDir      string
 	runner       *AgentRunner
+	reranker     *Reranker
 
 	mu                       sync.RWMutex
 	cfg                      Config
@@ -98,6 +99,7 @@ func NewService(dataDir string, cfg Config, sessionStore *store.Store, onChange 
 		sessionStore:       sessionStore,
 		runsDir:            runsDir,
 		runner:             NewAgentRunner(),
+		reranker:           NewReranker(),
 		cfg:                cfg,
 		onChange:           onChange,
 		activeBatchRunners: make(map[string]*AgentRunner),
@@ -301,9 +303,46 @@ func (s *Service) Context(project string, maxChars int) (ContextResponse, bool) 
 	return s.store.BuildContext(cfg.VaultPath, cfg, project, maxChars), true
 }
 
-// Search searches indexed Vault notes.
+// Search searches indexed Vault notes, applying DefaultSearchHops when filter.Hops <= 0
+// and optional Phase 3 external reranking with silent fallback to Phase 2 scores.
 func (s *Service) Search(filter SearchFilter) SearchResponse {
-	return s.store.SearchNotes(filter)
+	cfg := s.Config()
+	effectiveHops := filter.Hops
+	if effectiveHops <= 0 {
+		effectiveHops = cfg.DefaultSearchHops
+	}
+	if effectiveHops >= 2 {
+		effectiveHops = 2
+	} else {
+		effectiveHops = 1
+	}
+	filter.Hops = effectiveHops
+
+	requestedMode := normalizeSearchMode(filter.Mode)
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = 20
+	} else if limit > 500 {
+		limit = 500
+	}
+	filter.Limit = limit
+
+	if !shouldApplyRerank(filter.Rerank, filter.Query, cfg) {
+		filter.Mode = requestedMode
+		return s.store.SearchNotes(filter)
+	}
+
+	fetchLimit := limit
+	if fetchLimit < sag2RerankTopK {
+		fetchLimit = sag2RerankTopK
+	}
+	fetchFilter := filter
+	fetchFilter.Mode = "hybrid"
+	fetchFilter.Limit = fetchLimit
+
+	// Release any store lock before issuing external HTTP rerank requests.
+	baseResp := s.store.SearchNotes(fetchFilter)
+	return applyRerankToSearchResponse(context.Background(), s.reranker, cfg, strings.TrimSpace(filter.Query), baseResp, requestedMode, limit)
 }
 
 // SearchUnified searches sessions, Vault notes, and Staging Inbox proposals in one call.

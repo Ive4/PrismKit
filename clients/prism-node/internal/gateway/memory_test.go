@@ -69,9 +69,20 @@ func TestMemoryGatewayRoutes(t *testing.T) {
 	if rec := doReq(http.MethodGet, "/v1/memory/context?max_chars=4000", nil, ""); rec.Code != http.StatusOK {
 		t.Fatalf("context failed: %d %s", rec.Code, rec.Body.String())
 	}
-	// Search
+	// Search (single-hop + multi-hop passage params)
 	if rec := doReq(http.MethodGet, "/v1/memory/search?q=SQLite&layer=wiki", nil, ""); rec.Code != http.StatusOK {
 		t.Fatalf("search failed: %d %s", rec.Code, rec.Body.String())
+	}
+	mhRec := doReq(http.MethodGet, "/v1/memory/search?q=SQLite&hops=2&mode=passages&rerank=off", nil, "")
+	if mhRec.Code != http.StatusOK {
+		t.Fatalf("multi-hop search failed: %d %s", mhRec.Code, mhRec.Body.String())
+	}
+	var mhResp memory.SearchResponse
+	if err := json.Unmarshal(mhRec.Body.Bytes(), &mhResp); err != nil {
+		t.Fatalf("decode multi-hop search response: %v (%s)", err, mhRec.Body.String())
+	}
+	if mhResp.Hops != 2 || mhResp.Mode != "passages" || len(mhResp.Passages) == 0 {
+		t.Fatalf("unexpected multi-hop gateway response: %+v", mhResp)
 	}
 	// Note (both /note and /get)
 	if rec := doReq(http.MethodGet, "/v1/memory/note?ref=go", nil, ""); rec.Code != http.StatusOK {

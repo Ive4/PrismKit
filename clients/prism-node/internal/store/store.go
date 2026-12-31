@@ -2381,10 +2381,13 @@ func (s *Store) AppendSessionTurns(globalID string, newTurns []protocol.Canonica
 			updated_at_ms = ?,
 			turn_count = ?,
 			synced_at_ms = ?,
-			origin_via_node_id = ''
+			origin_via_node_id = '',
+			turns_synced_ms = ?,
+			turns_cursor = -1,
+			turns_target_ms = 0
 		WHERE global_id = ?;
 	`, updated.ProjectPath, updated.ProjectName, updated.GitBranch, updated.Title,
-		string(modelsJSON), string(filesJSON), updated.UpdatedAtMs, updated.TurnCount, syncMs, gid); err != nil {
+		string(modelsJSON), string(filesJSON), updated.UpdatedAtMs, updated.TurnCount, syncMs, updated.UpdatedAtMs, gid); err != nil {
 		return err
 	}
 

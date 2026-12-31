@@ -51,6 +51,24 @@ final class AISessionDiscoveryAndMarkdownTests: XCTestCase {
 
         let attr = AISessionMarkdownParser.inlineAttributedString("Hello **world** `code`")
         XCTAssertEqual(String(attr.characters), "Hello world code")
+
+        let plainAttr = AISessionMarkdownParser.inlineAttributedString("Plain text without markdown")
+        XCTAssertEqual(String(plainAttr.characters), "Plain text without markdown")
+
+        let rendered = AISessionMarkdownParser.renderBlocks(md)
+        XCTAssertEqual(rendered.count, blocks.count)
+        if case .numberedList(let items) = rendered[3] {
+            XCTAssertEqual(items.map(\.marker), ["1.", "2."])
+            XCTAssertEqual(items.map { String($0.attributed.characters) }, ["First", "Second"])
+        } else {
+            XCTFail("Expected numberedList at index 3")
+        }
+        if case .table(let headers, let rows) = rendered[5] {
+            XCTAssertEqual(headers.map { String($0.characters) }, ["Key", "Value"])
+            XCTAssertEqual(rows.map { $0.map { String($0.characters) } }, [["Port", "37225"]])
+        } else {
+            XCTFail("Expected table at index 5")
+        }
     }
 
     func testBeaconParsingAndDeduplication() throws {
@@ -600,8 +618,9 @@ final class AISessionDiscoveryAndMarkdownTests: XCTestCase {
         """
 
         var measured: CGSize = .zero
+        let renderedBlocks = AISessionMarkdownParser.renderBlocks(markdown)
         let root = VStack(alignment: .leading, spacing: 0) {
-            AISessionMarkdownView(markdown: markdown)
+            AISessionMarkdownView(markdown: markdown, renderedBlocks: renderedBlocks)
                 .background(
                     GeometryReader { g in
                         Color.clear.preference(key: SizeProbeKey.self, value: g.size)

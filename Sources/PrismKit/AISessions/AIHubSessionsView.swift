@@ -13,6 +13,7 @@ final class AIHubSessionsUIState: ObservableObject {
     @Published var detailTab: AIHubSessionDetailTab = .chat
     @Published var distillFilter: String = "all" // all | pending | proposed | distilled
     @Published var expandedTurnIndices: Set<Int> = []
+    @Published var visibleTurnCount: Int = AISessionController.initialVisibleTurnWindow
     @Published var showAllFiles: Bool = false
     @Published var renderMarkdown: Bool = true
     @Published var outlineResponse: AISessionOutlineResponse? = nil
@@ -47,19 +48,11 @@ struct AIHubSessionsView: View {
         }
     }
 
-    private var groupedSessions: [(key: String, title: String, items: [CanonicalSession])] {
-        var order: [String] = []
-        var titles: [String: String] = [:]
-        var buckets: [String: [CanonicalSession]] = [:]
-        for session in filteredSessions {
-            let key = AIHubFormatter.dayBucketKey(fromMs: session.updatedAtMs)
-            if buckets[key] == nil {
-                order.append(key)
-                titles[key] = AIHubFormatter.dayBucketTitle(fromMs: session.updatedAtMs)
-            }
-            buckets[key, default: []].append(session)
+    private var groupedSessions: [AISessionDayGroup] {
+        guard vaultReady, ui.distillFilter != "all" else {
+            return sessionController.groupedSessions
         }
-        return order.map { (key: $0, title: titles[$0] ?? $0, items: buckets[$0] ?? []) }
+        return AISessionController.groupSessionsByDay(filteredSessions)
     }
 
     private var activeDetail: CanonicalSession? {
@@ -129,9 +122,12 @@ struct AIHubSessionsView: View {
             searchFocused = true
         }
         .onChange(of: sessionController.selectedSessionID) {
-            ui.expandedTurnIndices = []
-            ui.showAllFiles = false
-            ui.outlineResponse = nil
+            if !ui.expandedTurnIndices.isEmpty { ui.expandedTurnIndices = [] }
+            if ui.visibleTurnCount != AISessionController.initialVisibleTurnWindow {
+                ui.visibleTurnCount = AISessionController.initialVisibleTurnWindow
+            }
+            if ui.showAllFiles { ui.showAllFiles = false }
+            if ui.outlineResponse != nil { ui.outlineResponse = nil }
             if ui.detailTab == .outline, let id = sessionController.selectedSessionID {
                 loadOutline(for: id)
             }
@@ -467,27 +463,29 @@ struct AIHubSessionsView: View {
     private var detailPane: some View {
         if let session = activeDetail {
             ScrollView(.vertical, showsIndicators: true) {
-                VStack(alignment: .leading, spacing: 0) {
+                LazyVStack(alignment: .leading, spacing: 0) {
                     detailHeader(session)
                     Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
-                    VStack(alignment: .leading, spacing: 12) {
-                        if vaultReady {
-                            memoryLinkBanner(session)
-                        }
-                        if !session.touchedFiles.isEmpty {
-                            touchedFilesRow(session.touchedFiles)
-                        }
-                        if ui.detailTab == .outline {
-                            outlineView(session)
-                        } else {
-                            turnsTimeline(session)
-                        }
+                    Spacer().frame(height: 16)
+                    if vaultReady {
+                        memoryLinkBanner(session)
+                            .padding(.horizontal, 28)
+                            .padding(.bottom, 12)
                     }
-                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 28)
-                    .padding(.top, 16)
-                    .padding(.bottom, 32)
+                    if !session.touchedFiles.isEmpty {
+                        touchedFilesRow(session.touchedFiles)
+                            .padding(.horizontal, 28)
+                            .padding(.bottom, 12)
+                    }
+                    if ui.detailTab == .outline {
+                        outlineView(session)
+                            .padding(.horizontal, 28)
+                            .padding(.bottom, 32)
+                    } else {
+                        turnsTimelineContent(session)
+                    }
                 }
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             }
         } else if sessionController.selectedSessionID != nil && sessionController.isLoadingSessionDetail {
             HStack(spacing: 8) {
@@ -856,164 +854,278 @@ struct AIHubSessionsView: View {
         }
     }
 
-    private func turnsTimeline(_ session: CanonicalSession) -> some View {
-        Group {
-            if session.turns.isEmpty {
+    @ViewBuilder
+    private func turnsTimelineContent(_ session: CanonicalSession) -> some View {
+        if session.turns.isEmpty {
+            if sessionController.isLoadingSessionDetail {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(L("正在加载会话详情…"))
+                        .font(PrismTypography.callout)
+                        .foregroundStyle(PrismColors.textSecondary)
+                }
+                .frame(maxWidth: .infinity, minHeight: 160)
+                .padding(.horizontal, 28)
+                .padding(.bottom, 32)
+            } else {
                 AIHubEmptyState(
                     symbol: "text.bubble",
                     title: L("正在加载对话详情或该会话无文本回合")
                 )
                 .frame(minHeight: 160)
-            } else {
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    ForEach(session.turns, id: \.turnIndex) { turn in
-                        turnCard(session: session, turn: turn)
+                .padding(.horizontal, 28)
+                .padding(.bottom, 32)
+            }
+        } else {
+            let visibleTurns = Array(session.turns.prefix(ui.visibleTurnCount))
+            let remaining = session.turns.count - visibleTurns.count
+            ForEach(visibleTurns, id: \.turnIndex) { turn in
+                let isToolsExpanded = sessionConfig.defaultExpandToolSummary
+                    ? !ui.expandedTurnIndices.contains(turn.turnIndex)
+                    : ui.expandedTurnIndices.contains(turn.turnIndex)
+                AISessionTurnCardView(
+                    session: session,
+                    turn: turn,
+                    renderMarkdown: ui.renderMarkdown,
+                    renderedBlocks: sessionController.selectedSessionRenderedTurns[turn.turnIndex],
+                    isToolsExpanded: isToolsExpanded,
+                    vaultReady: vaultReady,
+                    onCopyTurn: {
+                        let text = "User:\n\(turn.userText)\n\nAssistant:\n\(turn.assistantText)"
+                        AIHubFormatter.copy(text)
+                        sessionController.showToast(L("已复制第 %ld 轮", turn.turnIndex), symbol: "doc.on.doc")
+                    },
+                    onDistillTurn: {
+                        onOpenDistillSheet(session, turn)
+                    },
+                    onHandoffFromTurn: {
+                        let tail = session.turns.filter { $0.turnIndex >= turn.turnIndex }
+                        let lines = tail.map { "### Turn \($0.turnIndex)\nUser: \($0.userText)\n\nAssistant: \($0.assistantText)" }
+                        AIHubFormatter.copy(lines.joined(separator: "\n\n---\n\n"))
+                        sessionController.showToast(L("已复制从第 %ld 轮起的接力 Prompt", turn.turnIndex), symbol: "doc.on.doc")
+                    },
+                    onCopyCode: { code in
+                        AIHubFormatter.copy(code)
+                        sessionController.showToast(L("已复制代码块"), symbol: "doc.on.doc")
+                    },
+                    onToggleTools: {
+                        if ui.expandedTurnIndices.contains(turn.turnIndex) {
+                            ui.expandedTurnIndices.remove(turn.turnIndex)
+                        } else {
+                            ui.expandedTurnIndices.insert(turn.turnIndex)
+                        }
                     }
+                )
+                .padding(.horizontal, 28)
+                .padding(.bottom, remaining > 0 ? 10 : (turn.turnIndex == visibleTurns.last?.turnIndex ? 32 : 10))
+            }
+
+            if remaining > 0 {
+                HStack(spacing: 8) {
+                    Button(L("加载更多（剩余 %ld 轮）", remaining)) {
+                        let nextCount = min(session.turns.count, ui.visibleTurnCount + AISessionController.initialVisibleTurnWindow)
+                        ui.visibleTurnCount = nextCount
+                        sessionController.ensureRenderedMarkdown(for: session.globalID, upToTurnCount: nextCount)
+                    }
+                    .buttonStyle(.prism(.secondary, size: .small))
+
+                    Button(L("显示全部")) {
+                        let fullCount = session.turns.count
+                        ui.visibleTurnCount = fullCount
+                        sessionController.ensureRenderedMarkdown(for: session.globalID, upToTurnCount: fullCount)
+                    }
+                    .buttonStyle(.prism(.quiet, size: .small))
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 28)
+                .padding(.top, 6)
+                .padding(.bottom, 32)
+                .onAppear {
+                    let nextCount = min(session.turns.count, ui.visibleTurnCount + AISessionController.initialVisibleTurnWindow)
+                    guard nextCount > ui.visibleTurnCount else { return }
+                    sessionController.ensureRenderedMarkdown(for: session.globalID, upToTurnCount: nextCount)
                 }
             }
         }
     }
 
-    private func turnCard(session: CanonicalSession, turn: CanonicalTurn) -> some View {
+    private func loadOutline(for globalID: String) {
+        ui.isLoadingOutline = true
+        Task {
+            let res = await sessionController.outline(for: globalID)
+            if sessionController.selectedSessionID == globalID {
+                ui.outlineResponse = res
+            }
+            ui.isLoadingOutline = false
+        }
+    }
+}
+
+private struct AISessionTurnCardView: View {
+    let session: CanonicalSession
+    let turn: CanonicalTurn
+    let renderMarkdown: Bool
+    let renderedBlocks: [AISessionRenderedMarkdownBlock]?
+    let isToolsExpanded: Bool
+    let vaultReady: Bool
+    let onCopyTurn: () -> Void
+    let onDistillTurn: () -> Void
+    let onHandoffFromTurn: () -> Void
+    let onCopyCode: (String) -> Void
+    let onToggleTools: () -> Void
+
+    @StateObject private var hoverState = HoverState()
+
+    var body: some View {
         let shape = RoundedRectangle(cornerRadius: PrismRadius.lg, style: .continuous)
-        let isToolsExpanded = sessionConfig.defaultExpandToolSummary
-            ? !ui.expandedTurnIndices.contains(turn.turnIndex)
-            : ui.expandedTurnIndices.contains(turn.turnIndex)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text(L("第 %ld 轮", turn.turnIndex))
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(PrismColors.textSecondary)
+                if turn.timestampMs > 0 {
+                    Text(AIHubFormatter.clockString(fromMs: turn.timestampMs))
+                        .font(PrismTypography.numbers(11, weight: .regular))
+                        .foregroundStyle(PrismColors.textTertiary)
+                }
+                Spacer()
+                AISessionTurnCardActionsView(
+                    hoverState: hoverState,
+                    vaultReady: vaultReady,
+                    onCopyTurn: onCopyTurn,
+                    onDistillTurn: onDistillTurn,
+                    onHandoffFromTurn: onHandoffFromTurn
+                )
+            }
 
-        return HoverReader { hovering in
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Text(L("第 %ld 轮", turn.turnIndex))
-                        .font(.system(size: 11.5, weight: .semibold))
+            if !turn.userText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "person")
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(PrismColors.textSecondary)
-                    if turn.timestampMs > 0 {
-                        Text(AIHubFormatter.clockString(fromMs: turn.timestampMs))
-                            .font(PrismTypography.numbers(11, weight: .regular))
-                            .foregroundStyle(PrismColors.textTertiary)
-                    }
-                    Spacer()
-                    HStack(spacing: 2) {
-                        turnIconButton(symbol: "doc.on.doc", help: L("复制本轮")) {
-                            let text = "User:\n\(turn.userText)\n\nAssistant:\n\(turn.assistantText)"
-                            AIHubFormatter.copy(text)
-                            sessionController.showToast(L("已复制第 %ld 轮", turn.turnIndex), symbol: "doc.on.doc")
-                        }
-                        if vaultReady {
-                            turnIconButton(symbol: "sparkles", help: L("提炼此轮到记忆")) {
-                                onOpenDistillSheet(session, turn)
-                            }
-                        }
-                        turnIconButton(symbol: "arrow.triangle.2.circlepath", help: L("从这里接力")) {
-                            let tail = session.turns.filter { $0.turnIndex >= turn.turnIndex }
-                            let lines = tail.map { "### Turn \($0.turnIndex)\nUser: \($0.userText)\n\nAssistant: \($0.assistantText)" }
-                            AIHubFormatter.copy(lines.joined(separator: "\n\n---\n\n"))
-                            sessionController.showToast(L("已复制从第 %ld 轮起的接力 Prompt", turn.turnIndex), symbol: "doc.on.doc")
-                        }
-                    }
-                    .opacity(hovering ? 1 : 0.001)
+                        .frame(width: 22, height: 22)
+                        .background(Circle().fill(PrismColors.fillSecondary))
+                        .padding(.top, 1)
+                    Text(turn.userText)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(PrismColors.textPrimary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 }
+                .padding(.vertical, 4)
+            }
 
-                if !turn.userText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    HStack(alignment: .top, spacing: 10) {
-                        Image(systemName: "person")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(PrismColors.textSecondary)
-                            .frame(width: 22, height: 22)
-                            .background(Circle().fill(PrismColors.fillSecondary))
-                            .padding(.top, 1)
-                        Text(turn.userText)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(PrismColors.textPrimary)
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            if !turn.assistantText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(PrismColors.onActionPrimary)
+                        .frame(width: 22, height: 22)
+                        .background(Circle().fill(PrismColors.actionPrimary))
+                        .padding(.top, 1)
+
+                    Group {
+                        if renderMarkdown {
+                            AISessionMarkdownView(
+                                markdown: turn.assistantText,
+                                renderedBlocks: renderedBlocks,
+                                onCopyCode: onCopyCode
+                            )
+                        } else {
+                            Text(turn.assistantText)
+                                .font(PrismTypography.body)
+                                .foregroundStyle(PrismColors.textPrimary)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
-                    .padding(.vertical, 4)
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 }
+                .padding(.vertical, 4)
+            }
 
-                if !turn.assistantText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    HStack(alignment: .top, spacing: 10) {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(PrismColors.onActionPrimary)
-                            .frame(width: 22, height: 22)
-                            .background(Circle().fill(PrismColors.actionPrimary))
-                            .padding(.top, 1)
+            if !turn.toolSummary.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Button(action: onToggleTools) {
+                        HStack(spacing: 4) {
+                            Image(systemName: isToolsExpanded ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 9, weight: .semibold))
+                            Text(L("%ld 个工具调用", turn.toolSummary.count))
+                                .font(.system(size: 11.5))
+                        }
+                        .foregroundStyle(PrismColors.textTertiary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous).fill(PrismColors.fillSecondary.opacity(0.6)))
+                    }
+                    .buttonStyle(.plain)
 
-                        Group {
-                            if ui.renderMarkdown {
-                                AISessionMarkdownView(markdown: turn.assistantText) { code in
-                                    AIHubFormatter.copy(code)
-                                    sessionController.showToast(L("已复制代码块"), symbol: "doc.on.doc")
-                                }
-                            } else {
-                                Text(turn.assistantText)
-                                    .font(PrismTypography.body)
-                                    .foregroundStyle(PrismColors.textPrimary)
+                    if isToolsExpanded {
+                        VStack(alignment: .leading, spacing: 2) {
+                            ForEach(Array(turn.toolSummary.enumerated()), id: \.offset) { _, line in
+                                Text(verbatim: line)
+                                    .font(PrismTypography.monospaced(11))
+                                    .foregroundStyle(PrismColors.textSecondary)
                                     .textSelection(.enabled)
                                     .fixedSize(horizontal: false, vertical: true)
+                                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                             }
                         }
-                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).fill(PrismColors.surfaceBase))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
+                                .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
+                                .allowsHitTesting(false)
+                        )
                     }
-                    .padding(.vertical, 4)
                 }
-
-                if !turn.toolSummary.isEmpty {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Button {
-                            if ui.expandedTurnIndices.contains(turn.turnIndex) {
-                                ui.expandedTurnIndices.remove(turn.turnIndex)
-                            } else {
-                                ui.expandedTurnIndices.insert(turn.turnIndex)
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: isToolsExpanded ? "chevron.down" : "chevron.right")
-                                    .font(.system(size: 9, weight: .semibold))
-                                Text(L("%ld 个工具调用", turn.toolSummary.count))
-                                    .font(.system(size: 11.5))
-                            }
-                            .foregroundStyle(PrismColors.textTertiary)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(RoundedRectangle(cornerRadius: PrismRadius.sm, style: .continuous).fill(PrismColors.fillSecondary.opacity(0.6)))
-                        }
-                        .buttonStyle(.plain)
-
-                        if isToolsExpanded {
-                            VStack(alignment: .leading, spacing: 2) {
-                                ForEach(Array(turn.toolSummary.enumerated()), id: \.offset) { _, line in
-                                    Text(verbatim: line)
-                                        .font(PrismTypography.monospaced(11))
-                                        .foregroundStyle(PrismColors.textSecondary)
-                                        .textSelection(.enabled)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                                }
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).fill(PrismColors.surfaceBase))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
-                                    .strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5)
-                                    .allowsHitTesting(false)
-                            )
-                        }
-                    }
-                    .padding(.leading, 32)
-                }
+                .padding(.leading, 32)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-            .background(shape.fill(PrismColors.surfaceCard))
-            .overlay(shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5).allowsHitTesting(false))
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        .background(shape.fill(PrismColors.surfaceCard))
+        .overlay(shape.strokeBorder(PrismColors.borderSubtle, lineWidth: 0.5).allowsHitTesting(false))
+        .onHover { inside in
+            if hoverState.isHovered != inside {
+                hoverState.isHovered = inside
+            }
         }
     }
+}
 
-    private func turnIconButton(symbol: String, help: String, action: @escaping () -> Void) -> some View {
+private struct AISessionTurnCardActionsView: View {
+    @ObservedObject var hoverState: HoverState
+    let vaultReady: Bool
+    let onCopyTurn: () -> Void
+    let onDistillTurn: () -> Void
+    let onHandoffFromTurn: () -> Void
+
+    private var visible: Bool {
+        #if DEBUG
+        if HoverState.previewAll { return true }
+        #endif
+        return hoverState.isHovered
+    }
+
+    var body: some View {
+        HStack(spacing: 2) {
+            iconButton(symbol: "doc.on.doc", help: L("复制本轮"), action: onCopyTurn)
+            if vaultReady {
+                iconButton(symbol: "sparkles", help: L("提炼此轮到记忆"), action: onDistillTurn)
+            }
+            iconButton(symbol: "arrow.triangle.2.circlepath", help: L("从这里接力"), action: onHandoffFromTurn)
+        }
+        .opacity(visible ? 1 : 0.001)
+        .animation(.easeOut(duration: 0.12), value: visible)
+    }
+
+    private func iconButton(symbol: String, help: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HoverReader { hovering in
                 Image(systemName: symbol)
@@ -1029,16 +1141,5 @@ struct AIHubSessionsView: View {
         .buttonStyle(.plain)
         .help(help)
         .accessibilityLabel(help)
-    }
-
-    private func loadOutline(for globalID: String) {
-        ui.isLoadingOutline = true
-        Task {
-            let res = await sessionController.outline(for: globalID)
-            if sessionController.selectedSessionID == globalID {
-                ui.outlineResponse = res
-            }
-            ui.isLoadingOutline = false
-        }
     }
 }

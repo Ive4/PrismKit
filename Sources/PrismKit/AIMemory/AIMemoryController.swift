@@ -30,6 +30,8 @@ final class AIMemoryController: ObservableObject {
     @Published var inboxFilterStatus: String = "pending"
     @Published var searchQuery: String = ""
     @Published var selectedLayer: String = "all"
+    @Published var multiHopEnabled: Bool = false
+    @Published var lastSearchActivatedTerms: [String] = []
     @Published var searchResults: [AIMemoryNoteRecord] = []
     @Published var loadedSearchLayer: String = ""
     @Published var searchRevision: UInt64 = 0
@@ -67,6 +69,7 @@ final class AIMemoryController: ObservableObject {
     @Published var installingIntegrationTarget: AIIntegrationInstallTarget? = nil
     var isInstallingIntegrations: Bool { installingIntegrationTarget != nil }
     @Published var sessionMemoryLinks: [String: AISessionMemoryLink] = [:]
+    private var hasDistilledTrackingCache: Bool = false
     @Published var recentRuns: [AIMemoryRunRecord] = []
     @Published var recentActivity: [AIMemoryActivityItem] = []
     @Published var contextPreview: AIMemoryContextResponse? = nil
@@ -107,10 +110,23 @@ final class AIMemoryController: ObservableObject {
     private var noteSelectionToken: UInt64 = 0
     private var indexingTaskCount: Int = 0
     private var calendarRequestToken: UInt64 = 0
+    private var dayEntriesRequestToken: UInt64 = 0
+    private var calendarTask: Task<Void, Never>?
+    private var dayEntriesTask: Task<Void, Never>?
+    private var calendarMonthCache: [String: AIMemoryCalendarMonthSummary] = [:]
     private var diffRequestToken: UInt64 = 0
     private var pendingSelectionPath: String? = nil
     private var started = false
     private let sessionStoreProvider: @Sendable () -> AISessionStore?
+    nonisolated private static let sharedDefaultSessionStoreCache = Locked<(path: String, store: AISessionStore)?>(nil)
+
+    private func resolveSessionStoreProvider() -> @Sendable () -> AISessionStore? {
+        return self.sessionStoreProvider
+    }
+
+    private func calendarCacheKey(year: Int, month: Int) -> String {
+        "\(year)-\(month)"
+    }
 
     var onConfigMutated: ((AIMemoryConfig) -> Void)?
     var currentConfig: AIMemoryConfig { configBox.get() }
@@ -135,14 +151,25 @@ final class AIMemoryController: ObservableObject {
         sessionStoreProvider: @escaping @Sendable () -> AISessionStore? = {
             let url = AISessionConfigStore.defaultDatabaseURL
             guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-            return try? AISessionStore(databaseURL: url)
+            let path = url.standardizedFileURL.path
+            if let cached = AIMemoryController.sharedDefaultSessionStoreCache.get(),
+               cached.path == path {
+                return cached.store
+            }
+            guard let opened = try? AISessionStore(databaseURL: url) else { return nil }
+            AIMemoryController.sharedDefaultSessionStoreCache.set((path: path, store: opened))
+            return opened
         }
     ) {
         let nowComps = Calendar.current.dateComponents([.year, .month], from: Date())
         self.displayedCalendarYear = nowComps.year ?? 2026
         self.displayedCalendarMonth = nowComps.month ?? 1
-        self.configBox = Locked(config.normalized())
-        self.store = try? AIMemoryStore(databaseURL: databaseURL)
+        let normalizedConfig = config.normalized()
+        self.configBox = Locked(normalizedConfig)
+        self.multiHopEnabled = normalizedConfig.defaultSearchHops >= 2
+        let openedStore = try? AIMemoryStore(databaseURL: databaseURL)
+        openedStore?.setSearchConfig(normalizedConfig)
+        self.store = openedStore
         self.sessionStoreProvider = sessionStoreProvider
         refreshInstallStatus()
     }
@@ -169,6 +196,10 @@ final class AIMemoryController: ObservableObject {
         guard previous != normalized else { return }
         objectWillChange.send()
         configBox.set(normalized)
+        store?.setSearchConfig(normalized)
+        if previous.defaultSearchHops != normalized.defaultSearchHops {
+            multiHopEnabled = normalized.defaultSearchHops >= 2
+        }
         AIMemoryConfigStore.save(normalized)
         if started {
             updateScheduler(config: normalized)
@@ -312,7 +343,7 @@ final class AIMemoryController: ObservableObject {
             return link
         }
         let cursor = status?.lastDailyCursorMs ?? 0
-        if cursor > 0 && !(store?.hasDistilledSessionTracking() ?? false) && session.updatedAtMs <= cursor {
+        if cursor > 0 && !hasDistilledTrackingCache && session.updatedAtMs <= cursor {
             return AISessionMemoryLink(status: .distilled, inboxItemIDs: [], linkedNotePaths: [], linkedNoteTitles: [])
         }
         return .emptyPending
@@ -322,7 +353,7 @@ final class AIMemoryController: ObservableObject {
         guard let store else { return }
         let provider = self.sessionStoreProvider
         let cursor = status?.lastDailyCursorMs
-        let links = await Task.detached(priority: .utility) { () -> [String: AISessionMemoryLink] in
+        let result = await Task.detached(priority: .utility) { () -> ([String: AISessionMemoryLink], Bool) in
             let targets: [CanonicalSession]
             if let sessions {
                 targets = sessions
@@ -331,14 +362,22 @@ final class AIMemoryController: ObservableObject {
             } else {
                 targets = []
             }
-            return store.sessionMemoryLinks(for: targets, lastDailyCursorMs: cursor)
+            let links = store.sessionMemoryLinks(for: targets, lastDailyCursorMs: cursor)
+            let hasTracking = store.hasDistilledSessionTracking()
+            return (links, hasTracking)
         }.value
-        sessionMemoryLinks = links
+        hasDistilledTrackingCache = result.1
+        sessionMemoryLinks = result.0
     }
 
     func refreshCalendarAndBacklog() async {
         guard let store else { return }
+        calendarTask?.cancel()
+        calendarTask = nil
+        dayEntriesTask?.cancel()
+        dayEntriesTask = nil
         calendarRequestToken &+= 1
+        dayEntriesRequestToken &+= 1
         let token = calendarRequestToken
         isLoadingCalendar = true
         defer {
@@ -350,9 +389,9 @@ final class AIMemoryController: ObservableObject {
         let year = displayedCalendarYear
         let month = displayedCalendarMonth
         let activeDate = selectedCalendarDate ?? Self.todayDateKey()
-        let provider = self.sessionStoreProvider
+        let provider = resolveSessionStoreProvider()
 
-        let payload = await Task.detached(priority: .utility) { () -> (
+        let payload = await Task.detached(priority: .userInitiated) { () -> (
             monthSummary: AIMemoryCalendarMonthSummary,
             backlog: [AIMemoryCalendarDaySummary],
             dayEntries: [AIMemoryCalendarDaySessionItem],
@@ -385,10 +424,76 @@ final class AIMemoryController: ObservableObject {
             return (monthSummary, backlog, dayEntries, weeks)
         }.value
 
+        guard calendarRequestToken == token, !Task.isCancelled else { return }
+        calendarMonthCache = [calendarCacheKey(year: year, month: month): payload.monthSummary]
         calendarMonth = payload.monthSummary
         recentBacklogDays = payload.backlog
         selectedDayEntries = payload.dayEntries
         weeklySummaries = payload.weeks
+    }
+
+    private func refreshCalendarMonthOnly() {
+        guard let store else { return }
+        calendarTask?.cancel()
+        dayEntriesTask?.cancel()
+        dayEntriesTask = nil
+        calendarRequestToken &+= 1
+        dayEntriesRequestToken &+= 1
+        let token = calendarRequestToken
+
+        let cfg = configBox.get()
+        let year = displayedCalendarYear
+        let month = displayedCalendarMonth
+        let activeDate = selectedCalendarDate ?? Self.todayDateKey()
+        let cacheKey = calendarCacheKey(year: year, month: month)
+        if let cached = calendarMonthCache[cacheKey] {
+            calendarMonth = cached
+        }
+        isLoadingCalendar = true
+        let provider = resolveSessionStoreProvider()
+
+        calendarTask = Task { [weak self] in
+            let payload = await Task.detached(priority: .userInitiated) { () -> (
+                monthSummary: AIMemoryCalendarMonthSummary,
+                dayEntries: [AIMemoryCalendarDaySessionItem]
+            ) in
+                let vaultURL = AIMemoryVaultEngine.vaultExists(cfg.vaultPath)
+                    ? URL(fileURLWithPath: cfg.vaultPath, isDirectory: true)
+                    : nil
+                let sStore = provider()
+                let monthSummary = store.buildCalendarMonth(
+                    year: year,
+                    month: month,
+                    vaultURL: vaultURL,
+                    config: cfg,
+                    sessionStore: sStore
+                )
+                let dayEntries = store.calendarEntriesForDate(activeDate, sessionStore: sStore)
+                return (monthSummary, dayEntries)
+            }.value
+
+            guard let self, self.calendarRequestToken == token, !Task.isCancelled else { return }
+            self.calendarMonthCache[cacheKey] = payload.monthSummary
+            self.calendarMonth = payload.monthSummary
+            self.selectedDayEntries = payload.dayEntries
+            self.isLoadingCalendar = false
+        }
+    }
+
+    private func refreshSelectedDayEntriesOnly(for dateKey: String) {
+        guard let store else { return }
+        dayEntriesTask?.cancel()
+        dayEntriesRequestToken &+= 1
+        let token = dayEntriesRequestToken
+        let provider = resolveSessionStoreProvider()
+
+        dayEntriesTask = Task { [weak self] in
+            let entries = await Task.detached(priority: .userInitiated) {
+                store.calendarEntriesForDate(dateKey, sessionStore: provider())
+            }.value
+            guard let self, self.dayEntriesRequestToken == token, !Task.isCancelled else { return }
+            self.selectedDayEntries = entries
+        }
     }
 
     func shiftCalendarMonth(by delta: Int) {
@@ -402,28 +507,45 @@ final class AIMemoryController: ObservableObject {
         let next = cal.dateComponents([.year, .month], from: target)
         displayedCalendarYear = next.year ?? displayedCalendarYear
         displayedCalendarMonth = next.month ?? displayedCalendarMonth
-        Task { await refreshCalendarAndBacklog() }
+        refreshCalendarMonthOnly()
     }
 
     func jumpCalendarToToday() {
         let now = Date()
         let comps = Calendar.current.dateComponents([.year, .month], from: now)
-        displayedCalendarYear = comps.year ?? displayedCalendarYear
-        displayedCalendarMonth = comps.month ?? displayedCalendarMonth
-        selectedCalendarDate = AIMemoryStore.localDateKey(from: now)
-        Task { await refreshCalendarAndBacklog() }
+        let targetYear = comps.year ?? displayedCalendarYear
+        let targetMonth = comps.month ?? displayedCalendarMonth
+        let monthChanged = (targetYear != displayedCalendarYear || targetMonth != displayedCalendarMonth)
+        let todayKey = AIMemoryStore.localDateKey(from: now)
+        displayedCalendarYear = targetYear
+        displayedCalendarMonth = targetMonth
+        selectedCalendarDate = todayKey
+        if monthChanged || calendarMonth?.year != targetYear || calendarMonth?.month != targetMonth {
+            refreshCalendarMonthOnly()
+        } else {
+            refreshSelectedDayEntriesOnly(for: todayKey)
+        }
     }
 
     func selectCalendarDate(_ dateKey: String?) {
+        let previousYear = displayedCalendarYear
+        let previousMonth = displayedCalendarMonth
         selectedCalendarDate = dateKey
+        var monthChanged = false
         if let dateKey {
             let parts = dateKey.split(separator: "-")
             if parts.count == 3, let year = Int(parts[0]), let month = Int(parts[1]) {
                 displayedCalendarYear = year
                 displayedCalendarMonth = month
+                monthChanged = (year != previousYear || month != previousMonth)
             }
         }
-        Task { await refreshCalendarAndBacklog() }
+        if monthChanged {
+            refreshCalendarMonthOnly()
+        } else {
+            let targetKey = dateKey ?? Self.todayDateKey()
+            refreshSelectedDayEntriesOnly(for: targetKey)
+        }
     }
 
     func refreshContext(project: String? = nil, maxChars: Int = 6000) async {
@@ -536,10 +658,11 @@ final class AIMemoryController: ObservableObject {
             lint: AIMemoryLintReport?,
             inbox: [AIMemoryInboxItem],
             links: [String: AISessionMemoryLink],
+            hasTracking: Bool,
             runs: [AIMemoryRunRecord],
             activity: [AIMemoryActivityItem]
         ) in
-            guard let store else { return (nil, nil, [], [:], [], []) }
+            guard let store else { return (nil, nil, [], [:], false, [], []) }
             let inbox = store.listInbox(status: filter, limit: 200)
             let exists = AIMemoryVaultEngine.vaultExists(cfg.vaultPath)
             var isGit = false
@@ -559,6 +682,7 @@ final class AIMemoryController: ObservableObject {
             let recentSess = sStore?.querySessions(AISessionQueryFilter(limit: 500, includeTurns: false)) ?? []
             let cursor = store.lastDailyCursorMs()
             let links = store.sessionMemoryLinks(for: recentSess, lastDailyCursorMs: cursor)
+            let hasTracking = store.hasDistilledSessionTracking()
             let runs = AIMemoryAgentRunner.loadRecentRuns(limit: 20)
             let summary = AIMemoryStatusSummary(
                 ok: true,
@@ -578,12 +702,13 @@ final class AIMemoryController: ObservableObject {
                 hotMaxLines: cfg.hotMaxLines,
                 gitDirtyCount: dirtyCount
             )
-            return (summary, lint, inbox, links, runs, activity)
+            return (summary, lint, inbox, links, hasTracking, runs, activity)
         }.value
 
         status = payload.summary
         lintReport = payload.lint
         inboxItems = payload.inbox
+        hasDistilledTrackingCache = payload.hasTracking
         sessionMemoryLinks = payload.links
         recentRuns = payload.runs
         recentActivity = payload.activity
@@ -621,11 +746,14 @@ final class AIMemoryController: ObservableObject {
         let q = searchQuery
         let requestedLayer = selectedLayer
         let layer = requestedLayer == "all" ? nil : requestedLayer
+        let useMultiHop = multiHopEnabled && !q.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hops = useMultiHop ? 2 : 1
         let res = await Task.detached(priority: .userInitiated) {
-            store.searchNotes(query: q, layer: layer, limit: 200)
+            store.searchNotes(query: q, layer: layer, limit: 200, hops: hops, mode: "notes")
         }.value
         guard mySearchToken == searchRequestToken else { return }
         searchResults = res.items
+        lastSearchActivatedTerms = res.activatedTerms ?? []
         loadedSearchLayer = requestedLayer
         searchRevision &+= 1
         if selectedNote == nil && pendingSelectionPath == nil && noteSelectionToken == selectionTokenBefore,
@@ -2596,11 +2724,23 @@ extension AIMemoryController: AIMemoryGatewayDelegate {
         )
     }
 
-    nonisolated func memoryGatewaySearch(query: String, layer: String?, noteType: String?, tag: String?, reviewed: Bool?, limit: Int) -> AIMemorySearchResponse {
+    nonisolated func memoryGatewaySearch(query: String, layer: String?, noteType: String?, tag: String?, reviewed: Bool?, limit: Int, hops: Int? = nil, mode: String = "notes", rerank: String = "auto") -> AIMemorySearchResponse {
         guard let store else {
-            return AIMemorySearchResponse(ok: false, query: query, totalMatched: 0, items: [])
+            return AIMemorySearchResponse(ok: false, query: query, totalMatched: 0, items: [], hops: (hops ?? 1) >= 2 ? 2 : 1, mode: AIMemoryStore.normalizeSearchMode(mode))
         }
-        return store.searchNotes(query: query, layer: layer, noteType: noteType, tag: tag, reviewed: reviewed, limit: limit)
+        let cfg = configBox.get()
+        return store.searchNotes(
+            query: query,
+            layer: layer,
+            noteType: noteType,
+            tag: tag,
+            reviewed: reviewed,
+            limit: limit,
+            hops: hops,
+            mode: mode,
+            rerank: rerank,
+            rerankSettings: AIMemoryRerankSettings.fromConfig(cfg)
+        )
     }
 
     nonisolated func memoryGatewayGetNote(ref: String, maxChars: Int) -> AIMemoryNoteRecord? {

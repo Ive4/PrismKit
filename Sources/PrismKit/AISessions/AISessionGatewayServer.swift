@@ -16,7 +16,7 @@ protocol AIMemoryGatewayDelegate: AnyObject, Sendable {
     func memoryGatewayStatus() -> AIMemoryStatusSummary
     func memoryGatewayReindex(forceFull: Bool) -> [String: Any]
     func memoryGatewayContext(project: String?, maxChars: Int) -> AIMemoryContextResponse?
-    func memoryGatewaySearch(query: String, layer: String?, noteType: String?, tag: String?, reviewed: Bool?, limit: Int) -> AIMemorySearchResponse
+    func memoryGatewaySearch(query: String, layer: String?, noteType: String?, tag: String?, reviewed: Bool?, limit: Int, hops: Int?, mode: String, rerank: String) -> AIMemorySearchResponse
     func memoryGatewayGetNote(ref: String, maxChars: Int) -> AIMemoryNoteRecord?
     func memoryGatewayGetLinks(ref: String) -> AIMemoryLinksResponse?
     func memoryGatewayPropose(body: Data) -> Result<AIMemoryInboxItem, NSError>
@@ -331,6 +331,9 @@ final class AISessionGatewayServer: @unchecked Sendable {
 
         case ("GET", "/v1/memory/search"):
             let limit = Int(query["limit"] ?? "20") ?? 20
+            let hops: Int? = query["hops"].flatMap(Int.init).map { max(1, min($0, 2)) }
+            let mode = query["mode"] ?? "notes"
+            let rerank = query["rerank"] ?? "auto"
             let reviewed: Bool? = query["reviewed"].flatMap { v in
                 switch v.lowercased() {
                 case "true", "1", "yes": return true
@@ -344,7 +347,10 @@ final class AISessionGatewayServer: @unchecked Sendable {
                 noteType: query["type"],
                 tag: query["tag"],
                 reviewed: reviewed,
-                limit: limit
+                limit: limit,
+                hops: hops,
+                mode: mode,
+                rerank: rerank
             )
             sendEncodable(conn: conn, status: 200, value: resp)
 

@@ -75,6 +75,120 @@ func TokenizeForFTS(text string) string {
 	return strings.Join(tokens, " ")
 }
 
+// TokenizeForMemoryFTS extends TokenizeForFTS for memory/wiki indexing:
+// CJK runs emit overlapping bigrams (or single rune for length 1), while ASCII
+// identifier runs emit the original token followed by deduplicated lowercase
+// subwords split on underscores and camelCase boundaries (aB, ABc).
+// Single-letter non-digit fragments are ignored (e.g. v2 is kept, a is dropped).
+func TokenizeForMemoryFTS(text string) string {
+	if text == "" {
+		return ""
+	}
+	var tokens []string
+	var cjkBuf []rune
+	var wordBuf []rune
+
+	flushCJK := func() {
+		if len(cjkBuf) == 0 {
+			return
+		}
+		if len(cjkBuf) == 1 {
+			tokens = append(tokens, string(cjkBuf))
+		} else {
+			for i := 0; i < len(cjkBuf)-1; i++ {
+				tokens = append(tokens, string(cjkBuf[i:i+2]))
+			}
+		}
+		cjkBuf = cjkBuf[:0]
+	}
+
+	flushWord := func() {
+		if len(wordBuf) == 0 {
+			return
+		}
+		orig := string(wordBuf)
+		tokens = append(tokens, orig)
+		if isASCIIIdentifierRunes(wordBuf) {
+			seen := map[string]bool{strings.ToLower(orig): true}
+			for _, sub := range splitIdentifierSubwords(orig) {
+				low := strings.ToLower(sub)
+				if !hasDigitRune(low) && utf8.RuneCountInString(low) < 2 {
+					continue
+				}
+				if seen[low] {
+					continue
+				}
+				seen[low] = true
+				tokens = append(tokens, low)
+			}
+		}
+		wordBuf = wordBuf[:0]
+	}
+
+	for _, r := range text {
+		if isCJKRune(r) {
+			flushWord()
+			cjkBuf = append(cjkBuf, r)
+		} else if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' {
+			flushCJK()
+			wordBuf = append(wordBuf, r)
+		} else {
+			flushCJK()
+			flushWord()
+		}
+	}
+	flushCJK()
+	flushWord()
+	return strings.Join(tokens, " ")
+}
+
+func isASCIIIdentifierRunes(runes []rune) bool {
+	for _, r := range runes {
+		if r > 127 {
+			return false
+		}
+	}
+	return true
+}
+
+func hasDigitRune(s string) bool {
+	for _, r := range s {
+		if unicode.IsDigit(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func splitIdentifierSubwords(ident string) []string {
+	var out []string
+	for _, part := range strings.Split(ident, "_") {
+		if part == "" {
+			continue
+		}
+		runes := []rune(part)
+		start := 0
+		for i := 1; i < len(runes); i++ {
+			prev := runes[i-1]
+			curr := runes[i]
+			split := false
+			// aB boundary
+			if unicode.IsLower(prev) && unicode.IsUpper(curr) {
+				split = true
+			} else if unicode.IsUpper(prev) && unicode.IsUpper(curr) && i+1 < len(runes) && unicode.IsLower(runes[i+1]) {
+				// ABc boundary (e.g. AIMemory -> AI + Memory)
+				split = true
+			}
+			if split {
+				out = append(out, string(runes[start:i]))
+				start = i
+			}
+		}
+		out = append(out, string(runes[start:]))
+	}
+	return out
+}
+
 // ContainsSingleCharCJKToken reports whether any whitespace-separated token in rawQuery
 // reduces to a single CJK rune (which cannot match multi-char CJK bigram tokens in FTS5).
 func ContainsSingleCharCJKToken(rawQuery string) bool {

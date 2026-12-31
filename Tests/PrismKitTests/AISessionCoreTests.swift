@@ -296,6 +296,170 @@ struct AISessionCoreTests {
         #expect(!worker.verifySignedRequest(method: "GET", requestTarget: "/v1/sessions/changes?since=0&limit=50", headers: headers, nowMs: tsMs + 120_000))
     }
 
+    @Test func migratesPreV2SchemaWithoutLosingSessions() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let dbURL = dir.appendingPathComponent("hub.sqlite")
+        let expectedID = "mac-1:codex:legacy-001"
+        let sql = """
+        CREATE TABLE sessions (
+            global_id TEXT PRIMARY KEY,
+            raw_session_id TEXT NOT NULL,
+            node_id TEXT NOT NULL,
+            node_name TEXT NOT NULL,
+            platform TEXT NOT NULL,
+            tool TEXT NOT NULL,
+            via_orchestrator TEXT,
+            project_path TEXT NOT NULL,
+            project_name TEXT NOT NULL,
+            git_branch TEXT NOT NULL,
+            title TEXT NOT NULL,
+            models_json TEXT NOT NULL,
+            touched_files_json TEXT NOT NULL,
+            started_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            turn_count INTEGER NOT NULL
+        );
+
+        CREATE INDEX idx_sessions_updated ON sessions(updated_at_ms DESC);
+        CREATE INDEX idx_sessions_node ON sessions(node_id, updated_at_ms DESC);
+        CREATE INDEX idx_sessions_tool ON sessions(tool, updated_at_ms DESC);
+        CREATE INDEX idx_sessions_project ON sessions(project_name, updated_at_ms DESC);
+
+        CREATE TABLE session_turns (
+            global_id TEXT NOT NULL,
+            turn_index INTEGER NOT NULL,
+            timestamp_ms INTEGER NOT NULL,
+            user_text TEXT NOT NULL,
+            assistant_text TEXT NOT NULL,
+            tool_summary_json TEXT NOT NULL,
+            PRIMARY KEY (global_id, turn_index),
+            FOREIGN KEY (global_id) REFERENCES sessions(global_id) ON DELETE CASCADE
+        );
+
+        CREATE VIRTUAL TABLE sessions_fts USING fts5(
+            global_id UNINDEXED,
+            title,
+            project_name,
+            content,
+            tokenize='unicode61'
+        );
+
+        CREATE TABLE scan_cursors (
+            path TEXT PRIMARY KEY,
+            mtime_ms INTEGER NOT NULL,
+            size_bytes INTEGER NOT NULL,
+            last_offset INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+
+        CREATE TABLE node_cursors (
+            node_id TEXT PRIMARY KEY,
+            last_cursor_ms INTEGER NOT NULL,
+            last_synced_at_ms INTEGER NOT NULL,
+            cached_session_count INTEGER NOT NULL
+        );
+
+        CREATE TABLE store_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
+        INSERT INTO sessions (
+            global_id, raw_session_id, node_id, node_name, platform, tool, via_orchestrator,
+            project_path, project_name, git_branch, title, models_json, touched_files_json,
+            started_at_ms, updated_at_ms, turn_count
+        ) VALUES (
+            '\(expectedID)', 'legacy-001', 'mac-1', 'MacBook', 'macos', 'codex', NULL,
+            '/tmp/demo', 'demo', 'main', 'Legacy Session Title', '["gpt-5"]', '[]',
+            1766900000000, 1766900001000, 1
+        );
+
+        INSERT INTO session_turns (
+            global_id, turn_index, timestamp_ms, user_text, assistant_text, tool_summary_json
+        ) VALUES (
+            '\(expectedID)', 0, 1766900000500, 'hello legacy', 'hi there', '[]'
+        );
+
+        INSERT INTO sessions_fts (global_id, title, project_name, content)
+        VALUES ('\(expectedID)', 'Legacy Session Title', 'demo', 'hello legacy hi there');
+        """
+        try createSQLiteFixture(at: dbURL, sql: sql)
+
+        let store = try AISessionStore(databaseURL: dbURL)
+        #expect(store.totalSessionCount() == 1)
+        #expect(store.querySessions(AISessionQueryFilter()).map(\.globalID) == [expectedID])
+        #expect(store.sessionDetail(globalID: expectedID)?.turns.count == 1)
+
+        // Re-opening after migration must be idempotent.
+        let reopened = try AISessionStore(databaseURL: dbURL)
+        #expect(reopened.totalSessionCount() == 1)
+        #expect(reopened.sessionDetail(globalID: expectedID)?.turns.count == 1)
+    }
+
+    @Test func healsLocallyAppendedUnhydratedRowsAndLoadsSnapshot() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let dbURL = dir.appendingPathComponent("hub.sqlite")
+        let sessionID = "mac-1:codex:local-tail-001"
+        let sql = """
+        CREATE TABLE sessions (
+            global_id TEXT PRIMARY KEY,
+            raw_session_id TEXT NOT NULL,
+            node_id TEXT NOT NULL,
+            node_name TEXT NOT NULL,
+            platform TEXT NOT NULL,
+            tool TEXT NOT NULL,
+            via_orchestrator TEXT,
+            project_path TEXT NOT NULL,
+            project_name TEXT NOT NULL,
+            git_branch TEXT NOT NULL,
+            title TEXT NOT NULL,
+            models_json TEXT NOT NULL,
+            touched_files_json TEXT NOT NULL,
+            started_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            turn_count INTEGER NOT NULL,
+            synced_at_ms INTEGER NOT NULL DEFAULT 0,
+            origin_via_node_id TEXT NOT NULL DEFAULT '',
+            turns_synced_ms INTEGER NOT NULL DEFAULT 0,
+            turns_cursor INTEGER NOT NULL DEFAULT -1,
+            turns_target_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE session_turns (
+            global_id TEXT NOT NULL,
+            turn_index INTEGER NOT NULL,
+            timestamp_ms INTEGER NOT NULL,
+            user_text TEXT NOT NULL,
+            assistant_text TEXT NOT NULL,
+            tool_summary_json TEXT NOT NULL,
+            PRIMARY KEY (global_id, turn_index),
+            FOREIGN KEY (global_id) REFERENCES sessions(global_id) ON DELETE CASCADE
+        );
+        CREATE VIRTUAL TABLE sessions_fts USING fts5(global_id UNINDEXED, title, project_name, content, tokenize='unicode61');
+        CREATE TABLE scan_cursors (path TEXT PRIMARY KEY, mtime_ms INTEGER NOT NULL, size_bytes INTEGER NOT NULL, last_offset INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, wal_mtime_ms INTEGER NOT NULL DEFAULT 0, wal_size_bytes INTEGER NOT NULL DEFAULT 0, file_inode INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE node_cursors (node_id TEXT PRIMARY KEY, last_cursor_ms INTEGER NOT NULL, last_cursor_id TEXT NOT NULL DEFAULT '', last_synced_at_ms INTEGER NOT NULL, cached_session_count INTEGER NOT NULL);
+        CREATE TABLE store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+        INSERT INTO sessions VALUES (
+            '\(sessionID)', 'local-tail-001', 'mac-1', 'MacBook', 'macos', 'codex', NULL,
+            '/tmp/demo', 'demo', 'main', 'Local Tail Session', '["gpt-5"]', '[]',
+            1766900000000, 1766900005000, 2, 1766900001000, '', 1766900001000, -1, 0
+        );
+        INSERT INTO session_turns VALUES ('\(sessionID)', 0, 1766900000500, 'q1', 'a1', '[]');
+        INSERT INTO session_turns VALUES ('\(sessionID)', 1, 1766900005000, 'q2', 'a2', '[]');
+        INSERT INTO sessions_fts VALUES ('\(sessionID)', 'Local Tail Session', 'demo', 'q1 a1 q2 a2');
+        """
+        try createSQLiteFixture(at: dbURL, sql: sql)
+
+        let store = try AISessionStore(databaseURL: dbURL)
+        let snapshot = store.loadSessionDetailSnapshot(globalID: sessionID)
+        #expect(snapshot.hydrated == true)
+        #expect(snapshot.turnsCursor == -1)
+        #expect(snapshot.session?.turns.count == 2)
+        #expect(store.isSessionTurnsHydrated(globalID: sessionID).hydrated == true)
+    }
+
     private func createSQLiteFixture(at url: URL, sql: String) throws {
         var db: OpaquePointer?
         guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK, let db else {

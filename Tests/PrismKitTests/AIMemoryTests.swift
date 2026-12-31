@@ -1088,6 +1088,137 @@ final class AIMemoryTests: XCTestCase {
         XCTAssertTrue(curBundle.markdownBrief.contains("Incremental Update Notice"))
     }
 
+    func testNoteSessionReferenceIndexMatchesSourcesBodyAndInvalidatesOnReindex() throws {
+        let root = try makeTempDir("refidx")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = root.appendingPathComponent("vault", isDirectory: true)
+        let dbURL = root.appendingPathComponent("memory.sqlite")
+
+        try write(vault.appendingPathComponent("10-Wiki/concepts/a.md"), """
+        ---
+        type: concept
+        sources:
+          - n1:codex:exact-src
+          - session:n1:codex:substr-src
+        ---
+        # Note A
+        Wrapped in backticks `n1:claude:body-backtick` and parens (n1:codex:body-paren).
+        Chinese brackets （n1:codex:cjk-paren） and plain token legacy-no-colon-id.
+        """)
+
+        let store = try AIMemoryStore(databaseURL: dbURL)
+        try store.reindexVault(vaultURL: vault, forceFull: true)
+
+        func makeSession(_ id: String) -> CanonicalSession {
+            CanonicalSession(globalID: id, rawSessionID: id, nodeID: "n1", nodeName: "mac", platform: "macos", tool: "codex", updatedAtMs: 5_000, turnCount: 1)
+        }
+
+        let sessions = [
+            makeSession("n1:codex:exact-src"),
+            makeSession("n1:codex:substr-src"),
+            makeSession("n1:claude:body-backtick"),
+            makeSession("n1:codex:body-paren"),
+            makeSession("n1:codex:cjk-paren"),
+            makeSession("legacy-no-colon-id"),
+            makeSession("n1:codex:absent"),
+        ]
+        let links1 = store.sessionMemoryLinks(for: sessions, lastDailyCursorMs: 0)
+        XCTAssertEqual(links1["n1:codex:exact-src"]?.status, .distilled)
+        XCTAssertEqual(links1["n1:codex:substr-src"]?.status, .distilled)
+        XCTAssertEqual(links1["n1:claude:body-backtick"]?.status, .distilled)
+        XCTAssertEqual(links1["n1:codex:body-paren"]?.status, .distilled)
+        XCTAssertEqual(links1["n1:codex:cjk-paren"]?.status, .distilled)
+        XCTAssertEqual(links1["legacy-no-colon-id"]?.status, .distilled)
+        XCTAssertEqual(links1["n1:codex:absent"]?.status, .pending)
+
+        // Add reference in a new note and confirm reindex invalidates cache.
+        try write(vault.appendingPathComponent("10-Wiki/concepts/b.md"), """
+        ---
+        type: concept
+        sources:
+          - n1:codex:absent
+        ---
+        # Note B
+        Added later.
+        """)
+        try store.reindexVault(vaultURL: vault, forceFull: false)
+        let links2 = store.sessionMemoryLinks(for: [makeSession("n1:codex:absent")], lastDailyCursorMs: 0)
+        XCTAssertEqual(links2["n1:codex:absent"]?.status, .distilled)
+        XCTAssertEqual(links2["n1:codex:absent"]?.linkedNotePaths, ["10-Wiki/concepts/b.md"])
+    }
+
+    @MainActor
+    func testCalendarMonthShiftAndSameMonthSelectionUpdateWithoutStaleOverwrite() async throws {
+        let root = try makeTempDir("calshift")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = root.appendingPathComponent("vault", isDirectory: true)
+        try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
+        let sessDB = root.appendingPathComponent("hub.sqlite")
+        let memDB = root.appendingPathComponent("memory.sqlite")
+
+        let sessStore = try AISessionStore(databaseURL: sessDB)
+        let cal = Calendar.current
+        let day10 = cal.date(from: DateComponents(year: 2026, month: 10, day: 15, hour: 12))!
+        let day11a = cal.date(from: DateComponents(year: 2026, month: 11, day: 5, hour: 12))!
+        let day11b = cal.date(from: DateComponents(year: 2026, month: 11, day: 12, hour: 12))!
+
+        func makeSess(_ id: String, date: Date) -> CanonicalSession {
+            CanonicalSession(
+                globalID: id, rawSessionID: id, nodeID: "n1", nodeName: "mac", platform: "macos", tool: "codex",
+                title: id, startedAtMs: Int64(date.timeIntervalSince1970 * 1000),
+                updatedAtMs: Int64(date.timeIntervalSince1970 * 1000), turnCount: 2,
+                turns: [CanonicalTurn(turnIndex: 1, timestampMs: Int64(date.timeIntervalSince1970 * 1000), userText: "hello meaningful prompt", assistantText: "detailed response here", toolSummary: [])]
+            )
+        }
+        try sessStore.upsertSessions([
+            makeSess("n1:codex:oct", date: day10),
+            makeSess("n1:codex:nov5", date: day11a),
+            makeSess("n1:codex:nov12", date: day11b),
+        ])
+
+        var cfg = AIMemoryConfig()
+        cfg.vaultPath = vault.path
+        let controller = AIMemoryController(
+            config: cfg,
+            databaseURL: memDB,
+            sessionStoreProvider: { sessStore }
+        )
+        controller.displayedCalendarYear = 2026
+        controller.displayedCalendarMonth = 12
+
+        // Rapidly shift back 2 months -> must land cleanly on October (2026-10), then forward 1 -> November (2026-11).
+        controller.shiftCalendarMonth(by: -1)
+        controller.shiftCalendarMonth(by: -1)
+        controller.shiftCalendarMonth(by: 1)
+        XCTAssertEqual(controller.displayedCalendarYear, 2026)
+        XCTAssertEqual(controller.displayedCalendarMonth, 11)
+
+        for _ in 0..<40 {
+            if controller.calendarMonth?.year == 2026 && controller.calendarMonth?.month == 11 && !controller.isLoadingCalendar {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(controller.calendarMonth?.year, 2026)
+        XCTAssertEqual(controller.calendarMonth?.month, 11)
+        XCTAssertEqual(controller.calendarMonth?.totalSessionsInMonth, 2)
+
+        // Same-month selection updates selectedDayEntries cleanly without changing displayed month.
+        controller.selectCalendarDate("2026-11-05")
+        for _ in 0..<40 {
+            if controller.selectedDayEntries.map(\.entry.globalID) == ["n1:codex:nov5"] { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(controller.selectedDayEntries.map(\.entry.globalID), ["n1:codex:nov5"])
+
+        controller.selectCalendarDate("2026-11-12")
+        for _ in 0..<40 {
+            if controller.selectedDayEntries.map(\.entry.globalID) == ["n1:codex:nov12"] { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(controller.selectedDayEntries.map(\.entry.globalID), ["n1:codex:nov12"])
+    }
+
     func testVerifyVaultGuardrailsOnTempGitRepo() throws {
         let vault = try makeTempDir("gitguard")
         defer { try? FileManager.default.removeItem(at: vault) }
@@ -2965,8 +3096,8 @@ final class AIMemoryTests: XCTestCase {
         }
         func memoryGatewayReindex(forceFull: Bool) -> [String: Any] { ["ok": true] }
         func memoryGatewayContext(project: String?, maxChars: Int) -> AIMemoryContextResponse? { nil }
-        func memoryGatewaySearch(query: String, layer: String?, noteType: String?, tag: String?, reviewed: Bool?, limit: Int) -> AIMemorySearchResponse {
-            store.searchNotes(query: query, layer: layer, noteType: noteType, tag: tag, reviewed: reviewed, limit: limit)
+        func memoryGatewaySearch(query: String, layer: String?, noteType: String?, tag: String?, reviewed: Bool?, limit: Int, hops: Int?, mode: String, rerank: String) -> AIMemorySearchResponse {
+            store.searchNotes(query: query, layer: layer, noteType: noteType, tag: tag, reviewed: reviewed, limit: limit, hops: hops, mode: mode, rerank: rerank)
         }
         func memoryGatewayGetNote(ref: String, maxChars: Int) -> AIMemoryNoteRecord? { store.getNote(ref: ref, maxChars: maxChars) }
         func memoryGatewayGetLinks(ref: String) -> AIMemoryLinksResponse? { store.getLinks(ref: ref) }

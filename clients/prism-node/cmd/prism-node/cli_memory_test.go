@@ -67,6 +67,10 @@ func TestMemoryCLIBinaryNameAndFallbackFlow(t *testing.T) {
 	if code, out, errS := run("search", "Cross-platform", "--json"); code != 0 || !strings.Contains(out, "alpha.md") {
 		t.Fatalf("search failed (%d): %s / %s", code, out, errS)
 	}
+	if code, out, errS := run("search", "Cross-platform", "--multi-hop", "--passages", "--rerank", "--json"); code != 0 ||
+		!strings.Contains(out, `"hops":2`) || !strings.Contains(out, `"mode":"passages"`) || !strings.Contains(out, `"passages":[`) {
+		t.Fatalf("multi-hop passages search failed (%d): %s / %s", code, out, errS)
+	}
 	if code, out, errS := run("get", "alpha", "--json"); code != 0 || !strings.Contains(out, "Alpha Note") {
 		t.Fatalf("get failed (%d): %s / %s", code, out, errS)
 	}
@@ -165,6 +169,8 @@ func TestMemoryCLIGatewayParityAndEnvVaultOverride(t *testing.T) {
 		seenRequests = append(seenRequests, r.Method+" "+r.URL.RequestURI())
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
+		case "/v1/memory/search":
+			_, _ = w.Write([]byte(`{"ok":true,"query":"test","total_matched":0,"items":[],"hops":2,"mode":"passages","passages":[]}`))
 		case "/v1/memory/get":
 			_, _ = w.Write([]byte(`{"path":"10-Wiki/a.md","title":"A","body":"hello"}`))
 		case "/v1/memory/prepare-daily":
@@ -204,6 +210,15 @@ func TestMemoryCLIGatewayParityAndEnvVaultOverride(t *testing.T) {
 		return code, out.String(), errBuf.String()
 	}
 
+	if code, out, errS := run("search", "test", "--hops", "2", "--mode", "passages", "--rerank", "--json"); code != 0 || !strings.Contains(out, `"hops":2`) {
+		t.Fatalf("gateway search failed (%d): %s / %s", code, out, errS)
+	}
+	if code, out, errS := run("search", "PIN 根证书", "--rerank", "off", "--hops", "5", "--json"); code != 0 {
+		t.Fatalf("gateway search --rerank off failed (%d): %s / %s", code, out, errS)
+	}
+	if code, out, errS := run("search", "direct", "--hops", "1", "--json"); code != 0 {
+		t.Fatalf("gateway search --hops 1 failed (%d): %s / %s", code, out, errS)
+	}
 	if code, out, errS := run("get", "a"); code != 0 || !strings.Contains(out, "hello") {
 		t.Fatalf("gateway get failed (%d): %s / %s", code, out, errS)
 	}
@@ -222,6 +237,9 @@ func TestMemoryCLIGatewayParityAndEnvVaultOverride(t *testing.T) {
 
 	// Confirm exact HTTP method + path parity.
 	expected := []string{
+		"GET /v1/memory/search?",
+		"GET /v1/memory/search?",
+		"GET /v1/memory/search?",
 		"GET /v1/memory/get?",
 		"GET /v1/memory/prepare-daily?",
 		"GET /v1/memory/prepare-weekly?",
@@ -236,11 +254,25 @@ func TestMemoryCLIGatewayParityAndEnvVaultOverride(t *testing.T) {
 			t.Fatalf("request[%d] = %q, want prefix %q", i, seenRequests[i], want)
 		}
 	}
-	if !strings.Contains(seenRequests[1], "date=2026-12-15") {
-		t.Fatalf("expected date query param in %q", seenRequests[1])
+	if !strings.Contains(seenRequests[0], "hops=2") || !strings.Contains(seenRequests[0], "mode=passages") || !strings.Contains(seenRequests[0], "rerank=auto") {
+		t.Fatalf("expected hops/mode/rerank params in %q", seenRequests[0])
 	}
-	if !strings.Contains(seenRequests[2], "week=2026-W51") {
-		t.Fatalf("expected week query param in %q", seenRequests[2])
+	if parsedURL, perr := url.Parse(strings.TrimPrefix(seenRequests[1], "GET ")); perr != nil {
+		t.Fatalf("parse request[1]: %v", perr)
+	} else {
+		q1 := parsedURL.Query()
+		if q1.Get("q") != "PIN 根证书" || q1.Get("rerank") != "off" || q1.Get("hops") != "2" {
+			t.Fatalf("expected q='PIN 根证书', rerank=off, hops=2 (clamped from 5), got %v", q1)
+		}
+	}
+	if !strings.Contains(seenRequests[2], "hops=1") {
+		t.Fatalf("expected explicit hops=1 forwarded to gateway in %q", seenRequests[2])
+	}
+	if !strings.Contains(seenRequests[4], "date=2026-12-15") {
+		t.Fatalf("expected date query param in %q", seenRequests[4])
+	}
+	if !strings.Contains(seenRequests[5], "week=2026-W51") {
+		t.Fatalf("expected week query param in %q", seenRequests[5])
 	}
 
 	// PRISM_MEMORY_VAULT pointing to alternate vault must bypass the gateway.

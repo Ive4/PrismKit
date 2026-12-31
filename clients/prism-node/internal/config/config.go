@@ -131,6 +131,15 @@ const (
 	MaxBatchConcurrency      = 8
 	DefaultWikiSkillSource   = "ive4/skills"
 	DefaultWikiSkillName     = "llm-wiki"
+
+	MemoryRerankOff            = "off"
+	MemoryRerankAPI            = "rerank_api"
+	MemoryRerankOpenAIDecision = "openai_decision"
+
+	DefaultMemorySearchHops    = 1
+	DefaultMemoryRerankTimeout = 1500
+	MinMemoryRerankTimeout     = 100
+	MaxMemoryRerankTimeout     = 5000
 )
 
 // MemoryConfig stores AI Memory & LLM Wiki settings inside config.json.
@@ -161,6 +170,12 @@ type MemoryConfig struct {
 	WikiSkillSource         string            `json:"wiki_skill_source"`
 	WikiSkillName           string            `json:"wiki_skill_name"`
 	WikiSkillCustomPath     string            `json:"wiki_skill_custom_path"`
+	DefaultSearchHops       int               `json:"default_search_hops"`
+	RerankProvider          string            `json:"rerank_provider"`
+	RerankEndpoint          string            `json:"rerank_endpoint"`
+	RerankModel             string            `json:"rerank_model"`
+	RerankAPIKey            string            `json:"rerank_api_key,omitempty"`
+	RerankTimeoutMs         int               `json:"rerank_timeout_ms"`
 }
 
 // DefaultMemoryConfig returns backward-compatible defaults for AI Memory.
@@ -193,6 +208,12 @@ func DefaultMemoryConfig() MemoryConfig {
 		WikiSkillSource:         DefaultWikiSkillSource,
 		WikiSkillName:           DefaultWikiSkillName,
 		WikiSkillCustomPath:     "",
+		DefaultSearchHops:       DefaultMemorySearchHops,
+		RerankProvider:          MemoryRerankOff,
+		RerankEndpoint:          "",
+		RerankModel:             "",
+		RerankAPIKey:            "",
+		RerankTimeoutMs:         DefaultMemoryRerankTimeout,
 	}
 }
 
@@ -260,6 +281,27 @@ func (m *MemoryConfig) Normalize() {
 		m.DefaultLandingTab = strings.ToLower(strings.TrimSpace(m.DefaultLandingTab))
 	default:
 		m.DefaultLandingTab = "overview"
+	}
+	if m.DefaultSearchHops >= 2 {
+		m.DefaultSearchHops = 2
+	} else {
+		m.DefaultSearchHops = DefaultMemorySearchHops
+	}
+	switch strings.ToLower(strings.TrimSpace(m.RerankProvider)) {
+	case MemoryRerankAPI, MemoryRerankOpenAIDecision, MemoryRerankOff:
+		m.RerankProvider = strings.ToLower(strings.TrimSpace(m.RerankProvider))
+	default:
+		m.RerankProvider = MemoryRerankOff
+	}
+	m.RerankEndpoint = strings.TrimSpace(m.RerankEndpoint)
+	m.RerankModel = strings.TrimSpace(m.RerankModel)
+	m.RerankAPIKey = strings.TrimSpace(m.RerankAPIKey)
+	if m.RerankTimeoutMs <= 0 {
+		m.RerankTimeoutMs = DefaultMemoryRerankTimeout
+	} else if m.RerankTimeoutMs < MinMemoryRerankTimeout {
+		m.RerankTimeoutMs = MinMemoryRerankTimeout
+	} else if m.RerankTimeoutMs > MaxMemoryRerankTimeout {
+		m.RerankTimeoutMs = MaxMemoryRerankTimeout
 	}
 }
 

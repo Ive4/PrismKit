@@ -150,7 +150,7 @@ enum AIMemoryCLI {
               prism-memory status [--json]
               prism-memory reindex [--full] [--json]
               prism-memory context [--project name] [--max-chars N] [--json]
-              prism-memory search [query] [--layer wiki|memory|learning|raw|templates|root] [--type T] [--tag T] [--reviewed true|false] [--limit N] [--json]
+              prism-memory search [query] [--layer wiki|memory|learning|raw|templates|root] [--type T] [--tag T] [--reviewed true|false] [--limit N] [--hops N] [--multi-hop] [--mode notes|passages|hybrid] [--passages] [--rerank [auto|off]] [--json]
               prism-memory get <path_or_alias> [--max-chars N] [--json]
               prism-memory links <path_or_alias> [--json]
               prism-memory propose [--kind K] [--title T] [--content C] [--why W] [--project P] [--session ID] [--tags a,b] [--target PATH] [--json]
@@ -335,9 +335,62 @@ enum AIMemoryCLI {
             }
 
         case "search":
-            let opts = parseOptions(tail, valueFlags: ["--layer", "--type", "--tag", "--reviewed", "--limit"])
+            var multiHopFlag = false
+            var passagesFlag = false
+            var rerankFlagValue: String? = nil
+            var filteredTail: [String] = []
+            var scanIdx = 0
+            while scanIdx < tail.count {
+                let arg = tail[scanIdx]
+                if arg == "--" {
+                    filteredTail.append(contentsOf: tail[scanIdx...])
+                    break
+                }
+                if arg == "--multi-hop" {
+                    multiHopFlag = true
+                    scanIdx += 1
+                    continue
+                }
+                if arg == "--passages" {
+                    passagesFlag = true
+                    scanIdx += 1
+                    continue
+                }
+                if arg == "--rerank" {
+                    if scanIdx + 1 < tail.count {
+                        let next = tail[scanIdx + 1].lowercased()
+                        if ["auto", "off", "true", "false", "1", "0", "yes", "no"].contains(next) {
+                            rerankFlagValue = next
+                            scanIdx += 2
+                            continue
+                        }
+                    }
+                    rerankFlagValue = "auto"
+                    scanIdx += 1
+                    continue
+                }
+                if arg.hasPrefix("--rerank=") {
+                    rerankFlagValue = String(arg.dropFirst("--rerank=".count))
+                    scanIdx += 1
+                    continue
+                }
+                filteredTail.append(arg)
+                scanIdx += 1
+            }
+
+            let opts = parseOptions(filteredTail, valueFlags: ["--layer", "--type", "--tag", "--reviewed", "--limit", "--hops", "--mode", "--rerank"])
             let queryText = opts.positionals.joined(separator: " ")
             let limit = Int(opts.values["--limit"] ?? "20") ?? 20
+            let explicitHops: Int? = {
+                if multiHopFlag { return 2 }
+                if let raw = opts.values["--hops"], let parsed = Int(raw) {
+                    return max(1, min(parsed, 2))
+                }
+                return nil
+            }()
+            let effectiveLocalHops = explicitHops ?? config.defaultSearchHops
+            let mode = opts.values["--mode"].map(AIMemoryStore.normalizeSearchMode) ?? (passagesFlag ? "passages" : "notes")
+            let rerank = AIMemoryStore.normalizeRerankMode(opts.values["--rerank"] ?? rerankFlagValue)
             let reviewed: Bool? = opts.values["--reviewed"].flatMap { v in
                 switch v.lowercased() {
                 case "true", "1", "yes": return true
@@ -345,11 +398,42 @@ enum AIMemoryCLI {
                 default: return nil
                 }
             }
-            var q: [URLQueryItem] = [URLQueryItem(name: "q", value: queryText), URLQueryItem(name: "limit", value: String(limit))]
+            var q: [URLQueryItem] = [
+                URLQueryItem(name: "q", value: queryText),
+                URLQueryItem(name: "limit", value: String(limit)),
+                URLQueryItem(name: "mode", value: mode),
+                URLQueryItem(name: "rerank", value: rerank)
+            ]
+            if let explicitHops {
+                q.append(URLQueryItem(name: "hops", value: String(explicitHops)))
+            }
             if let l = opts.values["--layer"] { q.append(URLQueryItem(name: "layer", value: l)) }
             if let t = opts.values["--type"] { q.append(URLQueryItem(name: "type", value: t)) }
             if let tg = opts.values["--tag"] { q.append(URLQueryItem(name: "tag", value: tg)) }
             if let rv = opts.values["--reviewed"] { q.append(URLQueryItem(name: "reviewed", value: rv)) }
+
+            func printSearchText(_ resp: AIMemorySearchResponse) {
+                var header = "Found \(resp.totalMatched) note(s)"
+                if let h = resp.hops, h >= 2 { header += " (hops=\(h), mode=\(resp.mode ?? mode))" }
+                writeStdout(header + ":")
+                if let terms = resp.activatedTerms, !terms.isEmpty {
+                    writeStdout("Activated terms: \(terms.joined(separator: ", "))")
+                }
+                if (passagesFlag || mode == "passages"), let passages = resp.passages {
+                    for p in passages {
+                        let loc = p.headingPath.isEmpty ? "L\(p.startLine)-L\(p.endLine)" : "\(p.headingPath) · L\(p.startLine)-L\(p.endLine)"
+                        let via = (p.viaTerms?.isEmpty == false) ? " via \(p.viaTerms!.joined(separator: ","))" : ""
+                        writeStdout("- [hop=\(p.hop)\(via)] \(p.path) [\(loc)] score=\(String(format: "%.3f", p.score)) — \(p.snippet)")
+                    }
+                    return
+                }
+                for n in resp.items {
+                    let hopBadge = (n.matchedChunks?.first?.hop == 2)
+                        ? " [hop=2\((n.matchedChunks?.first?.viaTerms?.isEmpty == false) ? " via \(n.matchedChunks!.first!.viaTerms!.joined(separator: ","))" : "")]"
+                        : ""
+                    writeStdout("- [\(n.layer)]\(hopBadge) \(n.path) — \(n.title) (\(n.incomingLinkCount) in / \(n.outgoingLinkCount) out)")
+                }
+            }
 
             let gw = requestGateway(method: "GET", path: "/v1/memory/search", queryItems: q)
             switch gw {
@@ -358,10 +442,7 @@ enum AIMemoryCLI {
                 if wantsJSON {
                     outputJSON(data)
                 } else if let resp = try? JSONDecoder().decode(AIMemorySearchResponse.self, from: data) {
-                    writeStdout("Found \(resp.totalMatched) note(s):")
-                    for n in resp.items {
-                        writeStdout("- [\(n.layer)] \(n.path) — \(n.title) (\(n.incomingLinkCount) in / \(n.outgoingLinkCount) out)")
-                    }
+                    printSearchText(resp)
                 } else {
                     outputJSON(data)
                 }
@@ -369,14 +450,22 @@ enum AIMemoryCLI {
             case .unreachable:
                 guard let mem = openMemoryStore() else { return outputError("Failed to open memory database.") }
                 if let vaultURL = requireVaultURL() { _ = try? mem.reindexVault(vaultURL: vaultURL, forceFull: false) }
-                let resp = mem.searchNotes(query: queryText, layer: opts.values["--layer"], noteType: opts.values["--type"], tag: opts.values["--tag"], reviewed: reviewed, limit: limit)
+                let resp = mem.searchNotes(
+                    query: queryText,
+                    layer: opts.values["--layer"],
+                    noteType: opts.values["--type"],
+                    tag: opts.values["--tag"],
+                    reviewed: reviewed,
+                    limit: limit,
+                    hops: effectiveLocalHops,
+                    mode: mode,
+                    rerank: rerank,
+                    rerankSettings: AIMemoryRerankSettings.fromConfig(config)
+                )
                 if wantsJSON {
                     outputEncodable(resp)
                 } else {
-                    writeStdout("Found \(resp.totalMatched) note(s):")
-                    for n in resp.items {
-                        writeStdout("- [\(n.layer)] \(n.path) — \(n.title) (\(n.incomingLinkCount) in / \(n.outgoingLinkCount) out)")
-                    }
+                    printSearchText(resp)
                 }
                 return 0
             }
@@ -863,6 +952,14 @@ enum AIMemoryCLI {
                 out.values[a] = args[i + 1]
                 i += 2
                 continue
+            }
+            if !literalOnly, let eqIdx = a.firstIndex(of: "=") {
+                let flag = String(a[..<eqIdx])
+                if valueFlags.contains(flag) {
+                    out.values[flag] = String(a[a.index(after: eqIdx)...])
+                    i += 1
+                    continue
+                }
             }
             out.positionals.append(a)
             i += 1

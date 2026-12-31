@@ -79,6 +79,12 @@ func parseFlexibleMemoryOptions(args []string) parsedCLIOptions {
 		"weekly":             true,
 		"mark-inbox-applied": true,
 		"mark_inbox_applied": true,
+		"multi-hop":          true,
+		"passages":           true,
+	}
+	rerankValues := map[string]bool{
+		"auto": true, "off": true, "true": true, "false": true,
+		"1": true, "0": true, "yes": true, "no": true,
 	}
 	stopFlags := false
 	for i := 0; i < len(args); {
@@ -93,6 +99,16 @@ func parseFlexibleMemoryOptions(args []string) parsedCLIOptions {
 			if eq := strings.IndexByte(rawKey, '='); eq >= 0 {
 				res.values[rawKey[:eq]] = rawKey[eq+1:]
 				i++
+				continue
+			}
+			if rawKey == "rerank" {
+				if i+1 < len(args) && rerankValues[strings.ToLower(strings.TrimSpace(args[i+1]))] {
+					res.values[rawKey] = args[i+1]
+					i += 2
+				} else {
+					res.flags[rawKey] = true
+					i++
+				}
 				continue
 			}
 			if boolFlags[rawKey] {
@@ -432,6 +448,29 @@ func executeMemoryCLI(args []string, env cliEnv, stdout, stderr io.Writer) int {
 		if n, err := strconv.Atoi(strings.TrimSpace(opts.values["limit"])); err == nil && n > 0 {
 			limit = n
 		}
+		hops := 0
+		if opts.flags["multi-hop"] {
+			hops = 2
+		}
+		if rawHops := strings.TrimSpace(opts.values["hops"]); rawHops != "" {
+			if n, err := strconv.Atoi(rawHops); err == nil && n > 0 {
+				if n >= 2 {
+					hops = 2
+				} else {
+					hops = 1
+				}
+			}
+		}
+		mode := strings.TrimSpace(opts.values["mode"])
+		if mode == "" && opts.flags["passages"] {
+			mode = "passages"
+		}
+		rerank := ""
+		if opts.flags["rerank"] {
+			rerank = "auto"
+		} else if rawRerank := strings.TrimSpace(opts.values["rerank"]); rawRerank != "" {
+			rerank = rawRerank
+		}
 		var reviewed *bool
 		switch strings.ToLower(strings.TrimSpace(opts.values["reviewed"])) {
 		case "true", "1", "yes":
@@ -445,6 +484,15 @@ func executeMemoryCLI(args []string, env cliEnv, stdout, stderr io.Writer) int {
 			q := url.Values{}
 			q.Set("q", query)
 			q.Set("limit", strconv.Itoa(limit))
+			if hops > 0 {
+				q.Set("hops", strconv.Itoa(hops))
+			}
+			if mode != "" {
+				q.Set("mode", mode)
+			}
+			if rerank != "" {
+				q.Set("rerank", rerank)
+			}
 			if layer != "" {
 				q.Set("layer", layer)
 			}
@@ -484,6 +532,7 @@ func executeMemoryCLI(args []string, env cliEnv, stdout, stderr io.Writer) int {
 		defer cleanup()
 		resp := svc.Search(memory.SearchFilter{
 			Query: query, Layer: layer, NoteType: noteType, Tag: tag, Reviewed: reviewed, Smart: smart, Limit: limit,
+			Hops: hops, Mode: mode, Rerank: rerank,
 		})
 		if wantsJSON {
 			writeJSONVal(resp)
@@ -1210,7 +1259,7 @@ Usage:
   prism-memory status [--json]
   prism-memory reindex [--full] [--json]
   prism-memory context [--project name] [--max-chars N] [--json]
-  prism-memory search [query] [--layer wiki|memory|learning|raw|templates|root] [--type T] [--tag T] [--reviewed true|false] [--smart unreviewed|low_confidence|from_session|updated_7d] [--limit N] [--json]
+  prism-memory search [query] [--layer wiki|memory|learning|raw|templates|root] [--type T] [--tag T] [--reviewed true|false] [--smart unreviewed|low_confidence|from_session|updated_7d] [--limit N] [--hops 1|2] [--multi-hop] [--mode notes|passages|hybrid] [--passages] [--rerank] [--json]
   prism-memory get <path_or_alias> [--max-chars N] [--json]
   prism-memory links <path_or_alias> [--json]
   prism-memory propose --kind fact|decision|troubleshooting|idea|concept|entity --title <title> --content <content> [--why ...] [--project ...] [--target ...] [--session ...] [--tags a,b] [--json]
@@ -1240,12 +1289,43 @@ func formatMemoryStatusText(st memory.StatusSummary) string {
 }
 
 func formatMemorySearchText(resp memory.SearchResponse) string {
+	var header []string
+	if len(resp.ActivatedTerms) > 0 {
+		header = append(header, fmt.Sprintf("Activated terms: %s", strings.Join(resp.ActivatedTerms, ", ")))
+	}
+	if resp.Mode == "passages" && len(resp.Passages) > 0 {
+		lines := append([]string{}, header...)
+		for _, p := range resp.Passages {
+			loc := fmt.Sprintf("L%d-L%d", p.StartLine, p.EndLine)
+			if p.HeadingPath != "" {
+				loc = fmt.Sprintf("%s · %s", p.HeadingPath, loc)
+			}
+			hopBadge := ""
+			if p.Hop >= 2 {
+				hopBadge = " [hop=2"
+				if len(p.ViaTerms) > 0 {
+					hopBadge += " via " + strings.Join(p.ViaTerms, ", ")
+				}
+				hopBadge += "]"
+			}
+			lines = append(lines, fmt.Sprintf("%s [%s]%s (%.3f)\n  %s", p.Path, loc, hopBadge, p.Score, p.Snippet))
+		}
+		return strings.Join(lines, "\n")
+	}
 	if len(resp.Items) == 0 {
 		return "No matching notes."
 	}
-	lines := make([]string, 0, len(resp.Items))
+	lines := append([]string{}, header...)
 	for _, it := range resp.Items {
-		lines = append(lines, fmt.Sprintf("[%s] %s (%s)\n  %s", it.Layer, it.Title, it.Path, it.Snippet))
+		hopBadge := ""
+		if len(it.MatchedChunks) > 0 && it.MatchedChunks[0].Hop >= 2 {
+			hopBadge = " [hop=2"
+			if len(it.MatchedChunks[0].ViaTerms) > 0 {
+				hopBadge += " via " + strings.Join(it.MatchedChunks[0].ViaTerms, ", ")
+			}
+			hopBadge += "]"
+		}
+		lines = append(lines, fmt.Sprintf("[%s] %s (%s)%s\n  %s", it.Layer, it.Title, it.Path, hopBadge, it.Snippet))
 	}
 	return strings.Join(lines, "\n")
 }

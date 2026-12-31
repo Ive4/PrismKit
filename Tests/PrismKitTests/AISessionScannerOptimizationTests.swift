@@ -253,6 +253,15 @@ struct AISessionScannerOptimizationTests {
         try store.applyTailAppends(scanAppend.tailAppends)
         store.saveScanCursors(scanAppend.updatedCursors)
 
+        let hydratedAfterAppend = store.isSessionTurnsHydrated(globalID: "node1:claude:session-tail")
+        #expect(hydratedAfterAppend.exists == true)
+        #expect(hydratedAfterAppend.hydrated == true)
+
+        let snapshotAfterAppend = store.loadSessionDetailSnapshot(globalID: "node1:claude:session-tail")
+        #expect(snapshotAfterAppend.hydrated == true)
+        #expect(snapshotAfterAppend.turnsCursor == -1)
+        #expect(snapshotAfterAppend.session?.turns.count == 2)
+
         let detailAfterAppend = try #require(store.sessionDetail(globalID: "node1:claude:session-tail"))
         #expect(detailAfterAppend.turnCount == 2)
         #expect(detailAfterAppend.turns.count == 2)

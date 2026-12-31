@@ -19,6 +19,22 @@ enum AISessionMarkdownBlock: Equatable, Sendable {
     }
 }
 
+enum AISessionRenderedMarkdownBlock: Equatable, Sendable {
+    case heading(level: Int, attributed: AttributedString)
+    case codeBlock(language: String?, code: String)
+    case blockquote(attributed: AttributedString)
+    case bulletList(items: [AttributedString])
+    case numberedList(items: [NumberedItem])
+    case table(headers: [AttributedString], rows: [[AttributedString]])
+    case divider
+    case paragraph(attributed: AttributedString)
+
+    struct NumberedItem: Equatable, Sendable {
+        var marker: String
+        var attributed: AttributedString
+    }
+}
+
 enum AISessionMarkdownParser {
     static func parse(_ raw: String) -> [AISessionMarkdownBlock] {
         let normalized = raw
@@ -149,7 +165,38 @@ enum AISessionMarkdownParser {
         return blocks
     }
 
+    static func renderBlocks(_ raw: String) -> [AISessionRenderedMarkdownBlock] {
+        parse(raw).map { block in
+            switch block {
+            case .heading(let level, let text):
+                return .heading(level: level, attributed: inlineAttributedString(text))
+            case .codeBlock(let language, let code):
+                return .codeBlock(language: language, code: code)
+            case .blockquote(let text):
+                return .blockquote(attributed: inlineAttributedString(text))
+            case .bulletList(let items):
+                return .bulletList(items: items.map(inlineAttributedString))
+            case .numberedList(let items):
+                return .numberedList(items: items.map {
+                    .init(marker: $0.marker, attributed: inlineAttributedString($0.text))
+                })
+            case .table(let headers, let rows):
+                return .table(
+                    headers: headers.map(inlineAttributedString),
+                    rows: rows.map { $0.map(inlineAttributedString) }
+                )
+            case .divider:
+                return .divider
+            case .paragraph(let text):
+                return .paragraph(attributed: inlineAttributedString(text))
+            }
+        }
+    }
+
     static func inlineAttributedString(_ text: String) -> AttributedString {
+        guard needsMarkdownInlineParsing(text) else {
+            return AttributedString(text)
+        }
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace,
             failurePolicy: .returnPartiallyParsedIfPossible
@@ -158,6 +205,26 @@ enum AISessionMarkdownParser {
             return attr
         }
         return AttributedString(text)
+    }
+
+    private static func needsMarkdownInlineParsing(_ text: String) -> Bool {
+        for scalar in text.unicodeScalars {
+            switch scalar.value {
+            case 42, // *
+                 95, // _
+                 96, // `
+                 91, // [
+                 126, // ~
+                 92, // \
+                 60, // <
+                 38, // &
+                 58: // :
+                return true
+            default:
+                continue
+            }
+        }
+        return false
     }
 
     private static func isDivider(_ trimmed: String) -> Bool {
@@ -187,11 +254,27 @@ enum AISessionMarkdownParser {
     }
 
     private static func parseNumberedItem(_ trimmed: String) -> AISessionMarkdownBlock.NumberedItem? {
-        guard let dotRange = trimmed.range(of: #"^\d+[.)]\s+"#, options: .regularExpression) else {
-            return nil
+        var idx = trimmed.startIndex
+        var digitCount = 0
+        while idx < trimmed.endIndex {
+            let scalar = trimmed[idx].unicodeScalars.first
+            guard let scalar, trimmed[idx].unicodeScalars.count == 1, scalar.value >= 48, scalar.value <= 57 else {
+                break
+            }
+            digitCount += 1
+            idx = trimmed.index(after: idx)
         }
-        let marker = trimmed[..<dotRange.upperBound].trimmingCharacters(in: .whitespaces)
-        let body = trimmed[dotRange.upperBound...].trimmingCharacters(in: .whitespaces)
+        guard digitCount > 0, idx < trimmed.endIndex else { return nil }
+        let punct = trimmed[idx]
+        guard punct == "." || punct == ")" else { return nil }
+        let afterPunct = trimmed.index(after: idx)
+        guard afterPunct < trimmed.endIndex, trimmed[afterPunct].isWhitespace else { return nil }
+        var bodyStart = afterPunct
+        while bodyStart < trimmed.endIndex, trimmed[bodyStart].isWhitespace {
+            bodyStart = trimmed.index(after: bodyStart)
+        }
+        let marker = String(trimmed[..<afterPunct])
+        let body = trimmed[bodyStart...].trimmingCharacters(in: .whitespaces)
         return AISessionMarkdownBlock.NumberedItem(marker: marker, text: body)
     }
 
@@ -220,15 +303,19 @@ enum AISessionMarkdownParser {
 /// Stateless Warm Graphite Markdown renderer for AI session turns (zero `@State`).
 struct AISessionMarkdownView: View {
     let markdown: String
+    var renderedBlocks: [AISessionRenderedMarkdownBlock]? = nil
     var onCopyCode: ((String) -> Void)? = nil
 
-    private var blocks: [AISessionMarkdownBlock] {
-        AISessionMarkdownParser.parse(markdown)
+    private var resolvedBlocks: [AISessionRenderedMarkdownBlock] {
+        if let renderedBlocks {
+            return renderedBlocks
+        }
+        return AISessionMarkdownParser.renderBlocks(markdown)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+            ForEach(Array(resolvedBlocks.enumerated()), id: \.offset) { _, block in
                 blockView(block)
             }
         }
@@ -236,10 +323,10 @@ struct AISessionMarkdownView: View {
     }
 
     @ViewBuilder
-    private func blockView(_ block: AISessionMarkdownBlock) -> some View {
+    private func blockView(_ block: AISessionRenderedMarkdownBlock) -> some View {
         switch block {
-        case .heading(let level, let text):
-            Text(AISessionMarkdownParser.inlineAttributedString(text))
+        case .heading(let level, let attributed):
+            Text(attributed)
                 .font(headingFont(level))
                 .foregroundStyle(PrismColors.textPrimary)
                 .textSelection(.enabled)
@@ -250,12 +337,12 @@ struct AISessionMarkdownView: View {
         case .codeBlock(let language, let code):
             codeBlockView(language: language, code: code)
 
-        case .blockquote(let text):
+        case .blockquote(let attributed):
             HStack(alignment: .top, spacing: 10) {
                 RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                     .fill(PrismColors.borderStrong)
                     .frame(width: 3)
-                Text(AISessionMarkdownParser.inlineAttributedString(text))
+                Text(attributed)
                     .font(PrismTypography.callout)
                     .foregroundStyle(PrismColors.textSecondary)
                     .textSelection(.enabled)
@@ -272,7 +359,7 @@ struct AISessionMarkdownView: View {
                             .font(PrismTypography.body.weight(.semibold))
                             .foregroundStyle(PrismColors.textTertiary)
                             .frame(width: 12, alignment: .center)
-                        Text(AISessionMarkdownParser.inlineAttributedString(item))
+                        Text(item)
                             .font(PrismTypography.body)
                             .foregroundStyle(PrismColors.textPrimary)
                             .textSelection(.enabled)
@@ -290,7 +377,7 @@ struct AISessionMarkdownView: View {
                             .font(PrismTypography.numbers(11.5, weight: .semibold))
                             .foregroundStyle(PrismColors.textTertiary)
                             .frame(minWidth: 18, alignment: .trailing)
-                        Text(AISessionMarkdownParser.inlineAttributedString(item.text))
+                        Text(item.attributed)
                             .font(PrismTypography.body)
                             .foregroundStyle(PrismColors.textPrimary)
                             .textSelection(.enabled)
@@ -309,8 +396,8 @@ struct AISessionMarkdownView: View {
                 .frame(height: 0.5)
                 .padding(.vertical, 4)
 
-        case .paragraph(let text):
-            Text(AISessionMarkdownParser.inlineAttributedString(text))
+        case .paragraph(let attributed):
+            Text(attributed)
                 .font(PrismTypography.body)
                 .foregroundStyle(PrismColors.textPrimary)
                 .lineSpacing(3)
@@ -365,16 +452,16 @@ struct AISessionMarkdownView: View {
         )
     }
 
-    private func tableView(headers: [String], rows: [[String]]) -> some View {
+    private func tableView(headers: [AttributedString], rows: [[AttributedString]]) -> some View {
         let shape = RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous)
         let colCount = max(headers.count, rows.map(\.count).max() ?? 0)
         return ScrollView(.horizontal, showsIndicators: true) {
             Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
                 GridRow {
                     ForEach(0..<colCount, id: \.self) { col in
-                        let cell = col < headers.count ? headers[col] : ""
+                        let cell = col < headers.count ? headers[col] : AttributedString()
                         MarkdownTableCellClamp(minWidth: 72, maxWidth: 320) {
-                            Text(AISessionMarkdownParser.inlineAttributedString(cell))
+                            Text(cell)
                                 .font(PrismTypography.metadataEmphasis)
                                 .foregroundStyle(PrismColors.textPrimary)
                                 .padding(.horizontal, 10)
@@ -391,9 +478,9 @@ struct AISessionMarkdownView: View {
                         .gridCellUnsizedAxes(.horizontal)
                     GridRow {
                         ForEach(0..<colCount, id: \.self) { col in
-                            let cell = col < row.count ? row[col] : ""
+                            let cell = col < row.count ? row[col] : AttributedString()
                             MarkdownTableCellClamp(minWidth: 72, maxWidth: 320) {
-                                Text(AISessionMarkdownParser.inlineAttributedString(cell))
+                                Text(cell)
                                     .font(PrismTypography.callout)
                                     .foregroundStyle(PrismColors.textSecondary)
                                     .textSelection(.enabled)

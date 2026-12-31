@@ -421,26 +421,52 @@ const (
 	RuleLogAppendOnly      = "log_append_only"
 )
 
+// NoteChunk represents a heading-aware, line-anchored chunk of a Markdown note.
+type NoteChunk struct {
+	ChunkID     string `json:"chunk_id"`
+	Path        string `json:"path"`
+	Ordinal     int    `json:"ordinal"`
+	HeadingPath string `json:"heading_path"`
+	StartLine   int    `json:"start_line"`
+	EndLine     int    `json:"end_line"`
+	Content     string `json:"content"`
+	CharCount   int    `json:"char_count"`
+}
+
+// MatchedChunk represents a ranked chunk hit returned inside search results.
+type MatchedChunk struct {
+	ChunkID     string   `json:"chunk_id"`
+	Path        string   `json:"path"`
+	HeadingPath string   `json:"heading_path"`
+	StartLine   int      `json:"start_line"`
+	EndLine     int      `json:"end_line"`
+	Snippet     string   `json:"snippet"`
+	Score       float64  `json:"score"`
+	Hop         int      `json:"hop"`
+	ViaTerms    []string `json:"via_terms,omitempty"`
+}
+
 // NoteRecord represents an indexed Markdown note in the Vault.
 type NoteRecord struct {
-	Path              string   `json:"path"`
-	Title             string   `json:"title"`
-	Layer             string   `json:"layer"`
-	NoteType          string   `json:"note_type"`
-	Tags              []string `json:"tags"`
-	Aliases           []string `json:"aliases"`
-	Confidence        string   `json:"confidence"`
-	Reviewed          bool     `json:"reviewed"`
-	Created           string   `json:"created"`
-	Updated           string   `json:"updated"`
-	Sources           []string `json:"sources"`
-	LineCount         int      `json:"line_count"`
-	MtimeMs           int64    `json:"mtime_ms"`
-	SizeBytes         int64    `json:"size_bytes"`
-	Snippet           string   `json:"snippet"`
-	IncomingLinkCount int      `json:"incoming_link_count"`
-	OutgoingLinkCount int      `json:"outgoing_link_count"`
-	Body              string   `json:"body,omitempty"`
+	Path              string         `json:"path"`
+	Title             string         `json:"title"`
+	Layer             string         `json:"layer"`
+	NoteType          string         `json:"note_type"`
+	Tags              []string       `json:"tags"`
+	Aliases           []string       `json:"aliases"`
+	Confidence        string         `json:"confidence"`
+	Reviewed          bool           `json:"reviewed"`
+	Created           string         `json:"created"`
+	Updated           string         `json:"updated"`
+	Sources           []string       `json:"sources"`
+	LineCount         int            `json:"line_count"`
+	MtimeMs           int64          `json:"mtime_ms"`
+	SizeBytes         int64          `json:"size_bytes"`
+	Snippet           string         `json:"snippet"`
+	IncomingLinkCount int            `json:"incoming_link_count"`
+	OutgoingLinkCount int            `json:"outgoing_link_count"`
+	Body              string         `json:"body,omitempty"`
+	MatchedChunks     []MatchedChunk `json:"matched_chunks,omitempty"`
 }
 
 // LinkInfo describes a resolved or broken wikilink edge.
@@ -558,14 +584,21 @@ type SearchFilter struct {
 	Reviewed *bool
 	Smart    string // "unreviewed" | "low_confidence" | "from_session" | "updated_7d"
 	Limit    int
+	Hops     int    // 1 (default) or 2 (dual-track multi-hop)
+	Mode     string // "notes" (default) | "passages" | "hybrid"
+	Rerank   string // "auto" | "off" (reserved for Phase 3)
 }
 
 // SearchResponse is returned by SearchNotes and GET /v1/memory/search.
 type SearchResponse struct {
-	OK           bool         `json:"ok"`
-	Query        string       `json:"query"`
-	TotalMatched int          `json:"total_matched"`
-	Items        []NoteRecord `json:"items"`
+	OK             bool           `json:"ok"`
+	Query          string         `json:"query"`
+	TotalMatched   int            `json:"total_matched"`
+	Items          []NoteRecord   `json:"items"`
+	Hops           int            `json:"hops,omitempty"`
+	Mode           string         `json:"mode,omitempty"`
+	ActivatedTerms []string       `json:"activated_terms,omitempty"`
+	Passages       []MatchedChunk `json:"passages,omitempty"`
 }
 
 // SessionDigestItem summarizes a session inside a daily distillation bundle.

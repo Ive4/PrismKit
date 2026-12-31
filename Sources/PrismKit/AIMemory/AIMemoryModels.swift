@@ -518,6 +518,78 @@ struct AIMemoryConfig: Codable, Equatable, Sendable {
     var wikiSkillName: String = AIMemoryConfig.defaultWikiSkillName
     var wikiSkillCustomPath: String = ""
 
+    static let defaultSearchHopsValue = 1
+    static let defaultRerankProviderValue = "off"
+    static let defaultRerankTimeoutMsValue = 1500
+    static let minRerankTimeoutMsValue = 100
+    static let maxRerankTimeoutMsValue = 5000
+
+    var defaultSearchHops: Int = AIMemoryConfig.defaultSearchHopsValue
+    var rerankProvider: String = AIMemoryConfig.defaultRerankProviderValue
+    var rerankEndpoint: String = ""
+    var rerankModel: String = ""
+    var rerankAPIKey: String = ""
+    var rerankTimeoutMs: Int = AIMemoryConfig.defaultRerankTimeoutMsValue
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case vaultPath
+        case deviceRole
+        case deviceID
+        case hotMaxLines
+        case autoIndexOnLaunch
+        case agentRunnerPreset
+        case agentRunnerTransport
+        case customRunnerCommand
+        case customACPCommand
+        case runnerModelsByPreset
+        case runnerThinkingByPreset
+        case autoPushOnCommit
+        case scheduledDistillEnabled
+        case dailyDistillHour
+        case dailyDistillMinute
+        case weeklyDistillWeekday
+        case weeklyDistillHour
+        case weeklyDistillMinute
+        case autoCommitOnPass
+        case batchConcurrency
+        case defaultLandingTab
+        case showMenuBarBadge
+        case wikiSkillSource
+        case wikiSkillName
+        case wikiSkillCustomPath
+        case defaultSearchHops = "default_search_hops"
+        case rerankProvider = "rerank_provider"
+        case rerankEndpoint = "rerank_endpoint"
+        case rerankModel = "rerank_model"
+        case rerankAPIKey = "rerank_api_key"
+        case rerankTimeoutMs = "rerank_timeout_ms"
+    }
+
+    static func normalizedRerankProvider(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "rerank_api", "rerank":
+            return "rerank_api"
+        case "openai_decision", "openai":
+            return "openai_decision"
+        default:
+            return "off"
+        }
+    }
+
+    static func normalizedRerankTimeoutMs(_ raw: Int) -> Int {
+        if raw <= 0 { return defaultRerankTimeoutMsValue }
+        return min(max(raw, minRerankTimeoutMsValue), maxRerankTimeoutMsValue)
+    }
+
+    func effectiveRerankAPIKey(environment: [String: String] = ProcessInfo.processInfo.environment) -> String {
+        let envKey = (environment["PRISM_MEMORY_RERANK_API_KEY"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !envKey.isEmpty {
+            return envKey
+        }
+        return rerankAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     static func weekdayTitle(for weekday: Int) -> String {
         switch weekday {
         case 1: return L("周日")
@@ -561,6 +633,12 @@ struct AIMemoryConfig: Codable, Equatable, Sendable {
             && copy.wikiSkillName.caseInsensitiveCompare("ai-memory-wiki") == .orderedSame {
             copy.wikiSkillName = Self.defaultWikiSkillName
         }
+        copy.defaultSearchHops = min(max(copy.defaultSearchHops, 1), 2)
+        copy.rerankProvider = Self.normalizedRerankProvider(copy.rerankProvider)
+        copy.rerankEndpoint = copy.rerankEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.rerankModel = copy.rerankModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.rerankAPIKey = copy.rerankAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.rerankTimeoutMs = Self.normalizedRerankTimeoutMs(copy.rerankTimeoutMs)
         return copy
     }
 
@@ -615,6 +693,18 @@ struct AIMemoryConfig: Codable, Equatable, Sendable {
         }
         wikiSkillCustomPath = ((try? c.decodeIfPresent(String.self, forKey: .wikiSkillCustomPath)) ?? d.wikiSkillCustomPath)
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawHops = (try? c.decodeIfPresent(Int.self, forKey: .defaultSearchHops)) ?? d.defaultSearchHops
+        defaultSearchHops = min(max(rawHops, 1), 2)
+        let rawProvider = (try? c.decodeIfPresent(String.self, forKey: .rerankProvider)) ?? d.rerankProvider
+        rerankProvider = Self.normalizedRerankProvider(rawProvider)
+        rerankEndpoint = ((try? c.decodeIfPresent(String.self, forKey: .rerankEndpoint)) ?? d.rerankEndpoint)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        rerankModel = ((try? c.decodeIfPresent(String.self, forKey: .rerankModel)) ?? d.rerankModel)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        rerankAPIKey = ((try? c.decodeIfPresent(String.self, forKey: .rerankAPIKey)) ?? d.rerankAPIKey)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawTimeout = (try? c.decodeIfPresent(Int.self, forKey: .rerankTimeoutMs)) ?? d.rerankTimeoutMs
+        rerankTimeoutMs = Self.normalizedRerankTimeoutMs(rawTimeout)
     }
 
     private static func normalizedModels(_ raw: [String: String]) -> [String: String] {
@@ -733,6 +823,56 @@ enum AIMemoryConfigStore {
 
 // MARK: - Canonical Records & Responses
 
+struct AIMemoryNoteChunk: Codable, Equatable, Identifiable, Sendable {
+    var chunkID: String
+    var path: String
+    var ordinal: Int
+    var headingPath: String
+    var startLine: Int
+    var endLine: Int
+    var charCount: Int
+    var content: String
+
+    var id: String { chunkID }
+
+    enum CodingKeys: String, CodingKey {
+        case chunkID = "chunk_id"
+        case path
+        case ordinal
+        case headingPath = "heading_path"
+        case startLine = "start_line"
+        case endLine = "end_line"
+        case charCount = "char_count"
+        case content
+    }
+}
+
+struct AIMemoryMatchedChunk: Codable, Equatable, Identifiable, Sendable {
+    var chunkID: String
+    var path: String
+    var headingPath: String
+    var startLine: Int
+    var endLine: Int
+    var snippet: String
+    var score: Double
+    var hop: Int
+    var viaTerms: [String]? = nil
+
+    var id: String { chunkID }
+
+    enum CodingKeys: String, CodingKey {
+        case chunkID = "chunk_id"
+        case path
+        case headingPath = "heading_path"
+        case startLine = "start_line"
+        case endLine = "end_line"
+        case snippet
+        case score
+        case hop
+        case viaTerms = "via_terms"
+    }
+}
+
 struct AIMemoryNoteRecord: Codable, Equatable, Identifiable, Sendable {
     var path: String
     var title: String
@@ -752,6 +892,7 @@ struct AIMemoryNoteRecord: Codable, Equatable, Identifiable, Sendable {
     var incomingLinkCount: Int
     var outgoingLinkCount: Int
     var body: String? = nil
+    var matchedChunks: [AIMemoryMatchedChunk]? = nil
 
     var id: String { path }
 
@@ -774,6 +915,7 @@ struct AIMemoryNoteRecord: Codable, Equatable, Identifiable, Sendable {
         case incomingLinkCount = "incoming_link_count"
         case outgoingLinkCount = "outgoing_link_count"
         case body
+        case matchedChunks = "matched_chunks"
     }
 }
 
@@ -1156,12 +1298,20 @@ struct AIMemorySearchResponse: Codable, Equatable, Sendable {
     var query: String
     var totalMatched: Int
     var items: [AIMemoryNoteRecord]
+    var hops: Int? = nil
+    var mode: String? = nil
+    var activatedTerms: [String]? = nil
+    var passages: [AIMemoryMatchedChunk]? = nil
 
     enum CodingKeys: String, CodingKey {
         case ok
         case query
         case totalMatched = "total_matched"
         case items
+        case hops
+        case mode
+        case activatedTerms = "activated_terms"
+        case passages
     }
 }
 

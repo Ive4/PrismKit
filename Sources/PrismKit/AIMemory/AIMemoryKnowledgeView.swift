@@ -353,6 +353,43 @@ struct AIMemoryKnowledgeView: View {
                     Spacer(minLength: 0)
                 }
 
+                Button {
+                    memoryController.multiHopEnabled.toggle()
+                    ui.scrollTargetPath = nil
+                    ui.searchDebounceTask?.cancel()
+                    if !memoryController.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Task { await memoryController.runSearch() }
+                    }
+                } label: {
+                    HoverReader { hovering in
+                        HStack(spacing: 4) {
+                            Image(systemName: "point.3.connected.trianglepath.dotted")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(L("多跳关联"))
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .foregroundStyle(
+                            memoryController.multiHopEnabled
+                                ? PrismColors.onActionPrimary
+                                : (hovering ? PrismColors.textPrimary : PrismColors.textSecondary)
+                        )
+                        .padding(.horizontal, 9)
+                        .frame(height: 24)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(
+                                    memoryController.multiHopEnabled
+                                        ? PrismColors.actionPrimary
+                                        : (hovering ? PrismColors.fillSecondaryHover : PrismColors.fillSecondary)
+                                )
+                        )
+                        .contentShape(Capsule(style: .continuous))
+                    }
+                }
+                .buttonStyle(.plain)
+                .help(L("启用两跳双链与实体桥接检索"))
+                .fixedSize()
+
                 Menu {
                     Button {
                         ui.scrollTargetPath = nil
@@ -448,6 +485,18 @@ struct AIMemoryKnowledgeView: View {
                         .padding(.horizontal, 10)
                         .padding(.top, 6)
                         .padding(.bottom, 4)
+
+                    if memoryController.multiHopEnabled
+                        && !memoryController.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        && !memoryController.lastSearchActivatedTerms.isEmpty {
+                        Text(L("激活词：%@", memoryController.lastSearchActivatedTerms.joined(separator: " · ")))
+                            .font(PrismTypography.monospaced(10))
+                            .foregroundStyle(PrismColors.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .padding(.horizontal, 10)
+                            .padding(.bottom, 4)
+                    }
 
                     if notes.isEmpty {
                         AIHubEmptyState(
@@ -553,6 +602,35 @@ struct AIMemoryKnowledgeView: View {
                             .font(.system(size: 11.5))
                             .foregroundStyle(PrismColors.textSecondary)
                             .lineLimit(2)
+                    }
+
+                    if !memoryController.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       let topChunk = note.matchedChunks?.first {
+                        HStack(spacing: 4) {
+                            Text(verbatim: topChunk.headingPath.isEmpty
+                                 ? "L\(topChunk.startLine)-L\(topChunk.endLine)"
+                                 : "\(topChunk.headingPath) · L\(topChunk.startLine)-L\(topChunk.endLine)")
+                                .font(PrismTypography.monospaced(9.5))
+                                .foregroundStyle(PrismColors.textTertiary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            if topChunk.hop == 2 {
+                                PrismBadgePill(
+                                    text: L("2跳"),
+                                    textColor: PrismColors.statusInfoText,
+                                    bgTint: .blue,
+                                    density: .compact
+                                )
+                                if let via = topChunk.viaTerms, !via.isEmpty {
+                                    PrismBadgePill(
+                                        text: L("经由 %@", via.prefix(2).joined(separator: ", ")),
+                                        textColor: PrismColors.textSecondary,
+                                        bgTint: .secondary,
+                                        density: .compact
+                                    )
+                                }
+                            }
+                        }
                     }
 
                     HStack(spacing: 5) {

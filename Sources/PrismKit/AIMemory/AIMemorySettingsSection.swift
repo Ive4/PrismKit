@@ -11,12 +11,167 @@ struct AIMemorySettingsSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             vaultCard
+            searchRerankCard
             if showRunnerCard {
                 runnerCard
             }
         }
         .onAppear {
             controller.refreshInstallStatus()
+        }
+    }
+
+    private var searchRerankCard: some View {
+        AIHubCard {
+            AIHubCardHeader(title: L("检索与重排"))
+
+            AIHubSettingRow(
+                title: L("默认检索跳数"),
+                subtitle: L("控制知识库、CLI 与 Gateway 未指定 hops 时的默认检索深度")
+            ) {
+                AIHubSegmentedControl(
+                    selection: Binding(
+                        get: { config.defaultSearchHops >= 2 ? 2 : 1 },
+                        set: { value in
+                            config.defaultSearchHops = value
+                            controller.applyConfig(config)
+                        }
+                    ),
+                    options: [
+                        AIHubSegmentOption(value: 1, title: L("1 跳（词法）")),
+                        AIHubSegmentOption(value: 2, title: L("2 跳（多跳）")),
+                    ],
+                    compact: true
+                )
+            }
+
+            Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+
+            AIHubSettingRow(
+                title: L("可选 Reranker 模式"),
+                subtitle: L("超时或出错时静默降级回本地 BM25 与多跳分数")
+            ) {
+                Picker("", selection: Binding(
+                    get: { AIMemoryConfig.normalizedRerankProvider(config.rerankProvider) },
+                    set: { value in
+                        config.rerankProvider = value
+                        controller.applyConfig(config)
+                    }
+                )) {
+                    Text(L("不启用")).tag("off")
+                    Text(verbatim: "Rerank API (/v1/rerank)").tag("rerank_api")
+                    Text(L("OpenAI 决策打分")).tag("openai_decision")
+                }
+                .labelsHidden()
+                .frame(width: 195)
+            }
+
+            if AIMemoryConfig.normalizedRerankProvider(config.rerankProvider) != "off" {
+                Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+
+                AIHubSettingRow(
+                    title: L("端点 URL"),
+                    subtitle: config.rerankProvider == "openai_decision"
+                        ? L("OpenAI 兼容 Chat Completions 地址")
+                        : L("标准 /v1/rerank 服务地址")
+                ) {
+                    TextField("http://127.0.0.1:11434/v1/rerank", text: Binding(
+                        get: { config.rerankEndpoint },
+                        set: { val in
+                            config.rerankEndpoint = val
+                            controller.applyConfig(config)
+                        }
+                    ))
+                    .textFieldStyle(.plain)
+                    .font(PrismTypography.monospaced(11.5))
+                    .foregroundStyle(PrismColors.textPrimary)
+                    .padding(.horizontal, 8)
+                    .frame(width: 240, height: 26)
+                    .background(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).fill(PrismColors.surfaceBase))
+                    .overlay(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).strokeBorder(PrismColors.borderStrong, lineWidth: 1))
+                }
+
+                Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+
+                AIHubSettingRow(
+                    title: L("模型名称"),
+                    subtitle: L("随重排请求发送的模型标识符")
+                ) {
+                    TextField("bge-reranker-v2-m3", text: Binding(
+                        get: { config.rerankModel },
+                        set: { val in
+                            config.rerankModel = val
+                            controller.applyConfig(config)
+                        }
+                    ))
+                    .textFieldStyle(.plain)
+                    .font(PrismTypography.monospaced(11.5))
+                    .foregroundStyle(PrismColors.textPrimary)
+                    .padding(.horizontal, 8)
+                    .frame(width: 200, height: 26)
+                    .background(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).fill(PrismColors.surfaceBase))
+                    .overlay(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).strokeBorder(PrismColors.borderStrong, lineWidth: 1))
+                }
+
+                Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+
+                AIHubSettingRow(
+                    title: L("API Key"),
+                    subtitle: L("优先读取环境变量 PRISM_MEMORY_RERANK_API_KEY；本地回环地址可留空")
+                ) {
+                    SecureField(L("留空使用环境变量或免密回环"), text: Binding(
+                        get: { config.rerankAPIKey },
+                        set: { val in
+                            config.rerankAPIKey = val
+                            controller.applyConfig(config)
+                        }
+                    ))
+                    .textFieldStyle(.plain)
+                    .font(PrismTypography.monospaced(11.5))
+                    .foregroundStyle(PrismColors.textPrimary)
+                    .padding(.horizontal, 8)
+                    .frame(width: 220, height: 26)
+                    .background(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).fill(PrismColors.surfaceBase))
+                    .overlay(RoundedRectangle(cornerRadius: PrismRadius.md, style: .continuous).strokeBorder(PrismColors.borderStrong, lineWidth: 1))
+                }
+
+                Rectangle().fill(PrismColors.borderSubtle).frame(height: 0.5)
+
+                AIHubSettingRow(
+                    title: L("超时 (ms)"),
+                    subtitle: L("默认 1500ms，硬上限 5000ms")
+                ) {
+                    HStack(spacing: 6) {
+                        Button {
+                            config.rerankTimeoutMs = AIMemoryConfig.normalizedRerankTimeoutMs(config.rerankTimeoutMs - 100)
+                            controller.applyConfig(config)
+                        } label: {
+                            Text("−")
+                                .font(.system(size: 13, weight: .semibold))
+                                .frame(width: 24, height: 24)
+                        }
+                        .buttonStyle(.plain)
+
+                        Text("\(config.rerankTimeoutMs)")
+                            .font(PrismTypography.numbers(12.5, weight: .semibold))
+                            .foregroundStyle(PrismColors.textPrimary)
+                            .frame(minWidth: 42)
+
+                        Button {
+                            config.rerankTimeoutMs = AIMemoryConfig.normalizedRerankTimeoutMs(config.rerankTimeoutMs + 100)
+                            controller.applyConfig(config)
+                        } label: {
+                            Text("+")
+                                .font(.system(size: 13, weight: .semibold))
+                                .frame(width: 24, height: 24)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 3)
+                    .background(Capsule(style: .continuous).fill(PrismColors.surfaceBase))
+                    .overlay(Capsule(style: .continuous).strokeBorder(PrismColors.borderStrong, lineWidth: 1))
+                }
+            }
         }
     }
 
