@@ -3110,6 +3110,10 @@
 "在线 · 工具别名：%@ · 视觉别名：%@" = "Online · Tool: %@ · Vision: %@";
 "未检测到运行中的 Alma（127.0.0.1:23001）" = "Alma not detected (127.0.0.1:23001)";
 "同步中…" = "Syncing…";
+"同步索引…" = "Syncing index…";
+"同步索引 %ld…" = "Syncing index %ld…";
+"补全内容…" = "Hydrating turns…";
+"补全内容 · 剩 %ld…" = "Hydrating · %ld left…";
 "同步到 Alma" = "Sync to Alma";
 "模型托管目录" = "Models Directory";
 "Hugging Face 默认下载源" = "Default Hugging Face Mirror";
@@ -3420,6 +3424,7 @@
 "节点指纹不匹配。" = "Node fingerprint mismatch.";
 "节点签名验证失败。" = "Node signature verification failed.";
 "同步响应格式无效。" = "Invalid sync response format.";
+"批量拉取响应格式无效。" = "Invalid batch fetch response format.";
 "节点监听端口无效。" = "Invalid node listening port.";
 "AI 记忆" = "AI Memory";
 "立即同步" = "Sync Now";
@@ -4017,6 +4022,8 @@
 "未同步" = "Not synced";
 "已同步 Wiki Skill「%@」到 Vault" = "Synced Wiki Skill \"%@\" to Vault";
 "同步失败：%@" = "Sync failed: %@";
+"同步 %@ 失败：%@" = "Sync failed for %@: %@";
+"写入本地会话库失败。" = "Failed to save synced sessions to the local database.";
 "未在仓库中发现 SKILL.md" = "No SKILL.md found in repository";
 "扫描完成 · 发现 %ld 个 Skill" = "Scan complete · found %ld skill(s)";
 "扫描失败：%@" = "Scan failed: %@";

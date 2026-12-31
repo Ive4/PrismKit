@@ -81,7 +81,10 @@ struct PairedSessionNode: Codable, Equatable, Identifiable, Sendable {
     var publicKeyBase64: String
     var fingerprint: String
     var enabled: Bool = true
+    var roleMode: String? = nil
+    var relayEnabled: Bool = false
     var lastCursorMs: Int64 = 0
+    var lastCursorID: String = ""
     var lastSyncedAtMs: Int64? = nil
     var cachedSessionCount: Int = 0
 
@@ -95,7 +98,10 @@ struct PairedSessionNode: Codable, Equatable, Identifiable, Sendable {
         publicKeyBase64: String,
         fingerprint: String,
         enabled: Bool = true,
+        roleMode: String? = nil,
+        relayEnabled: Bool = false,
         lastCursorMs: Int64 = 0,
+        lastCursorID: String = "",
         lastSyncedAtMs: Int64? = nil,
         cachedSessionCount: Int = 0
     ) {
@@ -106,7 +112,10 @@ struct PairedSessionNode: Codable, Equatable, Identifiable, Sendable {
         self.publicKeyBase64 = publicKeyBase64
         self.fingerprint = fingerprint
         self.enabled = enabled
+        self.roleMode = roleMode
+        self.relayEnabled = relayEnabled
         self.lastCursorMs = lastCursorMs
+        self.lastCursorID = lastCursorID
         self.lastSyncedAtMs = lastSyncedAtMs
         self.cachedSessionCount = cachedSessionCount
     }
@@ -120,7 +129,10 @@ struct PairedSessionNode: Codable, Equatable, Identifiable, Sendable {
         publicKeyBase64 = (try? c.decodeIfPresent(String.self, forKey: .publicKeyBase64)) ?? ""
         fingerprint = (try? c.decodeIfPresent(String.self, forKey: .fingerprint)) ?? ""
         enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? true
+        roleMode = try? c.decodeIfPresent(String.self, forKey: .roleMode)
+        relayEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .relayEnabled)) ?? false
         lastCursorMs = (try? c.decodeIfPresent(Int64.self, forKey: .lastCursorMs)) ?? 0
+        lastCursorID = (try? c.decodeIfPresent(String.self, forKey: .lastCursorID)) ?? ""
         lastSyncedAtMs = try? c.decodeIfPresent(Int64.self, forKey: .lastSyncedAtMs)
         cachedSessionCount = (try? c.decodeIfPresent(Int.self, forKey: .cachedSessionCount)) ?? 0
     }
@@ -325,6 +337,9 @@ enum AISessionNodeConnectionStatus: Equatable, Sendable {
 struct AISessionNodeRuntimeState: Equatable, Sendable {
     var online = false
     var syncing = false
+    var syncPhase: String = ""
+    var syncedCount: Int = 0
+    var pendingTurns: Int = 0
     var lastError: String? = nil
     var lastCheckedAt: Date? = nil
     var consecutiveFailures: Int = 0
@@ -334,6 +349,61 @@ struct AISessionNodeRuntimeState: Equatable, Sendable {
         if lastCheckedAt == nil { return .checking }
         return .offline
     }
+}
+
+struct AISessionBatchTurnItem: Codable, Equatable, Sendable {
+    var id: String
+    var afterTurn: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case afterTurn = "after_turn"
+    }
+}
+
+struct AISessionBatchTurnsRequest: Codable, Equatable, Sendable {
+    var items: [AISessionBatchTurnItem]
+    var maxBytes: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case items
+        case maxBytes = "max_bytes"
+    }
+}
+
+struct AISessionBatchTurnsResponse: Codable, Equatable, Sendable {
+    var ok: Bool
+    var nodeID: String?
+    var nodeName: String?
+    var sessions: [CanonicalSession]?
+    var partialAfterTurn: [String: Int]?
+    var missingIDs: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case nodeID = "node_id"
+        case nodeName = "node_name"
+        case sessions
+        case partialAfterTurn = "partial_after_turn"
+        case missingIDs = "missing_ids"
+    }
+}
+
+struct AISessionPendingHydration: Equatable, Sendable {
+    var globalID: String
+    var updatedAtMs: Int64
+    var turnsCursor: Int
+    var turnsTargetMs: Int64
+}
+
+enum AISessionSyncLimits {
+    static let defaultSummaryPageLimit = 100
+    static let summaryMaxBytes = 128 * 1024
+    static let defaultBatchMaxBytes = 96 * 1024
+    static let minBatchMaxBytes = 16 * 1024
+    static let maxBatchMaxBytes = 384 * 1024
+    static let maxBatchRequestBody = 512 * 1024
+    static let batchMaxItems = 20
 }
 
 // MARK: - Tool Catalog

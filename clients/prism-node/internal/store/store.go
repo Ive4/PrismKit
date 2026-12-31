@@ -74,8 +74,18 @@ type SessionUpdateMeta struct {
 type NodeCursor struct {
 	NodeID             string `json:"node_id"`
 	LastCursorMs       int64  `json:"last_cursor_ms"`
+	LastCursorID       string `json:"last_cursor_id,omitempty"`
 	LastSyncedAtMs     int64  `json:"last_synced_at_ms"`
 	CachedSessionCount int    `json:"cached_session_count"`
+}
+
+// PendingHydrationItem identifies a remote session whose metadata arrived via summary sync
+// and still needs turns hydrated (optionally resuming after TurnsCursor).
+type PendingHydrationItem struct {
+	GlobalID      string `json:"global_id"`
+	UpdatedAtMs   int64  `json:"updated_at_ms"`
+	TurnsCursor   int    `json:"turns_cursor"`
+	TurnsTargetMs int64  `json:"turns_target_ms"`
 }
 
 // CalendarEntry is a lightweight session summary used for AI Memory calendar coverage and backfill.
@@ -198,7 +208,10 @@ CREATE TABLE IF NOT EXISTS sessions (
 	updated_at_ms INTEGER NOT NULL,
 	turn_count INTEGER NOT NULL,
 	synced_at_ms INTEGER NOT NULL DEFAULT 0,
-	origin_via_node_id TEXT NOT NULL DEFAULT ''
+	origin_via_node_id TEXT NOT NULL DEFAULT '',
+	turns_synced_ms INTEGER NOT NULL DEFAULT 0,
+	turns_cursor INTEGER NOT NULL DEFAULT -1,
+	turns_target_ms INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS session_turns (
@@ -234,6 +247,7 @@ CREATE TABLE IF NOT EXISTS scan_cursors (
 CREATE TABLE IF NOT EXISTS node_cursors (
 	node_id TEXT PRIMARY KEY,
 	last_cursor_ms INTEGER NOT NULL,
+	last_cursor_id TEXT NOT NULL DEFAULT '',
 	last_synced_at_ms INTEGER NOT NULL,
 	cached_session_count INTEGER NOT NULL
 );
@@ -265,6 +279,34 @@ CREATE TABLE IF NOT EXISTS store_meta (
 			return fmt.Errorf("migrate origin_via_node_id: %w", err)
 		}
 	}
+	if !cols["turns_synced_ms"] {
+		if _, err := s.db.Exec(`ALTER TABLE sessions ADD COLUMN turns_synced_ms INTEGER NOT NULL DEFAULT 0;`); err != nil {
+			return fmt.Errorf("migrate turns_synced_ms: %w", err)
+		}
+		if _, err := s.db.Exec(`UPDATE sessions SET turns_synced_ms = updated_at_ms WHERE turn_count = 0 OR EXISTS (SELECT 1 FROM session_turns WHERE session_turns.global_id = sessions.global_id);`); err != nil {
+			return fmt.Errorf("backfill turns_synced_ms: %w", err)
+		}
+	}
+	if !cols["turns_cursor"] {
+		if _, err := s.db.Exec(`ALTER TABLE sessions ADD COLUMN turns_cursor INTEGER NOT NULL DEFAULT -1;`); err != nil {
+			return fmt.Errorf("migrate turns_cursor: %w", err)
+		}
+	}
+	if !cols["turns_target_ms"] {
+		if _, err := s.db.Exec(`ALTER TABLE sessions ADD COLUMN turns_target_ms INTEGER NOT NULL DEFAULT 0;`); err != nil {
+			return fmt.Errorf("migrate turns_target_ms: %w", err)
+		}
+	}
+
+	nodeCursorCols, err := s.tableColumns("node_cursors")
+	if err != nil {
+		return err
+	}
+	if !nodeCursorCols["last_cursor_id"] {
+		if _, err := s.db.Exec(`ALTER TABLE node_cursors ADD COLUMN last_cursor_id TEXT NOT NULL DEFAULT '';`); err != nil {
+			return fmt.Errorf("migrate node_cursors.last_cursor_id: %w", err)
+		}
+	}
 
 	cursorCols, err := s.tableColumns("scan_cursors")
 	if err != nil {
@@ -288,6 +330,8 @@ CREATE TABLE IF NOT EXISTS store_meta (
 
 	const indexSQL = `
 CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_updated_asc ON sessions(updated_at_ms ASC, global_id ASC);
+CREATE INDEX IF NOT EXISTS idx_sessions_pending_turns ON sessions(turns_synced_ms, updated_at_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_synced ON sessions(synced_at_ms ASC, global_id ASC);
 CREATE INDEX IF NOT EXISTS idx_sessions_node ON sessions(node_id, updated_at_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_tool ON sessions(tool, updated_at_ms DESC);
@@ -380,11 +424,16 @@ func (s *Store) UpsertSessions(sessions []protocol.CanonicalSession, viaNodeID s
 		}
 
 		var existingTurns []protocol.CanonicalTurn
+		var existingTurnsSyncedMs int64
+		var existingTurnsCursor int
+		var existingTurnsTargetMs int64
 		if found {
 			existingTurns, err = fetchTurnsTx(tx, sess.GlobalID)
 			if err != nil {
 				return 0, err
 			}
+			_ = tx.QueryRow(`SELECT turns_synced_ms, turns_cursor, turns_target_ms FROM sessions WHERE global_id = ? LIMIT 1;`, sess.GlobalID).
+				Scan(&existingTurnsSyncedMs, &existingTurnsCursor, &existingTurnsTargetMs)
 		}
 
 		effectiveTurnCount := sess.TurnCount
@@ -394,6 +443,9 @@ func (s *Store) UpsertSessions(sessions []protocol.CanonicalSession, viaNodeID s
 
 		var ftsTurns []protocol.CanonicalTurn
 		writeTurns := len(sess.Turns) > 0
+		nextTurnsSyncedMs := sess.UpdatedAtMs
+		nextTurnsCursor := -1
+		nextTurnsTargetMs := int64(0)
 
 		if found {
 			// Monotonic freshness checks: never regress updated_at_ms or turn richness.
@@ -414,18 +466,30 @@ func (s *Store) UpsertSessions(sessions []protocol.CanonicalSession, viaNodeID s
 				if existing.TurnCount > effectiveTurnCount {
 					effectiveTurnCount = existing.TurnCount
 				}
+				if effectiveTurnCount == 0 {
+					nextTurnsSyncedMs = sess.UpdatedAtMs
+				} else if existingTurnsSyncedMs >= sess.UpdatedAtMs {
+					nextTurnsSyncedMs = existingTurnsSyncedMs
+				} else {
+					nextTurnsSyncedMs = existingTurnsSyncedMs
+					nextTurnsCursor = existingTurnsCursor
+					nextTurnsTargetMs = existingTurnsTargetMs
+				}
 			} else {
 				ftsTurns = sess.Turns
 			}
 			sess.TurnCount = effectiveTurnCount
 
-			if sessionsEqual(existing, existingTurns, sess, ftsTurns) {
+			if sessionsEqual(existing, existingTurns, sess, ftsTurns) && existingTurnsSyncedMs >= nextTurnsSyncedMs {
 				// Identical content: do NOT bump synced_at_ms so multi-master relay converges.
 				continue
 			}
 		} else {
 			sess.TurnCount = effectiveTurnCount
 			ftsTurns = sess.Turns
+			if !writeTurns && effectiveTurnCount > 0 {
+				nextTurnsSyncedMs = 0
+			}
 		}
 
 		if batchSyncMs == 0 {
@@ -443,8 +507,9 @@ func (s *Store) UpsertSessions(sessions []protocol.CanonicalSession, viaNodeID s
 			INSERT INTO sessions (
 				global_id, raw_session_id, node_id, node_name, platform, tool, via_orchestrator,
 				project_path, project_name, git_branch, title, models_json, touched_files_json,
-				started_at_ms, updated_at_ms, turn_count, synced_at_ms, origin_via_node_id
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				started_at_ms, updated_at_ms, turn_count, synced_at_ms, origin_via_node_id,
+				turns_synced_ms, turns_cursor, turns_target_ms
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(global_id) DO UPDATE SET
 				raw_session_id = excluded.raw_session_id,
 				node_id = excluded.node_id,
@@ -462,11 +527,15 @@ func (s *Store) UpsertSessions(sessions []protocol.CanonicalSession, viaNodeID s
 				updated_at_ms = excluded.updated_at_ms,
 				turn_count = excluded.turn_count,
 				synced_at_ms = excluded.synced_at_ms,
-				origin_via_node_id = excluded.origin_via_node_id;
+				origin_via_node_id = excluded.origin_via_node_id,
+				turns_synced_ms = excluded.turns_synced_ms,
+				turns_cursor = excluded.turns_cursor,
+				turns_target_ms = excluded.turns_target_ms;
 		`,
 			sess.GlobalID, sess.RawSessionID, sess.NodeID, sess.NodeName, sess.Platform, sess.Tool, viaOrch,
 			sess.ProjectPath, sess.ProjectName, sess.GitBranch, sess.Title, string(modelsJSON), string(filesJSON),
 			sess.StartedAtMs, sess.UpdatedAtMs, sess.TurnCount, batchSyncMs, viaNodeID,
+			nextTurnsSyncedMs, nextTurnsCursor, nextTurnsTargetMs,
 		)
 		if err != nil {
 			return 0, fmt.Errorf("upsert session %s: %w", sess.GlobalID, err)
@@ -514,6 +583,423 @@ func (s *Store) UpsertSessions(sessions []protocol.CanonicalSession, viaNodeID s
 	}
 	tx = nil
 	return changed, nil
+}
+
+// UpsertSessionSummaries persists Tier 1 session summaries without discarding existing turns.
+// Sessions with turn_count > 0 whose updated_at_ms exceeds turns_synced_ms remain queued for
+// Tier 2 batch turn hydration.
+func (s *Store) UpsertSessionSummaries(sessions []protocol.CanonicalSession, viaNodeID string) (int, error) {
+	if len(sessions) == 0 {
+		return 0, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return 0, errors.New("store closed")
+	}
+
+	viaNodeID = strings.TrimSpace(viaNodeID)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+	}()
+
+	var batchSyncMs int64
+	changed := 0
+
+	for _, raw := range sessions {
+		sess := normalizeIncomingSession(raw).Summary()
+		if sess.GlobalID == "" {
+			continue
+		}
+
+		existing, found, err := fetchSessionRowTx(tx, sess.GlobalID)
+		if err != nil {
+			return 0, err
+		}
+
+		var existingTurnsSyncedMs int64
+		var existingTurnsCursor int
+		var existingTurnsTargetMs int64
+		var existingOriginVia string
+		if found {
+			_ = tx.QueryRow(`SELECT turns_synced_ms, turns_cursor, turns_target_ms, origin_via_node_id FROM sessions WHERE global_id = ? LIMIT 1;`, sess.GlobalID).
+				Scan(&existingTurnsSyncedMs, &existingTurnsCursor, &existingTurnsTargetMs, &existingOriginVia)
+			if sess.UpdatedAtMs < existing.UpdatedAtMs {
+				continue
+			}
+			if sess.UpdatedAtMs == existing.UpdatedAtMs && sess.TurnCount < existing.TurnCount {
+				continue
+			}
+			if existing.TurnCount > sess.TurnCount && sess.UpdatedAtMs == existing.UpdatedAtMs {
+				sess.TurnCount = existing.TurnCount
+			}
+		}
+
+		nextTurnsSyncedMs := int64(0)
+		nextTurnsCursor := -1
+		nextTurnsTargetMs := sess.UpdatedAtMs
+		if sess.TurnCount == 0 {
+			nextTurnsSyncedMs = sess.UpdatedAtMs
+			nextTurnsTargetMs = 0
+		} else if found && existingTurnsSyncedMs >= sess.UpdatedAtMs {
+			nextTurnsSyncedMs = existingTurnsSyncedMs
+			nextTurnsTargetMs = 0
+		} else if found && existingTurnsTargetMs == sess.UpdatedAtMs {
+			nextTurnsSyncedMs = existingTurnsSyncedMs
+			nextTurnsCursor = existingTurnsCursor
+			nextTurnsTargetMs = existingTurnsTargetMs
+		}
+
+		if found && sessionsEqual(existing, nil, sess, nil) && existingTurnsSyncedMs >= nextTurnsSyncedMs {
+			if existingOriginVia == "" && viaNodeID != "" {
+				_, _ = tx.Exec(`UPDATE sessions SET origin_via_node_id = ? WHERE global_id = ?;`, viaNodeID, sess.GlobalID)
+			}
+			continue
+		}
+
+		if batchSyncMs == 0 {
+			batchSyncMs = s.nextSyncedAtMsLocked()
+		}
+
+		modelsJSON, _ := json.Marshal(sess.Models)
+		filesJSON, _ := json.Marshal(sess.TouchedFiles)
+		var viaOrch sql.NullString
+		if sess.ViaOrchestrator != "" {
+			viaOrch = sql.NullString{String: sess.ViaOrchestrator, Valid: true}
+		}
+
+		_, err = tx.Exec(`
+			INSERT INTO sessions (
+				global_id, raw_session_id, node_id, node_name, platform, tool, via_orchestrator,
+				project_path, project_name, git_branch, title, models_json, touched_files_json,
+				started_at_ms, updated_at_ms, turn_count, synced_at_ms, origin_via_node_id,
+				turns_synced_ms, turns_cursor, turns_target_ms
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(global_id) DO UPDATE SET
+				raw_session_id = excluded.raw_session_id,
+				node_id = excluded.node_id,
+				node_name = excluded.node_name,
+				platform = excluded.platform,
+				tool = excluded.tool,
+				via_orchestrator = excluded.via_orchestrator,
+				project_path = excluded.project_path,
+				project_name = excluded.project_name,
+				git_branch = excluded.git_branch,
+				title = excluded.title,
+				models_json = excluded.models_json,
+				touched_files_json = excluded.touched_files_json,
+				started_at_ms = excluded.started_at_ms,
+				updated_at_ms = excluded.updated_at_ms,
+				turn_count = excluded.turn_count,
+				synced_at_ms = excluded.synced_at_ms,
+				origin_via_node_id = excluded.origin_via_node_id,
+				turns_synced_ms = excluded.turns_synced_ms,
+				turns_cursor = excluded.turns_cursor,
+				turns_target_ms = excluded.turns_target_ms;
+		`,
+			sess.GlobalID, sess.RawSessionID, sess.NodeID, sess.NodeName, sess.Platform, sess.Tool, viaOrch,
+			sess.ProjectPath, sess.ProjectName, sess.GitBranch, sess.Title, string(modelsJSON), string(filesJSON),
+			sess.StartedAtMs, sess.UpdatedAtMs, sess.TurnCount, batchSyncMs, viaNodeID,
+			nextTurnsSyncedMs, nextTurnsCursor, nextTurnsTargetMs,
+		)
+		if err != nil {
+			return 0, fmt.Errorf("upsert summary %s: %w", sess.GlobalID, err)
+		}
+
+		var ftsTurns []protocol.CanonicalTurn
+		if found {
+			ftsTurns, _ = fetchTurnsTx(tx, sess.GlobalID)
+		}
+		if _, err := tx.Exec(`DELETE FROM sessions_fts WHERE global_id = ?;`, sess.GlobalID); err != nil {
+			return 0, err
+		}
+		fullContent := buildSessionFTSContent(sess, ftsTurns)
+		if _, err := tx.Exec(
+			`INSERT INTO sessions_fts (global_id, title, project_name, content) VALUES (?, ?, ?, ?);`,
+			sess.GlobalID,
+			TokenizeForFTS(sess.Title),
+			TokenizeForFTS(sess.ProjectName),
+			TokenizeForFTS(fullContent),
+		); err != nil {
+			return 0, err
+		}
+		changed++
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	tx = nil
+	return changed, nil
+}
+
+// PendingTurnHydrations returns sessions received from peerNodeID that still need turns hydrated,
+// strictly ordered newest-first (updated_at_ms DESC, global_id ASC).
+func (s *Store) PendingTurnHydrations(peerNodeID string, limit int) ([]PendingHydrationItem, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil, errors.New("store closed")
+	}
+	peer := strings.TrimSpace(peerNodeID)
+	rows, err := s.db.Query(`
+		SELECT global_id, updated_at_ms, turns_cursor, turns_target_ms
+		FROM sessions
+		WHERE (node_id = ? OR origin_via_node_id = ?)
+		  AND turn_count > 0
+		  AND turns_synced_ms < updated_at_ms
+		ORDER BY updated_at_ms DESC, global_id ASC
+		LIMIT ?;
+	`, peer, peer, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]PendingHydrationItem, 0)
+	for rows.Next() {
+		var it PendingHydrationItem
+		if err := rows.Scan(&it.GlobalID, &it.UpdatedAtMs, &it.TurnsCursor, &it.TurnsTargetMs); err != nil {
+			return nil, err
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+// CountPendingTurnHydrations returns the remaining unhydrated session count for peerNodeID.
+func (s *Store) CountPendingTurnHydrations(peerNodeID string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return 0
+	}
+	peer := strings.TrimSpace(peerNodeID)
+	var count int
+	_ = s.db.QueryRow(`
+		SELECT COUNT(*)
+		FROM sessions
+		WHERE (node_id = ? OR origin_via_node_id = ?)
+		  AND turn_count > 0
+		  AND turns_synced_ms < updated_at_ms;
+	`, peer, peer).Scan(&count)
+	return count
+}
+
+// IsSessionTurnsHydrated reports whether globalID exists locally with all turns hydrated.
+func (s *Store) IsSessionTurnsHydrated(globalID string) (exists bool, hydrated bool, turnsCursor int, updatedAtMs int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return false, false, -1, 0
+	}
+	var turnCount int
+	var turnsSyncedMs int64
+	err := s.db.QueryRow(`
+		SELECT turn_count, turns_synced_ms, turns_cursor, updated_at_ms
+		FROM sessions WHERE global_id = ? LIMIT 1;
+	`, strings.TrimSpace(globalID)).Scan(&turnCount, &turnsSyncedMs, &turnsCursor, &updatedAtMs)
+	if err != nil {
+		return false, false, -1, 0
+	}
+	if turnCount == 0 || turnsSyncedMs >= updatedAtMs {
+		return true, true, -1, updatedAtMs
+	}
+	return true, false, turnsCursor, updatedAtMs
+}
+
+// ApplyHydratedTurns commits a BatchTurnsResponse chunk into SQLite, supporting turn-level
+// resume (PartialAfterTurn) and marking MissingIDs converged so deleted sessions don't loop.
+func (s *Store) ApplyHydratedTurns(
+	resp protocol.BatchTurnsResponse,
+	requested map[string]*int,
+	viaNodeID string,
+	sanitize func(protocol.CanonicalSession) protocol.CanonicalSession,
+) (completed int, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return 0, errors.New("store closed")
+	}
+
+	viaNodeID = strings.TrimSpace(viaNodeID)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+	}()
+
+	var batchSyncMs int64
+
+	// Mark missing sessions converged so they don't loop forever.
+	for _, missingID := range resp.MissingIDs {
+		mid := strings.TrimSpace(missingID)
+		if mid == "" {
+			continue
+		}
+		_, _ = tx.Exec(`
+			UPDATE sessions
+			SET turns_synced_ms = updated_at_ms, turns_cursor = -1, turns_target_ms = 0
+			WHERE global_id = ?;
+		`, mid)
+	}
+
+	for _, raw := range resp.Sessions {
+		sess := normalizeIncomingSession(raw)
+		if sanitize != nil {
+			sess = sanitize(sess)
+			sess.NormalizeSlices()
+		}
+		if sess.GlobalID == "" {
+			continue
+		}
+
+		existing, found, err := fetchSessionRowTx(tx, sess.GlobalID)
+		if err != nil {
+			return completed, err
+		}
+		if found && sess.UpdatedAtMs < existing.UpdatedAtMs {
+			// Incoming response is older than what we already know locally.
+			continue
+		}
+
+		partialTurn, isPartial := resp.PartialAfterTurn[sess.GlobalID]
+		afterTurn := requested[sess.GlobalID]
+
+		if !found {
+			if batchSyncMs == 0 {
+				batchSyncMs = s.nextSyncedAtMsLocked()
+			}
+			modelsJSON, _ := json.Marshal(sess.Models)
+			filesJSON, _ := json.Marshal(sess.TouchedFiles)
+			var viaOrch sql.NullString
+			if sess.ViaOrchestrator != "" {
+				viaOrch = sql.NullString{String: sess.ViaOrchestrator, Valid: true}
+			}
+			turnsSyncedMs := sess.UpdatedAtMs
+			turnsCursor := -1
+			turnsTargetMs := int64(0)
+			if isPartial {
+				turnsSyncedMs = 0
+				turnsCursor = partialTurn
+				turnsTargetMs = sess.UpdatedAtMs
+			}
+			if _, err := tx.Exec(`
+				INSERT INTO sessions (
+					global_id, raw_session_id, node_id, node_name, platform, tool, via_orchestrator,
+					project_path, project_name, git_branch, title, models_json, touched_files_json,
+					started_at_ms, updated_at_ms, turn_count, synced_at_ms, origin_via_node_id,
+					turns_synced_ms, turns_cursor, turns_target_ms
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+			`,
+				sess.GlobalID, sess.RawSessionID, sess.NodeID, sess.NodeName, sess.Platform, sess.Tool, viaOrch,
+				sess.ProjectPath, sess.ProjectName, sess.GitBranch, sess.Title, string(modelsJSON), string(filesJSON),
+				sess.StartedAtMs, sess.UpdatedAtMs, sess.TurnCount, batchSyncMs, viaNodeID,
+				turnsSyncedMs, turnsCursor, turnsTargetMs,
+			); err != nil {
+				return completed, err
+			}
+		}
+
+		if afterTurn == nil {
+			if _, err := tx.Exec(`DELETE FROM session_turns WHERE global_id = ?;`, sess.GlobalID); err != nil {
+				return completed, err
+			}
+		}
+		for _, turn := range sess.Turns {
+			summary := turn.ToolSummary
+			if summary == nil {
+				summary = []string{}
+			}
+			summaryJSON, _ := json.Marshal(summary)
+			if _, err := tx.Exec(`
+				INSERT OR REPLACE INTO session_turns (
+					global_id, turn_index, timestamp_ms, user_text, assistant_text, tool_summary_json
+				) VALUES (?, ?, ?, ?, ?, ?);
+			`, sess.GlobalID, turn.TurnIndex, turn.TimestampMs, turn.UserText, turn.AssistantText, string(summaryJSON)); err != nil {
+				return completed, err
+			}
+		}
+
+		effectiveUpdatedAt := sess.UpdatedAtMs
+		if found && existing.UpdatedAtMs > effectiveUpdatedAt {
+			effectiveUpdatedAt = existing.UpdatedAtMs
+		}
+
+		if isPartial {
+			if _, err := tx.Exec(`
+				UPDATE sessions
+				SET turns_cursor = ?, turns_target_ms = ?
+				WHERE global_id = ?;
+			`, partialTurn, effectiveUpdatedAt, sess.GlobalID); err != nil {
+				return completed, err
+			}
+			continue
+		}
+
+		// Session hydration completed! Rebuild FTS with all stored turns and bump synced_at_ms
+		// so downstream multi-master peers can now pull the complete session.
+		if batchSyncMs == 0 {
+			batchSyncMs = s.nextSyncedAtMsLocked()
+		}
+		allTurns, err := fetchTurnsTx(tx, sess.GlobalID)
+		if err != nil {
+			return completed, err
+		}
+		metaSess := sess
+		if found {
+			metaSess = existing
+			if sess.TurnCount > metaSess.TurnCount {
+				metaSess.TurnCount = sess.TurnCount
+			}
+		}
+		if len(allTurns) > metaSess.TurnCount {
+			metaSess.TurnCount = len(allTurns)
+		}
+		if _, err := tx.Exec(`
+			UPDATE sessions
+			SET turn_count = ?, turns_synced_ms = ?, turns_cursor = -1, turns_target_ms = 0,
+			    synced_at_ms = ?, origin_via_node_id = ?
+			WHERE global_id = ?;
+		`, metaSess.TurnCount, effectiveUpdatedAt, batchSyncMs, viaNodeID, sess.GlobalID); err != nil {
+			return completed, err
+		}
+		if _, err := tx.Exec(`DELETE FROM sessions_fts WHERE global_id = ?;`, sess.GlobalID); err != nil {
+			return completed, err
+		}
+		fullContent := buildSessionFTSContent(metaSess, allTurns)
+		if _, err := tx.Exec(
+			`INSERT INTO sessions_fts (global_id, title, project_name, content) VALUES (?, ?, ?, ?);`,
+			sess.GlobalID,
+			TokenizeForFTS(metaSess.Title),
+			TokenizeForFTS(metaSess.ProjectName),
+			TokenizeForFTS(fullContent),
+		); err != nil {
+			return completed, err
+		}
+		completed++
+	}
+
+	if err := tx.Commit(); err != nil {
+		return completed, err
+	}
+	tx = nil
+	return completed, nil
 }
 
 // DeleteSessions removes the specified sessions, their turns, and FTS entries.
@@ -1187,6 +1673,235 @@ func (s *Store) ChangedSessions(sinceMs int64, limit int, includeRemote bool, ex
 	return out, nextCursor, hasMore, nil
 }
 
+// ChangedSessionsV2 serves 2D-cursor paginated session changes with optional summary-only mode
+// and response byte budget enforcement. In relay mode (includeRemote=true), only fully hydrated
+// sessions (turn_count == 0 OR turns_synced_ms >= updated_at_ms) are forwarded downstream.
+func (s *Store) ChangedSessionsV2(q protocol.ChangesQuery, localNodeID string) (protocol.ChangesResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return protocol.ChangesResponse{}, errors.New("store closed")
+	}
+
+	limit := q.Limit
+	if limit <= 0 {
+		limit = protocol.DefaultSummaryPageLimit
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	sinceMs := q.SinceMs
+	if sinceMs < 0 {
+		sinceMs = 0
+	}
+	afterID := strings.TrimSpace(q.AfterID)
+	excludeNodeID := strings.TrimSpace(q.ExcludeNodeID)
+	localNodeID = strings.TrimSpace(localNodeID)
+
+	cursorCol := "updated_at_ms"
+	if q.IncludeRemote {
+		cursorCol = "synced_at_ms"
+	}
+
+	var scopeSB strings.Builder
+	var scopeArgs []any
+	if q.IncludeRemote {
+		scopeSB.WriteString(" AND (turn_count = 0 OR turns_synced_ms >= updated_at_ms)")
+		if excludeNodeID != "" {
+			scopeSB.WriteString(" AND node_id != ? AND origin_via_node_id != ?")
+			scopeArgs = append(scopeArgs, excludeNodeID, excludeNodeID)
+		}
+	} else {
+		if localNodeID != "" {
+			scopeSB.WriteString(" AND node_id = ?")
+			scopeArgs = append(scopeArgs, localNodeID)
+		}
+		if excludeNodeID != "" {
+			scopeSB.WriteString(" AND node_id != ?")
+			scopeArgs = append(scopeArgs, excludeNodeID)
+		}
+	}
+	scopeSQL := scopeSB.String()
+
+	var querySQL string
+	var args []any
+	if sinceMs > 0 {
+		if q.CursorV2 && afterID != "" {
+			querySQL = `
+				SELECT global_id, raw_session_id, node_id, node_name, platform, tool, via_orchestrator,
+				       project_path, project_name, git_branch, title, models_json, touched_files_json,
+				       started_at_ms, updated_at_ms, turn_count, ` + cursorCol + `
+				FROM sessions
+				WHERE (` + cursorCol + ` > ? OR (` + cursorCol + ` = ? AND global_id > ?))` + scopeSQL + `
+				ORDER BY ` + cursorCol + ` ASC, global_id ASC
+				LIMIT ?;
+			`
+			args = append(args, sinceMs, sinceMs, afterID)
+		} else {
+			querySQL = `
+				SELECT global_id, raw_session_id, node_id, node_name, platform, tool, via_orchestrator,
+				       project_path, project_name, git_branch, title, models_json, touched_files_json,
+				       started_at_ms, updated_at_ms, turn_count, ` + cursorCol + `
+				FROM sessions
+				WHERE ` + cursorCol + ` > ?` + scopeSQL + `
+				ORDER BY ` + cursorCol + ` ASC, global_id ASC
+				LIMIT ?;
+			`
+			args = append(args, sinceMs)
+		}
+		args = append(args, scopeArgs...)
+		args = append(args, limit+1)
+	} else {
+		querySQL = `
+			SELECT global_id, raw_session_id, node_id, node_name, platform, tool, via_orchestrator,
+			       project_path, project_name, git_branch, title, models_json, touched_files_json,
+			       started_at_ms, updated_at_ms, turn_count, ` + cursorCol + `
+			FROM sessions
+			WHERE 1=1` + scopeSQL + `
+			ORDER BY ` + cursorCol + ` ASC, global_id ASC
+			LIMIT ?;
+		`
+		args = append(args, scopeArgs...)
+		args = append(args, limit+1)
+	}
+
+	rows, err := s.db.Query(querySQL, args...)
+	if err != nil {
+		return protocol.ChangesResponse{}, err
+	}
+	type rowWithCursor struct {
+		sess   protocol.CanonicalSession
+		cursor int64
+	}
+	var items []rowWithCursor
+	for rows.Next() {
+		sess, cur, err := scanSessionRowWithCursor(rows)
+		if err != nil {
+			_ = rows.Close()
+			return protocol.ChangesResponse{}, err
+		}
+		items = append(items, rowWithCursor{sess: sess, cursor: cur})
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return protocol.ChangesResponse{}, err
+	}
+	_ = rows.Close()
+
+	hasMore := len(items) > limit
+	if hasMore {
+		items = items[:limit]
+	}
+
+	out := make([]protocol.CanonicalSession, 0, len(items))
+	nextCursor := sinceMs
+	nextCursorID := afterID
+	usedBytes := 0
+	for i, it := range items {
+		if !q.SummaryOnly {
+			turns, err := fetchTurnsDB(s.db, it.sess.GlobalID)
+			if err != nil {
+				return protocol.ChangesResponse{}, err
+			}
+			it.sess.Turns = turns
+			if len(turns) > it.sess.TurnCount {
+				it.sess.TurnCount = len(turns)
+			}
+		} else {
+			it.sess.Turns = []protocol.CanonicalTurn{}
+		}
+		it.sess.NormalizeSlices()
+		if q.MaxBytes > 0 {
+			raw, _ := json.Marshal(it.sess)
+			if i > 0 && usedBytes+len(raw) > q.MaxBytes {
+				hasMore = true
+				break
+			}
+			usedBytes += len(raw)
+		}
+		out = append(out, it.sess)
+		nextCursor = it.cursor
+		nextCursorID = it.sess.GlobalID
+	}
+
+	return protocol.ChangesResponse{
+		OK:           true,
+		NextCursorMs: nextCursor,
+		NextCursorID: nextCursorID,
+		SummaryOnly:  q.SummaryOnly,
+		HasMore:      hasMore,
+		Sessions:     out,
+	}, nil
+}
+
+// LoadBatchTurns loads turns for the requested sessions strictly past each item's optional
+// AfterTurn cursor, packing responses within req.MaxBytes and emitting PartialAfterTurn when
+// a single session exceeds the budget.
+func (s *Store) LoadBatchTurns(req protocol.BatchTurnsRequest, allowRemote bool, localNodeID string) (protocol.BatchTurnsResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return protocol.BatchTurnsResponse{}, errors.New("store closed")
+	}
+
+	maxBytes := req.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = protocol.DefaultBatchMaxBytes
+	}
+	if maxBytes < protocol.MinBatchMaxBytes {
+		maxBytes = protocol.MinBatchMaxBytes
+	}
+	if maxBytes > protocol.MaxBatchMaxBytes {
+		maxBytes = protocol.MaxBatchMaxBytes
+	}
+	localNodeID = strings.TrimSpace(localNodeID)
+
+	resp := protocol.BatchTurnsResponse{
+		OK:       true,
+		Sessions: []protocol.CanonicalSession{},
+	}
+	usedBytes := 0
+	for _, item := range req.Items {
+		gid := strings.TrimSpace(item.ID)
+		if gid == "" {
+			continue
+		}
+		sess, found, err := fetchSessionRowDB(s.db, gid)
+		if err != nil {
+			return protocol.BatchTurnsResponse{}, err
+		}
+		if !found || (!allowRemote && localNodeID != "" && sess.NodeID != localNodeID) {
+			resp.MissingIDs = append(resp.MissingIDs, gid)
+			continue
+		}
+		turns, err := fetchTurnsDB(s.db, sess.GlobalID)
+		if err != nil {
+			return protocol.BatchTurnsResponse{}, err
+		}
+		sess.Turns = turns
+		if len(turns) > sess.TurnCount {
+			sess.TurnCount = len(turns)
+		}
+		sliced, lastTurn, isPartial, emittedBytes := protocol.SliceSessionTurnsByBudget(sess, item.AfterTurn, maxBytes-usedBytes, len(resp.Sessions) == 0)
+		if len(sliced.Turns) == 0 && len(turns) > 0 && item.AfterTurn == nil && len(resp.Sessions) > 0 {
+			break
+		}
+		resp.Sessions = append(resp.Sessions, sliced)
+		usedBytes += emittedBytes
+		if isPartial {
+			if resp.PartialAfterTurn == nil {
+				resp.PartialAfterTurn = make(map[string]int)
+			}
+			resp.PartialAfterTurn[gid] = lastTurn
+			break
+		}
+		if usedBytes >= maxBytes {
+			break
+		}
+	}
+	return resp, nil
+}
+
 // TotalSessionCount returns the total number of sessions stored across all nodes.
 func (s *Store) TotalSessionCount() (int, error) {
 	s.mu.Lock()
@@ -1803,9 +2518,9 @@ func (s *Store) GetNodeCursor(nodeID string) (*NodeCursor, bool, error) {
 	}
 	var c NodeCursor
 	err := s.db.QueryRow(`
-		SELECT node_id, last_cursor_ms, last_synced_at_ms, cached_session_count
+		SELECT node_id, last_cursor_ms, last_cursor_id, last_synced_at_ms, cached_session_count
 		FROM node_cursors WHERE node_id = ?;
-	`, strings.TrimSpace(nodeID)).Scan(&c.NodeID, &c.LastCursorMs, &c.LastSyncedAtMs, &c.CachedSessionCount)
+	`, strings.TrimSpace(nodeID)).Scan(&c.NodeID, &c.LastCursorMs, &c.LastCursorID, &c.LastSyncedAtMs, &c.CachedSessionCount)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
@@ -1827,13 +2542,14 @@ func (s *Store) SaveNodeCursor(cursor NodeCursor) error {
 		return errors.New("store closed")
 	}
 	_, err := s.db.Exec(`
-		INSERT INTO node_cursors (node_id, last_cursor_ms, last_synced_at_ms, cached_session_count)
-		VALUES (?, ?, ?, ?)
+		INSERT INTO node_cursors (node_id, last_cursor_ms, last_cursor_id, last_synced_at_ms, cached_session_count)
+		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(node_id) DO UPDATE SET
 			last_cursor_ms = excluded.last_cursor_ms,
+			last_cursor_id = excluded.last_cursor_id,
 			last_synced_at_ms = excluded.last_synced_at_ms,
 			cached_session_count = excluded.cached_session_count;
-	`, cursor.NodeID, cursor.LastCursorMs, cursor.LastSyncedAtMs, cursor.CachedSessionCount)
+	`, cursor.NodeID, cursor.LastCursorMs, cursor.LastCursorID, cursor.LastSyncedAtMs, cursor.CachedSessionCount)
 	return err
 }
 

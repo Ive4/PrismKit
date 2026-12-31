@@ -263,6 +263,9 @@ func TestNodeAppMasterMultiMasterPairingDiscoveryAndCLISkill(t *testing.T) {
 	if err != nil || paired == nil {
 		t.Fatalf("master PairByURI failed: %v", err)
 	}
+	if _, err := masterApp.SyncNode(paired.NodeID); err != nil {
+		t.Fatalf("master SyncNode failed: %v", err)
+	}
 	if len(masterApp.PairedNodes()) != 1 {
 		t.Fatalf("expected 1 paired node, got %d", len(masterApp.PairedNodes()))
 	}

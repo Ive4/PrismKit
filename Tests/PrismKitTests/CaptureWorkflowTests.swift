@@ -197,8 +197,10 @@ struct CaptureWorkflowTests {
             windowNumber: rightPanel.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0
         ))
         rightCanvas.mouseMoved(with: enterRight)
+        for _ in 0..<100 where rightCanvas.hovered != button { try await Task.sleep(for: .milliseconds(10)) }
         #expect(rightCanvas.hovered == button)
         #expect(rightPanel.isKeyWindow)
+        #expect(analyzedCount.get() == 2)
 
         // 第一块屏退出后即使收到一条越界残留 mouseMoved，也不得把焦点抢回第一块屏。
         let staleLeft = try #require(NSEvent.mouseEvent(

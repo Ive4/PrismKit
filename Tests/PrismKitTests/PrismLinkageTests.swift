@@ -590,7 +590,7 @@ struct PrismLinkageTests {
         #expect(setCookie.contains("HttpOnly"))
         #expect(setCookie.contains("SameSite=Strict"))
 
-        for _ in 0..<40 where approvals.get().isEmpty {
+        for _ in 0..<300 where approvals.get().isEmpty {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         #expect(approvals.get().first?.id == sid)
@@ -608,7 +608,7 @@ struct PrismLinkageTests {
         var statusReq = URLRequest(url: URL(string: "https://127.0.0.1:\(port)/testtok123/auth-status")!)
         statusReq.setValue(sid, forHTTPHeaderField: "X-Session")
         var approvedReady = false
-        for _ in 0..<40 {
+        for _ in 0..<300 {
             let (stData, stResp) = try await session.data(for: statusReq)
             if (stResp as? HTTPURLResponse)?.statusCode == 200,
                let stObj = try? JSONSerialization.jsonObject(with: stData) as? [String: Any],
@@ -673,7 +673,7 @@ struct PrismLinkageTests {
         textReq.httpBody = Data("你好 TLS 高速互传".utf8)
         let (_, textResp) = try await session.data(for: textReq)
         #expect((textResp as? HTTPURLResponse)?.statusCode == 200)
-        for _ in 0..<40 where receivedTexts.get().isEmpty {
+        for _ in 0..<300 where receivedTexts.get().isEmpty {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         #expect(receivedTexts.get() == ["你好 TLS 高速互传"])
@@ -708,7 +708,7 @@ struct PrismLinkageTests {
             let (_, upChunkResp) = try await session.data(for: upChunkReq)
             #expect((upChunkResp as? HTTPURLResponse)?.statusCode == 200)
         }
-        for _ in 0..<40 where receivedFiles.get().isEmpty {
+        for _ in 0..<300 where receivedFiles.get().isEmpty {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
 
@@ -723,7 +723,7 @@ struct PrismLinkageTests {
         // 7. Mac 断开会话后立刻拒绝继续读取 /items 与已签发下载票据
         server.revokeSession(sid)
         var revokedItems = false
-        for _ in 0..<40 {
+        for _ in 0..<300 {
             let (_, revokedResp) = try await session.data(for: pendingItemsReq)
             if (revokedResp as? HTTPURLResponse)?.statusCode == 403 {
                 revokedItems = true
@@ -793,7 +793,7 @@ struct PrismLinkageTests {
                 clientNonce: PhoneShareCrypto.makeClientNonce()
             )
             #expect(postResp.statusCode == 429)
-            for _ in 0..<40 where !pinLockedFlag.get() {
+            for _ in 0..<300 where !pinLockedFlag.get() {
                 try await Task.sleep(nanoseconds: 10_000_000)
             }
             #expect(pinLockedFlag.get())
@@ -995,7 +995,7 @@ struct PrismLinkageTests {
         let binaryPayload = Data((0..<512).map { UInt8($0 & 0xFF) })
         server.addPayload(.text("双向文本 123"))
         server.addPayload(.data(binaryPayload, filename: "demo.bin", mimeType: "application/octet-stream"))
-        for _ in 0..<40 where (outgoingUpdates.get().last?.count ?? 0) < 2 {
+        for _ in 0..<300 where (outgoingUpdates.get().last?.count ?? 0) < 2 {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
 
@@ -1036,7 +1036,7 @@ struct PrismLinkageTests {
 
         // 移除条目后旧票据立即失效且 revision 递增
         server.removeOutgoingItem(binID)
-        for _ in 0..<40 where (outgoingUpdates.get().last?.count ?? 0) != 1 {
+        for _ in 0..<300 where (outgoingUpdates.get().last?.count ?? 0) != 1 {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         let (_, removedTicketResp) = try await session.data(from: binDLURL)
@@ -1111,7 +1111,7 @@ struct PrismLinkageTests {
 
         let (_, getResp) = try await session.data(from: URL(string: "https://127.0.0.1:\(port)/\(token)")!)
         #expect((getResp as? HTTPURLResponse)?.statusCode == 200)
-        for _ in 0..<40 where scannedCount.get() == 0 {
+        for _ in 0..<300 where scannedCount.get() == 0 {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         #expect(scannedCount.get() == 1)

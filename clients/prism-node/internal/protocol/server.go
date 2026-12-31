@@ -4,7 +4,9 @@ package protocol
 import (
 	"compress/gzip"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -42,6 +44,13 @@ type SummaryProvider interface {
 // incremental session changes (including multi-master relay cursors) directly.
 type ChangesProvider interface {
 	ListChangedSessions(identity *NodeIdentity, sinceMs int64, limit int, includeRemote bool, excludeNodeID string) (sessions []CanonicalSession, nextCursorMs int64, hasMore bool, err error)
+}
+
+// ChangesV2Provider is optionally implemented by SessionProvider to serve
+// 2D-cursor summary streams and byte-budgeted / turn-sliced batch hydration.
+type ChangesV2Provider interface {
+	ListChangedSessionsV2(identity *NodeIdentity, q ChangesQuery) (ChangesResponse, error)
+	LoadBatchTurns(identity *NodeIdentity, req BatchTurnsRequest, allowRemote bool) (BatchTurnsResponse, error)
 }
 
 type fileStatKey struct {
@@ -131,6 +140,7 @@ func NewServer(cfg ServerConfig) *Server {
 	s.mux.HandleFunc("/v1/health", s.handleHealth)
 	s.mux.HandleFunc("/v1/pair/exchange", s.handlePairExchange)
 	s.mux.HandleFunc("/v1/sessions/changes", s.requireMasterAuth(s.handleChanges))
+	s.mux.HandleFunc("/v1/sessions/batch", s.requireMasterAuth(s.handleBatch))
 	s.mux.HandleFunc("/v1/sessions/search", s.requireMasterAuth(s.handleSearch))
 	s.mux.HandleFunc("/v1/sessions/detail", s.requireMasterAuth(s.handleDetail))
 	return s
@@ -627,8 +637,49 @@ func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request) {
 	reqIncludeRemote := rawIncludeRemote == "1" || rawIncludeRemote == "true"
 	includeRemote := reqIncludeRemote && s.RelayEnabled()
 	excludeNode := strings.TrimSpace(q.Get("exclude_node"))
+	afterID := strings.TrimSpace(q.Get("after_id"))
+	rawCursorV2 := strings.ToLower(strings.TrimSpace(q.Get("cursor_v2")))
+	cursorV2 := rawCursorV2 == "1" || rawCursorV2 == "true" || afterID != ""
+	summaryOnly := strings.EqualFold(strings.TrimSpace(q.Get("mode")), "summary")
+	maxBytes := 0
+	if raw := strings.TrimSpace(q.Get("max_bytes")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 0 {
+			writeJSON(w, http.StatusBadRequest, ErrorResponse{OK: false, Error: "invalid max_bytes parameter"})
+			return
+		}
+		maxBytes = v
+	}
 
 	id := s.getIdentity()
+	if cv2, ok := s.provider.(ChangesV2Provider); ok && (cursorV2 || summaryOnly || maxBytes > 0) {
+		resp, err := cv2.ListChangedSessionsV2(id, ChangesQuery{
+			SinceMs:       since,
+			AfterID:       afterID,
+			Limit:         limit,
+			MaxBytes:      maxBytes,
+			SummaryOnly:   summaryOnly,
+			CursorV2:      cursorV2,
+			IncludeRemote: includeRemote,
+			ExcludeNodeID: excludeNode,
+		})
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, ErrorResponse{OK: false, Error: err.Error()})
+			return
+		}
+		resp.OK = true
+		resp.NodeID = id.NodeID
+		resp.NodeName = id.NodeName
+		if resp.Sessions == nil {
+			resp.Sessions = []CanonicalSession{}
+		}
+		for i := range resp.Sessions {
+			resp.Sessions[i].NormalizeSlices()
+		}
+		writeJSONNegotiated(w, r, http.StatusOK, resp)
+		return
+	}
+
 	if cp, ok := s.provider.(ChangesProvider); ok {
 		batch, nextCursor, hasMore, err := cp.ListChangedSessions(id, since, limit, includeRemote, excludeNode)
 		if err != nil {
@@ -638,14 +689,30 @@ func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request) {
 		if batch == nil {
 			batch = []CanonicalSession{}
 		}
-		for i := range batch {
-			batch[i].NormalizeSlices()
+		nextCursorID := afterID
+		if summaryOnly {
+			for i := range batch {
+				batch[i] = batch[i].Summary()
+			}
+		} else {
+			for i := range batch {
+				batch[i].NormalizeSlices()
+			}
+		}
+		if cursorV2 && len(batch) > 0 {
+			last := batch[len(batch)-1]
+			nextCursorID = last.GlobalID
+			if last.UpdatedAtMs > nextCursor {
+				nextCursor = last.UpdatedAtMs
+			}
 		}
 		writeJSONNegotiated(w, r, http.StatusOK, ChangesResponse{
 			OK:           true,
 			NodeID:       id.NodeID,
 			NodeName:     id.NodeName,
 			NextCursorMs: nextCursor,
+			NextCursorID: nextCursorID,
+			SummaryOnly:  summaryOnly,
 			HasMore:      hasMore,
 			Sessions:     batch,
 		})
@@ -671,7 +738,11 @@ func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request) {
 		if excludeNode != "" && sess.NodeID == excludeNode {
 			continue
 		}
-		if since <= 0 || sess.UpdatedAtMs > since {
+		if cursorV2 {
+			if since <= 0 || sess.UpdatedAtMs > since || (sess.UpdatedAtMs == since && (afterID == "" || sess.GlobalID > afterID)) {
+				filtered = append(filtered, sess)
+			}
+		} else if since <= 0 || sess.UpdatedAtMs > since {
 			filtered = append(filtered, sess)
 		}
 	}
@@ -680,18 +751,45 @@ func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request) {
 	batch := filtered
 	if hasMore {
 		end := limit
-		boundaryTs := filtered[limit-1].UpdatedAtMs
-		for end < len(filtered) && filtered[end].UpdatedAtMs == boundaryTs {
-			end++
+		if !cursorV2 {
+			boundaryTs := filtered[limit-1].UpdatedAtMs
+			for end < len(filtered) && filtered[end].UpdatedAtMs == boundaryTs {
+				end++
+			}
 		}
 		batch = filtered[:end]
 		hasMore = len(filtered) > end
 	}
 
 	nextCursor := since
+	nextCursorID := afterID
+	if summaryOnly {
+		for i := range batch {
+			batch[i] = batch[i].Summary()
+		}
+	}
+	if maxBytes > 0 && len(batch) > 1 {
+		used := 0
+		trimmed := make([]CanonicalSession, 0, len(batch))
+		for i, sess := range batch {
+			raw, _ := json.Marshal(sess)
+			if i > 0 && used+len(raw) > maxBytes {
+				hasMore = true
+				break
+			}
+			trimmed = append(trimmed, sess)
+			used += len(raw)
+		}
+		batch = trimmed
+	}
 	for _, sess := range batch {
 		if sess.UpdatedAtMs > nextCursor {
 			nextCursor = sess.UpdatedAtMs
+			if cursorV2 {
+				nextCursorID = sess.GlobalID
+			}
+		} else if cursorV2 && sess.UpdatedAtMs == nextCursor && sess.GlobalID > nextCursorID {
+			nextCursorID = sess.GlobalID
 		}
 	}
 	if batch == nil {
@@ -703,9 +801,186 @@ func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request) {
 		NodeID:       id.NodeID,
 		NodeName:     id.NodeName,
 		NextCursorMs: nextCursor,
+		NextCursorID: nextCursorID,
+		SummaryOnly:  summaryOnly,
 		HasMore:      hasMore,
 		Sessions:     batch,
 	})
+}
+
+func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, ErrorResponse{OK: false, Error: "method not allowed"})
+		return
+	}
+	expectedHash := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("body_sha256")))
+	if len(expectedHash) != 64 || !isHexString(expectedHash) {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{OK: false, Error: "missing or invalid body_sha256"})
+		return
+	}
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, MaxBatchRequestBody+1))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{OK: false, Error: "failed to read request body"})
+		return
+	}
+	if len(rawBody) > MaxBatchRequestBody {
+		writeJSON(w, http.StatusRequestEntityTooLarge, ErrorResponse{OK: false, Error: "payload too large"})
+		return
+	}
+	actualSum := sha256.Sum256(rawBody)
+	if hex.EncodeToString(actualSum[:]) != expectedHash {
+		writeJSON(w, http.StatusUnauthorized, ErrorResponse{OK: false, Error: "body_sha256 mismatch"})
+		return
+	}
+	var req BatchTurnsRequest
+	if err := json.Unmarshal(rawBody, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{OK: false, Error: "invalid json body"})
+		return
+	}
+	if len(req.Items) > 200 {
+		req.Items = req.Items[:200]
+	}
+	if req.MaxBytes <= 0 {
+		req.MaxBytes = DefaultBatchMaxBytes
+	} else if req.MaxBytes < MinBatchMaxBytes {
+		req.MaxBytes = MinBatchMaxBytes
+	} else if req.MaxBytes > MaxBatchMaxBytes {
+		req.MaxBytes = MaxBatchMaxBytes
+	}
+
+	id := s.getIdentity()
+	allowRemote := s.RelayEnabled()
+	if cv2, ok := s.provider.(ChangesV2Provider); ok {
+		resp, err := cv2.LoadBatchTurns(id, req, allowRemote)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, ErrorResponse{OK: false, Error: err.Error()})
+			return
+		}
+		resp.OK = true
+		resp.NodeID = id.NodeID
+		resp.NodeName = id.NodeName
+		if resp.Sessions == nil {
+			resp.Sessions = []CanonicalSession{}
+		}
+		writeJSONNegotiated(w, r, http.StatusOK, resp)
+		return
+	}
+
+	// Fallback for providers that only implement SummaryProvider / SessionProvider.
+	resp := s.loadBatchTurnsFallback(id, req, allowRemote)
+	writeJSONNegotiated(w, r, http.StatusOK, resp)
+}
+
+func (s *Server) loadBatchTurnsFallback(id *NodeIdentity, req BatchTurnsRequest, allowRemote bool) BatchTurnsResponse {
+	resp := BatchTurnsResponse{
+		OK:       true,
+		NodeID:   id.NodeID,
+		NodeName: id.NodeName,
+		Sessions: []CanonicalSession{},
+	}
+	var byID map[string]CanonicalSession
+	sp, hasSP := s.provider.(SummaryProvider)
+	if !hasSP {
+		all, err := s.listSessions()
+		if err == nil {
+			byID = make(map[string]CanonicalSession, len(all))
+			for _, sess := range all {
+				byID[sess.GlobalID] = sess
+			}
+		}
+	}
+
+	usedBytes := 0
+	for _, item := range req.Items {
+		gid := strings.TrimSpace(item.ID)
+		if gid == "" {
+			continue
+		}
+		var full *CanonicalSession
+		if hasSP {
+			if det, found := sp.LoadSessionDetail(id, gid); found && det != nil {
+				full = det
+			}
+		} else if sVal, ok := byID[gid]; ok {
+			cp := sVal
+			full = &cp
+		}
+		if full == nil || (!allowRemote && id != nil && full.NodeID != id.NodeID) {
+			resp.MissingIDs = append(resp.MissingIDs, gid)
+			continue
+		}
+		sliced, lastTurn, isPartial, emittedBytes := SliceSessionTurnsByBudget(*full, item.AfterTurn, req.MaxBytes-usedBytes, len(resp.Sessions) == 0)
+		if len(sliced.Turns) == 0 && len(full.Turns) > 0 && item.AfterTurn == nil && len(resp.Sessions) > 0 {
+			break
+		}
+		resp.Sessions = append(resp.Sessions, sliced)
+		usedBytes += emittedBytes
+		if isPartial {
+			if resp.PartialAfterTurn == nil {
+				resp.PartialAfterTurn = make(map[string]int)
+			}
+			resp.PartialAfterTurn[gid] = lastTurn
+			break
+		}
+		if usedBytes >= req.MaxBytes {
+			break
+		}
+	}
+	return resp
+}
+
+// SliceSessionTurnsByBudget slices a session's turns strictly past afterTurn to fit within
+// remainingBytes, always emitting at least 1 turn when allowFirstOverBudget is true.
+func SliceSessionTurnsByBudget(full CanonicalSession, afterTurn *int, remainingBytes int, allowFirstOverBudget bool) (sliced CanonicalSession, lastTurnIndex int, isPartial bool, usedBytes int) {
+	full.NormalizeSlices()
+	meta := full.Summary()
+	metaRaw, _ := json.Marshal(meta)
+	usedBytes = len(metaRaw)
+
+	candidates := make([]CanonicalTurn, 0, len(full.Turns))
+	for _, t := range full.Turns {
+		if afterTurn != nil && t.TurnIndex <= *afterTurn {
+			continue
+		}
+		candidates = append(candidates, t)
+	}
+	if len(candidates) == 0 {
+		return meta, 0, false, usedBytes
+	}
+
+	selected := make([]CanonicalTurn, 0, len(candidates))
+	for i, t := range candidates {
+		tRaw, _ := json.Marshal(t)
+		tSize := len(tRaw) + 1
+		if len(selected) > 0 && usedBytes+tSize > remainingBytes {
+			isPartial = true
+			lastTurnIndex = selected[len(selected)-1].TurnIndex
+			break
+		}
+		if len(selected) == 0 && !allowFirstOverBudget && usedBytes+tSize > remainingBytes {
+			// Caller already packed previous sessions in this batch; leave this session untouched.
+			return meta, 0, false, 0
+		}
+		selected = append(selected, t)
+		usedBytes += tSize
+		lastTurnIndex = t.TurnIndex
+		if i < len(candidates)-1 && usedBytes >= remainingBytes {
+			isPartial = true
+			break
+		}
+	}
+	meta.Turns = selected
+	return meta, lastTurnIndex, isPartial, usedBytes
+}
+
+func isHexString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return len(s) > 0
 }
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {

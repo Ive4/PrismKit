@@ -345,7 +345,11 @@ struct AIHubPairDeviceSheet: View {
         return ZStack {
             PrismColors.scrim
                 .ignoresSafeArea()
-                .onTapGesture { isPresented = false }
+                .onTapGesture {
+                    if !ui.isPairing {
+                        isPresented = false
+                    }
+                }
 
             VStack(alignment: .leading, spacing: 0) {
                 HStack(alignment: .top, spacing: PrismSpacing.small) {

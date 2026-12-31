@@ -121,10 +121,17 @@ final class AISessionStore: @unchecked Sendable {
             touched_files_json TEXT NOT NULL,
             started_at_ms INTEGER NOT NULL,
             updated_at_ms INTEGER NOT NULL,
-            turn_count INTEGER NOT NULL
+            turn_count INTEGER NOT NULL,
+            synced_at_ms INTEGER NOT NULL DEFAULT 0,
+            origin_via_node_id TEXT NOT NULL DEFAULT '',
+            turns_synced_ms INTEGER NOT NULL DEFAULT 0,
+            turns_cursor INTEGER NOT NULL DEFAULT -1,
+            turns_target_ms INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_sessions_updated_asc ON sessions(updated_at_ms ASC, global_id ASC);
+        CREATE INDEX IF NOT EXISTS idx_sessions_pending_turns ON sessions(turns_synced_ms, updated_at_ms DESC);
         CREATE INDEX IF NOT EXISTS idx_sessions_node ON sessions(node_id, updated_at_ms DESC);
         CREATE INDEX IF NOT EXISTS idx_sessions_tool ON sessions(tool, updated_at_ms DESC);
         CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_name, updated_at_ms DESC);
@@ -162,6 +169,7 @@ final class AISessionStore: @unchecked Sendable {
         CREATE TABLE IF NOT EXISTS node_cursors (
             node_id TEXT PRIMARY KEY,
             last_cursor_ms INTEGER NOT NULL,
+            last_cursor_id TEXT NOT NULL DEFAULT '',
             last_synced_at_ms INTEGER NOT NULL,
             cached_session_count INTEGER NOT NULL
         );
@@ -173,6 +181,49 @@ final class AISessionStore: @unchecked Sendable {
         """
         try exec(sql)
         try migrateScanCursorsSchema()
+        try migrateSyncV2Schema()
+    }
+
+    private func migrateSyncV2Schema() throws {
+        var sessionColumns = Set<String>()
+        try withStatement("PRAGMA table_info(sessions);") { stmt in
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                sessionColumns.insert(colString(stmt, 1).lowercased())
+            }
+        }
+        let sessionAdds: [(name: String, ddl: String)] = [
+            ("synced_at_ms", "ALTER TABLE sessions ADD COLUMN synced_at_ms INTEGER NOT NULL DEFAULT 0;"),
+            ("origin_via_node_id", "ALTER TABLE sessions ADD COLUMN origin_via_node_id TEXT NOT NULL DEFAULT '';"),
+            ("turns_synced_ms", "ALTER TABLE sessions ADD COLUMN turns_synced_ms INTEGER NOT NULL DEFAULT 0;"),
+            ("turns_cursor", "ALTER TABLE sessions ADD COLUMN turns_cursor INTEGER NOT NULL DEFAULT -1;"),
+            ("turns_target_ms", "ALTER TABLE sessions ADD COLUMN turns_target_ms INTEGER NOT NULL DEFAULT 0;"),
+        ]
+        var addedSynced = false
+        var addedTurnsSynced = false
+        for add in sessionAdds where !sessionColumns.contains(add.name) {
+            try exec(add.ddl)
+            if add.name == "synced_at_ms" { addedSynced = true }
+            if add.name == "turns_synced_ms" { addedTurnsSynced = true }
+        }
+        if addedSynced {
+            try exec("UPDATE sessions SET synced_at_ms = updated_at_ms WHERE synced_at_ms = 0;")
+        }
+        if addedTurnsSynced {
+            try exec("UPDATE sessions SET turns_synced_ms = updated_at_ms WHERE turn_count = 0 OR EXISTS (SELECT 1 FROM session_turns WHERE session_turns.global_id = sessions.global_id);")
+        }
+        try exec("CREATE INDEX IF NOT EXISTS idx_sessions_synced ON sessions(synced_at_ms ASC, global_id ASC);")
+        try exec("CREATE INDEX IF NOT EXISTS idx_sessions_updated_asc ON sessions(updated_at_ms ASC, global_id ASC);")
+        try exec("CREATE INDEX IF NOT EXISTS idx_sessions_pending_turns ON sessions(turns_synced_ms, updated_at_ms DESC);")
+
+        var cursorColumns = Set<String>()
+        try withStatement("PRAGMA table_info(node_cursors);") { stmt in
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                cursorColumns.insert(colString(stmt, 1).lowercased())
+            }
+        }
+        if !cursorColumns.contains("last_cursor_id") {
+            try exec("ALTER TABLE node_cursors ADD COLUMN last_cursor_id TEXT NOT NULL DEFAULT '';")
+        }
     }
 
     private func migrateScanCursorsSchema() throws {
@@ -306,28 +357,58 @@ final class AISessionStore: @unchecked Sendable {
 
     // MARK: - Writes
 
-    func upsertSessions(_ sessions: [CanonicalSession]) throws {
+    private func nextSyncedAtMsLocked() -> Int64 {
+        var maxSynced: Int64 = 0
+        try? withStatement("SELECT COALESCE(MAX(synced_at_ms), 0) FROM sessions;") { stmt in
+            if sqlite3_step(stmt) == SQLITE_ROW {
+                maxSynced = sqlite3_column_int64(stmt, 0)
+            }
+        }
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        return max(now, maxSynced + 1)
+    }
+
+    func upsertSessions(_ sessions: [CanonicalSession], viaNodeID: String = "") throws {
         guard !sessions.isEmpty else { return }
         try queue.sync {
             try exec("BEGIN IMMEDIATE TRANSACTION;")
             do {
                 let encoder = JSONEncoder()
+                let batchSyncMs = nextSyncedAtMsLocked()
                 for session in sessions {
                     let modelsJSON = String(data: (try? encoder.encode(session.models)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
                     let filesJSON = String(data: (try? encoder.encode(session.touchedFiles)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
                     var effectiveTurnCount = max(session.turnCount, session.turns.count)
                     let ftsTurns: [CanonicalTurn]
+                    var nextTurnsSyncedMs: Int64 = session.updatedAtMs
+                    var nextTurnsCursor: Int64 = -1
+                    var nextTurnsTargetMs: Int64 = 0
                     if session.turns.isEmpty {
                         let existingTurns = fetchTurnsLocked(globalID: session.globalID)
                         ftsTurns = existingTurns
                         var existingCount = existingTurns.count
-                        try? withStatement("SELECT turn_count FROM sessions WHERE global_id = ? LIMIT 1;") { stmt in
+                        var existingTurnsSyncedMs: Int64 = 0
+                        var existingTurnsCursor: Int64 = -1
+                        var existingTurnsTargetMs: Int64 = 0
+                        try? withStatement("SELECT turn_count, turns_synced_ms, turns_cursor, turns_target_ms FROM sessions WHERE global_id = ? LIMIT 1;") { stmt in
                             bindText(stmt, 1, session.globalID)
                             if sqlite3_step(stmt) == SQLITE_ROW {
                                 existingCount = max(existingCount, Int(sqlite3_column_int64(stmt, 0)))
+                                existingTurnsSyncedMs = sqlite3_column_int64(stmt, 1)
+                                existingTurnsCursor = sqlite3_column_int64(stmt, 2)
+                                existingTurnsTargetMs = sqlite3_column_int64(stmt, 3)
                             }
                         }
                         effectiveTurnCount = max(effectiveTurnCount, existingCount)
+                        if effectiveTurnCount == 0 {
+                            nextTurnsSyncedMs = session.updatedAtMs
+                        } else if existingTurnsSyncedMs >= session.updatedAtMs {
+                            nextTurnsSyncedMs = existingTurnsSyncedMs
+                        } else {
+                            nextTurnsSyncedMs = existingTurnsSyncedMs
+                            nextTurnsCursor = existingTurnsCursor
+                            nextTurnsTargetMs = existingTurnsTargetMs
+                        }
                     } else {
                         ftsTurns = session.turns
                     }
@@ -336,8 +417,9 @@ final class AISessionStore: @unchecked Sendable {
                     INSERT INTO sessions (
                         global_id, raw_session_id, node_id, node_name, platform, tool, via_orchestrator,
                         project_path, project_name, git_branch, title, models_json, touched_files_json,
-                        started_at_ms, updated_at_ms, turn_count
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        started_at_ms, updated_at_ms, turn_count, synced_at_ms, origin_via_node_id,
+                        turns_synced_ms, turns_cursor, turns_target_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(global_id) DO UPDATE SET
                         raw_session_id = excluded.raw_session_id,
                         node_id = excluded.node_id,
@@ -353,7 +435,12 @@ final class AISessionStore: @unchecked Sendable {
                         touched_files_json = excluded.touched_files_json,
                         started_at_ms = excluded.started_at_ms,
                         updated_at_ms = excluded.updated_at_ms,
-                        turn_count = excluded.turn_count;
+                        turn_count = excluded.turn_count,
+                        synced_at_ms = excluded.synced_at_ms,
+                        origin_via_node_id = excluded.origin_via_node_id,
+                        turns_synced_ms = excluded.turns_synced_ms,
+                        turns_cursor = excluded.turns_cursor,
+                        turns_target_ms = excluded.turns_target_ms;
                     """) { stmt in
                         bindText(stmt, 1, session.globalID)
                         bindText(stmt, 2, session.rawSessionID)
@@ -371,6 +458,11 @@ final class AISessionStore: @unchecked Sendable {
                         sqlite3_bind_int64(stmt, 14, session.startedAtMs)
                         sqlite3_bind_int64(stmt, 15, session.updatedAtMs)
                         sqlite3_bind_int64(stmt, 16, Int64(effectiveTurnCount))
+                        sqlite3_bind_int64(stmt, 17, batchSyncMs)
+                        bindText(stmt, 18, viaNodeID)
+                        sqlite3_bind_int64(stmt, 19, nextTurnsSyncedMs)
+                        sqlite3_bind_int64(stmt, 20, nextTurnsCursor)
+                        sqlite3_bind_int64(stmt, 21, nextTurnsTargetMs)
                         try stepDone(stmt)
                     }
 
@@ -421,6 +513,401 @@ final class AISessionStore: @unchecked Sendable {
                     }
                 }
                 try exec("COMMIT;")
+            } catch {
+                try? exec("ROLLBACK;")
+                throw error
+            }
+        }
+    }
+
+    @discardableResult
+    func upsertSessionSummaries(_ sessions: [CanonicalSession], viaNodeID: String) throws -> Int {
+        guard !sessions.isEmpty else { return 0 }
+        return try queue.sync {
+            try exec("BEGIN IMMEDIATE TRANSACTION;")
+            do {
+                let encoder = JSONEncoder()
+                var batchSyncMs: Int64 = 0
+                var changed = 0
+                for raw in sessions {
+                    var session = raw.summaryOnly
+                    guard !session.globalID.isEmpty else { continue }
+
+                    var found = false
+                    var existingUpdatedAt: Int64 = 0
+                    var existingTurnCount = 0
+                    var existingTurnsSyncedMs: Int64 = 0
+                    var existingTurnsCursor: Int64 = -1
+                    var existingTurnsTargetMs: Int64 = 0
+                    var existingTitle = ""
+                    var existingOriginVia = ""
+                    try? withStatement("""
+                    SELECT updated_at_ms, turn_count, turns_synced_ms, turns_cursor, turns_target_ms, title, origin_via_node_id
+                    FROM sessions WHERE global_id = ? LIMIT 1;
+                    """) { stmt in
+                        bindText(stmt, 1, session.globalID)
+                        if sqlite3_step(stmt) == SQLITE_ROW {
+                            found = true
+                            existingUpdatedAt = sqlite3_column_int64(stmt, 0)
+                            existingTurnCount = Int(sqlite3_column_int64(stmt, 1))
+                            existingTurnsSyncedMs = sqlite3_column_int64(stmt, 2)
+                            existingTurnsCursor = sqlite3_column_int64(stmt, 3)
+                            existingTurnsTargetMs = sqlite3_column_int64(stmt, 4)
+                            existingTitle = colString(stmt, 5)
+                            existingOriginVia = colString(stmt, 6)
+                        }
+                    }
+
+                    if found {
+                        if session.updatedAtMs < existingUpdatedAt { continue }
+                        if session.updatedAtMs == existingUpdatedAt && session.turnCount < existingTurnCount { continue }
+                        if session.updatedAtMs == existingUpdatedAt && existingTurnCount > session.turnCount {
+                            session.turnCount = existingTurnCount
+                        }
+                    }
+
+                    var nextTurnsSyncedMs: Int64 = 0
+                    var nextTurnsCursor: Int64 = -1
+                    var nextTurnsTargetMs: Int64 = session.updatedAtMs
+                    if session.turnCount == 0 {
+                        nextTurnsSyncedMs = session.updatedAtMs
+                        nextTurnsTargetMs = 0
+                    } else if found && existingTurnsSyncedMs >= session.updatedAtMs {
+                        nextTurnsSyncedMs = existingTurnsSyncedMs
+                        nextTurnsTargetMs = 0
+                    } else if found && existingTurnsTargetMs == session.updatedAtMs {
+                        nextTurnsSyncedMs = existingTurnsSyncedMs
+                        nextTurnsCursor = existingTurnsCursor
+                        nextTurnsTargetMs = existingTurnsTargetMs
+                    }
+
+                    if found &&
+                        session.updatedAtMs == existingUpdatedAt &&
+                        session.turnCount == existingTurnCount &&
+                        session.title == existingTitle &&
+                        existingTurnsSyncedMs >= nextTurnsSyncedMs {
+                        if existingOriginVia.isEmpty && !viaNodeID.isEmpty {
+                            try? withStatement("UPDATE sessions SET origin_via_node_id = ? WHERE global_id = ?;") { stmt in
+                                bindText(stmt, 1, viaNodeID)
+                                bindText(stmt, 2, session.globalID)
+                                try stepDone(stmt)
+                            }
+                        }
+                        continue
+                    }
+
+                    if batchSyncMs == 0 {
+                        batchSyncMs = nextSyncedAtMsLocked()
+                    }
+                    let modelsJSON = String(data: (try? encoder.encode(session.models)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
+                    let filesJSON = String(data: (try? encoder.encode(session.touchedFiles)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
+                    try withStatement("""
+                    INSERT INTO sessions (
+                        global_id, raw_session_id, node_id, node_name, platform, tool, via_orchestrator,
+                        project_path, project_name, git_branch, title, models_json, touched_files_json,
+                        started_at_ms, updated_at_ms, turn_count, synced_at_ms, origin_via_node_id,
+                        turns_synced_ms, turns_cursor, turns_target_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(global_id) DO UPDATE SET
+                        raw_session_id = excluded.raw_session_id,
+                        node_id = excluded.node_id,
+                        node_name = excluded.node_name,
+                        platform = excluded.platform,
+                        tool = excluded.tool,
+                        via_orchestrator = excluded.via_orchestrator,
+                        project_path = excluded.project_path,
+                        project_name = excluded.project_name,
+                        git_branch = excluded.git_branch,
+                        title = excluded.title,
+                        models_json = excluded.models_json,
+                        touched_files_json = excluded.touched_files_json,
+                        started_at_ms = excluded.started_at_ms,
+                        updated_at_ms = excluded.updated_at_ms,
+                        turn_count = excluded.turn_count,
+                        synced_at_ms = excluded.synced_at_ms,
+                        origin_via_node_id = excluded.origin_via_node_id,
+                        turns_synced_ms = excluded.turns_synced_ms,
+                        turns_cursor = excluded.turns_cursor,
+                        turns_target_ms = excluded.turns_target_ms;
+                    """) { stmt in
+                        bindText(stmt, 1, session.globalID)
+                        bindText(stmt, 2, session.rawSessionID)
+                        bindText(stmt, 3, session.nodeID)
+                        bindText(stmt, 4, session.nodeName)
+                        bindText(stmt, 5, session.platform)
+                        bindText(stmt, 6, session.tool.lowercased())
+                        bindOptionalText(stmt, 7, session.viaOrchestrator)
+                        bindText(stmt, 8, session.projectPath)
+                        bindText(stmt, 9, session.projectName)
+                        bindText(stmt, 10, session.gitBranch)
+                        bindText(stmt, 11, session.title)
+                        bindText(stmt, 12, modelsJSON)
+                        bindText(stmt, 13, filesJSON)
+                        sqlite3_bind_int64(stmt, 14, session.startedAtMs)
+                        sqlite3_bind_int64(stmt, 15, session.updatedAtMs)
+                        sqlite3_bind_int64(stmt, 16, Int64(session.turnCount))
+                        sqlite3_bind_int64(stmt, 17, batchSyncMs)
+                        bindText(stmt, 18, viaNodeID)
+                        sqlite3_bind_int64(stmt, 19, nextTurnsSyncedMs)
+                        sqlite3_bind_int64(stmt, 20, nextTurnsCursor)
+                        sqlite3_bind_int64(stmt, 21, nextTurnsTargetMs)
+                        try stepDone(stmt)
+                    }
+
+                    let existingTurns = found ? fetchTurnsLocked(globalID: session.globalID) : []
+                    try withStatement("DELETE FROM sessions_fts WHERE global_id = ?;") { stmt in
+                        bindText(stmt, 1, session.globalID)
+                        try stepDone(stmt)
+                    }
+                    let rawContent = existingTurns.map { turn in
+                        [turn.userText, turn.assistantText, turn.toolSummary.joined(separator: " ")]
+                            .filter { !$0.isEmpty }
+                            .joined(separator: "\n")
+                    }.joined(separator: "\n")
+                    let filesText = session.touchedFiles.joined(separator: " ")
+                    let fullContent = [rawContent, filesText, session.projectPath, session.tool, session.viaOrchestrator ?? ""]
+                        .filter { !$0.isEmpty }
+                        .joined(separator: "\n")
+                    try withStatement("INSERT INTO sessions_fts (global_id, title, project_name, content) VALUES (?, ?, ?, ?);") { stmt in
+                        bindText(stmt, 1, session.globalID)
+                        bindText(stmt, 2, Self.tokenizeForFTS(session.title))
+                        bindText(stmt, 3, Self.tokenizeForFTS(session.projectName))
+                        bindText(stmt, 4, Self.tokenizeForFTS(fullContent))
+                        try stepDone(stmt)
+                    }
+                    changed += 1
+                }
+                try exec("COMMIT;")
+                return changed
+            } catch {
+                try? exec("ROLLBACK;")
+                throw error
+            }
+        }
+    }
+
+    func pendingTurnHydrations(nodeID: String, limit: Int) -> [AISessionPendingHydration] {
+        let clamped = max(1, min(limit, 200))
+        return queue.sync {
+            var out: [AISessionPendingHydration] = []
+            try? withStatement("""
+            SELECT global_id, updated_at_ms, turns_cursor, turns_target_ms
+            FROM sessions
+            WHERE (node_id = ? OR origin_via_node_id = ?)
+              AND turn_count > 0
+              AND turns_synced_ms < updated_at_ms
+            ORDER BY updated_at_ms DESC, global_id ASC
+            LIMIT ?;
+            """) { stmt in
+                bindText(stmt, 1, nodeID)
+                bindText(stmt, 2, nodeID)
+                sqlite3_bind_int64(stmt, 3, Int64(clamped))
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    out.append(AISessionPendingHydration(
+                        globalID: colString(stmt, 0),
+                        updatedAtMs: sqlite3_column_int64(stmt, 1),
+                        turnsCursor: Int(sqlite3_column_int64(stmt, 2)),
+                        turnsTargetMs: sqlite3_column_int64(stmt, 3)
+                    ))
+                }
+            }
+            return out
+        }
+    }
+
+    func countPendingTurnHydrations(nodeID: String) -> Int {
+        queue.sync {
+            var count = 0
+            try? withStatement("""
+            SELECT COUNT(*)
+            FROM sessions
+            WHERE (node_id = ? OR origin_via_node_id = ?)
+              AND turn_count > 0
+              AND turns_synced_ms < updated_at_ms;
+            """) { stmt in
+                bindText(stmt, 1, nodeID)
+                bindText(stmt, 2, nodeID)
+                if sqlite3_step(stmt) == SQLITE_ROW {
+                    count = Int(sqlite3_column_int64(stmt, 0))
+                }
+            }
+            return count
+        }
+    }
+
+    func isSessionTurnsHydrated(globalID: String) -> (exists: Bool, hydrated: Bool, turnsCursor: Int, updatedAtMs: Int64) {
+        queue.sync {
+            var result: (Bool, Bool, Int, Int64) = (false, false, -1, 0)
+            try? withStatement("""
+            SELECT turn_count, turns_synced_ms, turns_cursor, updated_at_ms
+            FROM sessions WHERE global_id = ? LIMIT 1;
+            """) { stmt in
+                bindText(stmt, 1, globalID)
+                if sqlite3_step(stmt) == SQLITE_ROW {
+                    let turnCount = Int(sqlite3_column_int64(stmt, 0))
+                    let turnsSyncedMs = sqlite3_column_int64(stmt, 1)
+                    let turnsCursor = Int(sqlite3_column_int64(stmt, 2))
+                    let updatedAtMs = sqlite3_column_int64(stmt, 3)
+                    let hydrated = (turnCount == 0 || turnsSyncedMs >= updatedAtMs)
+                    result = (true, hydrated, hydrated ? -1 : turnsCursor, updatedAtMs)
+                }
+            }
+            return result
+        }
+    }
+
+    @discardableResult
+    func applyHydratedTurns(
+        response: AISessionBatchTurnsResponse,
+        requestedAfterTurn: [String: Int?],
+        viaNodeID: String,
+        redactSecrets: Bool
+    ) throws -> Int {
+        try queue.sync {
+            try exec("BEGIN IMMEDIATE TRANSACTION;")
+            do {
+                let encoder = JSONEncoder()
+                var batchSyncMs: Int64 = 0
+                var completed = 0
+
+                for missingID in (response.missingIDs ?? []) where !missingID.isEmpty {
+                    try? withStatement("""
+                    UPDATE sessions
+                    SET turns_synced_ms = updated_at_ms, turns_cursor = -1, turns_target_ms = 0
+                    WHERE global_id = ?;
+                    """) { stmt in
+                        bindText(stmt, 1, missingID)
+                        try stepDone(stmt)
+                    }
+                }
+
+                for raw in (response.sessions ?? []) {
+                    let session = AISessionSanitizer.sanitizeSession(raw, redactSecrets: redactSecrets)
+                    guard !session.globalID.isEmpty else { continue }
+                    let existing = fetchSessionRowLocked(globalID: session.globalID)
+                    if let existing, session.updatedAtMs < existing.updatedAtMs {
+                        continue
+                    }
+                    let partialTurn = response.partialAfterTurn?[session.globalID]
+                    let isPartial = partialTurn != nil
+                    let afterTurn = requestedAfterTurn[session.globalID] ?? nil
+
+                    if existing == nil {
+                        if batchSyncMs == 0 { batchSyncMs = nextSyncedAtMsLocked() }
+                        let modelsJSON = String(data: (try? encoder.encode(session.models)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
+                        let filesJSON = String(data: (try? encoder.encode(session.touchedFiles)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
+                        try withStatement("""
+                        INSERT INTO sessions (
+                            global_id, raw_session_id, node_id, node_name, platform, tool, via_orchestrator,
+                            project_path, project_name, git_branch, title, models_json, touched_files_json,
+                            started_at_ms, updated_at_ms, turn_count, synced_at_ms, origin_via_node_id,
+                            turns_synced_ms, turns_cursor, turns_target_ms
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        """) { stmt in
+                            bindText(stmt, 1, session.globalID)
+                            bindText(stmt, 2, session.rawSessionID)
+                            bindText(stmt, 3, session.nodeID)
+                            bindText(stmt, 4, session.nodeName)
+                            bindText(stmt, 5, session.platform)
+                            bindText(stmt, 6, session.tool.lowercased())
+                            bindOptionalText(stmt, 7, session.viaOrchestrator)
+                            bindText(stmt, 8, session.projectPath)
+                            bindText(stmt, 9, session.projectName)
+                            bindText(stmt, 10, session.gitBranch)
+                            bindText(stmt, 11, session.title)
+                            bindText(stmt, 12, modelsJSON)
+                            bindText(stmt, 13, filesJSON)
+                            sqlite3_bind_int64(stmt, 14, session.startedAtMs)
+                            sqlite3_bind_int64(stmt, 15, session.updatedAtMs)
+                            sqlite3_bind_int64(stmt, 16, Int64(max(session.turnCount, session.turns.count)))
+                            sqlite3_bind_int64(stmt, 17, batchSyncMs)
+                            bindText(stmt, 18, viaNodeID)
+                            sqlite3_bind_int64(stmt, 19, isPartial ? 0 : session.updatedAtMs)
+                            sqlite3_bind_int64(stmt, 20, Int64(partialTurn ?? -1))
+                            sqlite3_bind_int64(stmt, 21, isPartial ? session.updatedAtMs : 0)
+                            try stepDone(stmt)
+                        }
+                    }
+
+                    if afterTurn == nil {
+                        try withStatement("DELETE FROM session_turns WHERE global_id = ?;") { stmt in
+                            bindText(stmt, 1, session.globalID)
+                            try stepDone(stmt)
+                        }
+                    }
+                    for turn in session.turns {
+                        let summaryJSON = String(data: (try? encoder.encode(turn.toolSummary)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
+                        try withStatement("""
+                        INSERT OR REPLACE INTO session_turns (
+                            global_id, turn_index, timestamp_ms, user_text, assistant_text, tool_summary_json
+                        ) VALUES (?, ?, ?, ?, ?, ?);
+                        """) { stmt in
+                            bindText(stmt, 1, session.globalID)
+                            sqlite3_bind_int64(stmt, 2, Int64(turn.turnIndex))
+                            sqlite3_bind_int64(stmt, 3, turn.timestampMs)
+                            bindText(stmt, 4, turn.userText)
+                            bindText(stmt, 5, turn.assistantText)
+                            bindText(stmt, 6, summaryJSON)
+                            try stepDone(stmt)
+                        }
+                    }
+
+                    let effectiveUpdatedAt = max(existing?.updatedAtMs ?? 0, session.updatedAtMs)
+                    if let partialTurn {
+                        try withStatement("""
+                        UPDATE sessions
+                        SET turns_cursor = ?, turns_target_ms = ?
+                        WHERE global_id = ?;
+                        """) { stmt in
+                            sqlite3_bind_int64(stmt, 1, Int64(partialTurn))
+                            sqlite3_bind_int64(stmt, 2, effectiveUpdatedAt)
+                            bindText(stmt, 3, session.globalID)
+                            try stepDone(stmt)
+                        }
+                        continue
+                    }
+
+                    if batchSyncMs == 0 { batchSyncMs = nextSyncedAtMsLocked() }
+                    let allTurns = fetchTurnsLocked(globalID: session.globalID)
+                    let meta = existing ?? session
+                    let mergedTurnCount = max(max(meta.turnCount, session.turnCount), allTurns.count)
+                    try withStatement("""
+                    UPDATE sessions
+                    SET turn_count = ?, turns_synced_ms = ?, turns_cursor = -1, turns_target_ms = 0,
+                        synced_at_ms = ?, origin_via_node_id = ?
+                    WHERE global_id = ?;
+                    """) { stmt in
+                        sqlite3_bind_int64(stmt, 1, Int64(mergedTurnCount))
+                        sqlite3_bind_int64(stmt, 2, effectiveUpdatedAt)
+                        sqlite3_bind_int64(stmt, 3, batchSyncMs)
+                        bindText(stmt, 4, viaNodeID)
+                        bindText(stmt, 5, session.globalID)
+                        try stepDone(stmt)
+                    }
+                    try withStatement("DELETE FROM sessions_fts WHERE global_id = ?;") { stmt in
+                        bindText(stmt, 1, session.globalID)
+                        try stepDone(stmt)
+                    }
+                    let rawContent = allTurns.map { turn in
+                        [turn.userText, turn.assistantText, turn.toolSummary.joined(separator: " ")]
+                            .filter { !$0.isEmpty }
+                            .joined(separator: "\n")
+                    }.joined(separator: "\n")
+                    let filesText = meta.touchedFiles.joined(separator: " ")
+                    let fullContent = [rawContent, filesText, meta.projectPath, meta.tool, meta.viaOrchestrator ?? ""]
+                        .filter { !$0.isEmpty }
+                        .joined(separator: "\n")
+                    try withStatement("INSERT INTO sessions_fts (global_id, title, project_name, content) VALUES (?, ?, ?, ?);") { stmt in
+                        bindText(stmt, 1, session.globalID)
+                        bindText(stmt, 2, Self.tokenizeForFTS(meta.title))
+                        bindText(stmt, 3, Self.tokenizeForFTS(meta.projectName))
+                        bindText(stmt, 4, Self.tokenizeForFTS(fullContent))
+                        try stepDone(stmt)
+                    }
+                    completed += 1
+                }
+                try exec("COMMIT;")
+                return completed
             } catch {
                 try? exec("ROLLBACK;")
                 throw error
@@ -763,22 +1250,47 @@ final class AISessionStore: @unchecked Sendable {
         }
     }
 
-    func saveNodeCursor(nodeID: String, lastCursorMs: Int64, syncedAtMs: Int64, cachedCount: Int) {
+    func saveNodeCursor(nodeID: String, lastCursorMs: Int64, lastCursorID: String = "", syncedAtMs: Int64, cachedCount: Int) {
         queue.sync {
             try? withStatement("""
-            INSERT INTO node_cursors (node_id, last_cursor_ms, last_synced_at_ms, cached_session_count)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO node_cursors (node_id, last_cursor_ms, last_cursor_id, last_synced_at_ms, cached_session_count)
+            VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(node_id) DO UPDATE SET
                 last_cursor_ms = excluded.last_cursor_ms,
+                last_cursor_id = excluded.last_cursor_id,
                 last_synced_at_ms = excluded.last_synced_at_ms,
                 cached_session_count = excluded.cached_session_count;
             """) { stmt in
                 bindText(stmt, 1, nodeID)
                 sqlite3_bind_int64(stmt, 2, lastCursorMs)
-                sqlite3_bind_int64(stmt, 3, syncedAtMs)
-                sqlite3_bind_int64(stmt, 4, Int64(cachedCount))
+                bindText(stmt, 3, lastCursorID)
+                sqlite3_bind_int64(stmt, 4, syncedAtMs)
+                sqlite3_bind_int64(stmt, 5, Int64(cachedCount))
                 try stepDone(stmt)
             }
+        }
+    }
+
+    func loadNodeCursor(nodeID: String) -> (lastCursorMs: Int64, lastCursorID: String, syncedAtMs: Int64, cachedCount: Int)? {
+        queue.sync {
+            var result: (Int64, String, Int64, Int)?
+            try? withStatement("""
+            SELECT last_cursor_ms, last_cursor_id, last_synced_at_ms, cached_session_count
+            FROM node_cursors
+            WHERE node_id = ?
+            LIMIT 1;
+            """) { stmt in
+                bindText(stmt, 1, nodeID)
+                if sqlite3_step(stmt) == SQLITE_ROW {
+                    result = (
+                        sqlite3_column_int64(stmt, 0),
+                        colString(stmt, 1),
+                        sqlite3_column_int64(stmt, 2),
+                        Int(sqlite3_column_int64(stmt, 3))
+                    )
+                }
+            }
+            return result
         }
     }
 
@@ -965,6 +1477,240 @@ final class AISessionStore: @unchecked Sendable {
             }
             let nextCursor = hydrated.last?.updatedAtMs ?? sinceCursorMs
             return (hydrated, nextCursor, hasMore)
+        }
+    }
+
+    func changedSessionsV2(
+        sinceCursorMs: Int64,
+        afterID: String,
+        limit: Int,
+        maxBytes: Int,
+        summaryOnly: Bool,
+        cursorV2: Bool,
+        includeRemote: Bool,
+        excludeNodeID: String,
+        localNodeID: String
+    ) -> (sessions: [CanonicalSession], nextCursorMs: Int64, nextCursorID: String, hasMore: Bool) {
+        let clampedLimit = max(1, min(limit, 200))
+        let safeSince = max(0, sinceCursorMs)
+        let cleanAfterID = afterID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanExclude = excludeNodeID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cursorCol = includeRemote ? "synced_at_ms" : "updated_at_ms"
+
+        return queue.sync {
+            var scopeClauses: [String] = []
+            var scopeStrings: [String] = []
+            if includeRemote {
+                scopeClauses.append("(turn_count = 0 OR turns_synced_ms >= updated_at_ms)")
+                if !cleanExclude.isEmpty {
+                    scopeClauses.append("node_id != ? AND origin_via_node_id != ?")
+                    scopeStrings.append(cleanExclude)
+                    scopeStrings.append(cleanExclude)
+                }
+            } else {
+                if !localNodeID.isEmpty {
+                    scopeClauses.append("node_id = ?")
+                    scopeStrings.append(localNodeID)
+                }
+                if !cleanExclude.isEmpty {
+                    scopeClauses.append("node_id != ?")
+                    scopeStrings.append(cleanExclude)
+                }
+            }
+            let scopeSQL = scopeClauses.isEmpty ? "" : " AND " + scopeClauses.joined(separator: " AND ")
+
+            let sql: String
+            if safeSince > 0 {
+                if cursorV2 && !cleanAfterID.isEmpty {
+                    sql = """
+                    SELECT global_id, raw_session_id, node_id, node_name, platform, tool, via_orchestrator,
+                           project_path, project_name, git_branch, title, models_json, touched_files_json,
+                           started_at_ms, updated_at_ms, turn_count, \(cursorCol)
+                    FROM sessions
+                    WHERE (\(cursorCol) > ? OR (\(cursorCol) = ? AND global_id > ?))\(scopeSQL)
+                    ORDER BY \(cursorCol) ASC, global_id ASC
+                    LIMIT ?;
+                    """
+                } else {
+                    sql = """
+                    SELECT global_id, raw_session_id, node_id, node_name, platform, tool, via_orchestrator,
+                           project_path, project_name, git_branch, title, models_json, touched_files_json,
+                           started_at_ms, updated_at_ms, turn_count, \(cursorCol)
+                    FROM sessions
+                    WHERE \(cursorCol) > ?\(scopeSQL)
+                    ORDER BY \(cursorCol) ASC, global_id ASC
+                    LIMIT ?;
+                    """
+                }
+            } else {
+                sql = """
+                SELECT global_id, raw_session_id, node_id, node_name, platform, tool, via_orchestrator,
+                       project_path, project_name, git_branch, title, models_json, touched_files_json,
+                       started_at_ms, updated_at_ms, turn_count, \(cursorCol)
+                FROM sessions
+                WHERE 1=1\(scopeSQL)
+                ORDER BY \(cursorCol) ASC, global_id ASC
+                LIMIT ?;
+                """
+            }
+
+            var items: [(session: CanonicalSession, cursor: Int64)] = []
+            try? withStatement(sql) { stmt in
+                var idx: Int32 = 1
+                if safeSince > 0 {
+                    sqlite3_bind_int64(stmt, idx, safeSince)
+                    idx += 1
+                    if cursorV2 && !cleanAfterID.isEmpty {
+                        sqlite3_bind_int64(stmt, idx, safeSince)
+                        idx += 1
+                        bindText(stmt, idx, cleanAfterID)
+                        idx += 1
+                    }
+                }
+                for s in scopeStrings {
+                    bindText(stmt, idx, s)
+                    idx += 1
+                }
+                sqlite3_bind_int64(stmt, idx, Int64(clampedLimit + 1))
+
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    let sess = decodeSessionRow(stmt)
+                    let cur = sqlite3_column_int64(stmt, 16)
+                    items.append((sess, cur))
+                }
+            }
+
+            var hasMore = items.count > clampedLimit
+            if hasMore {
+                items = Array(items.prefix(clampedLimit))
+            }
+
+            let encoder = JSONEncoder()
+            var out: [CanonicalSession] = []
+            out.reserveCapacity(items.count)
+            var nextCursorMs = safeSince
+            var nextCursorID = cleanAfterID
+            var usedBytes = 0
+
+            for (i, item) in items.enumerated() {
+                var sess = item.session
+                if !summaryOnly {
+                    sess.turns = fetchTurnsLocked(globalID: sess.globalID)
+                    sess.turnCount = max(sess.turnCount, sess.turns.count)
+                } else {
+                    sess.turns = []
+                }
+                if maxBytes > 0 {
+                    let size = (try? encoder.encode(sess).count) ?? 0
+                    if i > 0 && usedBytes + size > maxBytes {
+                        hasMore = true
+                        break
+                    }
+                    usedBytes += size
+                }
+                out.append(sess)
+                nextCursorMs = item.cursor
+                nextCursorID = sess.globalID
+            }
+            return (out, nextCursorMs, nextCursorID, hasMore)
+        }
+    }
+
+    func loadBatchTurns(
+        request: AISessionBatchTurnsRequest,
+        allowRemote: Bool,
+        localNodeID: String
+    ) -> AISessionBatchTurnsResponse {
+        let rawMax = request.maxBytes ?? AISessionSyncLimits.defaultBatchMaxBytes
+        let maxBytes = min(max(rawMax, AISessionSyncLimits.minBatchMaxBytes), AISessionSyncLimits.maxBatchMaxBytes)
+        let encoder = JSONEncoder()
+
+        return queue.sync {
+            var sessions: [CanonicalSession] = []
+            var partialAfterTurn: [String: Int] = [:]
+            var missingIDs: [String] = []
+            var usedBytes = 0
+
+            for item in request.items.prefix(200) {
+                let gid = item.id.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !gid.isEmpty else { continue }
+                guard var sess = fetchSessionRowLocked(globalID: gid),
+                      allowRemote || localNodeID.isEmpty || sess.nodeID == localNodeID else {
+                    missingIDs.append(gid)
+                    continue
+                }
+                let allTurns = fetchTurnsLocked(globalID: gid)
+                sess.turnCount = max(sess.turnCount, allTurns.count)
+
+                let meta = sess.summaryOnly
+                var itemBytes = (try? encoder.encode(meta).count) ?? 0
+                let remaining = maxBytes - usedBytes
+                let allowFirstOverBudget = sessions.isEmpty
+
+                let candidates: [CanonicalTurn]
+                if let afterTurn = item.afterTurn {
+                    candidates = allTurns.filter { $0.turnIndex > afterTurn }
+                } else {
+                    candidates = allTurns
+                }
+
+                if candidates.isEmpty {
+                    sessions.append(meta)
+                    usedBytes += itemBytes
+                    if usedBytes >= maxBytes { break }
+                    continue
+                }
+
+                var selected: [CanonicalTurn] = []
+                var isPartial = false
+                var lastTurnIndex = 0
+                var abortedForBudget = false
+
+                for (idx, turn) in candidates.enumerated() {
+                    let turnBytes = ((try? encoder.encode(turn).count) ?? 0) + 1
+                    if !selected.isEmpty && itemBytes + turnBytes > remaining {
+                        isPartial = true
+                        lastTurnIndex = selected.last?.turnIndex ?? 0
+                        break
+                    }
+                    if selected.isEmpty && !allowFirstOverBudget && itemBytes + turnBytes > remaining {
+                        abortedForBudget = true
+                        break
+                    }
+                    selected.append(turn)
+                    itemBytes += turnBytes
+                    lastTurnIndex = turn.turnIndex
+                    if idx < candidates.count - 1 && itemBytes >= remaining {
+                        isPartial = true
+                        break
+                    }
+                }
+
+                if abortedForBudget {
+                    break
+                }
+
+                var sliced = meta
+                sliced.turns = selected
+                sessions.append(sliced)
+                usedBytes += itemBytes
+                if isPartial {
+                    partialAfterTurn[gid] = lastTurnIndex
+                    break
+                }
+                if usedBytes >= maxBytes {
+                    break
+                }
+            }
+
+            return AISessionBatchTurnsResponse(
+                ok: true,
+                nodeID: localNodeID,
+                nodeName: nil,
+                sessions: sessions,
+                partialAfterTurn: partialAfterTurn.isEmpty ? nil : partialAfterTurn,
+                missingIDs: missingIDs.isEmpty ? nil : missingIDs
+            )
         }
     }
 

@@ -56,6 +56,7 @@ type PairedNode struct {
 	RoleMode           string `json:"role_mode,omitempty"`
 	RelayEnabled       bool   `json:"relay_enabled,omitempty"`
 	LastCursorMs       int64  `json:"last_cursor_ms"`
+	LastCursorID       string `json:"last_cursor_id,omitempty"`
 	LastSyncedAtMs     int64  `json:"last_synced_at_ms"`
 	CachedSessionCount int    `json:"cached_session_count"`
 }

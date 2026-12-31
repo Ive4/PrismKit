@@ -472,7 +472,23 @@ func (u *uiWidgets) drawDevicePairedRow(gtx layout.Context, th *material.Theme, 
 	if !n.Enabled {
 		statusTxt = "已暂停"
 	} else if st.Syncing {
-		statusTxt, sBg, sFg = "同步中", p.StatusInfoFill, p.StatusInfoText
+		sBg, sFg = p.StatusInfoFill, p.StatusInfoText
+		switch st.SyncPhase {
+		case "summaries":
+			if st.SyncedCount > 0 {
+				statusTxt = fmt.Sprintf("同步索引 (%d)…", st.SyncedCount)
+			} else {
+				statusTxt = "同步索引…"
+			}
+		case "turns":
+			if st.PendingTurns > 0 {
+				statusTxt = fmt.Sprintf("补全内容 (剩 %d)…", st.PendingTurns)
+			} else {
+				statusTxt = "补全内容…"
+			}
+		default:
+			statusTxt = "同步中"
+		}
 	} else if st.Online {
 		statusTxt, sBg, sFg = "在线", p.StatusSafeFill, p.StatusSafeText
 	} else if st.LastCheckedMs == 0 {
@@ -485,7 +501,7 @@ func (u *uiWidgets) drawDevicePairedRow(gtx layout.Context, th *material.Theme, 
 			}),
 			layout.Rigid(layout.Spacer{Width: 12}.Layout),
 			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+				kids := []layout.FlexChild{
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -500,7 +516,13 @@ func (u *uiWidgets) drawDevicePairedRow(gtx layout.Context, th *material.Theme, 
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						return drawSingleLineMono(gtx, th, fmt.Sprintf("%s · %s", uiPlatformDisplayLabel(n.Platform), n.HostPort), 11, font.Normal, p.TextTertiary)
 					}),
-				)
+				}
+				if errMsg := strings.TrimSpace(st.LastError); n.Enabled && !st.Syncing && errMsg != "" {
+					kids = append(kids, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return drawSingleLineLabel(gtx, th, errMsg, 10.5, font.Normal, p.StatusDangerText)
+					}))
+				}
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
 			}),
 			layout.Rigid(layout.Spacer{Width: 10}.Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {

@@ -345,6 +345,13 @@ struct AISessionDeviceManagerView: View {
                     .foregroundStyle(PrismColors.textTertiary)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                if node.enabled, !syncing, let err = runtime?.lastError, !err.isEmpty {
+                    Text(err)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(PrismColors.statusDangerText)
+                        .lineLimit(2)
+                        .help(err)
+                }
             }
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             .opacity(node.enabled ? 1 : 0.55)
@@ -361,13 +368,26 @@ struct AISessionDeviceManagerView: View {
             .opacity(node.enabled ? 1 : 0.55)
 
             VStack(alignment: .trailing, spacing: 1) {
+                let syncLabelText: String = {
+                    guard syncing else { return lastSync }
+                    switch runtime?.syncPhase {
+                    case "summaries":
+                        let count = runtime?.syncedCount ?? 0
+                        return count > 0 ? L("同步索引 %ld…", count) : L("同步索引…")
+                    case "turns":
+                        let rem = runtime?.pendingTurns ?? 0
+                        return rem > 0 ? L("补全内容 · 剩 %ld…", rem) : L("补全内容…")
+                    default:
+                        return L("同步中…")
+                    }
+                }()
                 HStack(spacing: 4) {
                     if syncing {
                         ProgressView()
                             .controlSize(.mini)
                             .scaleEffect(0.65)
                     }
-                    Text(syncing ? L("同步中…") : lastSync)
+                    Text(syncLabelText)
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(PrismColors.textPrimary)
                         .lineLimit(1)

@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -168,7 +169,7 @@ func NewClient(identity *NodeIdentity) *Client {
 		identity: identity,
 		httpClient: &http.Client{
 			Transport: transport,
-			Timeout:   20 * time.Second,
+			Timeout:   60 * time.Second,
 		},
 		nowFunc: time.Now,
 	}
@@ -390,26 +391,75 @@ func (c *Client) PairNode(ctx context.Context, uriOrHostPort, code string) (*Pai
 	}, nil
 }
 
+// HTTPError represents a non-200 HTTP response from a remote PrismNode.
+type HTTPError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *HTTPError) Error() string {
+	if strings.TrimSpace(e.Message) != "" {
+		return fmt.Sprintf("http %d: %s", e.StatusCode, e.Message)
+	}
+	return fmt.Sprintf("http %d", e.StatusCode)
+}
+
+// FetchChangesOptions configures GET /v1/sessions/changes with optional v2 cursor, summary mode, and byte budget.
+type FetchChangesOptions struct {
+	SinceMs       int64
+	AfterID       string
+	Limit         int
+	MaxBytes      int
+	SummaryOnly   bool
+	CursorV2      bool
+	IncludeRemote bool
+	ExcludeNode   string
+}
+
 // FetchChanges queries GET /v1/sessions/changes with Ed25519 auth headers.
 // When includeRemote is true, requests multi-master relayed sessions (`include_remote=1`).
 // When excludeNode is non-empty, passes `exclude_node=<id>` to prevent relay echo.
 func (c *Client) FetchChanges(ctx context.Context, hostPort string, sinceMs int64, limit int, includeRemote bool, excludeNode string) (*ChangesResponse, error) {
+	return c.FetchChangesV2(ctx, hostPort, FetchChangesOptions{
+		SinceMs:       sinceMs,
+		Limit:         limit,
+		IncludeRemote: includeRemote,
+		ExcludeNode:   excludeNode,
+	})
+}
+
+// FetchChangesV2 queries GET /v1/sessions/changes with optional 2D cursor, summary-only mode, and byte budget.
+func (c *Client) FetchChangesV2(ctx context.Context, hostPort string, opts FetchChangesOptions) (*ChangesResponse, error) {
+	limit := opts.Limit
 	if limit <= 0 {
 		limit = 50
 	}
 	if limit > 200 {
 		limit = 200
 	}
+	sinceMs := opts.SinceMs
 	if sinceMs < 0 {
 		sinceMs = 0
 	}
 	q := url.Values{}
 	q.Set("since", strconv.FormatInt(sinceMs, 10))
 	q.Set("limit", strconv.Itoa(limit))
-	if includeRemote {
+	if opts.CursorV2 {
+		q.Set("cursor_v2", "1")
+	}
+	if afterID := strings.TrimSpace(opts.AfterID); afterID != "" {
+		q.Set("after_id", afterID)
+	}
+	if opts.SummaryOnly {
+		q.Set("mode", "summary")
+	}
+	if opts.MaxBytes > 0 {
+		q.Set("max_bytes", strconv.Itoa(opts.MaxBytes))
+	}
+	if opts.IncludeRemote {
 		q.Set("include_remote", "1")
 	}
-	if ex := strings.TrimSpace(excludeNode); ex != "" {
+	if ex := strings.TrimSpace(opts.ExcludeNode); ex != "" {
 		q.Set("exclude_node", ex)
 	}
 	target := "/v1/sessions/changes?" + q.Encode()
@@ -423,6 +473,40 @@ func (c *Client) FetchChanges(ctx context.Context, hostPort string, sinceMs int6
 	}
 	if !out.OK {
 		return nil, errors.New("remote changes returned ok=false")
+	}
+	if out.Sessions == nil {
+		out.Sessions = []CanonicalSession{}
+	}
+	for i := range out.Sessions {
+		out.Sessions[i].NormalizeSlices()
+	}
+	return &out, nil
+}
+
+// FetchBatchTurns queries POST /v1/sessions/batch?body_sha256=<hex> with Ed25519 auth headers.
+func (c *Client) FetchBatchTurns(ctx context.Context, hostPort string, reqPayload BatchTurnsRequest) (*BatchTurnsResponse, error) {
+	if len(reqPayload.Items) == 0 {
+		return &BatchTurnsResponse{OK: true, Sessions: []CanonicalSession{}}, nil
+	}
+	payloadBytes, err := json.Marshal(reqPayload)
+	if err != nil {
+		return nil, fmt.Errorf("marshal batch request: %w", err)
+	}
+	sum := sha256.Sum256(payloadBytes)
+	q := url.Values{}
+	q.Set("body_sha256", hex.EncodeToString(sum[:]))
+	target := "/v1/sessions/batch?" + q.Encode()
+
+	body, err := c.signedPOST(ctx, hostPort, target, payloadBytes)
+	if err != nil {
+		return nil, err
+	}
+	var out BatchTurnsResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, fmt.Errorf("decode batch turns response: %w", err)
+	}
+	if !out.OK {
+		return nil, errors.New("remote batch turns returned ok=false")
 	}
 	if out.Sessions == nil {
 		out.Sessions = []CanonicalSession{}
@@ -504,6 +588,17 @@ func (c *Client) FetchDetail(ctx context.Context, hostPort string, globalID stri
 }
 
 func (c *Client) signedGET(ctx context.Context, hostPort string, requestTarget string) ([]byte, error) {
+	return c.signedRequest(ctx, http.MethodGet, hostPort, requestTarget, nil)
+}
+
+func (c *Client) signedPOST(ctx context.Context, hostPort string, requestTarget string, bodyBytes []byte) ([]byte, error) {
+	return c.signedRequest(ctx, http.MethodPost, hostPort, requestTarget, bodyBytes)
+}
+
+func (c *Client) signedRequest(ctx context.Context, method string, hostPort string, requestTarget string, bodyBytes []byte) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	hp := normalizeHostPort(hostPort)
 	if hp == "" {
 		return nil, errors.New("invalid host_port")
@@ -512,7 +607,11 @@ func (c *Client) signedGET(ctx context.Context, hostPort string, requestTarget s
 	if master == nil {
 		return nil, errors.New("client identity not configured")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+hp+requestTarget, nil)
+	var bodyReader io.Reader
+	if method == http.MethodPost {
+		bodyReader = bytes.NewReader(bodyBytes)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, "http://"+hp+requestTarget, bodyReader)
 	if err != nil {
 		return nil, err
 	}
@@ -520,7 +619,7 @@ func (c *Client) signedGET(ctx context.Context, hostPort string, requestTarget s
 	if signedTarget == "" {
 		signedTarget = requestTarget
 	}
-	hdrs, err := SignAuthHeaders(master, http.MethodGet, signedTarget, nowFn().UnixMilli(), "")
+	hdrs, err := SignAuthHeaders(master, method, signedTarget, nowFn().UnixMilli(), "")
 	if err != nil {
 		return nil, err
 	}
@@ -528,6 +627,9 @@ func (c *Client) signedGET(ctx context.Context, hostPort string, requestTarget s
 		for _, v := range vals {
 			req.Header.Set(k, v)
 		}
+	}
+	if method == http.MethodPost {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("Accept-Encoding", "gzip")
 
@@ -563,9 +665,9 @@ func readResponseBody(resp *http.Response) ([]byte, error) {
 func decodeHTTPError(status int, body []byte) error {
 	var er ErrorResponse
 	if json.Unmarshal(body, &er) == nil && strings.TrimSpace(er.Error) != "" {
-		return fmt.Errorf("http %d: %s", status, er.Error)
+		return &HTTPError{StatusCode: status, Message: er.Error}
 	}
-	return fmt.Errorf("http %d", status)
+	return &HTTPError{StatusCode: status}
 }
 
 func isSixDigitCode(code string) bool {

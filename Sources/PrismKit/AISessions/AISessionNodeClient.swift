@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+import Compression
 import CryptoKit
 import Darwin
 import Foundation
@@ -249,8 +250,8 @@ final class AISessionNodeClient: @unchecked Sendable {
         self.identityURL = dataDirectory.appendingPathComponent("master_identity.json")
         let cfg = URLSessionConfiguration.ephemeral
         cfg.connectionProxyDictionary = [:]
-        cfg.timeoutIntervalForRequest = 10
-        cfg.timeoutIntervalForResource = 20
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 90
         self.session = URLSession(configuration: cfg)
     }
 
@@ -360,6 +361,8 @@ final class AISessionNodeClient: @unchecked Sendable {
 
         let nodeName = (obj["node_name"] as? String) ?? parsed.nodeName ?? respNodeID
         let platform = (obj["platform"] as? String) ?? parsed.platform ?? "macos"
+        let roleMode = health["role_mode"] as? String
+        let relayEnabled = (health["relay_enabled"] as? Bool) ?? false
 
         return PairedSessionNode(
             nodeID: respNodeID,
@@ -369,25 +372,127 @@ final class AISessionNodeClient: @unchecked Sendable {
             publicKeyBase64: respPubB64,
             fingerprint: verifiedFP,
             enabled: true,
+            roleMode: roleMode,
+            relayEnabled: relayEnabled,
             lastCursorMs: 0,
+            lastCursorID: "",
             lastSyncedAtMs: nil,
             cachedSessionCount: 0
         )
     }
 
-    func fetchChanges(from node: PairedSessionNode, sinceCursorMs: Int64, limit: Int = 50) async throws -> (sessions: [CanonicalSession], nextCursorMs: Int64, hasMore: Bool) {
-        let target = "/v1/sessions/changes?since=\(sinceCursorMs)&limit=\(limit)"
-        let data = try await signedGET(hostPort: node.hostPort, requestTarget: target)
-        guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              (obj["ok"] as? Bool) == true else {
+    private struct ChangesEnvelope: Decodable {
+        let ok: Bool
+        let nextCursorMs: Int64?
+        let nextCursorID: String?
+        let summaryOnly: Bool?
+        let hasMore: Bool?
+        let sessions: [CanonicalSession]?
+
+        enum CodingKeys: String, CodingKey {
+            case ok
+            case nextCursorMs = "next_cursor_ms"
+            case nextCursorID = "next_cursor_id"
+            case summaryOnly = "summary_only"
+            case hasMore = "has_more"
+            case sessions
+        }
+    }
+
+    struct ChangesPage: Sendable {
+        let sessions: [CanonicalSession]
+        let nextCursorMs: Int64
+        let nextCursorID: String
+        let summaryOnly: Bool
+        let hasMore: Bool
+    }
+
+    func fetchChanges(from node: PairedSessionNode, sinceCursorMs: Int64, limit: Int = 20) async throws -> (sessions: [CanonicalSession], nextCursorMs: Int64, hasMore: Bool) {
+        let page = try await fetchChangesV2(
+            from: node,
+            sinceCursorMs: sinceCursorMs,
+            afterID: "",
+            limit: limit,
+            maxBytes: 0,
+            summaryOnly: false,
+            cursorV2: false,
+            includeRemote: false,
+            excludeNode: ""
+        )
+        return (page.sessions, page.nextCursorMs, page.hasMore)
+    }
+
+    func fetchChangesV2(
+        from node: PairedSessionNode,
+        sinceCursorMs: Int64,
+        afterID: String = "",
+        limit: Int = AISessionSyncLimits.defaultSummaryPageLimit,
+        maxBytes: Int = AISessionSyncLimits.summaryMaxBytes,
+        summaryOnly: Bool = true,
+        cursorV2: Bool = true,
+        includeRemote: Bool = false,
+        excludeNode: String = "",
+        timeout: TimeInterval = 25.0
+    ) async throws -> ChangesPage {
+        var comps = URLComponents()
+        comps.path = "/v1/sessions/changes"
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "since", value: String(max(0, sinceCursorMs))),
+            URLQueryItem(name: "limit", value: String(max(1, min(limit, 200)))),
+        ]
+        if cursorV2 {
+            items.append(URLQueryItem(name: "cursor_v2", value: "1"))
+        }
+        let cleanAfter = afterID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanAfter.isEmpty {
+            items.append(URLQueryItem(name: "after_id", value: cleanAfter))
+        }
+        if summaryOnly {
+            items.append(URLQueryItem(name: "mode", value: "summary"))
+        }
+        if maxBytes > 0 {
+            items.append(URLQueryItem(name: "max_bytes", value: String(maxBytes)))
+        }
+        if includeRemote {
+            items.append(URLQueryItem(name: "include_remote", value: "1"))
+        }
+        let cleanExclude = excludeNode.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanExclude.isEmpty {
+            items.append(URLQueryItem(name: "exclude_node", value: cleanExclude))
+        }
+        comps.queryItems = items
+        let target = comps.string ?? "/v1/sessions/changes"
+        let data = try await signedRequest(method: "GET", hostPort: node.hostPort, requestTarget: target, body: nil, timeout: timeout)
+        guard let envelope = try? JSONDecoder().decode(ChangesEnvelope.self, from: data),
+              envelope.ok else {
             throw NSError(domain: "AISessionNodeClient", code: -10, userInfo: [NSLocalizedDescriptionKey: L("同步响应格式无效。")])
         }
-        let nextCursor = (obj["next_cursor_ms"] as? Int64) ?? Int64(obj["next_cursor_ms"] as? Int ?? Int(sinceCursorMs))
-        let hasMore = (obj["has_more"] as? Bool) ?? false
-        let rawSessions = obj["sessions"] ?? []
-        let sessionsData = try JSONSerialization.data(withJSONObject: rawSessions)
-        let decoded = try JSONDecoder().decode([CanonicalSession].self, from: sessionsData)
-        return (decoded, nextCursor, hasMore)
+        return ChangesPage(
+            sessions: envelope.sessions ?? [],
+            nextCursorMs: envelope.nextCursorMs ?? sinceCursorMs,
+            nextCursorID: envelope.nextCursorID ?? cleanAfter,
+            summaryOnly: envelope.summaryOnly ?? false,
+            hasMore: envelope.hasMore ?? false
+        )
+    }
+
+    func fetchBatchTurns(
+        from node: PairedSessionNode,
+        request: AISessionBatchTurnsRequest,
+        timeout: TimeInterval = 25.0
+    ) async throws -> AISessionBatchTurnsResponse {
+        if request.items.isEmpty {
+            return AISessionBatchTurnsResponse(ok: true, nodeID: node.nodeID, nodeName: node.nodeName, sessions: [], partialAfterTurn: nil, missingIDs: nil)
+        }
+        let payload = try JSONEncoder().encode(request)
+        let hashHex = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let target = "/v1/sessions/batch?body_sha256=\(hashHex)"
+        let data = try await signedRequest(method: "POST", hostPort: node.hostPort, requestTarget: target, body: payload, timeout: timeout)
+        guard let resp = try? JSONDecoder().decode(AISessionBatchTurnsResponse.self, from: data),
+              resp.ok else {
+            throw NSError(domain: "AISessionNodeClient", code: -11, userInfo: [NSLocalizedDescriptionKey: L("批量拉取响应格式无效。")])
+        }
+        return resp
     }
 
     func searchRemote(node: PairedSessionNode, query: String, tools: [String] = [], days: Int = 0, limit: Int = 30) async throws -> [CanonicalSession] {
@@ -427,20 +532,32 @@ final class AISessionNodeClient: @unchecked Sendable {
     }
 
     private func signedGET(hostPort: String, requestTarget: String) async throws -> Data {
+        try await signedRequest(method: "GET", hostPort: hostPort, requestTarget: requestTarget, body: nil, timeout: 30.0)
+    }
+
+    private func signedRequest(method: String, hostPort: String, requestTarget: String, body: Data?, timeout: TimeInterval) async throws -> Data {
         guard let url = URL(string: "http://\(hostPort)\(requestTarget)") else {
             throw NSError(domain: "AISessionNodeClient", code: -1, userInfo: [NSLocalizedDescriptionKey: L("节点地址无效。")])
         }
         let master = try masterIdentity()
-        let headers = try PrismSessionCrypto.signedHeaders(masterIdentity: master, method: "GET", requestTarget: requestTarget)
-        var req = URLRequest(url: url)
-        req.httpMethod = "GET"
+        let headers = try PrismSessionCrypto.signedHeaders(masterIdentity: master, method: method, requestTarget: requestTarget)
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.httpMethod = method
+        req.setValue("gzip", forHTTPHeaderField: "Accept-Encoding")
+        if let body {
+            req.httpBody = body
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
         for (k, v) in headers {
             req.setValue(v, forHTTPHeaderField: k)
         }
         let (data, resp) = try await session.data(for: req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 else {
-            throw NSError(domain: "AISessionNodeClient", code: status, userInfo: [NSLocalizedDescriptionKey: "HTTP \(status)"])
+            let serverError = (((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["error"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let message = (serverError?.isEmpty == false) ? "HTTP \(status): \(serverError!)" : "HTTP \(status)"
+            throw NSError(domain: "AISessionNodeClient", code: status, userInfo: [NSLocalizedDescriptionKey: message])
         }
         return data
     }
@@ -513,11 +630,14 @@ final class AISessionWorkerServer: @unchecked Sendable {
     let dataDirectory: URL
     let store: AISessionStore
     var allowLAN: Bool
+    var roleMode: String = "worker_node"
+    var relayEnabled: Bool = false
     var onBeforeServeSessions: (() -> Void)?
     var onPairingClosed: ((String?) -> Void)?
     private let queue = DispatchQueue(label: "io.github.lingcore.winshun.aisessions.worker", qos: .userInitiated)
     private let lock = NSLock()
     private var listener: NWListener?
+    private var activeConnections: [ObjectIdentifier: (conn: NWConnection, gen: Int)] = [:]
     private let beaconResponder = AISessionUDPBeaconResponder()
     private(set) var boundPort: Int = 0
     private(set) var boundInterface: String = ""
@@ -883,17 +1003,22 @@ final class AISessionWorkerServer: @unchecked Sendable {
 
     func stop() {
         beaconResponder.stop()
-        let existing = lock.withLock { () -> NWListener? in
+        let (existing, conns) = lock.withLock { () -> (NWListener?, [NWConnection]) in
             let l = listener
+            let cs = activeConnections.values.map(\.conn)
             listener = nil
+            activeConnections.removeAll()
             isRunning = false
             boundPort = 0
             boundInterface = ""
             boundIP = nil
             boundRestrictToTailscaleOnly = false
-            return l
+            return (l, cs)
         }
         existing?.cancel()
+        for c in conns {
+            c.cancel()
+        }
     }
 
     // MARK: - Testable Request Handlers
@@ -1045,33 +1170,77 @@ final class AISessionWorkerServer: @unchecked Sendable {
 
     // MARK: - HTTP Connection Handling
 
+    private func trackConnection(_ conn: NWConnection) {
+        let key = ObjectIdentifier(conn)
+        lock.withLock {
+            activeConnections[key] = (conn, 0)
+        }
+    }
+
+    private func untrackAndCancel(_ conn: NWConnection) {
+        let key = ObjectIdentifier(conn)
+        _ = lock.withLock {
+            activeConnections.removeValue(forKey: key)
+        }
+        conn.cancel()
+    }
+
     private func handleConnection(_ conn: NWConnection) {
+        trackConnection(conn)
         conn.start(queue: queue)
         let effectiveAllowLAN = lock.withLock { self.boundRestrictToTailscaleOnly ? false : self.allowLAN }
         if !Self.isAllowedSourceEndpoint(conn.endpoint, allowLAN: effectiveAllowLAN) {
-            sendJSON(conn, status: 403, obj: ["ok": false, "error": "source_ip_not_allowed"])
+            sendJSON(conn, status: 403, obj: ["ok": false, "error": "source_ip_not_allowed"], keepAlive: false, acceptGzip: false)
             return
         }
-        receive(conn: conn, buffer: Data())
+        receive(conn: conn, buffer: Data(), requestGen: 0)
     }
 
-    private func receive(conn: NWConnection, buffer: Data) {
+    private func receive(conn: NWConnection, buffer: Data, requestGen: Int) {
+        if buffer.isEmpty {
+            let key = ObjectIdentifier(conn)
+            lock.withLock {
+                if activeConnections[key] != nil {
+                    activeConnections[key] = (conn, requestGen)
+                }
+            }
+            queue.asyncAfter(deadline: .now() + 60.0) { [weak self] in
+                guard let self else { return }
+                let toCancel: NWConnection? = self.lock.withLock {
+                    guard let entry = self.activeConnections[key], entry.gen == requestGen else {
+                        return nil
+                    }
+                    self.activeConnections.removeValue(forKey: key)
+                    return entry.conn
+                }
+                toCancel?.cancel()
+            }
+        }
         conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
             guard let self else { conn.cancel(); return }
             var acc = buffer
-            if let data, !data.isEmpty { acc.append(data) }
+            if let data, !data.isEmpty {
+                acc.append(data)
+                let key = ObjectIdentifier(conn)
+                self.lock.withLock {
+                    if self.activeConnections[key]?.gen == requestGen {
+                        self.activeConnections[key] = (conn, requestGen + 1)
+                    }
+                }
+            }
             if acc.count > 4 * 1024 * 1024 {
-                self.sendJSON(conn, status: 413, obj: ["ok": false, "error": "payload_too_large"])
+                self.sendJSON(conn, status: 413, obj: ["ok": false, "error": "payload_too_large"], keepAlive: false, acceptGzip: false)
                 return
             }
             if let headerEnd = acc.range(of: Data("\r\n\r\n".utf8)) {
                 let headerText = String(data: acc[..<headerEnd.lowerBound], encoding: .utf8) ?? ""
                 let lines = headerText.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
-                guard let reqLine = lines.first else { conn.cancel(); return }
+                guard let reqLine = lines.first else { self.untrackAndCancel(conn); return }
                 let parts = reqLine.split(separator: " ")
-                guard parts.count >= 2 else { conn.cancel(); return }
+                guard parts.count >= 2 else { self.untrackAndCancel(conn); return }
                 let method = String(parts[0]).uppercased()
                 let requestTarget = String(parts[1])
+                let httpVersion = parts.count >= 3 ? String(parts[2]).uppercased() : "HTTP/1.1"
                 var headers: [String: String] = [:]
                 for line in lines.dropFirst() {
                     let s = String(line).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1080,37 +1249,88 @@ final class AISessionWorkerServer: @unchecked Sendable {
                 }
                 let rawContentLength = headers["content-length"].flatMap { Int($0) }
                 if let rawContentLength, rawContentLength < 0 {
-                    self.sendJSON(conn, status: 400, obj: ["ok": false, "error": "invalid_content_length"])
+                    self.sendJSON(conn, status: 400, obj: ["ok": false, "error": "invalid_content_length"], keepAlive: false, acceptGzip: false)
                     return
                 }
                 let contentLength = rawContentLength ?? 0
                 if contentLength > 4 * 1024 * 1024 {
-                    self.sendJSON(conn, status: 413, obj: ["ok": false, "error": "payload_too_large"])
+                    self.sendJSON(conn, status: 413, obj: ["ok": false, "error": "payload_too_large"], keepAlive: false, acceptGzip: false)
                     return
                 }
                 let bodyStart = headerEnd.upperBound
                 if acc.count - bodyStart >= contentLength {
                     let body = Data(acc[bodyStart..<(bodyStart + contentLength)])
-                    self.route(method: method, requestTarget: requestTarget, headers: headers, body: body, conn: conn)
+                    let leftover = Data(acc[(bodyStart + contentLength)...])
+                    let connHeader = (headers["connection"] ?? "").lowercased()
+                    let wantsKeepAlive: Bool
+                    if connHeader.contains("close") {
+                        wantsKeepAlive = false
+                    } else if connHeader.contains("keep-alive") {
+                        wantsKeepAlive = true
+                    } else {
+                        wantsKeepAlive = (httpVersion == "HTTP/1.1")
+                    }
+                    let acceptGzip = (headers["accept-encoding"] ?? "").lowercased().contains("gzip")
+                    let nextGen = requestGen + 2
+                    self.route(
+                        method: method,
+                        requestTarget: requestTarget,
+                        headers: headers,
+                        body: body,
+                        conn: conn,
+                        keepAlive: wantsKeepAlive && !isComplete,
+                        acceptGzip: acceptGzip,
+                        leftover: leftover,
+                        requestGen: nextGen
+                    )
                     return
                 }
             }
-            if isComplete || error != nil { conn.cancel(); return }
-            self.receive(conn: conn, buffer: acc)
+            if isComplete || error != nil { self.untrackAndCancel(conn); return }
+            self.receive(conn: conn, buffer: acc, requestGen: requestGen + 1)
         }
     }
 
-    private func route(method: String, requestTarget: String, headers: [String: String], body: Data, conn: NWConnection) {
+    private func route(
+        method: String,
+        requestTarget: String,
+        headers: [String: String],
+        body: Data,
+        conn: NWConnection,
+        keepAlive: Bool,
+        acceptGzip: Bool,
+        leftover: Data,
+        requestGen: Int
+    ) {
         let comps = URLComponents(string: "http://localhost\(requestTarget)")
         let path = comps?.path ?? requestTarget
         let queryItems = Dictionary(uniqueKeysWithValues: (comps?.queryItems ?? []).compactMap { item -> (String, String)? in
             guard let v = item.value else { return nil }
             return (item.name, v)
         })
+        let nextLeftover = leftover
+        let nextGen = requestGen
+
+        let finishSend: (Int, Data) -> Void = { [weak self] status, responseBody in
+            self?.sendJSONData(
+                conn,
+                status: status,
+                body: responseBody,
+                keepAlive: keepAlive,
+                acceptGzip: acceptGzip,
+                onKeepAliveReady: {
+                    self?.receive(conn: conn, buffer: nextLeftover, requestGen: nextGen)
+                }
+            )
+        }
+        let finishObj: (Int, [String: Any]) -> Void = { status, obj in
+            let responseBody = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
+            finishSend(status, responseBody)
+        }
 
         if method == "GET" && path == "/v1/health" {
             guard let identity = try? workerIdentity() else {
-                sendJSON(conn, status: 500, obj: ["ok": false, "error": "identity_error"])
+                finishObj(500, ["ok": false, "error": "identity_error"])
                 return
             }
             let ticketOpen: Bool
@@ -1119,7 +1339,7 @@ final class AISessionWorkerServer: @unchecked Sendable {
             } else {
                 ticketOpen = false
             }
-            sendJSON(conn, status: 200, obj: [
+            finishObj(200, [
                 "ok": true,
                 "proto": PrismSessionCrypto.protocolVersion,
                 "node_id": identity.nodeID,
@@ -1128,40 +1348,105 @@ final class AISessionWorkerServer: @unchecked Sendable {
                 "pub_key": identity.publicKeyBase64,
                 "fp": identity.fingerprint,
                 "pairing_open": ticketOpen,
+                "role_mode": roleMode,
+                "relay_enabled": relayEnabled,
             ])
             return
         }
 
         if method == "POST" && path == "/v1/pair/exchange" {
             let result = handlePairExchange(body: body)
-            sendJSON(conn, status: result.status, obj: result.json)
+            finishObj(result.status, result.json)
             return
         }
 
         if path.hasPrefix("/v1/sessions/") {
             guard verifySignedRequest(method: method, requestTarget: requestTarget, headers: headers) else {
-                sendJSON(conn, status: 401, obj: ["ok": false, "error": "unauthorized"])
+                finishObj(401, ["ok": false, "error": "unauthorized"])
                 return
             }
             guard let identity = try? workerIdentity() else {
-                sendJSON(conn, status: 500, obj: ["ok": false, "error": "identity_error"])
+                finishObj(500, ["ok": false, "error": "identity_error"])
                 return
             }
             if method == "GET" && path == "/v1/sessions/changes" {
                 maybeRefreshBeforeServing()
                 let since = Int64(queryItems["since"] ?? "0") ?? 0
-                let limit = Int(queryItems["limit"] ?? "50") ?? 50
-                let res = store.changedSessions(sinceCursorMs: since, limit: limit, nodeID: identity.nodeID)
-                let encoded = (try? JSONEncoder().encode(res.sessions)) ?? Data("[]".utf8)
-                let jsonArr = (try? JSONSerialization.jsonObject(with: encoded)) ?? []
-                sendJSON(conn, status: 200, obj: [
-                    "ok": true,
-                    "node_id": identity.nodeID,
-                    "node_name": identity.nodeName,
-                    "next_cursor_ms": res.nextCursorMs,
-                    "has_more": res.hasMore,
-                    "sessions": jsonArr,
-                ])
+                let limit = Int(queryItems["limit"] ?? "20") ?? 20
+                let afterID = queryItems["after_id"] ?? ""
+                let maxBytes = Int(queryItems["max_bytes"] ?? "0") ?? 0
+                let summaryOnly = (queryItems["mode"] ?? "").lowercased() == "summary"
+                let rawCursorV2 = (queryItems["cursor_v2"] ?? "").lowercased()
+                let cursorV2 = rawCursorV2 == "1" || rawCursorV2 == "true" || !afterID.isEmpty
+                let rawIncludeRemote = (queryItems["include_remote"] ?? "").lowercased()
+                let includeRemote = (rawIncludeRemote == "1" || rawIncludeRemote == "true") && relayEnabled
+                let excludeNode = queryItems["exclude_node"] ?? ""
+
+                if cursorV2 || summaryOnly || maxBytes > 0 || includeRemote || !excludeNode.isEmpty {
+                    let res = store.changedSessionsV2(
+                        sinceCursorMs: since,
+                        afterID: afterID,
+                        limit: limit,
+                        maxBytes: maxBytes,
+                        summaryOnly: summaryOnly,
+                        cursorV2: cursorV2,
+                        includeRemote: includeRemote,
+                        excludeNodeID: excludeNode,
+                        localNodeID: identity.nodeID
+                    )
+                    let payload = WorkerChangesResponse(
+                        ok: true,
+                        nodeID: identity.nodeID,
+                        nodeName: identity.nodeName,
+                        nextCursorMs: res.nextCursorMs,
+                        nextCursorID: res.nextCursorID.isEmpty ? nil : res.nextCursorID,
+                        summaryOnly: summaryOnly ? true : nil,
+                        hasMore: res.hasMore,
+                        sessions: res.sessions
+                    )
+                    let bodyData = (try? JSONEncoder().encode(payload)) ?? Data("{}".utf8)
+                    finishSend(200, bodyData)
+                } else {
+                    let res = store.changedSessions(sinceCursorMs: since, limit: limit, nodeID: identity.nodeID)
+                    let payload = WorkerChangesResponse(
+                        ok: true,
+                        nodeID: identity.nodeID,
+                        nodeName: identity.nodeName,
+                        nextCursorMs: res.nextCursorMs,
+                        nextCursorID: nil,
+                        summaryOnly: nil,
+                        hasMore: res.hasMore,
+                        sessions: res.sessions
+                    )
+                    let bodyData = (try? JSONEncoder().encode(payload)) ?? Data("{}".utf8)
+                    finishSend(200, bodyData)
+                }
+                return
+            }
+            if method == "POST" && path == "/v1/sessions/batch" {
+                guard let expectedHash = queryItems["body_sha256"]?.lowercased(),
+                      expectedHash.count == 64 else {
+                    finishObj(400, ["ok": false, "error": "missing_body_sha256"])
+                    return
+                }
+                guard body.count <= AISessionSyncLimits.maxBatchRequestBody else {
+                    finishObj(413, ["ok": false, "error": "payload_too_large"])
+                    return
+                }
+                let actualHash = SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined()
+                guard actualHash == expectedHash else {
+                    finishObj(401, ["ok": false, "error": "body_sha256_mismatch"])
+                    return
+                }
+                guard let batchReq = try? JSONDecoder().decode(AISessionBatchTurnsRequest.self, from: body) else {
+                    finishObj(400, ["ok": false, "error": "invalid_json"])
+                    return
+                }
+                maybeRefreshBeforeServing()
+                var resp = store.loadBatchTurns(request: batchReq, allowRemote: relayEnabled, localNodeID: identity.nodeID)
+                resp.nodeName = identity.nodeName
+                let bodyData = (try? JSONEncoder().encode(resp)) ?? Data("{}".utf8)
+                finishSend(200, bodyData)
                 return
             }
             if method == "GET" && path == "/v1/sessions/search" {
@@ -1170,27 +1455,28 @@ final class AISessionWorkerServer: @unchecked Sendable {
                 let tools = (queryItems["tool"] ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
                 let days = Int(queryItems["days"] ?? "0") ?? 0
                 let limit = Int(queryItems["limit"] ?? "30") ?? 30
-                let rows = store.querySessions(AISessionQueryFilter(query: q, nodeID: identity.nodeID, tools: tools, days: days, limit: limit, includeTurns: false))
-                let encoded = (try? JSONEncoder().encode(rows.map(\.summaryOnly))) ?? Data("[]".utf8)
-                let jsonArr = (try? JSONSerialization.jsonObject(with: encoded)) ?? []
-                sendJSON(conn, status: 200, obj: ["ok": true, "sessions": jsonArr])
+                let scopeNode = relayEnabled ? nil : identity.nodeID
+                let rows = store.querySessions(AISessionQueryFilter(query: q, nodeID: scopeNode, tools: tools, days: days, limit: limit, includeTurns: false))
+                let payload = WorkerSearchResponse(ok: true, sessions: rows.map(\.summaryOnly))
+                let bodyData = (try? JSONEncoder().encode(payload)) ?? Data("{}".utf8)
+                finishSend(200, bodyData)
                 return
             }
             if method == "GET" && path == "/v1/sessions/detail" {
                 guard let id = queryItems["id"], !id.isEmpty,
                       let detail = store.sessionDetail(globalID: id),
-                      detail.nodeID == identity.nodeID else {
-                    sendJSON(conn, status: 404, obj: ["ok": false, "error": "not_found"])
+                      relayEnabled || detail.nodeID == identity.nodeID else {
+                    finishObj(404, ["ok": false, "error": "not_found"])
                     return
                 }
-                let encoded = (try? JSONEncoder().encode(detail)) ?? Data("{}".utf8)
-                let jsonObj = (try? JSONSerialization.jsonObject(with: encoded)) ?? [:]
-                sendJSON(conn, status: 200, obj: ["ok": true, "session": jsonObj])
+                let payload = WorkerDetailResponse(ok: true, session: detail)
+                let bodyData = (try? JSONEncoder().encode(payload)) ?? Data("{}".utf8)
+                finishSend(200, bodyData)
                 return
             }
         }
 
-        sendJSON(conn, status: 404, obj: ["ok": false, "error": "not_found"])
+        finishObj(404, ["ok": false, "error": "not_found"])
     }
 
     private func maybeRefreshBeforeServing() {
@@ -1223,8 +1509,51 @@ final class AISessionWorkerServer: @unchecked Sendable {
         return list
     }
 
-    private func sendJSON(_ conn: NWConnection, status: Int, obj: [String: Any]) {
+    private struct WorkerChangesResponse: Encodable {
+        let ok: Bool
+        let nodeID: String
+        let nodeName: String
+        let nextCursorMs: Int64
+        let nextCursorID: String?
+        let summaryOnly: Bool?
+        let hasMore: Bool
+        let sessions: [CanonicalSession]
+
+        enum CodingKeys: String, CodingKey {
+            case ok
+            case nodeID = "node_id"
+            case nodeName = "node_name"
+            case nextCursorMs = "next_cursor_ms"
+            case nextCursorID = "next_cursor_id"
+            case summaryOnly = "summary_only"
+            case hasMore = "has_more"
+            case sessions
+        }
+    }
+
+    private struct WorkerSearchResponse: Encodable {
+        let ok: Bool
+        let sessions: [CanonicalSession]
+    }
+
+    private struct WorkerDetailResponse: Encodable {
+        let ok: Bool
+        let session: CanonicalSession
+    }
+
+    private func sendJSON(_ conn: NWConnection, status: Int, obj: [String: Any], keepAlive: Bool = false, acceptGzip: Bool = false) {
         let body = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
+        sendJSONData(conn, status: status, body: body, keepAlive: keepAlive, acceptGzip: acceptGzip, onKeepAliveReady: nil)
+    }
+
+    private func sendJSONData(
+        _ conn: NWConnection,
+        status: Int,
+        body: Data,
+        keepAlive: Bool,
+        acceptGzip: Bool,
+        onKeepAliveReady: (() -> Void)?
+    ) {
         let reason: String = switch status {
         case 200: "OK"
         case 400: "Bad Request"
@@ -1234,9 +1563,104 @@ final class AISessionWorkerServer: @unchecked Sendable {
         case 413: "Payload Too Large"
         default: "Status"
         }
-        let header = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        var payload = body
+        var encodingHeader = ""
+        if acceptGzip && body.count >= 512, let compressed = Self.gzipCompress(body), compressed.count < body.count {
+            payload = compressed
+            encodingHeader = "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n"
+        }
+        let canKeepAlive = keepAlive && onKeepAliveReady != nil
+        let connHeader = canKeepAlive ? "keep-alive" : "close"
+        let header = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: application/json; charset=utf-8\r\n\(encodingHeader)Content-Length: \(payload.count)\r\nConnection: \(connHeader)\r\n\r\n"
         var full = Data(header.utf8)
-        full.append(body)
-        conn.send(content: full, completion: .contentProcessed { _ in conn.cancel() })
+        full.append(payload)
+        if canKeepAlive {
+            conn.send(content: full, isComplete: false, completion: .contentProcessed { [weak self] error in
+                guard let self else { conn.cancel(); return }
+                if error != nil {
+                    self.untrackAndCancel(conn)
+                    return
+                }
+                onKeepAliveReady?()
+            })
+            return
+        }
+        // Send with .finalMessage and wait for peer EOF before cancelling so large
+        // responses flush cleanly with TCP FIN instead of RST truncation.
+        conn.send(content: full, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] error in
+            guard let self else {
+                conn.cancel()
+                return
+            }
+            var closed = false
+            let closeOnce = {
+                guard !closed else { return }
+                closed = true
+                self.untrackAndCancel(conn)
+            }
+            if error != nil {
+                closeOnce()
+                return
+            }
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, isComplete, recvErr in
+                if isComplete || recvErr != nil {
+                    closeOnce()
+                } else {
+                    self.queue.asyncAfter(deadline: .now() + 0.25) {
+                        closeOnce()
+                    }
+                }
+            }
+            self.queue.asyncAfter(deadline: .now() + 5.0) {
+                closeOnce()
+            }
+        })
+    }
+
+    // RFC 1952 Gzip compression using Apple Compression framework (raw DEFLATE + CRC32 + ISIZE).
+    static func gzipCompress(_ data: Data) -> Data? {
+        guard !data.isEmpty else { return nil }
+        let dstCapacity = max(64, data.count + (data.count / 16) + 64)
+        var deflated = Data(count: dstCapacity)
+        let encodedCount = deflated.withUnsafeMutableBytes { dst -> Int in
+            data.withUnsafeBytes { src -> Int in
+                guard let dstBase = dst.bindMemory(to: UInt8.self).baseAddress,
+                      let srcBase = src.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return compression_encode_buffer(
+                    dstBase, dstCapacity,
+                    srcBase, data.count,
+                    nil, COMPRESSION_ZLIB
+                )
+            }
+        }
+        guard encodedCount > 0 else { return nil }
+        let crc = ieeeCRC32(data)
+        var out = Data(capacity: 10 + encodedCount + 8)
+        out.append(contentsOf: [0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF])
+        out.append(deflated.prefix(encodedCount))
+        var crcLE = crc.littleEndian
+        withUnsafeBytes(of: &crcLE) { out.append(contentsOf: $0) }
+        var sizeLE = UInt32(truncatingIfNeeded: data.count).littleEndian
+        withUnsafeBytes(of: &sizeLE) { out.append(contentsOf: $0) }
+        return out
+    }
+
+    private static let crc32Table: [UInt32] = {
+        (0..<256).map { i in
+            var c = UInt32(i)
+            for _ in 0..<8 {
+                c = (c & 1) != 0 ? (0xEDB88320 ^ (c >> 1)) : (c >> 1)
+            }
+            return c
+        }
+    }()
+
+    private static func ieeeCRC32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFFFFFF
+        for byte in data {
+            let idx = Int((crc ^ UInt32(byte)) & 0xFF)
+            crc = crc32Table[idx] ^ (crc >> 8)
+        }
+        return crc ^ 0xFFFFFFFF
     }
 }

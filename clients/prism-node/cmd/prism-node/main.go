@@ -373,6 +373,13 @@ func cmdNodes(args []string) error {
 		if err != nil {
 			return err
 		}
+		if h.Config().SyncMode == config.SyncIncrementalMirror {
+			syncCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			if _, serr := h.SyncNode(syncCtx, paired.NodeID); serr != nil {
+				fmt.Fprintf(os.Stderr, "warning: initial sync failed: %v\n", serr)
+			}
+			cancel()
+		}
 		if asJSON {
 			enc := json.NewEncoder(os.Stdout)
 			enc.SetIndent("", "  ")

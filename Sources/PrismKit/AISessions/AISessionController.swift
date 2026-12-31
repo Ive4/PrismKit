@@ -81,6 +81,7 @@ final class AISessionController: ObservableObject {
     private var startupSilentSyncTask: Task<Void, Never>?
     private var healthPollingTask: Task<Void, Never>?
     private var inFlightHealthTask: Task<Void, Never>?
+    private var inFlightNodeSyncs: [String: Task<Void, Never>] = [:]
     private var wakeHealthTask: Task<Void, Never>?
     private var wakeObserver: NSObjectProtocol?
     private var toastClearTask: Task<Void, Never>?
@@ -195,13 +196,9 @@ final class AISessionController: ObservableObject {
         if let store {
             let worker = AISessionWorkerServer(dataDirectory: dataDirectory, store: store)
             worker.onBeforeServeSessions = { [weak self] in
-                guard let self else { return }
-                let sem = DispatchSemaphore(value: 0)
                 Task { @MainActor [weak self] in
                     await self?.performLocalScanOnly(forceFullRescan: false)
-                    sem.signal()
                 }
-                _ = sem.wait(timeout: .now() + 3.0)
             }
             worker.onPairingClosed = { [weak self] pairedMasterName in
                 Task { @MainActor [weak self] in
@@ -335,6 +332,10 @@ final class AISessionController: ObservableObject {
         healthPollingTask = nil
         inFlightHealthTask?.cancel()
         inFlightHealthTask = nil
+        for (_, task) in inFlightNodeSyncs {
+            task.cancel()
+        }
+        inFlightNodeSyncs.removeAll()
         wakeHealthTask?.cancel()
         wakeHealthTask = nil
         if let wakeObserver {
@@ -413,6 +414,8 @@ final class AISessionController: ObservableObject {
         }
 
         if config.enabled && config.roleMode.servesRemoteNodes, let workerServer {
+            workerServer.roleMode = config.roleMode.rawValue
+            workerServer.relayEnabled = (config.roleMode == .multiMaster && config.relayRemoteSessions)
             if availableInterfaces.isEmpty {
                 let kernel = AISessionDiscovery.availableNetworkInterfaces(includeUserspaceTailscale: false)
                 let cached = AISessionDiscovery.cachedUserspaceTailscaleInterfaces()
@@ -993,10 +996,143 @@ final class AISessionController: ObservableObject {
 
     nonisolated private func fetchLiveRemoteDetail(globalID: String) async -> CanonicalSession? {
         let cfg = configBox.get()
-        guard let node = cfg.pairedNodes.first(where: { $0.enabled && globalID.hasPrefix("\($0.nodeID):") }) else {
-            return nil
+        if let node = cfg.pairedNodes.first(where: { $0.enabled && globalID.hasPrefix("\($0.nodeID):") }) {
+            return try? await nodeClient.fetchDetail(node: node, globalID: globalID)
         }
-        return try? await nodeClient.fetchDetail(node: node, globalID: globalID)
+        for node in cfg.pairedNodes where node.enabled && (node.relayEnabled || node.roleMode == "multi_master") {
+            if let det = try? await nodeClient.fetchDetail(node: node, globalID: globalID) {
+                return det
+            }
+        }
+        return nil
+    }
+
+    nonisolated private func hydrateRemoteSessionOnDemand(globalID: String, initialCursor: Int) async -> Bool {
+        guard let store else { return false }
+        let cfg = configBox.get()
+        var candidates: [PairedSessionNode] = cfg.pairedNodes.filter { $0.enabled && globalID.hasPrefix("\($0.nodeID):") }
+        for node in cfg.pairedNodes where node.enabled && !globalID.hasPrefix("\(node.nodeID):") && (node.relayEnabled || node.roleMode == "multi_master") {
+            candidates.append(node)
+        }
+        let client = nodeClient
+        let redactSecrets = cfg.redactSecrets
+        for node in candidates {
+            var budget = SyncAdaptiveBudget()
+            var cursor = initialCursor
+            while !Task.isCancelled {
+                let afterTurn: Int? = cursor >= 0 ? cursor : nil
+                do {
+                    let resp = try await runSyncWithRetry(budget: &budget) { timeout, _, curMaxBytes in
+                        let req = AISessionBatchTurnsRequest(
+                            items: [AISessionBatchTurnItem(id: globalID, afterTurn: afterTurn)],
+                            maxBytes: curMaxBytes
+                        )
+                        return try await client.fetchBatchTurns(from: node, request: req, timeout: timeout)
+                    }
+                    _ = try await Task.detached(priority: .userInitiated) {
+                        try store.applyHydratedTurns(
+                            response: resp,
+                            requestedAfterTurn: [globalID: afterTurn],
+                            viaNodeID: node.nodeID,
+                            redactSecrets: redactSecrets
+                        )
+                    }.value
+                    if let nextCursor = resp.partialAfterTurn?[globalID] {
+                        if nextCursor <= cursor { break }
+                        cursor = nextCursor
+                        continue
+                    }
+                    return !(resp.sessions ?? []).isEmpty
+                } catch {
+                    let nsErr = error as NSError
+                    if nsErr.domain == "AISessionNodeClient" && (nsErr.code == 404 || nsErr.code == 405) {
+                        if let remote = try? await client.fetchDetail(node: node, globalID: globalID) {
+                            let resp = AISessionBatchTurnsResponse(ok: true, nodeID: node.nodeID, nodeName: node.nodeName, sessions: [remote], partialAfterTurn: nil, missingIDs: nil)
+                            _ = try? await Task.detached(priority: .userInitiated) {
+                                try store.applyHydratedTurns(response: resp, requestedAfterTurn: [globalID: nil], viaNodeID: node.nodeID, redactSecrets: redactSecrets)
+                            }.value
+                            return true
+                        }
+                    }
+                    break
+                }
+            }
+        }
+        return false
+    }
+
+    private struct SyncAdaptiveBudget {
+        var maxBytes: Int = AISessionSyncLimits.defaultBatchMaxBytes
+        var limit: Int = AISessionSyncLimits.batchMaxItems
+        var maxLimit: Int = AISessionSyncLimits.batchMaxItems
+        var minBytes: Int = AISessionSyncLimits.minBatchMaxBytes
+        var maxCap: Int = AISessionSyncLimits.maxBatchMaxBytes
+
+        mutating func onSuccess(elapsedSeconds: TimeInterval) {
+            if elapsedSeconds < 1.5 {
+                maxBytes = min(maxCap, maxBytes + 32 * 1024)
+                limit = min(maxLimit, limit + 2)
+            } else if elapsedSeconds > 6.0 {
+                backoff()
+            }
+        }
+
+        mutating func backoff() {
+            maxBytes = max(minBytes, maxBytes / 2)
+            limit = max(1, limit / 2)
+        }
+    }
+
+    nonisolated private static func isTransientSyncError(_ error: Error) -> Bool {
+        if error is CancellationError { return false }
+        let nsErr = error as NSError
+        if nsErr.domain == "AISessionNodeClient" {
+            return nsErr.code == 429 || nsErr.code == 502 || nsErr.code == 503 || nsErr.code == 504
+        }
+        if nsErr.domain == NSURLErrorDomain {
+            switch nsErr.code {
+            case NSURLErrorTimedOut,
+                 NSURLErrorNetworkConnectionLost,
+                 NSURLErrorNotConnectedToInternet,
+                 NSURLErrorDataNotAllowed,
+                 NSURLErrorInternationalRoamingOff,
+                 NSURLErrorDNSLookupFailed:
+                return true
+            default:
+                return false
+            }
+        }
+        let lower = error.localizedDescription.lowercased()
+        return lower.contains("timeout") || lower.contains("timed out") || lower.contains("reset") || lower.contains("eof")
+    }
+
+    nonisolated private func runSyncWithRetry<T>(
+        budget: inout SyncAdaptiveBudget,
+        operation: (_ timeout: TimeInterval, _ limit: Int, _ maxBytes: Int) async throws -> T
+    ) async throws -> T {
+        let backoffsNs: [UInt64] = [350_000_000, 1_000_000_000, 2_500_000_000]
+        var lastError: Error?
+        for attempt in 0...backoffsNs.count {
+            try Task.checkCancellation()
+            let curLimit = budget.limit
+            let curMaxBytes = budget.maxBytes
+            let start = Date()
+            do {
+                let result = try await operation(25.0, curLimit, curMaxBytes)
+                budget.onSuccess(elapsedSeconds: Date().timeIntervalSince(start))
+                return result
+            } catch {
+                lastError = error
+                if attempt >= backoffsNs.count || !Self.isTransientSyncError(error) || Task.isCancelled {
+                    throw error
+                }
+                budget.backoff()
+                let base = backoffsNs[attempt]
+                let jitter = UInt64.random(in: 0...(base / 4 + 1))
+                try? await Task.sleep(nanoseconds: base + jitter)
+            }
+        }
+        throw lastError ?? CancellationError()
     }
 
     // MARK: - Remote Node Sync & Discovery
@@ -1040,36 +1176,30 @@ final class AISessionController: ObservableObject {
         }
 
         if quickFlush {
-            enum FlushEvent {
-                case done
-                case timeout
+            // Decouple quickFlush budget from background syncNode tasks so slow peers
+            // are never cancelled or falsely marked offline on search/digest calls.
+            let (stream, continuation) = AsyncStream<Void>.makeStream()
+            for node in enabledNodes {
+                Task { [weak self] in
+                    await self?.syncNode(node, silent: true)
+                    continuation.yield()
+                }
             }
-            var completed = 0
-            await withTaskGroup(of: FlushEvent.self) { group in
-                for node in enabledNodes {
-                    group.addTask { [weak self] in
-                        await self?.syncNode(node)
-                        return .done
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    var completed = 0
+                    for await _ in stream {
+                        completed += 1
+                        if completed >= enabledNodes.count { break }
                     }
                 }
                 group.addTask {
                     try? await Task.sleep(nanoseconds: 1_500_000_000)
-                    return .timeout
                 }
-                while let event = await group.next() {
-                    switch event {
-                    case .done:
-                        completed += 1
-                        if completed >= enabledNodes.count {
-                            group.cancelAll()
-                            return
-                        }
-                    case .timeout:
-                        group.cancelAll()
-                        return
-                    }
-                }
+                _ = await group.next()
+                group.cancelAll()
             }
+            continuation.finish()
         } else {
             await withTaskGroup(of: Void.self) { group in
                 for node in enabledNodes {
@@ -1144,60 +1274,331 @@ final class AISessionController: ObservableObject {
 
     func syncNode(_ node: PairedSessionNode, silent: Bool = false) async {
         guard let store else { return }
-        var state = nodeStates[node.nodeID] ?? AISessionNodeRuntimeState()
-        state.syncing = true
-        state.lastError = nil
-        nodeStates[node.nodeID] = state
+        let nodeID = node.nodeID
+        if let existing = inFlightNodeSyncs[nodeID] {
+            await existing.value
+            return
+        }
 
-        do {
-            var cursor = node.lastCursorMs
-            var totalFetched = 0
-            var hasMore = true
-            var safetyPages = 0
-            while hasMore && safetyPages < 20 && !Task.isCancelled {
-                let page = try await nodeClient.fetchChanges(from: node, sinceCursorMs: cursor, limit: 50)
-                if !page.sessions.isEmpty {
-                    let sanitized = page.sessions.map { AISessionSanitizer.sanitizeSession($0, redactSecrets: configBox.get().redactSecrets) }
-                    try store.upsertSessions(sanitized)
-                    totalFetched += sanitized.count
-                }
-                cursor = page.nextCursorMs
-                hasMore = page.hasMore && !page.sessions.isEmpty
-                safetyPages += 1
-            }
-
-            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-            let cachedCount = store.totalSessionCount(nodeID: node.nodeID)
-            store.saveNodeCursor(nodeID: node.nodeID, lastCursorMs: cursor, syncedAtMs: nowMs, cachedCount: cachedCount)
-
-            var cfg = configBox.get()
-            if let idx = cfg.pairedNodes.firstIndex(where: { $0.nodeID == node.nodeID }) {
-                cfg.pairedNodes[idx].lastCursorMs = cursor
-                cfg.pairedNodes[idx].lastSyncedAtMs = nowMs
-                cfg.pairedNodes[idx].cachedSessionCount = cachedCount
-                persistConfig(cfg)
-            }
-
-            nodeStates[node.nodeID] = AISessionNodeRuntimeState(
-                online: true,
-                syncing: false,
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            guard let self else { return }
+            let latestNode = self.configBox.get().pairedNodes.first(where: { $0.nodeID == nodeID }) ?? node
+            self.nodeStates[nodeID] = AISessionNodeRuntimeState(
+                online: self.nodeStates[nodeID]?.online ?? false,
+                syncing: true,
+                syncPhase: "summaries",
+                syncedCount: 0,
+                pendingTurns: 0,
                 lastError: nil,
-                lastCheckedAt: nowProvider(),
-                consecutiveFailures: 0
+                lastCheckedAt: self.nodeStates[nodeID]?.lastCheckedAt,
+                consecutiveFailures: self.nodeStates[nodeID]?.consecutiveFailures ?? 0
             )
-            lastSyncAt = nowProvider()
-            if !silent && totalFetched > 0 {
-                showToast(L("已同步 %ld 条会话", totalFetched), symbol: "arrow.triangle.2.circlepath")
+
+            let client = self.nodeClient
+            let selfNodeID = self.adapters.nodeID
+            let includeRemote = latestNode.relayEnabled || latestNode.roleMode == "multi_master"
+            let initialConfigCursor = latestNode.lastCursorMs
+            let initialConfigCursorID = latestNode.lastCursorID
+            let redactSecrets = self.configBox.get().redactSecrets
+
+            do {
+                let storedCursor = await Task.detached(priority: .utility) {
+                    store.loadNodeCursor(nodeID: nodeID)
+                }.value
+                var cursorMs = initialConfigCursor
+                var cursorID = initialConfigCursorID
+                if let storedCursor {
+                    if storedCursor.lastCursorMs > cursorMs ||
+                        (storedCursor.lastCursorMs == cursorMs && storedCursor.lastCursorID > cursorID) {
+                        cursorMs = storedCursor.lastCursorMs
+                        cursorID = storedCursor.lastCursorID
+                    }
+                }
+
+                let persistCursorSnapshot: @MainActor (Int64, String, Int64, Int) -> Void = { curMs, curID, nowMs, cachedCount in
+                    var cfg = self.configBox.get()
+                    if let idx = cfg.pairedNodes.firstIndex(where: { $0.nodeID == nodeID }) {
+                        cfg.pairedNodes[idx].lastCursorMs = curMs
+                        cfg.pairedNodes[idx].lastCursorID = curID
+                        cfg.pairedNodes[idx].lastSyncedAtMs = nowMs
+                        cfg.pairedNodes[idx].cachedSessionCount = cachedCount
+                        self.persistConfig(cfg)
+                    }
+                }
+
+                // Phase 1: Lightweight 2D-cursor summary stream (no 20-page cap).
+                // Start conservatively with limit=20 so first probe is safe against legacy v1 peers.
+                var summaryBudget = SyncAdaptiveBudget()
+                summaryBudget.limit = 20
+                summaryBudget.maxLimit = 20
+                summaryBudget.maxBytes = AISessionSyncLimits.summaryMaxBytes
+                var totalFetched = 0
+                var syncedSummaries = 0
+
+                while !Task.isCancelled {
+                    let curMsSnap = cursorMs
+                    let curIDSnap = cursorID
+                    let page = try await self.runSyncWithRetry(budget: &summaryBudget) { timeout, curLimit, curMaxBytes in
+                        try await client.fetchChangesV2(
+                            from: latestNode,
+                            sinceCursorMs: curMsSnap,
+                            afterID: curIDSnap,
+                            limit: curLimit,
+                            maxBytes: curMaxBytes,
+                            summaryOnly: true,
+                            cursorV2: true,
+                            includeRemote: includeRemote,
+                            excludeNode: selfNodeID,
+                            timeout: timeout
+                        )
+                    }
+                    if page.summaryOnly && summaryBudget.maxLimit < 150 {
+                        summaryBudget.maxLimit = 150
+                        if summaryBudget.limit < AISessionSyncLimits.defaultSummaryPageLimit {
+                            summaryBudget.limit = AISessionSyncLimits.defaultSummaryPageLimit
+                        }
+                    }
+
+                    let prevMs = cursorMs
+                    let prevID = cursorID
+                    var nextMs = page.nextCursorMs
+                    var nextID = page.nextCursorID
+                    if !page.summaryOnly && nextID.isEmpty, let last = page.sessions.last {
+                        if nextMs <= 0 { nextMs = last.updatedAtMs }
+                        nextID = last.globalID
+                    }
+                    let advanced = nextMs > prevMs || (nextMs == prevMs && nextID > prevID)
+                    if advanced {
+                        cursorMs = nextMs
+                        cursorID = nextID
+                    }
+                    let sessions = page.sessions.filter { $0.nodeID != selfNodeID }
+                    let saveMs = cursorMs
+                    let saveID = cursorID
+                    let isSummary = page.summaryOnly
+
+                    if !sessions.isEmpty || advanced {
+                        let persisted = await Task.detached(priority: .utility) { () -> (Int, Int64, Int)? in
+                            var changed = 0
+                            if !sessions.isEmpty {
+                                let sanitized = sessions.map {
+                                    AISessionSanitizer.sanitizeSession($0, redactSecrets: redactSecrets)
+                                }
+                                do {
+                                    if isSummary {
+                                        changed = try store.upsertSessionSummaries(sanitized, viaNodeID: nodeID)
+                                    } else {
+                                        try store.upsertSessions(sanitized, viaNodeID: nodeID)
+                                        changed = sanitized.count
+                                    }
+                                } catch {
+                                    return nil
+                                }
+                            }
+                            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                            let cachedCount = store.totalSessionCount(nodeID: nodeID)
+                            store.saveNodeCursor(
+                                nodeID: nodeID,
+                                lastCursorMs: saveMs,
+                                lastCursorID: saveID,
+                                syncedAtMs: nowMs,
+                                cachedCount: cachedCount
+                            )
+                            return (changed, nowMs, cachedCount)
+                        }.value
+
+                        guard let (changed, nowMs, cachedCount) = persisted else {
+                            throw NSError(
+                                domain: "AISessionController",
+                                code: -20,
+                                userInfo: [NSLocalizedDescriptionKey: L("写入本地会话库失败。")]
+                            )
+                        }
+                        totalFetched += changed
+                        syncedSummaries += sessions.count
+                        persistCursorSnapshot(saveMs, saveID, nowMs, cachedCount)
+                        if changed > 0 {
+                            await self.queryOnly()
+                        }
+                    }
+
+                    self.nodeStates[nodeID] = AISessionNodeRuntimeState(
+                        online: true,
+                        syncing: true,
+                        syncPhase: "summaries",
+                        syncedCount: syncedSummaries,
+                        pendingTurns: 0,
+                        lastError: nil,
+                        lastCheckedAt: self.nowProvider(),
+                        consecutiveFailures: 0
+                    )
+
+                    if !page.hasMore || page.sessions.isEmpty || !advanced {
+                        break
+                    }
+                }
+
+                // Phase 2: Newest-first byte-budgeted turn hydration with per-session resume.
+                var turnBudget = SyncAdaptiveBudget()
+                var batchSupported = true
+
+                while !Task.isCancelled {
+                    let limitSnap = turnBudget.limit
+                    let pendingInfo = await Task.detached(priority: .utility) {
+                        (store.pendingTurnHydrations(nodeID: nodeID, limit: limitSnap),
+                         store.countPendingTurnHydrations(nodeID: nodeID))
+                    }.value
+                    let pending = pendingInfo.0
+                    let remaining = pendingInfo.1
+                    guard !pending.isEmpty else { break }
+
+                    self.nodeStates[nodeID] = AISessionNodeRuntimeState(
+                        online: true,
+                        syncing: true,
+                        syncPhase: "turns",
+                        syncedCount: syncedSummaries,
+                        pendingTurns: remaining,
+                        lastError: nil,
+                        lastCheckedAt: self.nowProvider(),
+                        consecutiveFailures: 0
+                    )
+
+                    if !batchSupported {
+                        let item = pending[0]
+                        do {
+                            if let det = try await self.runSyncWithRetry(budget: &turnBudget, operation: { timeout, _, _ in
+                                _ = timeout
+                                return try await client.fetchDetail(node: latestNode, globalID: item.globalID)
+                            }) {
+                                let resp = AISessionBatchTurnsResponse(ok: true, nodeID: nodeID, nodeName: latestNode.nodeName, sessions: [det], partialAfterTurn: nil, missingIDs: nil)
+                                let completed = (try? await Task.detached(priority: .utility) {
+                                    try store.applyHydratedTurns(response: resp, requestedAfterTurn: [item.globalID: nil], viaNodeID: nodeID, redactSecrets: redactSecrets)
+                                }.value) ?? 0
+                                totalFetched += completed
+                            }
+                        } catch {
+                            let nsErr = error as NSError
+                            if nsErr.domain == "AISessionNodeClient" && nsErr.code == 404 {
+                                let missingResp = AISessionBatchTurnsResponse(ok: true, nodeID: nodeID, nodeName: latestNode.nodeName, sessions: [], partialAfterTurn: nil, missingIDs: [item.globalID])
+                                _ = try? await Task.detached(priority: .utility) {
+                                    try store.applyHydratedTurns(response: missingResp, requestedAfterTurn: [:], viaNodeID: nodeID, redactSecrets: redactSecrets)
+                                }.value
+                                continue
+                            }
+                            throw error
+                        }
+                        continue
+                    }
+
+                    var reqItems: [AISessionBatchTurnItem] = []
+                    var reqMap: [String: Int?] = [:]
+                    for p in pending {
+                        let afterTurn: Int? = (p.turnsCursor >= 0 && p.turnsTargetMs == p.updatedAtMs) ? p.turnsCursor : nil
+                        reqItems.append(AISessionBatchTurnItem(id: p.globalID, afterTurn: afterTurn))
+                        reqMap[p.globalID] = afterTurn
+                    }
+                    let itemsSnapshot = reqItems
+                    let batchResp: AISessionBatchTurnsResponse
+                    do {
+                        batchResp = try await self.runSyncWithRetry(budget: &turnBudget) { timeout, curLimit, curMaxBytes in
+                            let sliceLen = max(1, min(itemsSnapshot.count, curLimit))
+                            let reqPayload = AISessionBatchTurnsRequest(
+                                items: Array(itemsSnapshot.prefix(sliceLen)),
+                                maxBytes: curMaxBytes
+                            )
+                            return try await client.fetchBatchTurns(from: latestNode, request: reqPayload, timeout: timeout)
+                        }
+                    } catch {
+                        let nsErr = error as NSError
+                        if nsErr.domain == "AISessionNodeClient" && (nsErr.code == 404 || nsErr.code == 405) {
+                            batchSupported = false
+                            continue
+                        }
+                        throw error
+                    }
+
+                    let completed = try await Task.detached(priority: .utility) {
+                        try store.applyHydratedTurns(
+                            response: batchResp,
+                            requestedAfterTurn: reqMap,
+                            viaNodeID: nodeID,
+                            redactSecrets: redactSecrets
+                        )
+                    }.value
+                    totalFetched += completed
+                    if completed > 0 {
+                        await self.queryOnly()
+                    }
+                    if (batchResp.sessions ?? []).isEmpty && (batchResp.missingIDs ?? []).isEmpty {
+                        break
+                    }
+                }
+
+                if Task.isCancelled {
+                    var cancelledState = self.nodeStates[nodeID] ?? AISessionNodeRuntimeState()
+                    cancelledState.syncing = false
+                    cancelledState.syncPhase = ""
+                    self.nodeStates[nodeID] = cancelledState
+                    return
+                }
+
+                let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                let finalCursorMs = cursorMs
+                let finalCursorID = cursorID
+                let cachedCount = await Task.detached(priority: .utility) {
+                    let count = store.totalSessionCount(nodeID: nodeID)
+                    store.saveNodeCursor(
+                        nodeID: nodeID,
+                        lastCursorMs: finalCursorMs,
+                        lastCursorID: finalCursorID,
+                        syncedAtMs: nowMs,
+                        cachedCount: count
+                    )
+                    return count
+                }.value
+
+                persistCursorSnapshot(finalCursorMs, finalCursorID, nowMs, cachedCount)
+
+                self.nodeStates[nodeID] = AISessionNodeRuntimeState(
+                    online: true,
+                    syncing: false,
+                    syncPhase: "",
+                    syncedCount: syncedSummaries,
+                    pendingTurns: 0,
+                    lastError: nil,
+                    lastCheckedAt: self.nowProvider(),
+                    consecutiveFailures: 0
+                )
+                self.lastSyncAt = self.nowProvider()
+                if totalFetched > 0 {
+                    await self.queryOnly()
+                }
+                if !silent && totalFetched > 0 {
+                    self.showToast(L("已同步 %ld 条会话", totalFetched), symbol: "arrow.triangle.2.circlepath")
+                }
+            } catch {
+                let prevFailures = self.nodeStates[nodeID]?.consecutiveFailures ?? 0
+                self.nodeStates[nodeID] = AISessionNodeRuntimeState(
+                    online: false,
+                    syncing: false,
+                    syncPhase: "",
+                    lastError: error.localizedDescription,
+                    lastCheckedAt: self.nowProvider(),
+                    consecutiveFailures: prevFailures + 1
+                )
+                if !silent {
+                    self.showToast(
+                        L("同步 %@ 失败：%@", latestNode.nodeName, error.localizedDescription),
+                        symbol: "exclamationmark.triangle.fill",
+                        isError: true
+                    )
+                }
             }
-        } catch {
-            let prevFailures = nodeStates[node.nodeID]?.consecutiveFailures ?? 0
-            nodeStates[node.nodeID] = AISessionNodeRuntimeState(
-                online: false,
-                syncing: false,
-                lastError: error.localizedDescription,
-                lastCheckedAt: nowProvider(),
-                consecutiveFailures: prevFailures + 1
-            )
+        }
+        inFlightNodeSyncs[nodeID] = task
+        await task.value
+        if inFlightNodeSyncs[nodeID] == task {
+            inFlightNodeSyncs.removeValue(forKey: nodeID)
         }
     }
 
@@ -1264,16 +1665,19 @@ final class AISessionController: ObservableObject {
         cfg.pairedNodes.removeAll { $0.nodeID == paired.nodeID }
         cfg.pairedNodes.append(paired)
         persistConfig(cfg)
+        let shouldAutoSync = cfg.syncMode == .incrementalMirror
         nodeStates[paired.nodeID] = AISessionNodeRuntimeState(
             online: true,
-            syncing: false,
+            syncing: shouldAutoSync,
             lastError: nil,
             lastCheckedAt: nowProvider(),
             consecutiveFailures: 0
         )
         showToast(L("已配对节点：%@", paired.nodeName), symbol: "checkmark.shield")
-        if cfg.syncMode == .incrementalMirror {
-            await syncNode(paired)
+        if shouldAutoSync {
+            Task { [weak self] in
+                await self?.syncNode(paired)
+            }
         }
         return paired
     }
@@ -1295,6 +1699,7 @@ final class AISessionController: ObservableObject {
     }
 
     func removePairedNode(_ nodeID: String) {
+        inFlightNodeSyncs.removeValue(forKey: nodeID)?.cancel()
         var cfg = configBox.get()
         cfg.pairedNodes.removeAll { $0.nodeID == nodeID }
         persistConfig(cfg)
@@ -1378,17 +1783,24 @@ final class AISessionController: ObservableObject {
         isLoadingSessionDetail = true
         let isLiveOnly = configBox.get().syncMode == .liveQueryOnly
         Task { [weak self] in
+            let status = await Task.detached(priority: .userInitiated) {
+                store.isSessionTurnsHydrated(globalID: globalID)
+            }.value
+            guard let self, self.selectedSessionID == globalID else { return }
+            if status.exists && !status.hydrated {
+                _ = await self.hydrateRemoteSessionOnDemand(globalID: globalID, initialCursor: status.turnsCursor)
+            }
             let localDetail = await Task.detached(priority: .userInitiated) {
                 store.sessionDetail(globalID: globalID)
             }.value
-            guard let self, self.selectedSessionID == globalID else { return }
-            if let localDetail {
+            guard self.selectedSessionID == globalID else { return }
+            if let localDetail, !status.exists || status.hydrated || !localDetail.turns.isEmpty {
                 self.selectedSessionDetail = localDetail
             } else if isLiveOnly, let remoteDetail = await self.fetchLiveRemoteDetail(globalID: globalID) {
                 guard self.selectedSessionID == globalID else { return }
                 self.selectedSessionDetail = remoteDetail
             } else {
-                self.selectedSessionDetail = nil
+                self.selectedSessionDetail = localDetail
             }
             if self.selectedSessionID == globalID {
                 self.isLoadingSessionDetail = false
@@ -1522,8 +1934,14 @@ extension AISessionController: AISessionGatewayDelegate {
     }
 
     nonisolated func sessionsGatewayOutline(globalID: String) async -> AISessionOutlineResponse? {
-        if let local = store?.buildOutline(globalID: globalID) {
-            return local
+        if let store {
+            let status = store.isSessionTurnsHydrated(globalID: globalID)
+            if status.exists && !status.hydrated {
+                _ = await hydrateRemoteSessionOnDemand(globalID: globalID, initialCursor: status.turnsCursor)
+            }
+            if let local = store.buildOutline(globalID: globalID) {
+                return local
+            }
         }
         guard configBox.get().syncMode == .liveQueryOnly,
               let remote = await fetchLiveRemoteDetail(globalID: globalID) else {
@@ -1560,8 +1978,14 @@ extension AISessionController: AISessionGatewayDelegate {
     }
 
     nonisolated func sessionsGatewayExcerpt(globalID: String, fromTurn: Int, toTurn: Int, maxChars: Int) async -> AISessionExcerptResponse? {
-        if let local = store?.buildExcerpt(globalID: globalID, fromTurn: fromTurn, toTurn: toTurn, maxChars: maxChars) {
-            return local
+        if let store {
+            let status = store.isSessionTurnsHydrated(globalID: globalID)
+            if status.exists && !status.hydrated {
+                _ = await hydrateRemoteSessionOnDemand(globalID: globalID, initialCursor: status.turnsCursor)
+            }
+            if let local = store.buildExcerpt(globalID: globalID, fromTurn: fromTurn, toTurn: toTurn, maxChars: maxChars) {
+                return local
+            }
         }
         guard configBox.get().syncMode == .liveQueryOnly,
               let remote = await fetchLiveRemoteDetail(globalID: globalID),
@@ -1610,8 +2034,14 @@ extension AISessionController: AISessionGatewayDelegate {
     }
 
     nonisolated func sessionsGatewayHandoff(globalID: String, lastTurns: Int) async -> String? {
-        if let local = store?.buildHandoff(globalID: globalID, lastTurns: lastTurns) {
-            return local
+        if let store {
+            let status = store.isSessionTurnsHydrated(globalID: globalID)
+            if status.exists && !status.hydrated {
+                _ = await hydrateRemoteSessionOnDemand(globalID: globalID, initialCursor: status.turnsCursor)
+            }
+            if let local = store.buildHandoff(globalID: globalID, lastTurns: lastTurns) {
+                return local
+            }
         }
         guard configBox.get().syncMode == .liveQueryOnly,
               let remote = await fetchLiveRemoteDetail(globalID: globalID) else {

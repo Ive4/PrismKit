@@ -19,6 +19,13 @@ const (
 	HeaderTimestamp = "X-Prism-Timestamp"
 	HeaderNonce     = "X-Prism-Nonce"
 	HeaderSignature = "X-Prism-Signature"
+
+	// Sync paging & weak-network byte budget limits.
+	DefaultSummaryPageLimit = 100
+	DefaultBatchMaxBytes    = 96 * 1024
+	MinBatchMaxBytes        = 16 * 1024
+	MaxBatchMaxBytes        = 384 * 1024
+	MaxBatchRequestBody     = 512 * 1024
 )
 
 // Tool identifier constants (lowercase, matching PrismSessionSync v1).
@@ -197,8 +204,44 @@ type ChangesResponse struct {
 	NodeID       string             `json:"node_id"`
 	NodeName     string             `json:"node_name"`
 	NextCursorMs int64              `json:"next_cursor_ms"`
+	NextCursorID string             `json:"next_cursor_id,omitempty"`
+	SummaryOnly  bool               `json:"summary_only,omitempty"`
 	HasMore      bool               `json:"has_more"`
 	Sessions     []CanonicalSession `json:"sessions"`
+}
+
+// ChangesQuery captures v1/v2 incremental sync parameters for GET /v1/sessions/changes.
+type ChangesQuery struct {
+	SinceMs       int64
+	AfterID       string
+	Limit         int
+	MaxBytes      int
+	SummaryOnly   bool
+	CursorV2      bool
+	IncludeRemote bool
+	ExcludeNodeID string
+}
+
+// BatchTurnItem identifies a session (and optional turn resume cursor) for POST /v1/sessions/batch.
+type BatchTurnItem struct {
+	ID        string `json:"id"`
+	AfterTurn *int   `json:"after_turn,omitempty"`
+}
+
+// BatchTurnsRequest is sent to POST /v1/sessions/batch.
+type BatchTurnsRequest struct {
+	Items    []BatchTurnItem `json:"items"`
+	MaxBytes int             `json:"max_bytes,omitempty"`
+}
+
+// BatchTurnsResponse is returned by POST /v1/sessions/batch.
+type BatchTurnsResponse struct {
+	OK               bool               `json:"ok"`
+	NodeID           string             `json:"node_id"`
+	NodeName         string             `json:"node_name"`
+	Sessions         []CanonicalSession `json:"sessions"`
+	PartialAfterTurn map[string]int     `json:"partial_after_turn,omitempty"`
+	MissingIDs       []string           `json:"missing_ids,omitempty"`
 }
 
 // SearchResponse is returned by GET /v1/sessions/search.

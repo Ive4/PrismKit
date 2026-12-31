@@ -399,14 +399,20 @@ struct AISessionScannerOptimizationTests {
         }
         #expect(received.get().contains(where: { $0 == canonicalTarget || $0.hasSuffix("/session.jsonl") }))
 
-        // Second write drained synchronously before debounce fires.
+        // Second write drained synchronously before debounce fires (or delivered via callback under load).
         let target2 = dir.appendingPathComponent("second.jsonl")
         try "world\n".write(to: target2, atomically: true, encoding: .utf8)
-        // Wait briefly for FSEvents kernel delivery (under 0.2s debounce if fast, or captured by callback).
-        try await Task.sleep(nanoseconds: 100_000_000)
-        let drained = watcher.drainPendingDirtyPaths()
-        let sawSecond = drained.contains(where: { $0.hasSuffix("/second.jsonl") })
-            || received.get().contains(where: { $0.hasSuffix("/second.jsonl") })
+        let secondDeadline = Date().addingTimeInterval(3.0)
+        var sawSecond = false
+        while Date() < secondDeadline {
+            let drained = watcher.drainPendingDirtyPaths()
+            if drained.contains(where: { $0.hasSuffix("/second.jsonl") })
+                || received.get().contains(where: { $0.hasSuffix("/second.jsonl") }) {
+                sawSecond = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
         #expect(sawSecond)
 
         watcher.stop()

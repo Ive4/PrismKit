@@ -243,9 +243,10 @@ struct DriveIndexCacheTests {
         first.stop()
 
         // 2. 模拟退出期间在真实卷上新增和删除文件。
-        let savedSnapshot = try #require(cache.load(root: mountPath, identity: identity))
+        let refreshedIdentity = try #require(DriveIdentity.current(for: mountPath))
+        let savedSnapshot = try #require(cache.load(root: mountPath, identity: refreshedIdentity))
         #expect(savedSnapshot.header.eventID > 0)
-        #expect(identity.resumableEventID(from: savedSnapshot.header, currentEventID: FSEventsGetCurrentEventId()) != nil)
+        #expect(refreshedIdentity.resumableEventID(from: savedSnapshot.header, currentEventID: FSEventsGetCurrentEventId()) != nil)
 
         let createdFile = mountPath + "/created_while_quit.txt"
         try Data("new".utf8).write(to: URL(fileURLWithPath: createdFile))

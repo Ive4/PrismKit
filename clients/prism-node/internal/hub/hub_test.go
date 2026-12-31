@@ -7,9 +7,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -176,6 +179,9 @@ func TestMultiMasterBidirectionalAndTransitiveRelayZeroLoops(t *testing.T) {
 	if pairedC.NodeID != workerC.Identity().NodeID {
 		t.Fatalf("unexpected pairedC nodeID: %s", pairedC.NodeID)
 	}
+	if _, err := masterA.SyncNode(ctx, pairedC.NodeID); err != nil {
+		t.Fatalf("masterA sync workerC: %v", err)
+	}
 	// Master A should already have A1 + C1
 	if _, ok := masterA.LoadSessionDetail(ctx, sessC.GlobalID); !ok {
 		t.Fatalf("masterA missing session C1 after pairing/sync")
@@ -193,6 +199,9 @@ func TestMultiMasterBidirectionalAndTransitiveRelayZeroLoops(t *testing.T) {
 	if !pairedA.RelayEnabled || pairedA.RoleMode != config.RoleMultiMaster {
 		t.Fatalf("expected pairedA multi_master relay=true, got %+v", pairedA)
 	}
+	if _, err := masterB.SyncNode(ctx, pairedA.NodeID); err != nil {
+		t.Fatalf("masterB sync masterA: %v", err)
+	}
 
 	// Pair Master A -> Master B (completes bidirectional link A <-> B)
 	codeB, uriB, _, err := masterB.GeneratePairingTicket()
@@ -205,6 +214,9 @@ func TestMultiMasterBidirectionalAndTransitiveRelayZeroLoops(t *testing.T) {
 	}
 	if !pairedB.RelayEnabled || pairedB.RoleMode != config.RoleMultiMaster {
 		t.Fatalf("expected pairedB multi_master relay=true, got %+v", pairedB)
+	}
+	if _, err := masterA.SyncNode(ctx, pairedB.NodeID); err != nil {
+		t.Fatalf("masterA sync masterB: %v", err)
 	}
 
 	// Master B should now have B1, A1, AND transitive relayed C1!
@@ -422,6 +434,9 @@ func TestRelayUpgradeCursorResetAndDetailIsolation(t *testing.T) {
 	}
 	if _, err := masterA.PairByURI(ctx, uriB, codeB); err != nil {
 		t.Fatalf("pair A->B: %v", err)
+	}
+	if _, err := masterA.SyncNode(ctx, peerB.Identity().NodeID); err != nil {
+		t.Fatalf("initial sync A->B: %v", err)
 	}
 
 	// While peerB has relay disabled:
@@ -888,4 +903,220 @@ func TestStatusSnapshotDatabaseAndToolStatsDetection(t *testing.T) {
 	if statsMap[protocol.ToolAider].Detected || statsMap[protocol.ToolCustom].Detected {
 		t.Fatalf("expected aider and custom undetected after disabling CustomSource, got aider=%+v custom=%+v", statsMap[protocol.ToolAider], statsMap[protocol.ToolCustom])
 	}
+}
+
+func TestPairByURIReturnsPromptlyWhileChangesDelayed(t *testing.T) {
+	peerDir := t.TempDir()
+	peerID, err := protocol.LoadOrCreateIdentity(peerDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerID.NodeName = "DelayedPeer"
+	peerID.Platform = "linux"
+	pairCode := "123456"
+	if err := protocol.SavePairTicket(peerDir, &protocol.PairTicket{
+		Code:        pairCode,
+		CreatedAtMs: time.Now().UnixMilli(),
+		ExpiresAtMs: time.Now().Add(5 * time.Minute).UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	changesStarted := make(chan struct{}, 1)
+	releaseChanges := make(chan struct{})
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(releaseChanges) })
+
+	sess := protocol.CanonicalSession{
+		GlobalID:     peerID.NodeID + ":s1",
+		RawSessionID: "s1",
+		NodeID:       peerID.NodeID,
+		NodeName:     peerID.NodeName,
+		Platform:     "linux",
+		Tool:         protocol.ToolClaude,
+		Title:        "Async Initial Sync",
+		UpdatedAtMs:  5000,
+		TurnCount:    1,
+		Turns:        []protocol.CanonicalTurn{{TurnIndex: 1, TimestampMs: 5000, UserText: "hi", AssistantText: "hello"}},
+	}
+
+	var srv *httptest.Server
+	baseSrv := protocol.NewServer(protocol.ServerConfig{
+		DataDir:  peerDir,
+		Identity: peerID,
+		AllowLAN: true,
+		Provider: stubChangesProvider{fn: func(sinceMs int64) ([]protocol.CanonicalSession, int64, bool, error) {
+			select {
+			case changesStarted <- struct{}{}:
+			default:
+			}
+			<-releaseChanges
+			if sinceMs >= 5000 {
+				return []protocol.CanonicalSession{}, sinceMs, false, nil
+			}
+			return []protocol.CanonicalSession{sess}, 5000, false, nil
+		}},
+	})
+	srv = httptest.NewServer(baseSrv)
+	defer srv.Close()
+
+	master := newTestHub(t, "MasterFast", config.RoleMaster, false, config.SyncIncrementalMirror, 0, 0)
+	defer master.Close()
+
+	hostPort := strings.TrimPrefix(srv.URL, "http://")
+	start := time.Now()
+	paired, err := master.PairByURI(context.Background(), hostPort, pairCode)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("PairByURI failed: %v", err)
+	}
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("PairByURI blocked on initial sync for %v", elapsed)
+	}
+
+	select {
+	case <-changesStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected async initial sync to call /v1/sessions/changes")
+	}
+	if !master.NodeStates()[paired.NodeID].Syncing {
+		t.Fatalf("expected node state Syncing=true while background sync is in progress")
+	}
+
+	releaseOnce.Do(func() { close(releaseChanges) })
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := master.LoadSessionDetail(context.Background(), sess.GlobalID); ok {
+			if !master.NodeStates()[paired.NodeID].Syncing {
+				return
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("expected background sync to finish and store session %s", sess.GlobalID)
+}
+
+func TestSyncNodePersistsCursorPerPageOnFailure(t *testing.T) {
+	peerDir := t.TempDir()
+	peerID, err := protocol.LoadOrCreateIdentity(peerDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerID.NodeName = "PagedPeer"
+	peerID.Platform = "windows"
+	pairCode := "654321"
+	if err := protocol.SavePairTicket(peerDir, &protocol.PairTicket{
+		Code:        pairCode,
+		CreatedAtMs: time.Now().UnixMilli(),
+		ExpiresAtMs: time.Now().Add(5 * time.Minute).UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var failPage2 atomic.Bool
+	failPage2.Store(true)
+	var mu sync.Mutex
+	var seenSince []int64
+
+	s1 := protocol.CanonicalSession{
+		GlobalID:     peerID.NodeID + ":p1",
+		RawSessionID: "p1",
+		NodeID:       peerID.NodeID,
+		NodeName:     peerID.NodeName,
+		Platform:     "windows",
+		Tool:         protocol.ToolCodex,
+		Title:        "Page One",
+		UpdatedAtMs:  2000,
+		TurnCount:    1,
+		Turns:        []protocol.CanonicalTurn{{TurnIndex: 1, TimestampMs: 2000, UserText: "one", AssistantText: "1"}},
+	}
+	s2 := protocol.CanonicalSession{
+		GlobalID:     peerID.NodeID + ":p2",
+		RawSessionID: "p2",
+		NodeID:       peerID.NodeID,
+		NodeName:     peerID.NodeName,
+		Platform:     "windows",
+		Tool:         protocol.ToolCodex,
+		Title:        "Page Two",
+		UpdatedAtMs:  4000,
+		TurnCount:    1,
+		Turns:        []protocol.CanonicalTurn{{TurnIndex: 1, TimestampMs: 4000, UserText: "two", AssistantText: "2"}},
+	}
+
+	baseSrv := protocol.NewServer(protocol.ServerConfig{
+		DataDir:  peerDir,
+		Identity: peerID,
+		AllowLAN: true,
+		Provider: stubChangesProvider{fn: func(sinceMs int64) ([]protocol.CanonicalSession, int64, bool, error) {
+			mu.Lock()
+			seenSince = append(seenSince, sinceMs)
+			mu.Unlock()
+			if sinceMs < 2000 {
+				return []protocol.CanonicalSession{s1}, 2000, true, nil
+			}
+			if failPage2.Load() {
+				return nil, sinceMs, false, fmt.Errorf("simulated page 2 boom")
+			}
+			if sinceMs < 4000 {
+				return []protocol.CanonicalSession{s2}, 4000, false, nil
+			}
+			return []protocol.CanonicalSession{}, sinceMs, false, nil
+		}},
+	})
+	srv := httptest.NewServer(baseSrv)
+	defer srv.Close()
+
+	master := newTestHub(t, "MasterPaged", config.RoleMaster, false, config.SyncLiveQueryOnly, 0, 0)
+	defer master.Close()
+
+	paired, err := master.PairByURI(context.Background(), strings.TrimPrefix(srv.URL, "http://"), pairCode)
+	if err != nil {
+		t.Fatalf("PairByURI: %v", err)
+	}
+
+	_, err = master.SyncNode(context.Background(), paired.NodeID)
+	if err == nil || !strings.Contains(err.Error(), "simulated page 2 boom") {
+		t.Fatalf("expected page 2 error, got %v", err)
+	}
+	cur, found, cerr := master.Store().GetNodeCursor(paired.NodeID)
+	if cerr != nil || !found || cur.LastCursorMs != 2000 || cur.CachedSessionCount != 1 {
+		t.Fatalf("expected persisted store cursor=2000 count=1 after page 2 failure, got found=%v cur=%+v err=%v", found, cur, cerr)
+	}
+	if cfgNode := master.PairedNodes()[0]; cfgNode.LastCursorMs != 2000 || cfgNode.CachedSessionCount != 1 {
+		t.Fatalf("expected persisted config cursor=2000 count=1, got %+v", cfgNode)
+	}
+
+	failPage2.Store(false)
+	mu.Lock()
+	seenSince = nil
+	mu.Unlock()
+
+	if _, err := master.SyncNode(context.Background(), paired.NodeID); err != nil {
+		t.Fatalf("retry SyncNode failed: %v", err)
+	}
+	mu.Lock()
+	firstRetrySince := int64(-1)
+	if len(seenSince) > 0 {
+		firstRetrySince = seenSince[0]
+	}
+	mu.Unlock()
+	if firstRetrySince != 2000 {
+		t.Fatalf("expected retry to resume from since=2000, got %s", strconv.FormatInt(firstRetrySince, 10))
+	}
+	if _, ok := master.LoadSessionDetail(context.Background(), s2.GlobalID); !ok {
+		t.Fatalf("expected page 2 session stored after retry")
+	}
+}
+
+type stubChangesProvider struct {
+	fn func(sinceMs int64) ([]protocol.CanonicalSession, int64, bool, error)
+}
+
+func (p stubChangesProvider) ListSessions(_ *protocol.NodeIdentity) ([]protocol.CanonicalSession, error) {
+	return []protocol.CanonicalSession{}, nil
+}
+
+func (p stubChangesProvider) ListChangedSessions(_ *protocol.NodeIdentity, sinceMs int64, _ int, _ bool, _ string) ([]protocol.CanonicalSession, int64, bool, error) {
+	return p.fn(sinceMs)
 }

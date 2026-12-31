@@ -907,10 +907,11 @@ func (s *uiIPCServer) handleQuit(w http.ResponseWriter, r *http.Request) {
 // RemoteNodeClient implements UIController inside the --window child process,
 // talking to the parent daemon's authenticated loopback IPC server.
 type RemoteNodeClient struct {
-	baseURL  string
-	token    string
-	client   *http.Client
-	sseCtx   context.Context
+	baseURL    string
+	token      string
+	client     *http.Client
+	longClient *http.Client
+	sseCtx     context.Context
 	cancel   context.CancelFunc
 	onChange func()
 	onFocus  func()
@@ -1059,6 +1060,7 @@ func NewRemoteNodeClient(addr, token string, onChange, onFocus, onQuit func()) (
 		baseURL:       "http://" + addr,
 		token:         token,
 		client:        &http.Client{Timeout: 20 * time.Second},
+		longClient:    &http.Client{Timeout: 3 * time.Minute},
 		sseCtx:        ctx,
 		cancel:        cancel,
 		onChange:      onChange,
@@ -1089,6 +1091,13 @@ func (c *RemoteNodeClient) Close() {
 }
 
 func (c *RemoteNodeClient) doJSON(method, path string, body any, out any) error {
+	return c.doJSONWithClient(c.client, method, path, body, out)
+}
+
+func (c *RemoteNodeClient) doJSONWithClient(hc *http.Client, method, path string, body any, out any) error {
+	if hc == nil {
+		hc = c.client
+	}
 	var rd *bytes.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -1107,7 +1116,7 @@ func (c *RemoteNodeClient) doJSON(method, path string, body any, out any) error 
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := c.client.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return err
 	}
@@ -1554,7 +1563,7 @@ func (c *RemoteNodeClient) ScanAsync(forceClear bool) {
 
 func (c *RemoteNodeClient) SyncAllNodes(quickFlush, forceFullRescan bool) (int, error) {
 	var resp ipcSyncResp
-	err := c.doJSON(http.MethodPost, "/ui/sync/all", map[string]bool{
+	err := c.doJSONWithClient(c.longClient, http.MethodPost, "/ui/sync/all", map[string]bool{
 		"quickFlush":      quickFlush,
 		"forceFullRescan": forceFullRescan,
 	}, &resp)
@@ -1568,7 +1577,7 @@ func (c *RemoteNodeClient) SyncAllNodes(quickFlush, forceFullRescan bool) (int, 
 
 func (c *RemoteNodeClient) SyncNode(nodeID string) (int, error) {
 	var resp ipcSyncResp
-	err := c.doJSON(http.MethodPost, "/ui/sync/node", map[string]string{"nodeId": nodeID}, &resp)
+	err := c.doJSONWithClient(c.longClient, http.MethodPost, "/ui/sync/node", map[string]string{"nodeId": nodeID}, &resp)
 	_ = c.refreshState()
 	_ = c.refreshSessions()
 	if c.onChange != nil {

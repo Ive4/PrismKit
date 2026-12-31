@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math/rand"
 	"net"
 	"net/http"
 	"os"
@@ -30,9 +31,13 @@ import (
 const (
 	dbFileName             = "hub.sqlite"
 	quickFlushBudget       = 1500 * time.Millisecond
-	maxSyncPagesPerNode    = 20
-	syncPageLimit          = 50
+	summaryPageLimit       = 100
+	summaryMaxBytes        = 128 * 1024
+	batchMaxItems          = 20
+	perRequestTimeout      = 25 * time.Second
+	retryMaxAttempts       = 3
 	workerScanMinGap       = 2 * time.Second
+	workerColdWaitBudget   = 2500 * time.Millisecond
 	syncUpsertChunkSize    = 50
 	healthBackoffThreshold = 3
 	fullReconcileInterval  = 30 * time.Minute
@@ -64,6 +69,9 @@ type Options struct {
 type NodeRuntimeState struct {
 	Online              bool   `json:"online"`
 	Syncing             bool   `json:"syncing"`
+	SyncPhase           string `json:"sync_phase,omitempty"`
+	SyncedCount         int    `json:"synced_count,omitempty"`
+	PendingTurns        int    `json:"pending_turns,omitempty"`
 	LastError           string `json:"last_error,omitempty"`
 	LastCheckedMs       int64  `json:"last_checked_ms,omitempty"`
 	ConsecutiveFailures int    `json:"consecutive_failures,omitempty"`
@@ -170,9 +178,20 @@ type Hub struct {
 
 	periodicCancel     context.CancelFunc
 	schedMemCancel     context.CancelFunc
+	bgCtx              context.Context
+	bgCancel           context.CancelFunc
+	bgWG               sync.WaitGroup
+	nodeSyncMu         sync.Mutex
+	nodeSyncInFlight   map[string]*nodeSyncCall
 	scanMu             sync.Mutex
 	onChange           func()
 	onPairingCompleted func(masterName string)
+}
+
+type nodeSyncCall struct {
+	done  chan struct{}
+	count int
+	err   error
 }
 
 // New initializes a Hub backed by <DataDir>/config.json, node_identity.json, and hub.sqlite.
@@ -233,6 +252,8 @@ func New(opts Options) (*Hub, error) {
 		}
 	}
 
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+
 	h := &Hub{
 		dataDir:          dataDir,
 		homeDir:          homeDir,
@@ -252,6 +273,9 @@ func New(opts Options) (*Hub, error) {
 		ifaces:           protocol.ListNetworkInterfaces(),
 		autoStartOn:      service.IsInstalled(),
 		nodeStates:       make(map[string]NodeRuntimeState),
+		bgCtx:            bgCtx,
+		bgCancel:         bgCancel,
+		nodeSyncInFlight: make(map[string]*nodeSyncCall),
 		onChange:         opts.OnChange,
 	}
 
@@ -425,6 +449,8 @@ func (h *Hub) Stop(ctx context.Context) error {
 	h.healthPollCancel = nil
 	startupCancel := h.startupSyncCancel
 	h.startupSyncCancel = nil
+	bgCancel := h.bgCancel
+	h.bgCancel = nil
 	fw := h.fileWatcher
 	h.fileWatcher = nil
 	h.mu.Unlock()
@@ -441,6 +467,9 @@ func (h *Hub) Stop(ctx context.Context) error {
 	if startupCancel != nil {
 		startupCancel()
 	}
+	if bgCancel != nil {
+		bgCancel()
+	}
 	if fw != nil {
 		fw.Stop()
 	}
@@ -449,6 +478,7 @@ func (h *Hub) Stop(ctx context.Context) error {
 	}
 	h.StopWorkerServer()
 	h.StopGatewayServer(ctx)
+	h.bgWG.Wait()
 	h.notify()
 	return nil
 }
@@ -611,8 +641,8 @@ func (h *Hub) StartWorkerServer() error {
 	hs := &http.Server{
 		Handler:           h.workerServer,
 		ReadHeaderTimeout: 10 * time.Second,
-		WriteTimeout:      60 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		WriteTimeout:      120 * time.Second,
+		IdleTimeout:       90 * time.Second,
 	}
 
 	actualPort := ln.Addr().(*net.TCPAddr).Port
@@ -1381,11 +1411,51 @@ func (h *Hub) SyncAllNodes(ctx context.Context, quickFlush bool, forceFullRescan
 		return totalSynced, nil
 	}
 
-	runCtx := ctx
-	var cancel context.CancelFunc
+	// Decouple quickFlush from SyncNode lifecycle: kick off background sync under h.bgCtx
+	// and wait at most quickFlushBudget for early completion without cancelling slow peers
+	// or mislabeling them offline.
 	if quickFlush {
-		runCtx, cancel = context.WithTimeout(ctx, quickFlushBudget)
-		defer cancel()
+		h.mu.RLock()
+		bgCtx := h.bgCtx
+		h.mu.RUnlock()
+		if bgCtx == nil {
+			bgCtx = context.Background()
+		}
+		doneCh := make(chan int, len(enabledNodes))
+		for _, node := range enabledNodes {
+			n := node
+			h.mu.Lock()
+			if h.bgCtx != nil {
+				h.bgWG.Add(1)
+				h.mu.Unlock()
+				go func() {
+					defer h.bgWG.Done()
+					fetched, _ := h.SyncNode(bgCtx, n.NodeID)
+					doneCh <- fetched
+				}()
+			} else {
+				h.mu.Unlock()
+				go func() {
+					fetched, _ := h.SyncNode(bgCtx, n.NodeID)
+					doneCh <- fetched
+				}()
+			}
+		}
+		timer := time.NewTimer(quickFlushBudget)
+		defer timer.Stop()
+		completed := 0
+		for completed < len(enabledNodes) {
+			select {
+			case n := <-doneCh:
+				totalSynced += n
+				completed++
+			case <-timer.C:
+				return totalSynced, nil
+			case <-ctx.Done():
+				return totalSynced, nil
+			}
+		}
+		return totalSynced, nil
 	}
 
 	var mu sync.Mutex
@@ -1396,7 +1466,7 @@ func (h *Hub) SyncAllNodes(ctx context.Context, quickFlush bool, forceFullRescan
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			fetched, err := h.SyncNode(runCtx, n.NodeID)
+			fetched, err := h.SyncNode(ctx, n.NodeID)
 			mu.Lock()
 			totalSynced += fetched
 			if err != nil && firstErr == nil {
@@ -1414,13 +1484,166 @@ func (h *Hub) SyncAllNodes(ctx context.Context, quickFlush bool, forceFullRescan
 	return totalSynced, firstErr
 }
 
-// SyncNode pulls incremental session pages from a single paired peer node.
-// Automatically sends include_remote=1 when the peer supports relay and exclude_node=<selfID>
-// to prevent echo loops in Multi-Master topologies.
-func (h *Hub) SyncNode(ctx context.Context, nodeID string) (int, error) {
+type adaptiveBudget struct {
+	maxBytes int
+	limit    int
+	maxLimit int
+	minBytes int
+	maxCap   int
+}
+
+func newAdaptiveBudget() *adaptiveBudget {
+	return &adaptiveBudget{
+		maxBytes: protocol.DefaultBatchMaxBytes,
+		limit:    batchMaxItems,
+		maxLimit: batchMaxItems,
+		minBytes: protocol.MinBatchMaxBytes,
+		maxCap:   protocol.MaxBatchMaxBytes,
+	}
+}
+
+func (a *adaptiveBudget) onSuccess(elapsed time.Duration) {
+	if elapsed < 1500*time.Millisecond {
+		nextBytes := a.maxBytes + 32*1024
+		if nextBytes > a.maxCap {
+			nextBytes = a.maxCap
+		}
+		a.maxBytes = nextBytes
+		if a.limit < a.maxLimit {
+			a.limit += 2
+			if a.limit > a.maxLimit {
+				a.limit = a.maxLimit
+			}
+		}
+	} else if elapsed > 6*time.Second {
+		a.backoff()
+	}
+}
+
+func (a *adaptiveBudget) backoff() {
+	nextBytes := a.maxBytes / 2
+	if nextBytes < a.minBytes {
+		nextBytes = a.minBytes
+	}
+	a.maxBytes = nextBytes
+	nextLimit := a.limit / 2
+	if nextLimit < 1 {
+		nextLimit = 1
+	}
+	a.limit = nextLimit
+}
+
+func isTransientSyncError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var httpErr *protocol.HTTPError
+	if errors.As(err, &httpErr) {
+		switch httpErr.StatusCode {
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, http.StatusTooManyRequests:
+			return true
+		default:
+			return false
+		}
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, tok := range []string{"timeout", "eof", "reset", "broken pipe", "temporary", "closed network"} {
+		if strings.Contains(msg, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+var retryBackoffs = []time.Duration{
+	350 * time.Millisecond,
+	1000 * time.Millisecond,
+	2500 * time.Millisecond,
+}
+
+func runWithRetry[T any](ctx context.Context, budget *adaptiveBudget, fn func(attemptCtx context.Context, limit int, maxBytes int) (T, error)) (T, error) {
+	var zero T
+	var lastErr error
+	for attempt := 0; attempt <= retryMaxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return zero, ctx.Err()
+		}
+		curLimit := batchMaxItems
+		curMaxBytes := protocol.DefaultBatchMaxBytes
+		if budget != nil {
+			curLimit = budget.limit
+			curMaxBytes = budget.maxBytes
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, perRequestTimeout)
+		start := time.Now()
+		res, err := fn(attemptCtx, curLimit, curMaxBytes)
+		elapsed := time.Since(start)
+		cancel()
+		if err == nil {
+			if budget != nil {
+				budget.onSuccess(elapsed)
+			}
+			return res, nil
+		}
+		lastErr = err
+		if attempt >= retryMaxAttempts || !isTransientSyncError(err) || ctx.Err() != nil {
+			return zero, err
+		}
+		if budget != nil {
+			budget.backoff()
+		}
+		wait := retryBackoffs[attempt]
+		jitter := time.Duration(rand.Int63n(int64(wait/4) + 1))
+		timer := time.NewTimer(wait + jitter)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return zero, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return zero, lastErr
+}
+
+// SyncNode pulls all sessions from a paired peer using two-phase progressive sync:
+//   - Phase 1: lightweight 2D-cursor summary stream (`mode=summary&cursor_v2=1`), uncapped pages
+//   - Phase 2: newest-first byte-budgeted batch turn hydration (`POST /v1/sessions/batch`)
+//     with per-session turn-level resume and AIMD backoff.
+//
+// Automatically stays compatible with legacy v1 peers that return full turns on /v1/sessions/changes
+// or lack /v1/sessions/batch.
+func (h *Hub) SyncNode(ctx context.Context, nodeID string) (totalUpserted int, retErr error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	h.nodeSyncMu.Lock()
+	if existing, ok := h.nodeSyncInFlight[nodeID]; ok {
+		h.nodeSyncMu.Unlock()
+		select {
+		case <-existing.done:
+			return existing.count, existing.err
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	}
+	call := &nodeSyncCall{done: make(chan struct{})}
+	h.nodeSyncInFlight[nodeID] = call
+	h.nodeSyncMu.Unlock()
+	defer func() {
+		call.count = totalUpserted
+		call.err = retErr
+		h.nodeSyncMu.Lock()
+		delete(h.nodeSyncInFlight, nodeID)
+		close(call.done)
+		h.nodeSyncMu.Unlock()
+	}()
+
 	cfg := h.Config()
 	var target *config.PairedNode
 	for i := range cfg.PairedNodes {
@@ -1434,38 +1657,90 @@ func (h *Hub) SyncNode(ctx context.Context, nodeID string) (int, error) {
 		return 0, fmt.Errorf("paired node not found: %s", nodeID)
 	}
 
-	h.mu.Lock()
-	st := h.nodeStates[nodeID]
-	st.Syncing = true
-	st.LastError = ""
-	h.nodeStates[nodeID] = st
-	h.mu.Unlock()
-	h.notify()
+	h.setNodeState(nodeID, NodeRuntimeState{
+		Online:    h.nodeStates[nodeID].Online,
+		Syncing:   true,
+		SyncPhase: "summaries",
+	})
 
 	selfID := h.Identity().NodeID
 	includeRemote := target.RelayEnabled || target.RoleMode == config.RoleMultiMaster
-	cursor := target.LastCursorMs
-	if storedCur, found, err := h.store.GetNodeCursor(nodeID); err == nil && found && storedCur.LastCursorMs > cursor {
-		cursor = storedCur.LastCursorMs
+	cursorMs := target.LastCursorMs
+	cursorID := target.LastCursorID
+	if storedCur, found, err := h.store.GetNodeCursor(nodeID); err == nil && found {
+		if storedCur.LastCursorMs > cursorMs || (storedCur.LastCursorMs == cursorMs && storedCur.LastCursorID > cursorID) {
+			cursorMs = storedCur.LastCursorMs
+			cursorID = storedCur.LastCursorID
+		}
 	}
 
-	totalUpserted := 0
-	for pageNum := 0; pageNum < maxSyncPagesPerNode; pageNum++ {
+	persistCursor := func(curMs int64, curID string, nowMs int64) {
+		countsByNode, _ := h.store.CountsByNode()
+		cachedCount := countsByNode[nodeID]
+		_ = h.store.SaveNodeCursor(store.NodeCursor{
+			NodeID:             nodeID,
+			LastCursorMs:       curMs,
+			LastCursorID:       curID,
+			LastSyncedAtMs:     nowMs,
+			CachedSessionCount: cachedCount,
+		})
+		h.mu.Lock()
+		for i := range h.cfg.PairedNodes {
+			if h.cfg.PairedNodes[i].NodeID == nodeID {
+				h.cfg.PairedNodes[i].LastCursorMs = curMs
+				h.cfg.PairedNodes[i].LastCursorID = curID
+				h.cfg.PairedNodes[i].LastSyncedAtMs = nowMs
+				h.cfg.PairedNodes[i].CachedSessionCount = cachedCount
+				_ = config.Save(h.dataDir, h.cfg)
+				h.lastSyncMs = nowMs
+				break
+			}
+		}
+		h.mu.Unlock()
+	}
+
+	summaryBudget := newAdaptiveBudget()
+	// Start conservatively with limit=20 so first probe is safe against legacy v1 peers.
+	summaryBudget.limit = 20
+	summaryBudget.maxLimit = 20
+	summaryBudget.maxBytes = summaryMaxBytes
+
+	// Phase 1: Lightweight summary catalog catch-up (no hard 20-page cap).
+	syncedSummaries := 0
+	for {
 		if ctx.Err() != nil {
 			h.recordNodeFailure(nodeID, ctx.Err().Error(), time.Now().UnixMilli())
 			return totalUpserted, ctx.Err()
 		}
 
-		page, err := h.client.FetchChanges(ctx, target.HostPort, cursor, syncPageLimit, includeRemote, selfID)
+		page, err := runWithRetry(ctx, summaryBudget, func(attemptCtx context.Context, curLimit int, curMaxBytes int) (*protocol.ChangesResponse, error) {
+			return h.client.FetchChangesV2(attemptCtx, target.HostPort, protocol.FetchChangesOptions{
+				SinceMs:       cursorMs,
+				AfterID:       cursorID,
+				Limit:         curLimit,
+				MaxBytes:      curMaxBytes,
+				SummaryOnly:   true,
+				CursorV2:      true,
+				IncludeRemote: includeRemote,
+				ExcludeNode:   selfID,
+			})
+		})
 		if err != nil {
 			h.recordNodeFailure(nodeID, err.Error(), time.Now().UnixMilli())
 			return totalUpserted, err
 		}
+		if page.SummaryOnly && summaryBudget.maxLimit < 150 {
+			summaryBudget.maxLimit = 150
+			if summaryBudget.limit < summaryPageLimit {
+				summaryBudget.limit = summaryPageLimit
+			}
+		}
 
+		pageChanged := 0
 		if len(page.Sessions) > 0 {
 			batch := make([]protocol.CanonicalSession, 0, len(page.Sessions))
 			for _, sess := range page.Sessions {
-				// Extra defensive check: never overwrite our own locally authored sessions from a remote relay.
+				// Defensive check: never overwrite our own locally authored sessions from a remote relay.
 				if sess.NodeID == selfID {
 					continue
 				}
@@ -1475,7 +1750,13 @@ func (h *Hub) SyncNode(ctx context.Context, nodeID string) (int, error) {
 				batch = append(batch, sess)
 			}
 			if len(batch) > 0 {
-				upserted, uerr := h.store.UpsertSessions(batch, target.NodeID)
+				var uerr error
+				if page.SummaryOnly {
+					pageChanged, uerr = h.store.UpsertSessionSummaries(batch, target.NodeID)
+				} else {
+					// Legacy v1 peer returned full sessions with turns.
+					pageChanged, uerr = h.store.UpsertSessions(batch, target.NodeID)
+				}
 				if uerr != nil {
 					h.setNodeState(nodeID, NodeRuntimeState{
 						Online:        true,
@@ -1485,55 +1766,182 @@ func (h *Hub) SyncNode(ctx context.Context, nodeID string) (int, error) {
 					})
 					return totalUpserted, uerr
 				}
-				totalUpserted += upserted
+				totalUpserted += pageChanged
+				syncedSummaries += len(batch)
 			}
 		}
 
-		prevCursor := cursor
-		if page.NextCursorMs > cursor {
-			cursor = page.NextCursorMs
+		prevMs := cursorMs
+		prevID := cursorID
+		nextMs := page.NextCursorMs
+		nextID := page.NextCursorID
+		if !page.SummaryOnly && nextID == "" && len(page.Sessions) > 0 {
+			last := page.Sessions[len(page.Sessions)-1]
+			if nextMs <= 0 {
+				nextMs = last.UpdatedAtMs
+			}
+			nextID = last.GlobalID
 		}
-		if !page.HasMore || len(page.Sessions) == 0 || cursor <= prevCursor {
+		advanced := nextMs > prevMs || (nextMs == prevMs && nextID > prevID)
+		if advanced {
+			cursorMs = nextMs
+			cursorID = nextID
+			persistCursor(cursorMs, cursorID, time.Now().UnixMilli())
+		}
+		if pageChanged > 0 {
+			h.bumpSessionsVersion()
+		}
+		h.setNodeState(nodeID, NodeRuntimeState{
+			Online:      true,
+			Syncing:     true,
+			SyncPhase:   "summaries",
+			SyncedCount: syncedSummaries,
+		})
+		if !page.HasMore || len(page.Sessions) == 0 || !advanced {
+			break
+		}
+	}
+
+	// Phase 2: Newest-first byte-budgeted turn hydration with per-session resume.
+	turnBudget := newAdaptiveBudget()
+	batchSupported := true
+	for {
+		if ctx.Err() != nil {
+			h.recordNodeFailure(nodeID, ctx.Err().Error(), time.Now().UnixMilli())
+			return totalUpserted, ctx.Err()
+		}
+		pending, err := h.store.PendingTurnHydrations(nodeID, turnBudget.limit)
+		if err != nil {
+			h.recordNodeFailure(nodeID, err.Error(), time.Now().UnixMilli())
+			return totalUpserted, err
+		}
+		if len(pending) == 0 {
+			break
+		}
+		remaining := h.store.CountPendingTurnHydrations(nodeID)
+		h.setNodeState(nodeID, NodeRuntimeState{
+			Online:       true,
+			Syncing:      true,
+			SyncPhase:    "turns",
+			SyncedCount:  syncedSummaries,
+			PendingTurns: remaining,
+		})
+
+		if !batchSupported {
+			// Fallback for legacy v1 peers lacking POST /v1/sessions/batch.
+			item := pending[0]
+			det, derr := runWithRetry(ctx, turnBudget, func(attemptCtx context.Context, _ int, _ int) (*protocol.CanonicalSession, error) {
+				return h.client.FetchDetail(attemptCtx, target.HostPort, item.GlobalID)
+			})
+			if derr != nil {
+				var httpErr *protocol.HTTPError
+				if errors.As(derr, &httpErr) && httpErr.StatusCode == http.StatusNotFound {
+					_, _ = h.store.ApplyHydratedTurns(protocol.BatchTurnsResponse{MissingIDs: []string{item.GlobalID}}, nil, target.NodeID, nil)
+					continue
+				}
+				h.recordNodeFailure(nodeID, derr.Error(), time.Now().UnixMilli())
+				return totalUpserted, derr
+			}
+			reqMap := map[string]*int{item.GlobalID: nil}
+			var sanitizeFn func(protocol.CanonicalSession) protocol.CanonicalSession
+			if cfg.RedactSecrets {
+				sanitizeFn = func(s protocol.CanonicalSession) protocol.CanonicalSession { return SanitizeSession(s, true) }
+			}
+			if done, uerr := h.store.ApplyHydratedTurns(protocol.BatchTurnsResponse{Sessions: []protocol.CanonicalSession{*det}}, reqMap, target.NodeID, sanitizeFn); uerr == nil && done > 0 {
+				totalUpserted += done
+				h.bumpSessionsVersion()
+			}
+			continue
+		}
+
+		items := make([]protocol.BatchTurnItem, 0, len(pending))
+		reqMap := make(map[string]*int, len(pending))
+		for _, p := range pending {
+			var afterPtr *int
+			if p.TurnsCursor >= 0 && p.TurnsTargetMs == p.UpdatedAtMs {
+				v := p.TurnsCursor
+				afterPtr = &v
+			}
+			items = append(items, protocol.BatchTurnItem{ID: p.GlobalID, AfterTurn: afterPtr})
+			reqMap[p.GlobalID] = afterPtr
+		}
+
+		batchResp, berr := runWithRetry(ctx, turnBudget, func(attemptCtx context.Context, curLimit int, curMaxBytes int) (*protocol.BatchTurnsResponse, error) {
+			sliceLen := curLimit
+			if sliceLen < 1 {
+				sliceLen = 1
+			}
+			if sliceLen > len(items) {
+				sliceLen = len(items)
+			}
+			return h.client.FetchBatchTurns(attemptCtx, target.HostPort, protocol.BatchTurnsRequest{
+				Items:    items[:sliceLen],
+				MaxBytes: curMaxBytes,
+			})
+		})
+		if berr != nil {
+			var httpErr *protocol.HTTPError
+			if errors.As(berr, &httpErr) && (httpErr.StatusCode == http.StatusNotFound || httpErr.StatusCode == http.StatusMethodNotAllowed) {
+				batchSupported = false
+				continue
+			}
+			h.recordNodeFailure(nodeID, berr.Error(), time.Now().UnixMilli())
+			return totalUpserted, berr
+		}
+
+		var sanitizeFn func(protocol.CanonicalSession) protocol.CanonicalSession
+		if cfg.RedactSecrets {
+			sanitizeFn = func(s protocol.CanonicalSession) protocol.CanonicalSession { return SanitizeSession(s, true) }
+		}
+		completed, uerr := h.store.ApplyHydratedTurns(*batchResp, reqMap, target.NodeID, sanitizeFn)
+		if uerr != nil {
+			h.setNodeState(nodeID, NodeRuntimeState{
+				Online:        true,
+				Syncing:       false,
+				LastError:     uerr.Error(),
+				LastCheckedMs: time.Now().UnixMilli(),
+			})
+			return totalUpserted, uerr
+		}
+		if completed > 0 {
+			totalUpserted += completed
+			h.bumpSessionsVersion()
+		}
+		// Safety guard: avoid looping if server returned neither sessions nor missing IDs.
+		if len(batchResp.Sessions) == 0 && len(batchResp.MissingIDs) == 0 {
 			break
 		}
 	}
 
 	nowMs := time.Now().UnixMilli()
-	countsByNode, _ := h.store.CountsByNode()
-	cachedCount := countsByNode[nodeID]
-	_ = h.store.SaveNodeCursor(store.NodeCursor{
-		NodeID:             nodeID,
-		LastCursorMs:       cursor,
-		LastSyncedAtMs:     nowMs,
-		CachedSessionCount: cachedCount,
-	})
-
-	// Persist cursor progress into config.json.
-	h.mu.Lock()
-	for i := range h.cfg.PairedNodes {
-		if h.cfg.PairedNodes[i].NodeID == nodeID {
-			h.cfg.PairedNodes[i].LastCursorMs = cursor
-			h.cfg.PairedNodes[i].LastSyncedAtMs = nowMs
-			h.cfg.PairedNodes[i].CachedSessionCount = cachedCount
-			break
-		}
-	}
-	_ = config.Save(h.dataDir, h.cfg)
-	h.lastSyncMs = nowMs
-	h.mu.Unlock()
-
-	if totalUpserted > 0 {
-		h.bumpSessionsVersion()
-	}
+	persistCursor(cursorMs, cursorID, nowMs)
 
 	h.setNodeState(nodeID, NodeRuntimeState{
 		Online:              true,
 		Syncing:             false,
+		SyncPhase:           "",
+		SyncedCount:         syncedSummaries,
+		PendingTurns:        0,
 		LastError:           "",
 		LastCheckedMs:       nowMs,
 		ConsecutiveFailures: 0,
 	})
 	return totalUpserted, nil
+}
+
+func (h *Hub) triggerNodeSyncAsync(nodeID string) {
+	h.mu.Lock()
+	if h.bgCancel == nil || h.bgCtx == nil {
+		h.mu.Unlock()
+		return
+	}
+	syncCtx := h.bgCtx
+	h.bgWG.Add(1)
+	h.mu.Unlock()
+	go func() {
+		defer h.bgWG.Done()
+		_, _ = h.SyncNode(syncCtx, nodeID)
+	}()
 }
 
 func (h *Hub) setNodeState(nodeID string, state NodeRuntimeState) {
@@ -2020,14 +2428,15 @@ func (h *Hub) PairByURI(ctx context.Context, uriOrHostPort, code string) (*confi
 		return nil, err
 	}
 
+	shouldAutoSync := h.Config().SyncMode == config.SyncIncrementalMirror
 	h.setNodeState(paired.NodeID, NodeRuntimeState{
 		Online:        true,
-		Syncing:       false,
+		Syncing:       shouldAutoSync,
 		LastCheckedMs: time.Now().UnixMilli(),
 	})
 
-	if h.Config().SyncMode == config.SyncIncrementalMirror {
-		_, _ = h.SyncNode(ctx, paired.NodeID)
+	if shouldAutoSync {
+		h.triggerNodeSyncAsync(paired.NodeID)
 	}
 	return &paired, nil
 }
@@ -2422,16 +2831,101 @@ func (h *Hub) QuerySessions(ctx context.Context, filter store.QueryFilter) (stor
 	return res, nil
 }
 
-// LoadSessionDetail fetches a hydrated session from SQLite, falling back to live remote detail in live_query_only mode.
+// LoadSessionDetail fetches a hydrated session from SQLite. If the local session is only a summary
+// (turns not yet hydrated) or missing in live_query_only mode, it fetches turns on demand via sliced
+// POST /v1/sessions/batch (falling back to GET /v1/sessions/detail) and caches them locally.
 func (h *Hub) LoadSessionDetail(ctx context.Context, globalID string) (*protocol.CanonicalSession, bool) {
-	if detail, found, err := h.store.SessionDetail(globalID); err == nil && found && detail != nil {
-		return detail, true
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	cfg := h.Config()
-	if cfg.IsMaster() && cfg.SyncMode == config.SyncLiveQueryOnly {
-		return h.LiveRemoteDetail(ctx, globalID)
+	exists, hydrated, turnsCursor, _ := h.store.IsSessionTurnsHydrated(globalID)
+	if exists && hydrated {
+		if detail, found, err := h.store.SessionDetail(globalID); err == nil && found && detail != nil {
+			return detail, true
+		}
+	}
+	if cfg.IsMaster() {
+		if exists && !hydrated {
+			if h.hydrateSessionOnDemand(ctx, globalID, turnsCursor) {
+				if detail, found, err := h.store.SessionDetail(globalID); err == nil && found && detail != nil {
+					return detail, true
+				}
+			}
+		}
+		if cfg.SyncMode == config.SyncLiveQueryOnly || !exists {
+			if det, ok := h.LiveRemoteDetail(ctx, globalID); ok {
+				return det, true
+			}
+		}
+	}
+	if exists {
+		if detail, found, err := h.store.SessionDetail(globalID); err == nil && found && detail != nil {
+			return detail, true
+		}
 	}
 	return nil, false
+}
+
+func (h *Hub) hydrateSessionOnDemand(ctx context.Context, globalID string, initialCursor int) bool {
+	cfg := h.Config()
+	var candidates []config.PairedNode
+	for _, n := range cfg.PairedNodes {
+		if n.Enabled && strings.HasPrefix(globalID, n.NodeID+":") {
+			candidates = append(candidates, n)
+		}
+	}
+	for _, n := range cfg.PairedNodes {
+		if n.Enabled && !strings.HasPrefix(globalID, n.NodeID+":") && (n.RelayEnabled || n.RoleMode == config.RoleMultiMaster) {
+			candidates = append(candidates, n)
+		}
+	}
+	var sanitizeFn func(protocol.CanonicalSession) protocol.CanonicalSession
+	if cfg.RedactSecrets {
+		sanitizeFn = func(s protocol.CanonicalSession) protocol.CanonicalSession { return SanitizeSession(s, true) }
+	}
+	for _, node := range candidates {
+		budget := newAdaptiveBudget()
+		cursor := initialCursor
+		for {
+			var afterPtr *int
+			if cursor >= 0 {
+				v := cursor
+				afterPtr = &v
+			}
+			resp, err := runWithRetry(ctx, budget, func(attemptCtx context.Context, _ int, curMaxBytes int) (*protocol.BatchTurnsResponse, error) {
+				return h.client.FetchBatchTurns(attemptCtx, node.HostPort, protocol.BatchTurnsRequest{
+					Items:    []protocol.BatchTurnItem{{ID: globalID, AfterTurn: afterPtr}},
+					MaxBytes: curMaxBytes,
+				})
+			})
+			if err != nil {
+				var httpErr *protocol.HTTPError
+				if errors.As(err, &httpErr) && (httpErr.StatusCode == http.StatusNotFound || httpErr.StatusCode == http.StatusMethodNotAllowed) {
+					det, derr := h.client.FetchDetail(ctx, node.HostPort, globalID)
+					if derr == nil && det != nil {
+						_, _ = h.store.ApplyHydratedTurns(protocol.BatchTurnsResponse{Sessions: []protocol.CanonicalSession{*det}}, map[string]*int{globalID: nil}, node.NodeID, sanitizeFn)
+						h.bumpSessionsVersion()
+						return true
+					}
+				}
+				break
+			}
+			if _, uerr := h.store.ApplyHydratedTurns(*resp, map[string]*int{globalID: afterPtr}, node.NodeID, sanitizeFn); uerr != nil {
+				break
+			}
+			nextCursor, partial := resp.PartialAfterTurn[globalID]
+			if !partial {
+				h.bumpSessionsVersion()
+				return len(resp.Sessions) > 0
+			}
+			if nextCursor <= cursor {
+				break
+			}
+			cursor = nextCursor
+		}
+	}
+	return false
 }
 
 // ToolStats returns per-tool session counts, detection, and enabled states.
@@ -2713,7 +3207,20 @@ func (p *hubSessionProvider) ensureFreshLocal() {
 		return
 	}
 	if time.Since(last) >= workerScanMinGap {
-		_, _ = p.hub.SyncLocal(context.Background(), false)
+		if initDone {
+			p.hub.ScanAsync(false)
+			return
+		}
+		// Bounded cold-start wait so huge local scan doesn't stall remote HTTP requests.
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = p.hub.SyncLocal(context.Background(), false)
+		}()
+		select {
+		case <-done:
+		case <-time.After(workerColdWaitBudget):
+		}
 	}
 }
 
@@ -2769,4 +3276,14 @@ func (p *hubSessionProvider) LoadSessionDetail(id *protocol.NodeIdentity, global
 func (p *hubSessionProvider) ListChangedSessions(id *protocol.NodeIdentity, sinceMs int64, limit int, includeRemote bool, excludeNodeID string) ([]protocol.CanonicalSession, int64, bool, error) {
 	p.ensureFreshLocal()
 	return p.hub.store.ChangedSessions(sinceMs, limit, includeRemote, excludeNodeID, id.NodeID)
+}
+
+func (p *hubSessionProvider) ListChangedSessionsV2(id *protocol.NodeIdentity, q protocol.ChangesQuery) (protocol.ChangesResponse, error) {
+	p.ensureFreshLocal()
+	return p.hub.store.ChangedSessionsV2(q, id.NodeID)
+}
+
+func (p *hubSessionProvider) LoadBatchTurns(id *protocol.NodeIdentity, req protocol.BatchTurnsRequest, allowRemote bool) (protocol.BatchTurnsResponse, error) {
+	p.ensureFreshLocal()
+	return p.hub.store.LoadBatchTurns(req, allowRemote, id.NodeID)
 }
